@@ -133,7 +133,9 @@ private slots:
 };
 
 int main(int argc, char **argv) {
-  qputenv("QT_QPA_PLATFORM", "offscreen");
+  // Platform is chosen by the environment (offscreen on headless CI,
+  // native elsewhere); forcing offscreen here breaks when the plugin
+  // is not deployed next to the test binary.
   QGuiApplication app(argc, argv);
   SecurityTests tests;
   return QTest::qExec(&tests, argc, argv);

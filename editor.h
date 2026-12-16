@@ -1051,14 +1051,18 @@ class Editor : public QFrame {
         qBound(0, preferences().value("editorMarginPreset", 0).toInt(), 2);
     static const int defaultWidths[3] = {0, 860, 680};
     static const int defaultMargins[3] = {16, 30, 40};
-    const int width = preferences()
-                          .value(QString("marginPreset%1Width").arg(index),
-                                 defaultWidths[index])
-                          .toInt();
-    const int margin = preferences()
-                           .value(QString("marginPreset%1Margin").arg(index),
-                                  defaultMargins[index])
-                           .toInt();
+    const int width =
+        qBound(0, preferences()
+                      .value(QString("marginPreset%1Width").arg(index),
+                             defaultWidths[index])
+                      .toInt(),
+               4000);
+    const int margin =
+        qBound(0, preferences()
+                      .value(QString("marginPreset%1Margin").arg(index),
+                             defaultMargins[index])
+                      .toInt(),
+               400);
     page->setSideLayout(width, margin);
   }
   void customizeMarginPresets() {
@@ -1230,9 +1234,11 @@ class Editor : public QFrame {
       queue << preferences().value("font").toString();
     if (!queue.isEmpty())
       font.setFamilies(queue);
-    baseSize = preferences()
-                   .value("fontSize", QFontInfo(font).pointSizeF())
-                   .toDouble();
+    baseSize =
+        qBound(5.0, preferences()
+                        .value("fontSize", QFontInfo(font).pointSizeF())
+                        .toDouble(),
+               200.0);
     page->document()->setDefaultFont(font);
     zoom(preferences().value("zoom", 0).toInt());
     applyDefaultScriptFonts();

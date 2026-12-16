@@ -32,9 +32,12 @@ class Diary : public QMainWindow {
                         QString *error = nullptr) {
     const QByteArray data = QJsonDocument(object).toJson();
     QSaveFile file(filePath);
+    // Best-effort on platforms without POSIX permissions (Windows
+    // relies on directory ACLs); warn instead of failing the save.
+    if (!file.setPermissions(QFileDevice::ReadOwner |
+                             QFileDevice::WriteOwner))
+      qWarning("Could not restrict permissions on %s", qPrintable(filePath));
     if (!file.open(QIODevice::WriteOnly) ||
-        !file.setPermissions(QFileDevice::ReadOwner |
-                             QFileDevice::WriteOwner) ||
         file.write(data) != data.size() || !file.commit()) {
       if (error)
         *error = file.errorString();
@@ -139,6 +142,11 @@ class Diary : public QMainWindow {
       QMessageBox::critical(this, "保存失败",
                             "无法创建目录：\n" +
                                 QDir(dir).filePath("entries"));
+      return false;
+    }
+    if (!backupIndex(dir)) {
+      QMessageBox::critical(this, "保存失败",
+                            "无法备份现有索引，已停止保存：\n" + path);
       return false;
     }
     QSet<QString> used;
@@ -549,6 +557,98 @@ public:
               });
     }
   }
+  void clearTreeItems() {
+    auto *root = tree->invisibleRootItem();
+    while (root->childCount()) {
+      auto *item = root->takeChild(0);
+      delete item;
+    }
+  }
+  bool loadIndexFile(const QString &indexPath) {
+    clearTreeItems();
+    QFile file(indexPath);
+    if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
+      return false;
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    const auto obj = doc.object();
+    if (!doc.isObject() || obj["format"].toInt() != 2 ||
+        !obj["about"].isArray())
+      return false;
+    QSignalBlocker block(tree);
+    if (!decodeFiles(tree->invisibleRootItem(), obj["about"].toArray(),
+                     QFileInfo(path).absolutePath())) {
+      clearTreeItems();
+      return false;
+    }
+    return true;
+  }
+  // Copy the current index aside before it is overwritten; keep the
+  // newest five backups (lexicographic order matches the timestamp).
+  bool backupIndex(const QString &dir) {
+    if (!QFile::exists(path))
+      return true;
+    const QString stamp =
+        QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
+    const QString dest =
+        QDir(dir).filePath("diary.before-" + stamp + ".json");
+    if (!QFile::copy(path, dest))
+      return false;
+    const QStringList backups =
+        QDir(dir).entryList({"diary.before-*.json"}, QDir::Files, QDir::Name);
+    for (int i = 0; i + 5 < backups.size(); ++i)
+      QFile::remove(QDir(dir).filePath(backups.at(i)));
+    return true;
+  }
+  QString latestBackup(const QString &dir, const QSet<QString> &tried) {
+    const QStringList backups =
+        QDir(dir).entryList({"diary.before-*.json"}, QDir::Files, QDir::Name);
+    for (int i = backups.size() - 1; i >= 0; --i) {
+      const QString full = QDir(dir).filePath(backups.at(i));
+      if (!tried.contains(full))
+        return full;
+    }
+    return {};
+  }
+  void preserveCorruptIndex(const QString &dir) {
+    if (!QFile::exists(path))
+      return;
+    const QString stamp =
+        QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
+    QFile::rename(path,
+                  QDir(dir).filePath("diary.corrupt-" + stamp + ".json"));
+  }
+  bool rebuildFromEntries(const QString &dir) {
+    clearTreeItems();
+    QSignalBlocker block(tree);
+    QDir entries(QDir(dir).filePath("entries"));
+    const QStringList names =
+        entries.entryList({"*.json"}, QDir::Files, QDir::Name);
+    int created = 0;
+    for (const QString &name : names) {
+      QFile file(entries.filePath(name));
+      if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
+        continue;
+      const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+      if (!doc.isObject())
+        continue;
+      const auto entry = doc.object();
+      if (!entry["body"].isString() ||
+          (entry.contains("rich") && !entry["rich"].isString()))
+        continue;
+      QString title = entry["title"].toString();
+      if (title.isEmpty())
+        title = name.left(name.size() - 5);
+      auto *item = create(tree->invisibleRootItem(), title,
+                          entry["body"].toString());
+      item->setData(0, Rich, entry["rich"].toString());
+      item->setData(0, EntryFile, "entries/" + name);
+      item->setData(0, EntryTitle, title);
+      ++created;
+    }
+    if (!created)
+      clearTreeItems();
+    return created > 0;
+  }
   bool start() {
     lock.setStaleLockTime(30000);
     if (!lock.tryLock()) {
@@ -580,21 +680,43 @@ public:
         return false;
       }
     }
-    QFile file(path);
-    if (file.exists()) {
-      QJsonDocument doc;
-      if (file.open(QIODevice::ReadOnly))
-        doc = QJsonDocument::fromJson(file.readAll());
-      QSignalBlocker block(tree);
-      const auto obj = doc.object();
-      const bool ok =
-          doc.isObject() && obj["format"].toInt() == 2 &&
-          obj["about"].isArray() &&
-          decodeFiles(tree->invisibleRootItem(), obj["about"].toArray(),
-                      QFileInfo(path).absolutePath());
-      if (!ok) {
-        QMessageBox::critical(this, "读取失败", path);
-        return false;
+    if (QFile::exists(path)) {
+      if (!loadIndexFile(path)) {
+        const QString dir = QFileInfo(path).absolutePath();
+        QSet<QString> triedBackups;
+        bool recovered = false;
+        while (!recovered) {
+          const QString backup = latestBackup(dir, triedBackups);
+          QMessageBox box(this);
+          box.setIcon(QMessageBox::Critical);
+          box.setWindowTitle("读取失败");
+          box.setText("日记索引损坏或无法读取：\n" + path);
+          box.setInformativeText(
+              "原文件不会被删除。可以恢复最近备份，或仅根据 entries/ "
+              "中的词条文件重建索引（会丢失嵌套层级）。");
+          QPushButton *restoreButton = nullptr;
+          if (!backup.isEmpty())
+            restoreButton =
+                box.addButton("恢复最近备份", QMessageBox::AcceptRole);
+          auto *rebuildButton =
+              box.addButton("从词条文件重建", QMessageBox::AcceptRole);
+          box.addButton("取消", QMessageBox::RejectRole);
+          box.exec();
+          if (box.clickedButton() == restoreButton && restoreButton) {
+            triedBackups.insert(backup);
+            preserveCorruptIndex(dir);
+            recovered = loadIndexFile(backup);
+          } else if (box.clickedButton() == rebuildButton) {
+            preserveCorruptIndex(dir);
+            recovered = rebuildFromEntries(dir);
+            if (!recovered)
+              QMessageBox::warning(this, "重建失败",
+                                   "entries/ 中没有可用的词条文件。");
+          } else {
+            return false;
+          }
+        }
+        changed();
       }
     } else {
       create(tree->invisibleRootItem(), "今天");

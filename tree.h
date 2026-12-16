@@ -13,10 +13,12 @@ inline QString pronunciation(const QString &title) {
         icu::Transliterator::createInstance("Han-Latin; Latin-ASCII; Upper",
                                             UTRANS_FORWARD, status));
     if (U_FAILURE(status))
-      qFatal("ICU Han-Latin unavailable");
+      return std::unique_ptr<icu::Transliterator>();
     return result;
   }();
   const QString name = title.trimmed();
+  if (!converter)
+    return QStringLiteral("~") + name.simplified().toUpper();
   icu::UnicodeString str(name.utf16(), name.size());
   converter->transliterate(str);
   QString key = QString::fromUtf16(str.getBuffer(), str.length()).simplified();
