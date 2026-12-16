@@ -26,29 +26,8 @@ class Diary : public QMainWindow {
     item->setData(0, Body, body);
     return item;
   }
-  static QString entryBaseName(const QString &title) {
-    QString name = title.trimmed();
-    name.remove(QRegularExpression(QStringLiteral("^关于\\s*")));
-    name.replace(QRegularExpression(QStringLiteral(R"([/\\:*?"<>|\x00-\x1f])")),
-                 "_");
-    name.remove(QRegularExpression(QStringLiteral(R"(\.+$)")));
-    name = name.trimmed();
-    while (name.startsWith('.'))
-      name.remove(0, 1);
-    if (name.size() > 80)
-      name.truncate(80);
-    name = name.trimmed();
-    return name.isEmpty() ? QStringLiteral("未命名") : name;
-  }
-  static QString allocateEntryFile(const QString &base, QSet<QString> &used) {
-    for (int n = 1;; ++n) {
-      const QString stem =
-          n == 1 ? base : base + "-" + QString::number(n);
-      const QString rel = QStringLiteral("entries/") + stem + ".json";
-      if (!used.contains(rel))
-        return rel;
-    }
-  }
+  // entryBaseNameForTitle/allocateEntryRelPath live in formatting.h;
+  // `used` there holds case-folded paths (case-insensitive filesystems).
   static bool writeJson(const QString &filePath, const QJsonObject &object,
                         QString *error = nullptr) {
     const QByteArray data = QJsonDocument(object).toJson();
@@ -64,19 +43,25 @@ class Diary : public QMainWindow {
     return true;
   }
   QJsonObject saveEntry(Item *item, const QString &dir, QSet<QString> &used,
-                        bool &ok) {
+                        bool &ok, int depth = 0) {
     if (!ok)
       return {};
+    if (depth > 64) {
+      QMessageBox::critical(this, "保存失败", "词条嵌套层级过深。");
+      ok = false;
+      return {};
+    }
     const QString title = item->text(0);
     const QString storedFile = item->data(0, EntryFile).toString();
     const QString storedTitle = item->data(0, EntryTitle).toString();
     QString rel;
     if (!storedFile.isEmpty() && storedTitle == title &&
-        !used.contains(storedFile))
+        storedFile.startsWith(QStringLiteral("entries/")) &&
+        !used.contains(storedFile.toCaseFolded()))
       rel = storedFile;
     else
-      rel = allocateEntryFile(entryBaseName(title), used);
-    used.insert(rel);
+      rel = allocateEntryRelPath(entryBaseNameForTitle(title), used);
+    used.insert(rel.toCaseFolded());
     const QString absolute = QDir(dir).filePath(rel);
     if (!QDir().mkpath(QFileInfo(absolute).absolutePath())) {
       QMessageBox::critical(this, "保存失败", "无法创建目录：\n" + absolute);
@@ -96,7 +81,7 @@ class Diary : public QMainWindow {
     item->setData(0, EntryTitle, title);
     QJsonArray children;
     for (int i = 0; i < item->childCount(); ++i) {
-      const auto child = saveEntry(item->child(i), dir, used, ok);
+      const auto child = saveEntry(item->child(i), dir, used, ok, depth + 1);
       if (!ok)
         return {};
       children.append(child);
@@ -104,7 +89,9 @@ class Diary : public QMainWindow {
     return QJsonObject{{"title", title}, {"file", rel}, {"children", children}};
   }
   static bool decodeFiles(Item *parent, const QJsonArray &array,
-                          const QString &dir) {
+                          const QString &dir, int depth = 0) {
+    if (depth > 64)
+      return false;
     for (const auto &value : array) {
       const auto obj = value.toObject();
       if (!obj["title"].isString() || !obj["file"].isString() ||
@@ -112,10 +99,14 @@ class Diary : public QMainWindow {
         return false;
       const QString rel = QDir::cleanPath(obj["file"].toString());
       if (rel.isEmpty() || QDir::isAbsolutePath(rel) || rel == ".." ||
-          rel.startsWith("../"))
+          rel.startsWith("../") ||
+          !rel.startsWith(QStringLiteral("entries/")))
         return false;
-      QFile file(QDir(dir).filePath(rel));
-      if (!file.open(QIODevice::ReadOnly))
+      const QString absolute = QDir(dir).filePath(rel);
+      if (!pathInsideDirectory(dir, absolute))
+        return false;
+      QFile file(absolute);
+      if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
         return false;
       const auto doc = QJsonDocument::fromJson(file.readAll());
       if (!doc.isObject())
@@ -129,7 +120,7 @@ class Diary : public QMainWindow {
       item->setData(0, Rich, entry["rich"].toString());
       item->setData(0, EntryFile, rel);
       item->setData(0, EntryTitle, obj["title"].toString());
-      if (!decodeFiles(item, obj["children"].toArray(), dir))
+      if (!decodeFiles(item, obj["children"].toArray(), dir, depth + 1))
         return false;
     }
     return true;
@@ -168,7 +159,7 @@ class Diary : public QMainWindow {
     const QStringList existing = entries.entryList({"*.json"}, QDir::Files);
     for (const QString &name : existing) {
       const QString rel = QStringLiteral("entries/") + name;
-      if (!used.contains(rel))
+      if (!used.contains(rel.toCaseFolded()))
         QFile::remove(entries.filePath(name));
     }
     dirty = false;

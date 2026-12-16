@@ -291,12 +291,18 @@ class Office : public QWidget {
       QMessageBox::warning(this, "读取失败", file.errorString());
       return;
     }
+    if (file.size() > 16 * 1024 * 1024) {
+      QMessageBox::warning(this, "读取失败", "文件过大（超过 16 MiB）。");
+      return;
+    }
     auto content = QString::fromUtf8(file.readAll());
     auto suffix = QFileInfo(file).suffix().toLower();
     if (suffix == "txt")
       page->insertPlainText(content);
-    else if (suffix.startsWith("htm"))
+    else if (suffix.startsWith("htm")) {
       page->insertHtml(content);
+      Markdown::stripInvalidImages(page->document());
+    }
     else {
       QTextDocument doc;
       Markdown::read(&doc, content);
@@ -311,6 +317,26 @@ class Office : public QWidget {
     if (!name.endsWith("." + type, Qt::CaseInsensitive))
       name += "." + type;
     auto *doc = page->document();
+    // Images outside assets/ must not leak local paths into exports.
+    QStringList invalidImages;
+    if (type == "html" || type == "md") {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        for (auto i = b.begin(); !i.atEnd(); ++i) {
+          const auto format = i.fragment().charFormat();
+          if (format.isImageFormat() &&
+              safeAssetRelativePath(format.toImageFormat().name()).isEmpty())
+            invalidImages << format.toImageFormat().name();
+        }
+      invalidImages.removeDuplicates();
+      if (!invalidImages.isEmpty() &&
+          QMessageBox::question(
+              this, "导出图片",
+              QString("有 %1 张图片不在素材目录中，导出时将被移除。继续？")
+                  .arg(invalidImages.size()),
+              QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+              QMessageBox::Yes)
+        return;
+    }
     if (type == "pdf") {
       QPrinter pdf(QPrinter::HighResolution);
       pdf.setOutputFormat(QPrinter::PdfFormat);
@@ -332,6 +358,10 @@ class Office : public QWidget {
       QString result = type == "md"    ? Markdown::write(doc)
                        : type == "txt" ? doc->toPlainText()
                                        : doc->toHtml();
+      if (type == "md") {
+        for (const QString &src : invalidImages)
+          result.replace("](" + src + ")", "]()");
+      }
       if (type == "html") {
         for (auto b = doc->begin(); b.isValid(); b = b.next())
           for (auto i = b.begin(); !i.atEnd(); ++i) {
@@ -339,14 +369,22 @@ class Office : public QWidget {
             if (!format.isImageFormat())
               continue;
             auto src = format.toImageFormat().name();
-            if (!src.startsWith("assets/"))
+            const QString file = resolveAssetFile(src);
+            if (file.isEmpty())
               continue;
-            QFile imageFile(doc->baseUrl().resolved(QUrl(src)).toLocalFile());
+            QFile imageFile(file);
             if (imageFile.open(QIODevice::ReadOnly))
               result.replace("src=\"" + src + "\"",
                              "src=\"data:image/png;base64," +
                                  imageFile.readAll().toBase64() + "\"");
           }
+        for (const QString &src : invalidImages) {
+          const QRegularExpression tag(
+              "<img\\b[^>]*\\bsrc\\s*=\\s*\"" +
+                  QRegularExpression::escape(src) + "\"[^>]*>",
+              QRegularExpression::CaseInsensitiveOption);
+          result.remove(tag);
+        }
       }
       auto bytes = result.toUtf8();
       ok = file.write(bytes) == bytes.size();

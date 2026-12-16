@@ -729,6 +729,10 @@ public:
     } else {
       if (image.isNull() && !choose())
         return;
+      if (qint64(image.width()) * image.height() > kMaxImagePixels) {
+        QMessageBox::warning(page, "图片", "图片像素尺寸过大。");
+        return;
+      }
       originalImage = image;
     }
     QDialog dialog(page);

@@ -96,7 +96,8 @@ inline QList<int> widths(QTextTable *table) {
   return result;
 }
 // Remove image fragments whose name is not a plain assets/ file.
-inline void stripInvalidImages(QTextDocument *doc) {
+// Returns the ascending positions that were removed.
+inline QList<int> stripInvalidImages(QTextDocument *doc) {
   QList<int> invalid;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
     for (auto it = b.begin(); !it.atEnd(); ++it) {
@@ -114,6 +115,7 @@ inline void stripInvalidImages(QTextDocument *doc) {
     cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
     cursor.removeSelectedText();
   }
+  return invalid;
 }
 inline void read(QTextDocument *doc, QString source) {
   // Table layout is an optional comment; the table itself stays ordinary GFM.

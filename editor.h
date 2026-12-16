@@ -269,6 +269,23 @@ class WritingPage : public QTextEdit {
 
 public:
   std::function<void(QImage)> insertPicture;
+  // Display-layer backstop: only plain files under <data>/assets may
+  // be loaded as document images, whatever the document claims.
+  QVariant loadResource(int type, const QUrl &name) override {
+    if (type != QTextDocument::ImageResource)
+      return {};
+    const QUrl resolved = document()->baseUrl().resolved(name);
+    if (!resolved.isLocalFile())
+      return {};
+    const QString rel =
+        QDir(dataDirectory()).relativeFilePath(resolved.toLocalFile());
+    const QString file = resolveAssetFile(rel);
+    if (file.isEmpty())
+      return {};
+    QImage image;
+    return decodeBoundedImageFile(file, false, image) ? QVariant(image)
+                                                     : QVariant();
+  }
   WritingPage() {
     setFrameShape(QFrame::NoFrame);
     setBackgroundRole(QPalette::Base);
@@ -403,62 +420,88 @@ public:
       viewport()->update();
     }
   }
+  // Clipboard image sources are untrusted: already-stored assets are
+  // kept, data: URIs must be base64 images within the byte cap, and
+  // remote images must be HTTPS to public hosts (each redirect hop is
+  // revalidated). Local file URLs from clipboard HTML are not read.
   QString copyImageSourceToAsset(const QString &source,
                                  const QUrl &baseUrl = {}) {
     const QString src = source.trimmed();
     if (src.isEmpty())
       return {};
-    if (src.startsWith("assets/"))
-      return src;
+    if (!safeAssetRelativePath(src).isEmpty())
+      return resolveAssetFile(src).isEmpty()
+                 ? QString()
+                 : safeAssetRelativePath(src);
     QImage image;
     if (src.startsWith("data:", Qt::CaseInsensitive)) {
       const int comma = src.indexOf(',');
       if (comma < 0)
         return {};
-      if (!decodeBoundedImageData(
-              QByteArray::fromBase64(src.mid(comma + 1).toLatin1()), false,
-              image))
+      const QString header = src.left(comma).toLower();
+      if (!header.startsWith("data:image/") || header.contains("svg") ||
+          !header.contains(";base64"))
+        return {};
+      const QString payload = src.mid(comma + 1);
+      if (payload.size() > kMaxImageBytes / 3 * 4 + 1024)
+        return {};
+      const auto decoded = QByteArray::fromBase64Encoding(
+          payload.toLatin1(),
+          QByteArray::Base64Option::AbortOnBase64DecodingErrors);
+      if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok ||
+          !decodeBoundedImageData(decoded.decoded, false, image))
         return {};
     } else {
       QUrl url(src);
-      if (src.startsWith("//")) {
-        const QString scheme = baseUrl.isValid() && !baseUrl.scheme().isEmpty()
-                                   ? baseUrl.scheme()
-                                   : QString("https");
-        url = QUrl(scheme + ":" + src);
-      } else if (url.isRelative() && baseUrl.isValid()) {
+      if (src.startsWith("//"))
+        url = QUrl(QStringLiteral("https:") + src);
+      else if (url.isRelative() && baseUrl.isValid())
         url = baseUrl.resolved(url);
-      }
-      if (url.isLocalFile()) {
-        image = QImage(url.toLocalFile());
-      } else if (QFile::exists(src)) {
-        image = QImage(src);
-      } else if (url.scheme() == "http" || url.scheme() == "https") {
+      for (int hop = 0; hop < 5 && image.isNull(); ++hop) {
+        if (!isAllowedDownloadUrl(url))
+          return {};
         QNetworkAccessManager manager;
         QNetworkRequest request(url);
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-                             QNetworkRequest::NoLessSafeRedirectPolicy);
+                             QNetworkRequest::ManualRedirectPolicy);
         request.setHeader(QNetworkRequest::UserAgentHeader,
                           "Mozilla/5.0 Guidance");
+        request.setRawHeader("Accept", "image/*");
         QNetworkReply *reply = manager.get(request);
+        bool tooLarge = false;
+        connect(reply, &QNetworkReply::downloadProgress, this,
+                [&, reply](qint64 bytesReceived, qint64) {
+                  if (bytesReceived > kMaxImageBytes) {
+                    tooLarge = true;
+                    reply->abort();
+                  }
+                });
         QEventLoop loop;
         QTimer timer;
         timer.setSingleShot(true);
-        QObject::connect(reply, &QNetworkReply::finished, &loop,
-                         &QEventLoop::quit);
-        QObject::connect(&timer, &QTimer::timeout, reply,
-                         &QNetworkReply::abort);
+        connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+        connect(&timer, &QTimer::timeout, reply, &QNetworkReply::abort);
         timer.start(8000);
         if (reply->isRunning())
           loop.exec();
-        const QByteArray bytes = reply->readAll();
+        const QVariant redirect =
+            reply->attribute(QNetworkRequest::RedirectionTargetAttribute);
+        const bool failed = tooLarge || reply->error() != QNetworkReply::NoError;
+        QByteArray bytes;
+        if (!failed && !redirect.isValid())
+          bytes = reply->readAll();
         reply->deleteLater();
-        if (!bytes.isEmpty())
-          decodeBoundedImageData(bytes, false, image);
+        if (redirect.isValid()) {
+          url = url.resolved(redirect.toUrl());
+          continue;
+        }
+        if (failed || bytes.isEmpty() || bytes.size() > kMaxImageBytes ||
+            !decodeBoundedImageData(bytes, false, image))
+          return {};
       }
+      if (image.isNull())
+        return {};
     }
-    if (image.isNull())
-      return {};
     return Formatting::saveAsset(image);
   }
   QString localizeHtmlImages(const QString &html) {
@@ -482,8 +525,9 @@ public:
     }
     QString result;
     int last = 0;
+    int attempts = 0;
     auto it = tagRe.globalMatch(html);
-    while (it.hasNext()) {
+    while (it.hasNext() && attempts < 20) {
       const auto match = it.next();
       const QString tag = match.captured(0);
       const auto srcMatch = srcRe.match(tag);
@@ -494,6 +538,7 @@ public:
         src = srcMatch.captured(2);
       if (src.isEmpty())
         src = srcMatch.captured(3);
+      ++attempts;
       const QString stored = copyImageSourceToAsset(src, baseUrl);
       if (stored.isEmpty())
         continue;
@@ -543,6 +588,11 @@ public:
     auto *mime = QApplication::clipboard()->mimeData();
     if (!mime)
       return;
+    if (mime->hasHtml() && mime->html().size() > 16 * 1024 * 1024)
+      return;
+    if (mime->hasFormat("application/x-guidance-rich") &&
+        mime->data("application/x-guidance-rich").size() > 64 * 1024 * 1024)
+      return;
     if (mime->hasFormat("application/x-guidance-rich")) {
       QTextDocument temp;
       temp.setBaseUrl(document()->baseUrl());
@@ -561,6 +611,13 @@ public:
       if (preferences().value("copyPastedImages", true).toBool())
         html = localizeHtmlImages(html);
       c.insertHtml(html);
+      const int endPos = c.position();
+      const auto removed = Markdown::stripInvalidImages(document());
+      int shift = 0;
+      for (int p : removed)
+        if (p < endPos)
+          ++shift;
+      c.setPosition(qMax(0, endPos - shift));
       setTextCursor(c);
       return;
     }
@@ -675,9 +732,8 @@ public:
       ic.setPosition(imagePos + 1, QTextCursor::KeepAnchor);
       if (ic.charFormat().isImageFormat()) {
         const QString name = ic.charFormat().toImageFormat().name();
-        const QString filePath =
-            document()->baseUrl().resolved(QUrl(name)).toLocalFile();
-        if (QFile::exists(filePath)) {
+        const QString filePath = resolveAssetFile(name);
+        if (!filePath.isEmpty()) {
           menu.addSeparator();
           menu.addAction("打开图片", this, [filePath] {
             QDesktopServices::openUrl(QUrl::fromLocalFile(filePath));
@@ -712,18 +768,11 @@ public:
           QImage image;
           decodeBoundedImageFile(url.toLocalFile(), true, image);
           if (!image.isNull()) {
-            if (copyAssets) {
-              insertPicture(image);
-            } else {
-              QTextCursor c = textCursor();
-              QTextImageFormat format;
-              format.setName(url.toLocalFile());
-              format.setWidth(image.width());
-              format.setHeight(image.height());
-              c.insertImage(format);
-              setTextCursor(c);
-              fitLargeImages();
-            }
+            // Always store a copy under assets/: embedding the dropped
+            // file's absolute path would leak local paths into saved
+            // documents and exports, and display is asset-only now.
+            Q_UNUSED(copyAssets);
+            insertPicture(image);
             handled = true;
           }
         }
@@ -2008,7 +2057,7 @@ private:
       auto *mouse = static_cast<QMouseEvent *>(event);
       auto href = page->anchorAt(mouse->position().toPoint());
       if (mouse->modifiers() & Qt::ControlModifier && !href.isEmpty()) {
-        QDesktopServices::openUrl(QUrl::fromUserInput(href));
+        openExternalUrl(href);
         return true;
       }
     }
@@ -2218,6 +2267,10 @@ public:
       html.clear();
       edited(markdown, html);
     });
+    // Route source-mode link clicks through the same scheme allowlist;
+    // having a receiver also suppresses the vendored openUrl fallback.
+    connect(source, &QMarkdownTextEdit::urlClicked, this,
+            [](const QString &url) { openExternalUrl(url); });
     connect(mode, &QToolButton::toggled, this, [this, mode](bool raw) {
       loading = true;
       tools->setEnabled(!raw);
