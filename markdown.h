@@ -1,0 +1,262 @@
+#pragma once
+#include <QtWidgets>
+
+namespace InlineMeta {
+constexpr int FamilySet = QTextFormat::UserProperty + 50;
+constexpr int Family = QTextFormat::UserProperty + 51;
+constexpr int PointSize = QTextFormat::UserProperty + 52;
+}
+
+namespace ImageMeta {
+constexpr int Original = QTextFormat::UserProperty + 60;
+constexpr int Rotation = QTextFormat::UserProperty + 61;
+constexpr int WantedWidth = QTextFormat::UserProperty + 62;
+constexpr int WantedHeight = QTextFormat::UserProperty + 63;
+}
+
+namespace FontMeta {
+constexpr int AutoFamily = QTextFormat::UserProperty + 70;
+constexpr int Queue = QTextFormat::UserProperty + 71;
+constexpr int English = QTextFormat::UserProperty + 72;
+}
+
+namespace Markdown {
+inline bool code(const QTextBlock &b) {
+  return b.isValid() &&
+         (b.blockFormat().hasProperty(QTextFormat::BlockCodeLanguage) ||
+          b.blockFormat().hasProperty(QTextFormat::BlockCodeFence));
+}
+inline bool special(const QTextCharFormat &f) {
+  return f.isImageFormat() || f.fontFixedPitch() || f.isAnchor() ||
+         f.objectType() != QTextFormat::NoObject;
+}
+inline QList<QTextTable *> tables(QTextDocument *doc) {
+  QList<QTextTable *> result;
+  for (auto *frame : doc->rootFrame()->childFrames())
+    if (auto *table = qobject_cast<QTextTable *>(frame))
+      result << table;
+  return result;
+}
+inline void layoutTable(QTextTable *table, const QList<int> &widths,
+                        int padding) {
+  auto f = table->format();
+  f.setHeaderRowCount(1);
+  f.setBorderCollapse(false);
+  f.setBorder(1);
+  f.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
+  f.setBorderBrush(QApplication::palette().mid());
+  f.setCellPadding(padding);
+  f.setCellSpacing(0);
+  QList<QTextLength> sizes;
+  int total = 0;
+  for (int i = 0; i < table->columns(); ++i) {
+    int w = widths.value(i);
+    if (w > 0)
+      total += w;
+    sizes << (w > 0 ? QTextLength(QTextLength::FixedLength, w)
+                    : QTextLength(QTextLength::PercentageLength,
+                                  100.0 / table->columns()));
+  }
+  f.setWidth(total ? QTextLength(QTextLength::FixedLength, total)
+                   : QTextLength(QTextLength::PercentageLength, 100));
+  f.setColumnWidthConstraints(sizes);
+  table->setFormat(f);
+  for (int r = 0; r < table->rows(); ++r)
+    for (int col = 0; col < table->columns(); ++col) {
+      auto cell = table->cellAt(r, col);
+      auto fmt = cell.format().toTableCellFormat();
+      fmt.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
+      fmt.setBorderBrush(QApplication::palette().mid());
+      fmt.setBorder(0);
+      fmt.setRightBorder(1);
+      fmt.setBottomBorder(1);
+      cell.setFormat(fmt);
+    }
+}
+inline QList<int> widths(QTextTable *table) {
+  QList<int> result;
+  for (auto w : table->format().columnWidthConstraints())
+    result << (w.type() == QTextLength::FixedLength ? qRound(w.rawValue()) : 0);
+  return result;
+}
+inline void read(QTextDocument *doc, QString source) {
+  // Table layout is an optional comment; the table itself stays ordinary GFM.
+  static const QRegularExpression layout(
+      R"(\n*<!--guidance-tables:(\[[^\n]*\])-->\s*$)");
+  auto match = layout.match(source);
+  QJsonArray sizes;
+  if (match.hasMatch()) {
+    sizes = QJsonDocument::fromJson(match.captured(1).toUtf8()).array();
+    source.truncate(match.capturedStart());
+  }
+  // Qt skips empty fences entirely. Preserve their insertion point.
+  static const QRegularExpression emptyFence(
+      "(?m)^(```[^\\n`]*)\\n(?:\\n)?```[ \\t]*$");
+  source.replace(emptyFence, "\\1\n\u200b\n```");
+  doc->setMarkdown(source);
+  int n = 0;
+  for (auto *table : tables(doc)) {
+    auto values = sizes.at(n++).toArray();
+    QList<int> w;
+    for (int i = 1; i < values.size(); ++i)
+      w << qBound(0, values.at(i).toInt(), 4000);
+    layoutTable(table, w, qBound(0, values.at(0).toInt(5), 60));
+  }
+  static const QRegularExpression dimensions(R"(\|(\d{1,5})(?:x(\d{1,5}))?$)");
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    if (code(b) && b.text() == "\u200b") {
+      QTextCursor empty(b);
+      empty.deleteChar();
+    }
+    auto text = b.text();
+    for (int i = 0; i < text.size(); ++i) {
+      if (text.at(i) != QChar::ObjectReplacementCharacter)
+        continue;
+      QTextCursor c(b);
+      c.setPosition(b.position() + i);
+      c.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+      auto f = c.charFormat().toImageFormat();
+      if (!f.isValid())
+        continue;
+      QString alt = f.stringProperty(QTextFormat::ImageAltText);
+      auto m = dimensions.match(alt);
+      if (!m.hasMatch())
+        continue;
+      f.setWidth(qBound(1, m.captured(1).toInt(), 8192));
+      if (!m.captured(2).isEmpty())
+        f.setHeight(qBound(1, m.captured(2).toInt(), 8192));
+      f.setProperty(QTextFormat::ImageAltText, alt.left(m.capturedStart()));
+      c.setCharFormat(f);
+    }
+  }
+}
+
+inline QString span(const QTextFragment &frag) {
+  auto f = frag.charFormat();
+  if (special(f))
+    return {};
+  QStringList css;
+  if (f.hasProperty(QTextFormat::FontFamilies)) {
+    auto family = f.fontFamilies().toStringList().value(0);
+    if (!family.isEmpty())
+      css << "font-family:" + family.toHtmlEscaped();
+  }
+  if (f.fontPointSize() > 0)
+    css << "font-size:" + QString::number(f.fontPointSize()) + "pt";
+  if (f.fontUnderline())
+    css << "text-decoration:underline";
+  if (f.hasProperty(QTextFormat::BackgroundBrush))
+    css << "background-color:" + f.background().color().name();
+  if (f.hasProperty(QTextFormat::ForegroundBrush))
+    css << "color:" + f.foreground().color().name();
+  if (f.verticalAlignment() == QTextCharFormat::AlignSuperScript)
+    css << "vertical-align:super";
+  if (f.verticalAlignment() == QTextCharFormat::AlignSubScript)
+    css << "vertical-align:sub";
+  if (css.isEmpty())
+    return {};
+  if (f.fontWeight() >= QFont::Bold)
+    css << "font-weight:700";
+  if (f.fontItalic())
+    css << "font-style:italic";
+  if (f.fontStrikeOut())
+    css << "text-decoration:line-through";
+  auto text = frag.text().toHtmlEscaped();
+  text.replace('|', "&#124;")
+      .replace('*', "&#42;")
+      .replace('_', "&#95;")
+      .replace('`', "&#96;");
+  return "<span style=\"" + css.join(';') + "\">" + text + "</span>";
+}
+
+// Let Qt write the Markdown structure. Replace only runs its writer cannot
+// express.
+inline QString write(QTextDocument *doc) {
+  struct Replacement {
+    int pos, length;
+    QString text;
+  };
+  QList<Replacement> replacements;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    if (code(b)) {
+      if (b.text().isEmpty())
+        replacements << Replacement{b.position(), 0, QString()};
+      continue;
+    }
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      auto frag = it.fragment();
+      auto f = frag.charFormat();
+      QString value;
+      if (f.isImageFormat()) {
+        auto img = f.toImageFormat();
+        QString alt = img.stringProperty(QTextFormat::ImageAltText);
+        alt.replace(']', "&#93;").replace('|', "&#124;");
+        if (img.width() > 0) {
+          alt += "|" + QString::number(qRound(img.width()));
+          if (img.height() > 0)
+            alt += "x" + QString::number(qRound(img.height()));
+        }
+        value = "![" + alt + "](" + img.name() + ")";
+      } else
+        value = span(frag);
+      if (!value.isEmpty())
+        replacements << Replacement{frag.position(), frag.length(), value};
+    }
+  }
+  QJsonArray sizes;
+  for (auto *table : tables(doc)) {
+    QJsonArray row{qRound(table->format().cellPadding())};
+    for (int w : widths(table))
+      row.append(w);
+    sizes.append(row);
+  }
+  QString result;
+  if (replacements.isEmpty())
+    result = doc->toMarkdown();
+  else {
+    std::unique_ptr<QTextDocument> copy(doc->clone());
+    QTextCursor c(copy.get());
+    QString prefix = QChar(0xe000);
+    const auto raw = doc->toRawText();
+    while (raw.contains(prefix))
+      prefix += QChar(0xe001);
+    auto token = [&](int i) {
+      return prefix + QString::number(i) + QChar(0xe002);
+    };
+    for (int i = replacements.size() - 1; i >= 0; --i) {
+      auto &r = replacements[i];
+      c.setPosition(r.pos);
+      c.setPosition(r.pos + r.length, QTextCursor::KeepAnchor);
+      c.insertText(token(i), QTextCharFormat());
+    }
+    result = copy->toMarkdown();
+    for (int i = 0; i < replacements.size(); ++i)
+      result.replace(token(i), replacements[i].text);
+  }
+  if (!sizes.isEmpty()) {
+    // Qt emits a zero-width separator for blank header cells.
+    auto lines = result.split('\n');
+    bool fenced = false;
+    for (int i = 1; i < lines.size(); ++i) {
+      if (lines[i - 1].startsWith("```"))
+        fenced = !fenced;
+      if (fenced || !lines[i - 1].startsWith('|') || !lines[i].startsWith('|'))
+        continue;
+      static const QRegularExpression separator(R"(^\|[-:|]+\|$)");
+      if (!separator.match(lines[i]).hasMatch())
+        continue;
+      auto cells = lines[i].split('|');
+      for (int j = 1; j < cells.size() - 1; ++j)
+        if (cells[j].isEmpty())
+          cells[j] = "---";
+      lines[i] = cells.join('|');
+      while (i + 1 < lines.size() && lines[i + 1].startsWith('|'))
+        ++i;
+    }
+    result = lines.join('\n');
+    result += "\n<!--guidance-tables:" +
+              QJsonDocument(sizes).toJson(QJsonDocument::Compact) + "-->\n";
+  }
+  return result;
+}
+} // namespace Markdown

@@ -1,0 +1,1282 @@
+#pragma once
+#include "formatting.h"
+#include <QSvgRenderer>
+#include <QtPrintSupport>
+
+class ElidedLineEdit : public QLineEdit {
+public:
+  using QLineEdit::QLineEdit;
+
+protected:
+  void paintEvent(QPaintEvent *event) override {
+    if (hasFocus()) {
+      QLineEdit::paintEvent(event);
+      return;
+    }
+    QPainter painter(this);
+    QStyleOptionFrame option;
+    initStyleOption(&option);
+    option.rect = rect();
+    style()->drawPrimitive(QStyle::PE_PanelLineEdit, &option, &painter, this);
+    QRect content =
+        style()->subElementRect(QStyle::SE_LineEditContents, &option, this);
+    const QMargins margins = textMargins();
+    content.adjust(margins.left(), margins.top(), -margins.right(),
+                   -margins.bottom());
+    const QString shown = fontMetrics().elidedText(
+        text(), Qt::ElideRight, qMax(0, content.width()));
+    painter.setPen(palette().color(isEnabled() ? QPalette::Active
+                                                : QPalette::Disabled,
+                                   QPalette::Text));
+    painter.drawText(content,
+                     Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+                     shown);
+  }
+};
+
+class FormatPainterButton : public QToolButton {
+public:
+  std::function<void()> singleClick;
+  std::function<void()> doubleClick;
+  bool ignoreNextRelease = false;
+  explicit FormatPainterButton(QWidget *parent = nullptr)
+      : QToolButton(parent) {}
+
+protected:
+  void mouseReleaseEvent(QMouseEvent *event) override {
+    if (event->button() == Qt::LeftButton) {
+      setDown(false);
+      if (ignoreNextRelease) {
+        ignoreNextRelease = false;
+      } else if (singleClick) {
+        singleClick();
+      }
+      event->accept();
+      return;
+    }
+    QToolButton::mouseReleaseEvent(event);
+  }
+  void mouseDoubleClickEvent(QMouseEvent *event) override {
+    if (event->button() == Qt::LeftButton) {
+      ignoreNextRelease = true;
+      if (doubleClick)
+        doubleClick();
+      event->accept();
+      return;
+    }
+    QToolButton::mouseDoubleClickEvent(event);
+  }
+};
+
+class Office : public QWidget {
+  QTextEdit *page;
+  Formatting *formatting;
+  QMenuBar *menus = new QMenuBar;
+  QToolBar *standard = new QToolBar("常用");
+  QToolBar *formatBar = nullptr, *extraBar = nullptr, *tableBar = nullptr,
+           *codeBar = nullptr, *inlineBar = nullptr, *zoomBar = nullptr;
+  QHash<QToolBar *, QAction *> visibilityChecks;
+  QComboBox *family = new QComboBox, *size = new QComboBox,
+            *styles = new QComboBox;
+  QLabel *status = new QLabel;
+  QLineEdit *findText = new QLineEdit, *replacement = new QLineEdit;
+  QCheckBox *matchCase = new QCheckBox("区分大小写");
+  QWidget *search = new QWidget;
+  QTextCharFormat brush;
+  QAction *painter = nullptr;
+  bool painterActive = false;
+  bool painterLocked = false;
+  bool painterApplying = false;
+  std::function<void()> applyPainterSelection;
+  QActionGroup *alignments = new QActionGroup(this);
+  QPrinter printer{QPrinter::HighResolution};
+  QFont defaultFont() const { return page->document()->defaultFont(); }
+  static QIcon image(QString name, QIcon fallback = {}) {
+    // Keep the coloured Oxygen artwork, but use thin Breeze line icons only
+    // for monochrome text-formatting controls.
+    static const QStringList darkIcons = {
+        "format-text-bold", "format-text-italic", "format-text-underline",
+        "format-text-strikethrough", "format-text-superscript",
+        "format-text-subscript", "format-justify-left", "format-justify-center",
+        "format-justify-right", "format-justify-fill", "format-indent-less",
+        "format-indent-more", "format-line-spacing-double",
+        "format-line-spacing-normal", "format-line-spacing-triple",
+        "format-font-size-less", "format-font-size-more",
+        "draw-eraser", "draw-text"};
+    if (darkIcons.contains(name)) {
+      const QString breeze = ":/icons/breeze/" + name + ".svg";
+      if (QFile::exists(breeze)) {
+        QFile file(breeze);
+        if (file.open(QIODevice::ReadOnly)) {
+          QByteArray svg = file.readAll();
+          const QColor ink = QApplication::palette().color(QPalette::WindowText);
+          svg.replace("currentColor", ink.name().toUtf8());
+          QSvgRenderer renderer(svg);
+          if (renderer.isValid()) {
+            QPixmap pixmap(32, 32);
+            pixmap.fill(Qt::transparent);
+            QPainter painter(&pixmap);
+            renderer.render(&painter);
+            painter.end();
+            pixmap.setDevicePixelRatio(2);
+            return QIcon(pixmap);
+          }
+        }
+      }
+    }
+    const QString oxygen = ":/icons/oxygen/" + name + ".png";
+    if (QFile::exists(oxygen))
+      return QIcon(oxygen);
+    return QIcon::fromTheme(name, fallback);
+  }
+  static QIcon colorSwatchIcon(const QColor &color) {
+    QPixmap pixmap(32, 32);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(QApplication::palette().color(QPalette::WindowText),
+                        1.2));
+    painter.setBrush(color);
+    painter.drawRoundedRect(QRectF(6, 6, 20, 20), 2, 2);
+    painter.end();
+    pixmap.setDevicePixelRatio(2);
+    return QIcon(pixmap);
+  }
+  void applyMenuBarStyle(const QColor &sampled = {}) {
+    const QPalette appPalette = QApplication::palette();
+    const QColor barColor =
+        sampled.isValid() ? sampled : appPalette.color(QPalette::Button);
+    QPalette menuPalette = menus->palette();
+    menuPalette.setColor(QPalette::Window, barColor);
+    menuPalette.setColor(QPalette::Button, barColor);
+    menuPalette.setColor(QPalette::WindowText,
+                         appPalette.color(QPalette::WindowText));
+    menus->setPalette(menuPalette);
+    menus->setAutoFillBackground(true);
+    menus->setStyleSheet(
+        QString("QMenuBar { background-color: %1; color: palette(window-text); }")
+            .arg(barColor.name()));
+  }
+  void matchMenuBarToToolbar() {
+    QColor background;
+    for (auto *bar : {standard, extraBar, zoomBar, formatBar}) {
+      if (!bar || bar->width() < 4 || bar->height() < 4)
+        continue;
+      const QImage image =
+          bar->grab().toImage().convertToFormat(QImage::Format_RGB32);
+      QHash<QRgb, int> counts;
+      const int rows = qMin(3, image.height());
+      for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < image.width(); ++x)
+          ++counts[image.pixel(x, y)];
+      int best = 0;
+      for (auto it = counts.begin(); it != counts.end(); ++it)
+        if (it.value() > best) {
+          best = it.value();
+          background = QColor::fromRgb(it.key());
+        }
+      if (background.isValid())
+        break;
+    }
+    applyMenuBarStyle(background);
+  }
+  static void decorate(QAction *action, const QString &name) {
+    action->setIcon(image(name, action->icon()));
+    action->setToolTip(action->text() +
+                       (action->shortcut().isEmpty()
+                            ? ""
+                            : " (" + action->shortcut().toString() + ")"));
+  }
+  void fillFonts() {
+    QSignalBlocker block(family);
+    auto value = family->currentText();
+    auto recent = preferences().value("recentFonts").toStringList();
+    auto installed = QFontDatabase::families();
+    family->clear();
+    family->addItem("字体选项…");
+    family->insertSeparator(family->count());
+    bool recentAdded = false;
+    for (const auto &s : recent)
+      if (installed.contains(s)) {
+        family->addItem(s);
+        recentAdded = true;
+      }
+    if (recentAdded)
+      family->insertSeparator(family->count());
+    for (const auto &s : installed)
+      if (!recent.contains(s))
+        family->addItem(s);
+    family->setCurrentText(value);
+  }
+  void changeFont(bool changeSize) {
+    const auto c = page->textCursor();
+    if (Markdown::code(c.block()) && !c.hasSelection())
+      return;
+    const auto name = family->currentText();
+    auto points = size->currentText().toDouble();
+    if (changeSize && (points < 5 || points > 200))
+      return;
+    if (!changeSize) {
+      if (!QFontDatabase::families().contains(name))
+        return;
+      auto recent = preferences().value("recentFonts").toStringList();
+      recent.removeAll(name);
+      recent.prepend(name);
+      preferences().setValue("recentFonts", recent.mid(0, 10));
+      fillFonts();
+    }
+    auto update = [=](QTextCharFormat &f) {
+      if (changeSize) {
+        f.setFontPointSize(points);
+        f.clearProperty(QTextFormat::FontSizeAdjustment);
+      } else {
+        f.setFontFamilies({name});
+        f.clearProperty(FontMeta::AutoFamily);
+        f.clearProperty(FontMeta::Queue);
+        f.clearProperty(FontMeta::English);
+      }
+    };
+    if (c.hasSelection())
+      formatting->changeSelection(update);
+    else if (!Markdown::special(c.charFormat()) ||
+             (c.charFormat().fontFixedPitch() && changeSize)) {
+      QTextCharFormat f;
+      update(f);
+      page->mergeCurrentCharFormat(f);
+    }
+    page->setFocus();
+  }
+  void paragraph() {
+    auto f = page->textCursor().blockFormat();
+    QDialog dialog(this);
+    dialog.setWindowTitle("段落");
+    QFormLayout layout(&dialog);
+    auto field = [&](QString name, int value, int low = 0, int high = 500) {
+      auto *spin = new QSpinBox;
+      spin->setRange(low, high);
+      spin->setValue(value);
+      layout.addRow(name, spin);
+      return spin;
+    };
+    auto *left = field("左缩进", f.leftMargin()),
+         *right = field("右缩进", f.rightMargin());
+    auto *first = field("首行缩进", f.textIndent(), -200);
+    auto *before = field("段前间距", f.topMargin()),
+         *after = field("段后间距", f.bottomMargin());
+    auto *height =
+        field("行距 (%)", f.lineHeight() > 0 ? f.lineHeight() : 100, 70, 400);
+    QDialogButtonBox ok(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout.addRow(&ok);
+    connect(&ok, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(&ok, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (!dialog.exec())
+      return;
+    QTextBlockFormat b;
+    b.setLeftMargin(left->value());
+    b.setRightMargin(right->value());
+    b.setTextIndent(first->value());
+    b.setTopMargin(before->value());
+    b.setBottomMargin(after->value());
+    b.setLineHeight(height->value(), QTextBlockFormat::ProportionalHeight);
+    page->textCursor().mergeBlockFormat(b);
+  }
+  void openFile() {
+    auto name = QFileDialog::getOpenFileName(
+        this, "在光标处插入文档", {},
+        "文档 (*.md *.markdown *.txt *.html *.htm)");
+    if (name.isEmpty())
+      return;
+    QFile file(name);
+    if (!file.open(QIODevice::ReadOnly)) {
+      QMessageBox::warning(this, "读取失败", file.errorString());
+      return;
+    }
+    auto content = QString::fromUtf8(file.readAll());
+    auto suffix = QFileInfo(file).suffix().toLower();
+    if (suffix == "txt")
+      page->insertPlainText(content);
+    else if (suffix.startsWith("htm"))
+      page->insertHtml(content);
+    else {
+      QTextDocument doc;
+      Markdown::read(&doc, content);
+      page->textCursor().insertFragment(QTextDocumentFragment(&doc));
+    }
+  }
+  void exportFile(QString type) {
+    auto name = QFileDialog::getSaveFileName(this, "导出当前词条",
+                                             "日记." + type, "*." + type);
+    if (name.isEmpty())
+      return;
+    if (!name.endsWith("." + type, Qt::CaseInsensitive))
+      name += "." + type;
+    auto *doc = page->document();
+    if (type == "pdf") {
+      QPrinter pdf(QPrinter::HighResolution);
+      pdf.setOutputFormat(QPrinter::PdfFormat);
+      pdf.setPageLayout(printer.pageLayout());
+      pdf.setOutputFileName(name);
+      doc->print(&pdf);
+      if (pdf.printerState() == QPrinter::Error || !QFileInfo::exists(name))
+        QMessageBox::warning(this, "导出失败", name);
+      return;
+    }
+    QSaveFile file(name);
+    bool ok = file.open(QIODevice::WriteOnly);
+    if (ok && type == "odt") {
+      QByteArray data;
+      QBuffer buffer(&data);
+      QTextDocumentWriter writer(&buffer, "ODF");
+      ok = writer.write(doc) && file.write(data) == data.size();
+    } else if (ok) {
+      QString result = type == "md"    ? Markdown::write(doc)
+                       : type == "txt" ? doc->toPlainText()
+                                       : doc->toHtml();
+      if (type == "html") {
+        for (auto b = doc->begin(); b.isValid(); b = b.next())
+          for (auto i = b.begin(); !i.atEnd(); ++i) {
+            auto format = i.fragment().charFormat();
+            if (!format.isImageFormat())
+              continue;
+            auto src = format.toImageFormat().name();
+            if (!src.startsWith("assets/"))
+              continue;
+            QFile imageFile(doc->baseUrl().resolved(QUrl(src)).toLocalFile());
+            if (imageFile.open(QIODevice::ReadOnly))
+              result.replace("src=\"" + src + "\"",
+                             "src=\"data:image/png;base64," +
+                                 imageFile.readAll().toBase64() + "\"");
+          }
+      }
+      auto bytes = result.toUtf8();
+      ok = file.write(bytes) == bytes.size();
+    }
+    if (!ok || !file.commit())
+      QMessageBox::warning(this, "导出失败", file.errorString());
+  }
+  void find(bool backwards = false) {
+    if (findText->text().isEmpty())
+      return;
+    QTextDocument::FindFlags flags;
+    if (matchCase->isChecked())
+      flags |= QTextDocument::FindCaseSensitively;
+    if (backwards)
+      flags |= QTextDocument::FindBackward;
+    if (!page->find(findText->text(), flags)) {
+      auto old = page->textCursor();
+      page->moveCursor(backwards ? QTextCursor::End : QTextCursor::Start);
+      if (!page->find(findText->text(), flags)) {
+        page->setTextCursor(old);
+        status->setText("找不到：" + findText->text());
+      }
+    }
+  }
+  void buildSearch() {
+    auto *row = new QHBoxLayout(search);
+    row->setContentsMargins(3, 2, 3, 2);
+    findText->setPlaceholderText("查找");
+    replacement->setPlaceholderText("替换为");
+    row->addWidget(findText);
+    row->addWidget(replacement);
+    row->addWidget(matchCase);
+    auto button = [&](QString name, auto fn) {
+      auto *b = new QPushButton(name);
+      row->addWidget(b);
+      connect(b, &QPushButton::clicked, this, fn);
+    };
+    connect(findText, &QLineEdit::returnPressed, this, [this] { find(); });
+    button("上一个", [this] { find(true); });
+    button("下一个", [this] { find(); });
+    button("替换", [this] {
+      auto c = page->textCursor();
+      if (c.hasSelection() &&
+          !c.selectedText().compare(
+              findText->text(),
+              matchCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive))
+        c.insertText(replacement->text());
+      find();
+    });
+    button("全部替换", [this] {
+      if (findText->text().isEmpty())
+        return;
+      QTextCursor edit(page->document()), c = edit;
+      edit.beginEditBlock();
+      int count = 0;
+      auto flags = matchCase->isChecked() ? QTextDocument::FindCaseSensitively
+                                          : QTextDocument::FindFlags();
+      while (
+          !(c = page->document()->find(findText->text(), c, flags)).isNull()) {
+        c.insertText(replacement->text());
+        ++count;
+      }
+      edit.endEditBlock();
+      status->setText(QString("已替换 %1 处").arg(count));
+    });
+    button("关闭", [this] {
+      search->hide();
+      page->setFocus();
+    });
+    search->hide();
+  }
+  void showSearch() {
+    search->show();
+    auto c = page->textCursor();
+    if (c.hasSelection())
+      findText->setText(c.selectedText());
+    findText->setFocus();
+    findText->selectAll();
+  }
+  void sync() {
+    auto c = page->textCursor();
+    auto f = c.charFormat();
+    if (!family->hasFocus()) {
+      QString display;
+      if (f.hasProperty(FontMeta::Queue) ||
+          f.hasProperty(FontMeta::English)) {
+        display = f.property(FontMeta::Queue).toStringList().join(",");
+        const QString english = f.property(FontMeta::English).toString();
+        if (!english.isEmpty())
+          display += "+" + english;
+      } else if (f.property(FontMeta::AutoFamily).toBool()) {
+        QStringList queue = preferences().value("fontQueue").toStringList();
+        if (queue.isEmpty())
+          queue = defaultFont().families();
+        display = queue.join(",");
+        const QString english =
+            preferences().value("englishFontOverride").toString();
+        if (!english.isEmpty())
+          display += "+" + english;
+      } else {
+        QStringList families = f.fontFamilies().toStringList();
+        if (families.isEmpty()) {
+          QStringList queue = preferences().value("fontQueue").toStringList();
+          if (!queue.isEmpty()) {
+            display = queue.join(",");
+            const QString english =
+                preferences().value("englishFontOverride").toString();
+            if (!english.isEmpty())
+              display += "+" + english;
+          } else {
+            families = defaultFont().families();
+            if (families.isEmpty())
+              families << defaultFont().family();
+            display = families.join(",");
+          }
+        } else {
+          display = families.join(",");
+        }
+      }
+      family->setCurrentText(display);
+      family->lineEdit()->setCursorPosition(0);
+      family->lineEdit()->deselect();
+    }
+    if (!size->hasFocus())
+      size->setCurrentText(QString::number(
+          f.fontPointSize() > 0
+              ? f.fontPointSize()
+              : preferences()
+                    .value("fontSize",
+                           QFontInfo(QApplication::font()).pointSizeF())
+                    .toDouble()));
+    styles->setCurrentIndex(c.blockFormat().headingLevel());
+    for (auto *a : alignments->actions())
+      a->setChecked(
+          page->alignment().testFlag(Qt::AlignmentFlag(a->data().toInt())));
+    status->setText(QString("  第 %1 段    第 %2 列    %3 字符%4")
+                        .arg(c.blockNumber() + 1)
+                        .arg(c.positionInBlock() + 1)
+                        .arg(page->document()->characterCount() - 1)
+                        .arg(c.hasSelection() ? QString("    已选 %1 字符")
+                                                    .arg(c.selectionEnd() -
+                                                         c.selectionStart())
+                                              : ""));
+  }
+
+public:
+  std::function<void()> save, newEntry, resetLayout;
+  std::function<void(int)> setMarginPreset;
+  std::function<void()> editMarginPresets, openFontOptions, configureUndoLimit;
+  std::function<void(bool)> setFitLargeImages;
+  std::function<void()> copyRich, copyPlain, pasteRich, pastePlain;
+  std::function<bool(const QString &)> chooseDataLocation;
+  std::function<void(bool)> navigation, cursorBlink, blockCursor;
+  QAction *navAction = nullptr;
+  QMenuBar *menuWidget() const { return menus; }
+  void matchMenuBarStyle() { matchMenuBarToToolbar(); }
+  QList<QToolBar *> toolbars() const {
+    return {standard, extraBar, zoomBar, formatBar, tableBar, codeBar,
+            inlineBar};
+  }
+  QList<QToolBar *> contextToolbars() const { return {tableBar, codeBar, inlineBar}; }
+  void syncToolbarChecks() {
+    for (auto it = visibilityChecks.begin(); it != visibilityChecks.end(); ++it) {
+      QSignalBlocker block(it.value());
+      const bool shown = !it.key()->isHidden();
+      it.value()->setChecked(shown);
+      preferences().setValue("bar/" + it.key()->windowTitle(), shown);
+    }
+  }
+  explicit Office(QTextEdit *p, Formatting *f) : page(p), formatting(f) {
+    family->setLineEdit(new ElidedLineEdit(family));
+    page->viewport()->installEventFilter(this);
+  }
+  bool eventFilter(QObject *watched, QEvent *event) override {
+    if (watched == page->viewport() && event->type() == QEvent::MouseButtonRelease &&
+        static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton &&
+        painterActive && applyPainterSelection)
+      QTimer::singleShot(0, this, [this] {
+        if (painterActive && applyPainterSelection)
+          applyPainterSelection();
+      });
+    return QWidget::eventFilter(watched, event);
+  }
+  void build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
+             QToolBar *tables, QToolBar *code, QToolBar *inlineTools,
+             QToolButton *mode, QToolBar *zoom,
+             std::function<void(int)> heading) {
+    formatBar = format;
+    extraBar = extra;
+    tableBar = tables;
+    codeBar = code;
+    inlineBar = inlineTools;
+    zoomBar = zoom;
+    auto *rows = new QVBoxLayout(this);
+    rows->setContentsMargins(0, 0, 0, 0);
+    rows->setSpacing(0);
+    rows->addWidget(menus);
+    menus->setNativeMenuBar(false);
+    applyMenuBarStyle();
+    auto *file = menus->addMenu("文件(&F)"), *edit = menus->addMenu("编辑(&E)");
+    auto *view = menus->addMenu("视图(&V)"),
+         *insert = menus->addMenu("插入(&I)");
+    auto *fmt = menus->addMenu("格式(&O)"), *tools = menus->addMenu("工具(&T)");
+    auto *table = menus->addMenu("表格(&A)"),
+         *help = menus->addMenu("帮助(&H)");
+    for (auto *bar : {standard, format, extra, tables, code, inlineTools, zoom}) {
+      bar->setIconSize({16, 16});
+    }
+    standard->setObjectName("standardToolbar");
+    extra->setObjectName("insertToolbar");
+    zoom->setObjectName("zoomToolbar");
+    format->setObjectName("formatToolbar");
+    tables->setObjectName("tableToolbar");
+    code->setObjectName("codeToolbar");
+    inlineTools->setObjectName("inlineToolbar");
+    zoom->setWindowTitle("缩放");
+    tables->setWindowTitle("表格操作");
+    code->setWindowTitle("代码块操作");
+    inlineTools->setWindowTitle("行内代码操作");
+    format->setWindowTitle("格式");
+    extra->setWindowTitle("插入与文字效果");
+    QHash<QString, QAction *> commands;
+    for (auto *bar : {format, extra})
+      for (auto *a : bar->actions())
+        if (!a->text().isEmpty())
+          commands[a->text()] = a;
+    auto standardAction = [this](QMenu *menu, QString name, QString id,
+                                 auto callback) {
+      auto *act = menu->addAction(image(id), name, this, callback);
+      standard->addAction(act);
+      return act;
+    };
+    standardAction(file, "新建词条", "document-new", [this] {
+      if (newEntry)
+        newEntry();
+    });
+    standardAction(file, "插入文档…", "document-open", [this] { openFile(); });
+    standardAction(file, "保存", "document-save", [this] {
+      if (save)
+        save();
+    });
+    auto *exportMenu = file->addMenu(image("document-save-as"), "导出为");
+    for (QString type : {"html", "odt", "pdf", "md", "txt"})
+      exportMenu->addAction(type.toUpper() + "…", this,
+                            [this, type] { exportFile(type); });
+    file->addAction("页面设置…", this,
+                    [this] { QPageSetupDialog(&printer, this).exec(); });
+    standard->addSeparator();
+    standardAction(file, "打印…", "document-print", [this] {
+      if (QPrintDialog(&printer, this).exec() == QDialog::Accepted)
+        page->print(&printer);
+    })->setShortcut(QKeySequence::Print);
+    standardAction(file, "打印预览", "document-print-preview", [this] {
+      QPrintPreviewDialog preview(&printer, this);
+      connect(&preview, &QPrintPreviewDialog::paintRequested, page,
+              &QTextEdit::print);
+      preview.exec();
+    });
+    auto *locationMenu = file->addMenu("数据保存位置");
+    auto *locationGroup = new QActionGroup(locationMenu);
+    locationGroup->setExclusive(true);
+    auto addLocation = [&](const QString &label, const QString &key) {
+      auto *a = locationMenu->addAction(label);
+      a->setCheckable(true);
+      a->setChecked(preferences().value("dataLocation", "home").toString() == key);
+      a->setToolTip(dataDirForLocationKey(key));
+      locationGroup->addAction(a);
+      connect(a, &QAction::triggered, this, [this, key] {
+        if (chooseDataLocation)
+          chooseDataLocation(key);
+      });
+    };
+    addLocation("用户目录 ~/.Guidance（默认）", "home");
+    addLocation("当前目录 ./.Guidance", "portable");
+    auto *customLocation = locationMenu->addAction("自定义…");
+    customLocation->setCheckable(true);
+    customLocation->setChecked(
+        preferences().value("dataLocation", "home").toString() == "custom");
+    customLocation->setToolTip(
+        preferences().value("customDataLocation").toString());
+    locationGroup->addAction(customLocation);
+    connect(customLocation, &QAction::triggered, this, [this, customLocation] {
+      const QString start = preferences()
+                                .value("customDataLocation")
+                                .toString()
+                                .isEmpty()
+                            ? dataDirForLocationKey(
+                                  preferences()
+                                      .value("dataLocation", "home")
+                                      .toString())
+                            : preferences().value("customDataLocation").toString();
+      const QString dir = QFileDialog::getExistingDirectory(
+          this, "选择自定义数据目录", start);
+      if (dir.isEmpty()) {
+        customLocation->setChecked(
+            preferences().value("dataLocation", "home").toString() ==
+            "custom");
+        return;
+      }
+      preferences().setValue("customDataLocation", dir);
+      preferences().sync();
+      customLocation->setToolTip(dir);
+      bool ok = false;
+      if (chooseDataLocation)
+        ok = chooseDataLocation("custom");
+      if (!ok)
+        customLocation->setChecked(
+            preferences().value("dataLocation", "home").toString() ==
+            "custom");
+    });
+    file->addSeparator();
+    file->addAction("关闭", this, [this] { window()->close(); });
+    standard->addSeparator();
+    standardAction(edit, "剪切", "edit-cut", [this] { page->cut(); });
+    auto copyDefault = [this] {
+      if (preferences().value("copyRichByDefault", true).toBool()) {
+        if (copyRich)
+          copyRich();
+        else
+          page->copy();
+      } else if (copyPlain) {
+        copyPlain();
+      } else {
+        QApplication::clipboard()->setText(
+            page->textCursor().selectedText().replace(QChar::ParagraphSeparator,
+                                                      '\n'));
+      }
+    };
+    auto pasteDefault = [this] {
+      if (preferences().value("pasteRichByDefault", true).toBool()) {
+        if (pasteRich)
+          pasteRich();
+        else
+          page->paste();
+      } else if (pastePlain) {
+        pastePlain();
+      } else {
+        page->insertPlainText(QApplication::clipboard()->text());
+      }
+    };
+    standardAction(edit, "复制", "edit-copy", copyDefault);
+    standardAction(edit, "粘贴", "edit-paste", pasteDefault);
+    edit->addAction("复制（保留格式）", this, [this] {
+      if (copyRich)
+        copyRich();
+      else
+        page->copy();
+    });
+    edit->addAction("复制为纯文本", this, [this] {
+      if (copyPlain)
+        copyPlain();
+      else
+        QApplication::clipboard()->setText(
+            page->textCursor().selectedText().replace(QChar::ParagraphSeparator,
+                                                      '\n'));
+    });
+    edit->addAction("粘贴（保留格式）", this, [this] {
+      if (pasteRich)
+        pasteRich();
+      else
+        page->paste();
+    });
+    edit->addAction("粘贴为纯文本", this, [this] {
+      if (pastePlain)
+        pastePlain();
+      else
+        page->insertPlainText(QApplication::clipboard()->text());
+    });
+    edit->addAction("复制格式", QKeySequence("Ctrl+Shift+C"), this, [this] {
+      brush = page->currentCharFormat();
+    });
+    edit->addAction("粘贴格式", QKeySequence("Ctrl+Shift+V"), this, [this] {
+      if (page->textCursor().hasSelection())
+        formatting->changeSelection([this](auto &f) { f = brush; });
+      else
+        page->mergeCurrentCharFormat(brush);
+    });
+    edit->addSeparator();
+    auto *copyRichDefault = edit->addAction("复制默认保留格式");
+    copyRichDefault->setCheckable(true);
+    copyRichDefault->setChecked(
+        preferences().value("copyRichByDefault", true).toBool());
+    connect(copyRichDefault, &QAction::toggled, this, [](bool on) {
+      preferences().setValue("copyRichByDefault", on);
+      preferences().sync();
+    });
+    auto *pasteRichDefault = edit->addAction("粘贴默认保留格式");
+    pasteRichDefault->setCheckable(true);
+    pasteRichDefault->setChecked(
+        preferences().value("pasteRichByDefault", true).toBool());
+    connect(pasteRichDefault, &QAction::toggled, this, [](bool on) {
+      preferences().setValue("pasteRichByDefault", on);
+      preferences().sync();
+    });
+    edit->addSeparator();
+    edit->addAction("全选", page, &QTextEdit::selectAll);
+    painter = fmt->addAction(image("draw-brush"), "格式刷");
+    painter->setCheckable(true);
+    painter->setToolTip("格式刷：单击使用一次，双击保持，再次点击取消");
+    auto *standardPainter = new FormatPainterButton;
+    standardPainter->setIcon(image("draw-brush"));
+    standardPainter->setCheckable(true);
+    standardPainter->setToolTip("格式刷：单击使用一次，双击保持，再次点击取消");
+    standard->addWidget(standardPainter);
+    auto *formatPainter = new FormatPainterButton;
+    formatPainter->setIcon(image("draw-brush"));
+    formatPainter->setCheckable(true);
+    formatPainter->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    formatPainter->setText("格式刷");
+    formatPainter->setToolTip("格式刷：单击使用一次，双击保持，再次点击取消");
+    format->addWidget(formatPainter);
+    auto syncPainterUi = [this, standardPainter, formatPainter] {
+      const bool active = painterActive;
+      painter->setChecked(active);
+      standardPainter->setChecked(active);
+      formatPainter->setChecked(active);
+      QString tip = active && painterLocked
+                        ? "格式刷（持续模式）：再次点击取消"
+                        : "格式刷：单击使用一次，双击保持，再次点击取消";
+      painter->setToolTip(tip);
+      standardPainter->setToolTip(tip);
+      formatPainter->setToolTip(tip);
+    };
+    auto startPainter = [this, syncPainterUi](bool locked) {
+      brush = page->currentCharFormat();
+      painterActive = true;
+      painterLocked = locked;
+      painterApplying = true;
+      page->setFocus();
+      painterApplying = false;
+      syncPainterUi();
+    };
+    auto stopPainter = [this, syncPainterUi] {
+      painterActive = false;
+      painterLocked = false;
+      syncPainterUi();
+    };
+    auto singlePainter = [this, startPainter, stopPainter] {
+      if (painterActive)
+        stopPainter();
+      else
+        startPainter(false);
+    };
+    auto lockedPainter = [this, startPainter, syncPainterUi] {
+      if (!painterActive || !painterLocked)
+        startPainter(true);
+      else {
+        painterLocked = true;
+        syncPainterUi();
+      }
+    };
+    connect(painter, &QAction::triggered, this, [singlePainter] { singlePainter(); });
+    for (auto *button : {standardPainter, formatPainter}) {
+      button->singleClick = singlePainter;
+      button->doubleClick = lockedPainter;
+    }
+    applyPainterSelection = [this, stopPainter] {
+      if (!painterActive || painterApplying || !page->textCursor().hasSelection())
+        return;
+      painterApplying = true;
+      formatting->changeSelection([this](auto &f) { f = brush; });
+      painterApplying = false;
+      if (!painterLocked)
+        stopPainter();
+    };
+    standard->addSeparator();
+    for (QString s : {"撤销", "重做", "链接"}) {
+      auto *a = commands[s];
+      format->removeAction(a);
+      decorate(a, s == "撤销"   ? "edit-undo"
+                  : s == "重做" ? "edit-redo"
+                                : "insert-link");
+      standard->addAction(a);
+      (s == "链接" ? insert : edit)->addAction(a);
+    }
+    buildSearch();
+    layout->insertWidget(layout->count() - 1, search);
+    edit->addAction("撤销历史次数…", this, [this] {
+      if (configureUndoLimit)
+        configureUndoLimit();
+    });
+    standardAction(edit, "查找", "edit-find", [this] {
+      showSearch();
+    })->setShortcut(QKeySequence::Find);
+    standardAction(edit, "替换", "edit-find-replace", [this] {
+      showSearch();
+    })->setShortcut(QKeySequence("Ctrl+H"));
+    edit->addAction("定位到段落…", QKeySequence("Ctrl+G"), this, [this] {
+      bool ok;
+      int n = QInputDialog::getInt(this, "定位", "段落", 1, 1,
+                                   page->document()->blockCount(), 1, &ok);
+      if (ok)
+        page->setTextCursor(
+            QTextCursor(page->document()->findBlockByNumber(n - 1)));
+    });
+    auto *before = format->actions().first();
+    styles->addItems(
+        {"正文", "标题 1", "标题 2", "标题 3", "标题 4", "标题 5", "标题 6"});
+    styles->setFixedWidth(96);
+    connect(styles, &QComboBox::activated, this, heading);
+    family->setEditable(true);
+    family->setFixedWidth(180);
+    family->setInsertPolicy(QComboBox::NoInsert);
+    fillFonts();
+    family->completer()->setFilterMode(Qt::MatchContains);
+    family->completer()->setCompletionMode(QCompleter::PopupCompletion);
+    size->setEditable(true);
+    size->setFixedWidth(68);
+    size->setInsertPolicy(QComboBox::NoInsert);
+    size->addItems({"8", "9", "10", "10.5", "11", "12", "14", "16", "18", "20",
+                    "22", "24", "26", "28", "32", "36", "48", "56", "72"});
+    auto *sizeValidator = new QDoubleValidator(5, 200, 1, size);
+    sizeValidator->setNotation(QDoubleValidator::StandardNotation);
+    sizeValidator->setLocale(QLocale::c());
+    size->setValidator(sizeValidator);
+    for (auto *combo : {styles, family, size})
+      format->insertWidget(before, combo);
+    auto fontFamilyActivated = [this] {
+      if (family->currentText() == "字体选项…") {
+        if (openFontOptions)
+          openFontOptions();
+        sync();
+        return;
+      }
+      changeFont(false);
+    };
+    connect(family, &QComboBox::activated, this,
+            [fontFamilyActivated](int) { fontFamilyActivated(); });
+    connect(family->lineEdit(), &QLineEdit::returnPressed, this,
+            fontFamilyActivated);
+    connect(size, &QComboBox::activated, this, [this] { changeFont(true); });
+    connect(size->lineEdit(), &QLineEdit::returnPressed, this,
+            [this] { changeFont(true); });
+    for (auto pair :
+         QList<QPair<QString, QString>>{{"加粗", "format-text-bold"},
+                                        {"斜体", "format-text-italic"},
+                                        {"下划线", "format-text-underline"},
+                                        {"删除线", "format-text-strikethrough"},
+                                        {"无序列表", "format-list-unordered"},
+                                        {"有序列表", "format-list-ordered"},
+                                        {"文字颜色", "format-text-color"},
+                                        {"高亮", "format-fill-color"},
+                                        {"清除选中格式", "draw-eraser"},
+                                        {"字体和字号", "draw-text"}}) {
+      auto *a = commands[pair.first];
+      decorate(a, pair.second);
+      fmt->addAction(a);
+    }
+    commands["字体和字号"]->setShortcut(QKeySequence("Ctrl+D"));
+    commands["清除选中格式"]->setShortcut(QKeySequence("Ctrl+Space"));
+    auto *highlightColor = new QAction("高亮颜色…", this);
+    auto refreshHighlightIcon = [highlightColor] {
+      QColor color(
+          preferences().value("highlightColor", "#ffff00").toString());
+      if (!color.isValid())
+        color = QColor("#ffff00");
+      highlightColor->setIcon(colorSwatchIcon(color));
+      highlightColor->setToolTip("高亮颜色…（当前 " + color.name() + "）");
+    };
+    refreshHighlightIcon();
+    connect(highlightColor, &QAction::triggered, this,
+            [this, highlightColor, refreshHighlightIcon] {
+      QColor current(
+          preferences().value("highlightColor", "#ffff00").toString());
+      if (!current.isValid())
+        current = QColor("#ffff00");
+      const QColor color = QColorDialog::getColor(current, this, "高亮颜色");
+      if (color.isValid()) {
+        preferences().setValue("highlightColor", color.name());
+        preferences().sync();
+        refreshHighlightIcon();
+      }
+    });
+    fmt->addAction(highlightColor);
+    extra->removeAction(commands["下划线"]);
+    format->insertAction(commands["删除线"], commands["下划线"]);
+    for (const QString &name : {"字体和字号", "高亮", "文字颜色", "清除选中格式"}) {
+      extra->removeAction(commands[name]);
+      format->insertAction(commands["加粗"], commands[name]);
+    }
+    format->insertAction(commands["文字颜色"], highlightColor);
+    format->addSeparator();
+    for (auto pair : QList<QPair<QString, Qt::AlignmentFlag>>{
+             {"左对齐", Qt::AlignLeft},
+             {"居中", Qt::AlignHCenter},
+             {"右对齐", Qt::AlignRight},
+             {"两端对齐", Qt::AlignJustify}}) {
+      auto id = QStringList{"left", "center", "right",
+                            "fill"}[alignments->actions().size()];
+      const QString iconName = "format-justify-" + id;
+      auto *a =
+          format->addAction(image(iconName), pair.first, this,
+                            [this, pair] { page->setAlignment(pair.second); });
+      a->setCheckable(true);
+      a->setData(int(pair.second));
+      if (pair.second == Qt::AlignLeft)
+        a->setShortcut(QKeySequence("Ctrl+L"));
+      else if (pair.second == Qt::AlignHCenter)
+        a->setShortcut(QKeySequence("Ctrl+E"));
+      else if (pair.second == Qt::AlignRight)
+        a->setShortcut(QKeySequence("Ctrl+R"));
+      else if (pair.second == Qt::AlignJustify)
+        a->setShortcut(QKeySequence("Ctrl+J"));
+      alignments->addAction(a);
+      fmt->addAction(a);
+    }
+    for (int delta : {-1, 1}) {
+      const QString iconName = delta > 0 ? "format-indent-more" : "format-indent-less";
+      auto *a = format->addAction(
+          image(iconName),
+          delta > 0 ? "增加缩进" : "减少缩进", this, [this, delta] {
+            auto c = page->textCursor();
+            QTextBlockFormat b;
+            b.setIndent(qMax(0, c.blockFormat().indent() + delta));
+            c.mergeBlockFormat(b);
+          });
+      a->setShortcut(delta > 0 ? QKeySequence("Ctrl+M")
+                               : QKeySequence("Ctrl+Shift+M"));
+      fmt->addAction(a);
+    }
+    auto *para = format->addAction(image("format-line-spacing-double"),
+                                   "段落和行距…", this, &Office::paragraph);
+    fmt->addAction(para);
+    auto addLineSpacing = [&](const QString &label, const QString &key,
+                              int percent) {
+      auto *a = fmt->addAction(label, this, [this, percent] {
+        auto c = page->textCursor();
+        const int start = c.selectionStart(), end = c.selectionEnd();
+        QTextCursor edit(page->document());
+        edit.beginEditBlock();
+        for (auto b = page->document()->findBlock(start);
+             b.isValid() && b.position() <= end; b = b.next()) {
+          QTextCursor line(b);
+          auto f = b.blockFormat();
+          f.setLineHeight(percent, QTextBlockFormat::ProportionalHeight);
+          line.setBlockFormat(f);
+        }
+        edit.endEditBlock();
+      });
+      a->setShortcut(QKeySequence(key));
+    };
+    addLineSpacing("单倍行距", "Ctrl+1", 100);
+    addLineSpacing("1.5 倍行距", "Ctrl+5", 150);
+    addLineSpacing("两倍行距", "Ctrl+2", 200);
+    fmt->addSeparator();
+    for (int level = 1; level <= 3; ++level) {
+      auto *a = fmt->addAction(QString("标题 %1").arg(level), this,
+                               [heading, level] { heading(level); });
+      a->setShortcut(QKeySequence(QString("Ctrl+Alt+%1").arg(level)));
+    }
+    auto *normalStyle =
+        fmt->addAction("正文", this, [heading] { heading(0); });
+    normalStyle->setShortcut(QKeySequence("Ctrl+Shift+N"));
+    auto bumpSize = [this](bool up) {
+      auto nextFor = [](double current, bool increase) {
+        static const QList<double> steps = {8,  9,  10, 10.5, 11, 12, 14, 16,
+                                            18, 20, 22, 24,   26, 28, 32, 36,
+                                            48, 56, 72};
+        double next = current;
+        if (increase) {
+          for (double s : steps)
+            if (s > current + 0.01) {
+              next = s;
+              break;
+            }
+          if (next == current)
+            next = current + 1;
+        } else {
+          for (auto it = steps.crbegin(); it != steps.crend(); ++it)
+            if (*it < current - 0.01) {
+              next = *it;
+              break;
+            }
+          if (next == current)
+            next = qMax(1.0, current - 1);
+        }
+        return next;
+      };
+      double fallback = page->document()->defaultFont().pointSizeF();
+      if (fallback <= 0)
+        fallback = preferences().value("fontSize", 11.0).toDouble();
+      auto c = page->textCursor();
+      if (c.hasSelection()) {
+        formatting->changeSelection([&](QTextCharFormat &f) {
+          const double current =
+              f.fontPointSize() > 0 ? f.fontPointSize() : fallback;
+          f.setFontPointSize(nextFor(current, up));
+          f.clearProperty(QTextFormat::FontSizeAdjustment);
+        });
+      } else if (!Markdown::code(c.block())) {
+        QTextCharFormat f = c.charFormat();
+        const double current = f.fontPointSize() > 0 ? f.fontPointSize() : fallback;
+        f.setFontPointSize(nextFor(current, up));
+        f.clearProperty(QTextFormat::FontSizeAdjustment);
+        page->mergeCurrentCharFormat(f);
+      }
+    };
+    auto *grow = fmt->addAction("增大字号", this, [bumpSize] { bumpSize(true); });
+    grow->setShortcut(QKeySequence("Ctrl+]"));
+    grow->setIcon(image("format-font-size-more"));
+    auto *shrink =
+        fmt->addAction("减小字号", this, [bumpSize] { bumpSize(false); });
+    shrink->setShortcut(QKeySequence("Ctrl+["));
+    shrink->setIcon(image("format-font-size-less"));
+    format->insertAction(commands["字体和字号"], grow);
+    format->insertAction(commands["字体和字号"], shrink);
+    for (bool up : {true, false}) {
+      const QString iconName = up ? "format-text-superscript" : "format-text-subscript";
+      auto *a = extra->addAction(
+          image(iconName),
+          up ? "上标" : "下标", this, [this, up] {
+            auto type = up ? QTextCharFormat::AlignSuperScript
+                           : QTextCharFormat::AlignSubScript;
+            QTextCharFormat f;
+            f.setVerticalAlignment(
+                page->currentCharFormat().verticalAlignment() == type
+                    ? QTextCharFormat::AlignNormal
+                    : type);
+            page->mergeCurrentCharFormat(f);
+          });
+      a->setShortcut(up ? QKeySequence("Ctrl+Shift+=")
+                        : QKeySequence("Ctrl+="));
+      fmt->addAction(a);
+    }
+    for (QString name : {"图片", "表格", "分隔线", "行内代码", "代码块", "引用",
+                         "任务列表：待办 / 完成 / 普通列表"})
+      insert->addAction(commands[name]);
+    decorate(commands["图片"], "insert-image");
+    decorate(commands["表格"], "insert-table");
+    decorate(commands["分隔线"], "insert-horizontal-rule");
+    insert->addAction("日期", this, [this] {
+      page->insertPlainText(QDate::currentDate().toString(Qt::ISODate));
+    });
+    insert->addAction("时间", this, [this] {
+      page->insertPlainText(QTime::currentTime().toString("HH:mm:ss"));
+    });
+    insert->addAction("分页符", this, [this] {
+      QTextBlockFormat b;
+      b.setPageBreakPolicy(QTextFormat::PageBreak_AlwaysBefore);
+      page->textCursor().insertBlock(b);
+    });
+    auto *symbols = insert->addMenu("符号");
+    for (auto s : QString("℃°±×÷≈≠≤≥∞∑√π∫→←·©®™§①②③"))
+      symbols->addAction(QString(s), this,
+                         [this, s] { page->insertPlainText(QString(s)); });
+    table->addAction(commands["表格"]);
+    table->addSeparator();
+    table->addActions(tables->actions());
+    auto *mergeCells = table->addAction(
+        image("edit-table-cell-merge"), "合并选中单元格", this, [this] {
+          auto c = page->textCursor();
+          if (auto *t = c.currentTable(); t && c.hasComplexSelection())
+            t->mergeCells(c);
+        });
+
+    auto *splitCells = table->addAction(image("edit-table-cell-split"),
+                                        "拆分合并的单元格", this, [this] {
+                                          auto c = page->textCursor();
+                                          if (auto *t = c.currentTable()) {
+                                            auto cell = t->cellAt(c);
+                                            t->splitCell(cell.row(), cell.column(), 1, 1);
+                                          }
+                                        });
+
+    table->addAction("单元格底色…", this, [this] {
+      auto c = page->textCursor();
+      if (auto *t = c.currentTable()) {
+        auto color = QColorDialog::getColor(Qt::white, this);
+        if (!color.isValid())
+          return;
+        auto cell = t->cellAt(c);
+        auto f = cell.format();
+        f.setBackground(color);
+        cell.setFormat(f);
+      }
+    });
+    tools->addAction("字数统计", this, [this] {
+      auto c = page->textCursor();
+      auto text = c.hasSelection() ? c.selectedText() : page->toPlainText();
+      int chars = text.size();
+      int paragraphs = text.count(QRegularExpression("[\\n\\x{2029}]")) + 1;
+      text.remove(QRegularExpression("\\s"));
+      QMessageBox::information(this, "字数统计",
+                               QString("字符：%1\n不计空白：%2\n段落：%3")
+                                   .arg(chars)
+                                   .arg(text.size())
+                                   .arg(paragraphs));
+    });
+    tools->addAction(commands["字体和字号"]);
+    auto *codeMenu = tools->addMenu("代码块");
+    codeMenu->addAction(commands["代码块"]);
+    codeMenu->addActions(code->actions());
+    status->setFrameStyle(QFrame::Panel | QFrame::Sunken);
+    layout->addWidget(status);
+    status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    navAction = view->addAction("导航窗格");
+    navAction->setCheckable(true);
+    navAction->setChecked(preferences().value("navigation", false).toBool());
+    connect(navAction, &QAction::toggled, this, [this](bool on) {
+      preferences().setValue("navigation", on);
+      if (navigation)
+        navigation(on);
+    });
+    if (systemStyleName().isEmpty())
+      systemStyleName() = QApplication::style()->objectName();
+    auto *styleMenu = view->addMenu("界面样式");
+    auto *styleGroup = new QActionGroup(styleMenu);
+    styleGroup->setExclusive(true);
+    const QString currentStyle = preferences().value("style", "Fusion").toString();
+    auto addStyleAction = [&](const QString &label, const QString &key) {
+      auto *a = styleMenu->addAction(label);
+      a->setCheckable(true);
+      a->setChecked(currentStyle.compare(key, Qt::CaseInsensitive) == 0);
+      styleGroup->addAction(a);
+      connect(a, &QAction::triggered, this, [this, key] {
+        applyInterfaceStyle(key);
+        matchMenuBarToToolbar();
+      });
+    };
+    addStyleAction("跟随系统（" + systemStyleName() + "）", "");
+    styleMenu->addSeparator();
+    for (const QString &key : QStyleFactory::keys()) {
+      QString label = key;
+      if (key.compare("Fusion", Qt::CaseInsensitive) == 0)
+        label = "Fusion（紧凑，默认）";
+      addStyleAction(label, key);
+    }
+    auto *marginMenu = view->addMenu("左右留白");
+    auto *marginGroup = new QActionGroup(marginMenu);
+    marginGroup->setExclusive(true);
+    const int currentMargin = preferences().value("editorMarginPreset", 0).toInt();
+    const QStringList marginLabels = {"紧凑（铺满）", "适中", "宽松"};
+    for (int i = 0; i < marginLabels.size(); ++i) {
+      auto *a = marginMenu->addAction(marginLabels[i]);
+      a->setCheckable(true);
+      a->setChecked(currentMargin == i);
+      marginGroup->addAction(a);
+      connect(a, &QAction::triggered, this, [this, i] {
+        if (setMarginPreset)
+          setMarginPreset(i);
+      });
+    }
+    marginMenu->addSeparator();
+    marginMenu->addAction("自定义档位…", this, [this] {
+      if (editMarginPresets)
+        editMarginPresets();
+    });
+    auto *fitImages = view->addAction("缩小超大图片");
+    fitImages->setCheckable(true);
+    fitImages->setChecked(preferences().value("fitLargeImages", true).toBool());
+    connect(fitImages, &QAction::toggled, this, [this](bool on) {
+      if (setFitLargeImages)
+        setFitLargeImages(on);
+    });
+    auto *copyPasted = view->addAction("粘贴图片复制到素材目录");
+    copyPasted->setCheckable(true);
+    copyPasted->setChecked(preferences().value("copyPastedImages", true).toBool());
+    connect(copyPasted, &QAction::toggled, this, [](bool on) {
+      preferences().setValue("copyPastedImages", on);
+      preferences().sync();
+    });
+    auto *blink = view->addAction("光标闪烁");
+    blink->setCheckable(true);
+    blink->setChecked(preferences().value("cursorBlink", true).toBool());
+    connect(blink, &QAction::toggled, this, [this](bool on) {
+      if (cursorBlink)
+        cursorBlink(on);
+    });
+    auto *block = view->addAction("实心块光标");
+    block->setCheckable(true);
+    block->setChecked(preferences().value("blockCursor", false).toBool());
+    connect(block, &QAction::toggled, this, [this](bool on) {
+      if (blockCursor)
+        blockCursor(on);
+    });
+    auto *bars = view->addMenu("工具栏");
+    for (auto *bar : {standard, format, extra, zoom}) {
+      auto *a = bars->addAction(bar->windowTitle());
+      a->setCheckable(true);
+      auto key = "bar/" + bar->windowTitle();
+      a->setChecked(preferences().value(key, true).toBool());
+      bar->setVisible(a->isChecked());
+      visibilityChecks[bar] = a;
+      connect(a, &QAction::toggled, this, [bar, key](bool on) {
+        bar->setVisible(on);
+        preferences().setValue(key, on);
+      });
+      connect(bar, &QToolBar::visibilityChanged, this, [this, bar] {
+        if (auto *check = visibilityChecks.value(bar)) {
+          QSignalBlocker block(check);
+          check->setChecked(!bar->isHidden());
+        }
+      });
+    }
+    auto *raw = view->addAction("源码", QKeySequence("Ctrl+Alt+M"),
+                                mode, &QToolButton::click);
+    raw->setCheckable(true);
+    connect(mode, &QToolButton::toggled, raw, &QAction::setChecked);
+    view->addSeparator();
+    view->addAction("恢复默认布局", this, [this] {
+      if (resetLayout)
+        resetLayout();
+    });
+    connect(mode, &QToolButton::toggled, this,
+            [this, file, edit, insert, fmt, tools, table](bool on) {
+              for (auto *menu : {file, edit, insert, fmt, tools, table})
+                menu->setEnabled(!on);
+              standard->setDisabled(on);
+              status->setVisible(!on);
+              if (on)
+                search->hide();
+            });
+    help->addAction("快捷键", this, [this] {
+      QMessageBox::information(
+          this, "Guidance",
+          "新建词条：Ctrl+N\n新建二级词条：Ctrl+Alt+N\n加粗/斜体/下划线："
+          "Ctrl+B / Ctrl+I / Ctrl+U\n对齐：Ctrl+L / Ctrl+E / Ctrl+R / "
+          "Ctrl+J\n行距：Ctrl+1 / Ctrl+5 / Ctrl+2\n缩进：Ctrl+M / "
+          "Ctrl+Shift+M\n字体：Ctrl+D\n复制/粘贴格式：Ctrl+Shift+C / "
+          "Ctrl+Shift+V\n标题 1-3：Ctrl+Alt+1/2/3\n正文：Ctrl+Shift+N\n"
+          "代码块：Ctrl+Alt+C\n退出代码块：Ctrl+Enter\n编辑图片：双击图片\n"
+          "缩放：Ctrl+滚轮\n恢复缩放：Ctrl+0\n切换源码：Ctrl+Alt+M");
+    });
+    connect(page, &QTextEdit::cursorPositionChanged, this, &Office::sync);
+    connect(page, &QTextEdit::currentCharFormatChanged, this, &Office::sync);
+    connect(page, &QTextEdit::textChanged, this, &Office::sync);
+    connect(commands["字体和字号"], &QAction::triggered, this, [this] {
+      fillFonts();
+      sync();
+    });
+    sync();
+  }
+};

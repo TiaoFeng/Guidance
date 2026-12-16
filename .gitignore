@@ -1,0 +1,33 @@
+# Build output
+/build/
+/cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*_autogen/
+compile_commands.json
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+
+# Built executable
+/Guidance
+
+# Local diary data and backups
+/.Guidance/
+*.before-*.json
+
+# Editor / IDE
+.vscode/
+.idea/
+*.user
+*.user.*
+*.autosave
+.DS_Store

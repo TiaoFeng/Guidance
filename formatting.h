@@ -1,0 +1,751 @@
+#pragma once
+#include "markdown.h"
+
+inline QSettings &preferences() {
+  static QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "Guidance",
+                         "preferences");
+  return prefs;
+}
+
+inline QString &systemStyleName() {
+  static QString name;
+  return name;
+}
+
+inline QString &dataDirectory() {
+  static QString dir =
+      QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+  return dir;
+}
+
+inline QString dataDirForLocationKey(const QString &key) {
+  if (key == "portable")
+    return QDir::current().filePath(".Guidance");
+  if (key == "custom") {
+    const QString custom = preferences().value("customDataLocation").toString();
+    if (!custom.isEmpty())
+      return custom;
+  }
+  return QDir(QDir::homePath()).filePath(".Guidance");
+}
+
+inline void applyInterfaceStyle(const QString &key) {
+  preferences().setValue("style", key);
+  preferences().sync();
+  const QString target = key.isEmpty() ? systemStyleName() : key;
+  if (target.isEmpty())
+    return;
+  QString match;
+  for (const QString &candidate : QStyleFactory::keys())
+    if (candidate.compare(target, Qt::CaseInsensitive) == 0) {
+      match = candidate;
+      break;
+    }
+  if (auto *style = QStyleFactory::create(match.isEmpty() ? target : match))
+    QApplication::setStyle(style);
+}
+
+class Formatting {
+  QTextEdit *page;
+  static QSpinBox *number(int low, int high, int value, QString suffix = {}) {
+    auto *box = new QSpinBox;
+    box->setRange(low, high);
+    box->setValue(value);
+    box->setSuffix(suffix);
+    return box;
+  }
+  static QDialogButtonBox *buttons(QDialog &dialog, QFormLayout *form) {
+    auto *box =
+        new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(box, &QDialogButtonBox::accepted, &dialog,
+                     &QDialog::accept);
+    QObject::connect(box, &QDialogButtonBox::rejected, &dialog,
+                     &QDialog::reject);
+    form->addRow(box);
+    return box;
+  }
+  static QString storeImage(const QImage &image) {
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    if (image.isNull() || !image.save(&buffer, "PNG"))
+      return {};
+    const QString name =
+        "assets/" +
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() +
+        ".png";
+    QDir dir(dataDirectory());
+    if (!dir.mkpath("assets"))
+      return {};
+    if (!dir.exists(name)) {
+      QSaveFile file(dir.filePath(name));
+      if (!file.open(QIODevice::WriteOnly) ||
+          !file.setPermissions(QFileDevice::ReadOwner |
+                               QFileDevice::WriteOwner) ||
+          file.write(bytes) != bytes.size() || !file.commit())
+        return {};
+    }
+    return name;
+  }
+
+public:
+  static QString saveAsset(const QImage &image) { return storeImage(image); }
+  explicit Formatting(QTextEdit *view) : page(view) {}
+
+  void changeSelection(std::function<void(QTextCharFormat &)> update) {
+    auto c = page->textCursor();
+    if (!c.hasSelection())
+      return;
+    const int start = c.selectionStart(), end = c.selectionEnd();
+    struct Run {
+      int a, b;
+      QTextCharFormat format;
+    };
+    QList<Run> runs;
+    for (auto b = page->document()->findBlock(start);
+         b.isValid() && b.position() < end; b = b.next()) {
+      if (Markdown::code(b))
+        continue;
+      for (auto i = b.begin(); !i.atEnd(); ++i) {
+        auto frag = i.fragment();
+        auto f = frag.charFormat();
+        const bool inlineCode = f.fontFixedPitch();
+        if (Markdown::special(f) && !inlineCode)
+          continue;
+        int from = qMax(start, frag.position()),
+            to = qMin(end, frag.position() + frag.length());
+        if (from >= to)
+          continue;
+        const auto before = f;
+        update(f);
+        if (inlineCode) {
+          f.setFontFamilies(before.fontFamilies().toStringList());
+          f.setFontFixedPitch(true);
+        }
+        runs.append({from, to, f});
+      }
+    }
+    c.beginEditBlock();
+    for (const auto &run : runs) {
+      c.setPosition(run.a);
+      c.setPosition(run.b, QTextCursor::KeepAnchor);
+      c.setCharFormat(run.format);
+    }
+    c.endEditBlock();
+  }
+
+  static bool isWesternCharacter(QChar ch) {
+    const ushort u = ch.unicode();
+    if (u < 0x0250)
+      return true;
+    return u >= 0x1E00 && u <= 0x1EFF;
+  }
+  void applyFontConfig(const QStringList &primary, const QString &english,
+                       double points) {
+    auto original = page->textCursor();
+    if (!original.hasSelection())
+      return;
+    struct Change {
+      int from, to;
+      QTextCharFormat format;
+    };
+    QList<Change> changes;
+    auto *doc = page->document();
+    const int start = original.selectionStart(), end = original.selectionEnd();
+    for (auto b = doc->findBlock(start); b.isValid() && b.position() < end;
+         b = b.next()) {
+      if (Markdown::code(b))
+        continue;
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        auto frag = it.fragment();
+        const bool inlineCode = frag.charFormat().fontFixedPitch();
+        if (Markdown::special(frag.charFormat()) && !inlineCode)
+          continue;
+        const int from = qMax(start, frag.position());
+        const int to = qMin(end, frag.position() + frag.length());
+        if (from >= to)
+          continue;
+        const QString text = frag.text();
+        const int base = frag.position();
+        int i = from - base;
+        const int stop = to - base;
+        while (i < stop) {
+          const bool western = isWesternCharacter(text.at(i));
+          int j = i + 1;
+          while (j < stop && isWesternCharacter(text.at(j)) == western)
+            ++j;
+          auto f = frag.charFormat();
+          if (!inlineCode) {
+            if (western && !english.isEmpty())
+              f.setFontFamilies({english});
+            else if (!primary.isEmpty())
+              f.setFontFamilies(primary);
+            else
+              f.clearProperty(QTextFormat::FontFamilies);
+          }
+          if (points > 0) {
+            f.setFontPointSize(points);
+            f.clearProperty(QTextFormat::FontSizeAdjustment);
+          }
+          f.clearProperty(FontMeta::AutoFamily);
+          if (!primary.isEmpty() || !english.isEmpty()) {
+            f.setProperty(FontMeta::Queue, primary);
+            f.setProperty(FontMeta::English, english);
+          } else {
+            f.clearProperty(FontMeta::Queue);
+            f.clearProperty(FontMeta::English);
+          }
+          changes.append({base + i, base + j, f});
+          i = j;
+        }
+      }
+    }
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (const auto &change : changes) {
+      edit.setPosition(change.from);
+      edit.setPosition(change.to, QTextCursor::KeepAnchor);
+      edit.setCharFormat(change.format);
+    }
+    edit.endEditBlock();
+    QTextCursor restored = page->textCursor();
+    restored.setPosition(original.anchor());
+    restored.setPosition(original.position(), QTextCursor::KeepAnchor);
+    page->setTextCursor(restored);
+  }
+
+  void fonts(std::function<void()> applyGlobal) {
+    auto all = QFontDatabase::families();
+    if (!all.contains(QApplication::font().family()))
+      all.prepend(QApplication::font().family());
+    auto cursor = page->textCursor();
+    const bool selected = cursor.hasSelection();
+    const auto currentFormat = cursor.charFormat();
+    QStringList queue;
+    QString english;
+    if (currentFormat.hasProperty(FontMeta::Queue) ||
+        currentFormat.hasProperty(FontMeta::English)) {
+      queue = currentFormat.property(FontMeta::Queue).toStringList();
+      english = currentFormat.property(FontMeta::English).toString();
+    } else {
+      queue = preferences().value("fontQueue").toStringList();
+      english = preferences().value("englishFontOverride").toString();
+    }
+    if (queue.isEmpty()) {
+      const auto families = currentFormat.fontFamilies().toStringList();
+      if (!families.isEmpty() && !Markdown::special(currentFormat))
+        queue = families;
+      else if (preferences().contains("font"))
+        queue << preferences().value("font").toString();
+      else {
+        const auto defaults = page->document()->defaultFont().families();
+        if (!defaults.isEmpty())
+          queue = defaults;
+        else
+          queue << QApplication::font().family();
+      }
+    }
+    queue.removeIf([&](const QString &s) { return !all.contains(s); });
+    if (queue.isEmpty())
+      queue << QApplication::font().family();
+    double initialSize =
+        preferences()
+            .value("fontSize", QFontInfo(QApplication::font()).pointSizeF())
+            .toDouble();
+    if (selected && currentFormat.fontPointSize() > 0)
+      initialSize = currentFormat.fontPointSize();
+
+    QDialog dialog(page);
+    dialog.setWindowTitle("字体选项");
+    dialog.resize(500, 420);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *form = new QFormLayout;
+    layout->addLayout(form);
+
+    auto *fontField = new QWidget;
+    auto *fontFieldLayout = new QVBoxLayout(fontField);
+    fontFieldLayout->setContentsMargins(0, 0, 0, 0);
+    auto *useDefaultFont = new QCheckBox("使用默认字体");
+    fontFieldLayout->addWidget(useDefaultFont);
+    auto *useQueue = new QCheckBox("使用字体队列");
+    fontFieldLayout->addWidget(useQueue);
+
+    auto *singleFont = new QComboBox;
+    singleFont->setEditable(true);
+    singleFont->setInsertPolicy(QComboBox::NoInsert);
+    singleFont->addItems(all);
+    singleFont->completer()->setFilterMode(Qt::MatchContains);
+    singleFont->setCurrentText(queue.value(0));
+    fontFieldLayout->addWidget(singleFont);
+
+    auto *queueContainer = new QWidget;
+    auto *queueLayout = new QVBoxLayout(queueContainer);
+    queueLayout->setContentsMargins(0, 0, 0, 0);
+    auto *queueList = new QListWidget;
+    queueList->setMinimumHeight(110);
+    queueList->setSelectionMode(QAbstractItemView::SingleSelection);
+    queueLayout->addWidget(queueList);
+    for (const auto &name : queue)
+      queueList->addItem(name);
+
+    auto *row = new QHBoxLayout;
+    auto *addCombo = new QComboBox;
+    addCombo->setEditable(true);
+    addCombo->addItems(all);
+    addCombo->completer()->setFilterMode(Qt::MatchContains);
+    addCombo->setInsertPolicy(QComboBox::NoInsert);
+    auto *addButton = new QPushButton("添加");
+    auto *removeButton = new QPushButton("移除");
+    auto *upButton = new QPushButton("上移");
+    auto *downButton = new QPushButton("下移");
+    row->addWidget(addCombo, 1);
+    row->addWidget(addButton);
+    row->addWidget(removeButton);
+    row->addWidget(upButton);
+    row->addWidget(downButton);
+    queueLayout->addLayout(row);
+    fontFieldLayout->addWidget(queueContainer);
+    form->addRow("字体", fontField);
+
+    const bool savedQueueMode =
+        preferences().contains("useFontQueue")
+            ? preferences().value("useFontQueue").toBool()
+            : queue.size() > 1;
+    useQueue->setChecked(savedQueueMode);
+
+    auto *englishCombo = new QComboBox;
+    englishCombo->addItem("<不设置>");
+    englishCombo->addItems(all);
+    if (!english.isEmpty()) {
+      const int index = englishCombo->findText(english);
+      if (index >= 0)
+        englishCombo->setCurrentIndex(index);
+    }
+    form->addRow("英文字体覆盖", englishCombo);
+    englishCombo->setEnabled(!useDefaultFont->isChecked());
+    QObject::connect(useDefaultFont, &QCheckBox::toggled, &dialog,
+                     [&](bool checked) { englishCombo->setEnabled(!checked); });
+    auto *points = new QDoubleSpinBox;
+    points->setRange(5.0, 200.0);
+    points->setDecimals(1);
+    points->setSingleStep(1.0);
+    points->setSuffix(" pt");
+    points->setValue(initialSize);
+    form->addRow("字号", points);
+
+    auto *preview = new QLabel("关于 今天...... Aa 123");
+    preview->setMinimumHeight(46);
+    layout->addWidget(preview);
+    auto currentQueue = [&] {
+      QStringList result;
+      for (int i = 0; i < queueList->count(); ++i)
+        result << queueList->item(i)->text();
+      return result;
+    };
+    const bool usingDefault =
+        !currentFormat.hasProperty(FontMeta::Queue) &&
+        !currentFormat.hasProperty(FontMeta::English) &&
+        !preferences().contains("fontQueue") &&
+        !preferences().contains("font") &&
+        !preferences().contains("englishFontOverride") &&
+        currentFormat.fontFamilies().toStringList().isEmpty();
+    useDefaultFont->setChecked(usingDefault);
+    auto refreshPreview = [&] {
+      QFont font = QApplication::font();
+      if (!useDefaultFont->isChecked()) {
+        QStringList q;
+        if (useQueue->isChecked()) {
+          q = currentQueue();
+        } else {
+          const QString name = singleFont->currentText().trimmed();
+          if (!name.isEmpty())
+            q << name;
+        }
+        if (!q.isEmpty())
+          font.setFamilies(q);
+      }
+      font.setPointSizeF(points->value());
+      preview->setFont(font);
+    };
+    auto refreshModes = [&] {
+      const bool defaultMode = useDefaultFont->isChecked();
+      const bool queueMode = useQueue->isChecked() && !defaultMode;
+      useQueue->setEnabled(!defaultMode);
+      singleFont->setEnabled(!defaultMode);
+      queueContainer->setEnabled(!defaultMode);
+      queueContainer->setVisible(queueMode);
+      singleFont->setVisible(!defaultMode && !queueMode);
+      if (queueMode && queueList->count() == 0) {
+        const QString name = singleFont->currentText().trimmed();
+        if (!name.isEmpty())
+          queueList->addItem(name);
+      }
+      refreshPreview();
+    };
+    QObject::connect(useDefaultFont, &QCheckBox::toggled, &dialog,
+                     [&](bool) { refreshModes(); });
+    QObject::connect(useQueue, &QCheckBox::toggled, &dialog,
+                     [&](bool) { refreshModes(); });
+    QObject::connect(singleFont, &QComboBox::currentTextChanged, &dialog,
+                     [&](const QString &) {
+                       if (!useQueue->isChecked())
+                         refreshPreview();
+                     });
+    refreshModes();
+    QObject::connect(queueList, &QListWidget::currentRowChanged, &dialog,
+                     [&] { refreshPreview(); });
+    QObject::connect(points, &QDoubleSpinBox::valueChanged, &dialog,
+                     [&](double) { refreshPreview(); });
+    QObject::connect(addButton, &QPushButton::clicked, &dialog, [&] {
+      const QString name = addCombo->currentText().trimmed();
+      if (name.isEmpty())
+        return;
+      if (!all.contains(name)) {
+        QMessageBox::warning(&dialog, "字体", "请选择已安装的字体。");
+        return;
+      }
+      if (queueList->findItems(name, Qt::MatchExactly).isEmpty())
+        queueList->addItem(name);
+      refreshPreview();
+    });
+    QObject::connect(addCombo->lineEdit(), &QLineEdit::returnPressed, addButton,
+                     &QPushButton::click);
+    QObject::connect(removeButton, &QPushButton::clicked, &dialog, [&] {
+      delete queueList->takeItem(queueList->currentRow());
+      refreshPreview();
+    });
+    QObject::connect(upButton, &QPushButton::clicked, &dialog, [&] {
+      const int rowIndex = queueList->currentRow();
+      if (rowIndex <= 0)
+        return;
+      auto *item = queueList->takeItem(rowIndex);
+      queueList->insertItem(rowIndex - 1, item);
+      queueList->setCurrentRow(rowIndex - 1);
+      refreshPreview();
+    });
+    QObject::connect(downButton, &QPushButton::clicked, &dialog, [&] {
+      const int rowIndex = queueList->currentRow();
+      if (rowIndex < 0 || rowIndex >= queueList->count() - 1)
+        return;
+      auto *item = queueList->takeItem(rowIndex);
+      queueList->insertItem(rowIndex + 1, item);
+      queueList->setCurrentRow(rowIndex + 1);
+      refreshPreview();
+    });
+    auto *actions = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    auto *saveButton = actions->addButton("保存", QDialogButtonBox::ActionRole);
+    auto *globalButton =
+        actions->addButton("设置为默认", QDialogButtonBox::ActionRole);
+    layout->addWidget(actions);
+    QObject::connect(actions, &QDialogButtonBox::rejected, &dialog,
+                     &QDialog::reject);
+    QObject::connect(saveButton, &QPushButton::clicked, &dialog,
+                     [&] { dialog.done(selected ? 2 : 1); });
+    QObject::connect(globalButton, &QPushButton::clicked, &dialog,
+                     [&] { dialog.done(1); });
+    refreshPreview();
+    const int result = dialog.exec();
+    if (!result)
+      return;
+    const bool defaultFontMode = useDefaultFont->isChecked();
+    QStringList finalQueue;
+    QString finalEnglish;
+    if (!defaultFontMode) {
+      if (useQueue->isChecked()) {
+        finalQueue = currentQueue();
+        if (finalQueue.isEmpty()) {
+          QMessageBox::warning(page, "字体", "请至少保留一个字体。");
+          return;
+        }
+      } else {
+        const QString name = singleFont->currentText().trimmed();
+        if (!all.contains(name)) {
+          QMessageBox::warning(page, "字体", "请选择已安装的字体。");
+          return;
+        }
+        finalQueue << name;
+      }
+      finalEnglish = englishCombo->currentIndex() <= 0
+                         ? QString()
+                         : englishCombo->currentText();
+    }
+    const double finalSize = points->value();
+    if (!defaultFontMode) {
+      preferences().setValue("useFontQueue", useQueue->isChecked());
+      QStringList recent = preferences().value("recentFonts").toStringList();
+      for (auto it = finalQueue.crbegin(); it != finalQueue.crend(); ++it) {
+        recent.removeAll(*it);
+        recent.prepend(*it);
+      }
+      preferences().setValue("recentFonts", recent.mid(0, 10));
+    }
+    if (result == 1) {
+      if (defaultFontMode) {
+        preferences().remove("fontQueue");
+        preferences().remove("englishFontOverride");
+        preferences().remove("font");
+        preferences().setValue("useFontQueue", false);
+      } else {
+        preferences().setValue("fontQueue", finalQueue);
+        preferences().setValue("englishFontOverride", finalEnglish);
+        preferences().remove("font");
+      }
+      preferences().setValue("fontSize", finalSize);
+      preferences().sync();
+      if (applyGlobal)
+        applyGlobal();
+    } else {
+      if (defaultFontMode)
+        applyFontConfig(QStringList(), QString(), finalSize);
+      else
+        applyFontConfig(finalQueue, finalEnglish, finalSize);
+    }
+    page->setFocus();
+  }
+
+  void picture(QImage image = {}, QTextCursor target = {}) {
+    bool editing = !target.isNull();
+    if (!editing)
+      target = page->textCursor();
+    if (Markdown::code(target.block()))
+      return;
+    QTextImageFormat format =
+        editing ? target.charFormat().toImageFormat() : QTextImageFormat();
+    QString name = format.name();
+    QString originalName = format.property(ImageMeta::Original).toString();
+    if (originalName.isEmpty())
+      originalName = name;
+    double initialAngle = format.property(ImageMeta::Rotation).toDouble();
+    QImage originalImage;
+    auto choose = [&] {
+      auto path = QFileDialog::getOpenFileName(
+          page, "选择图片", {},
+          "图片 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.svg);;所有文件 (*)");
+      if (path.isEmpty())
+        return false;
+      QImageReader reader(path);
+      reader.setAutoTransform(true);
+      auto next = reader.read();
+      if (next.isNull()) {
+        QMessageBox::warning(page, "图片", reader.errorString());
+        return false;
+      }
+      image = next;
+      originalImage = next;
+      originalName.clear();
+      name.clear();
+      return true;
+    };
+    if (editing) {
+      const QUrl base = page->document()->baseUrl();
+      originalImage = QImage(base.resolved(QUrl(originalName)).toLocalFile());
+      if (originalImage.isNull())
+        originalImage = QImage(base.resolved(QUrl(name)).toLocalFile());
+      image = originalImage;
+    } else {
+      if (image.isNull() && !choose())
+        return;
+      originalImage = image;
+    }
+    QDialog dialog(page);
+    dialog.setWindowTitle(editing ? "编辑图片" : "插入图片");
+    auto *form = new QFormLayout(&dialog);
+    auto *alt = new QLineEdit(format.stringProperty(QTextFormat::ImageAltText));
+    auto *angle = new QDoubleSpinBox;
+    angle->setRange(0.0, 359.9);
+    angle->setDecimals(1);
+    angle->setSingleStep(15.0);
+    angle->setSuffix(" °");
+    angle->setValue(std::fmod(std::fmod(initialAngle, 360.0) + 360.0, 360.0));
+    auto rotatedAspect = [&](double degrees) {
+      QImage rotated =
+          originalImage.transformed(QTransform().rotate(degrees),
+                                    Qt::SmoothTransformation);
+      if (rotated.isNull())
+        return double(originalImage.width()) /
+               qMax(1, originalImage.height());
+      return double(rotated.width()) / qMax(1, rotated.height());
+    };
+    double aspect = rotatedAspect(angle->value());
+    int initial =
+        format.width() > 0
+            ? qRound(format.width())
+            : qMin(originalImage.width(),
+                   qMax(100, page->viewport()->width() - 12));
+    auto *w = number(1, 8192, initial, " px");
+    auto *h = number(1, 8192,
+                     format.height() > 0
+                         ? qRound(format.height())
+                         : qRound(initial / aspect),
+                     " px");
+    auto *ratio = new QCheckBox("保持宽高比");
+    ratio->setChecked(true);
+    auto *restoreAspect = new QPushButton("恢复长宽比");
+    auto *restoreSize = new QPushButton("恢复默认尺寸");
+    auto *replace = new QPushButton("更换图片");
+    form->addRow("替代文字", alt);
+    form->addRow("宽度", w);
+    form->addRow("高度", h);
+    form->addRow("旋转", angle);
+    auto *optionsRow = new QWidget;
+    auto *optionsLayout = new QHBoxLayout(optionsRow);
+    optionsLayout->setContentsMargins(0, 0, 0, 0);
+    optionsLayout->addWidget(ratio);
+    optionsLayout->addStretch();
+    optionsLayout->addWidget(restoreAspect);
+    optionsLayout->addWidget(restoreSize);
+    optionsLayout->addWidget(replace);
+    form->addRow(optionsRow);
+    QObject::connect(restoreAspect, &QPushButton::clicked, &dialog, [&] {
+      ratio->setChecked(true);
+      aspect = rotatedAspect(angle->value());
+      QSignalBlocker block(h);
+      h->setValue(qRound(w->value() / aspect));
+    });
+    QObject::connect(restoreSize, &QPushButton::clicked, &dialog, [&] {
+      QImage rotatedImage =
+          originalImage.transformed(QTransform().rotate(angle->value()),
+                                    Qt::SmoothTransformation);
+      if (rotatedImage.isNull())
+        rotatedImage = originalImage;
+      ratio->setChecked(true);
+      aspect = rotatedAspect(angle->value());
+      QSignalBlocker blockW(w);
+      QSignalBlocker blockH(h);
+      w->setValue(qMax(1, rotatedImage.width()));
+      h->setValue(qMax(1, rotatedImage.height()));
+    });
+    QObject::connect(w, &QSpinBox::valueChanged, &dialog, [&](int x) {
+      if (ratio->isChecked()) {
+        QSignalBlocker block(h);
+        h->setValue(qRound(x / aspect));
+      }
+    });
+    QObject::connect(h, &QSpinBox::valueChanged, &dialog, [&](int y) {
+      if (ratio->isChecked()) {
+        QSignalBlocker block(w);
+        w->setValue(qRound(y * aspect));
+      }
+    });
+    QObject::connect(angle, &QDoubleSpinBox::valueChanged, &dialog,
+                     [&](double degrees) {
+                       aspect = rotatedAspect(degrees);
+                       if (ratio->isChecked()) {
+                         QSignalBlocker block(h);
+                         h->setValue(qRound(w->value() / aspect));
+                       }
+                     });
+    QObject::connect(replace, &QPushButton::clicked, &dialog, [&] {
+      if (choose()) {
+        QSignalBlocker block(angle);
+        angle->setValue(0.0);
+        aspect = rotatedAspect(0.0);
+        h->setValue(qRound(w->value() / aspect));
+      }
+    });
+    buttons(dialog, form);
+    if (!dialog.exec())
+      return;
+    double finalAngle = std::fmod(angle->value(), 360.0);
+    if (finalAngle < 0)
+      finalAngle += 360.0;
+    if (finalAngle > 359.95 || finalAngle < 0.05)
+      finalAngle = 0.0;
+    QImage finalImage = originalImage;
+    bool rotated = finalAngle > 0.0;
+    if (rotated)
+      finalImage = originalImage.transformed(QTransform().rotate(finalAngle),
+                                             Qt::SmoothTransformation);
+    if (originalName.isEmpty())
+      originalName = storeImage(originalImage);
+    if (originalName.isEmpty()) {
+      QMessageBox::warning(page, "图片", "无法保存图片。");
+      return;
+    }
+    QString finalName = rotated ? storeImage(finalImage) : originalName;
+    if (finalName.isEmpty()) {
+      QMessageBox::warning(page, "图片", "无法保存图片。");
+      return;
+    }
+    format.setName(finalName);
+    if (rotated) {
+      format.setProperty(ImageMeta::Original, originalName);
+      format.setProperty(ImageMeta::Rotation, finalAngle);
+    } else {
+      format.clearProperty(ImageMeta::Original);
+      format.clearProperty(ImageMeta::Rotation);
+    }
+    format.setProperty(QTextFormat::ImageAltText, alt->text());
+    format.setWidth(w->value());
+    format.setHeight(h->value());
+    format.clearProperty(ImageMeta::WantedWidth);
+    format.clearProperty(ImageMeta::WantedHeight);
+    target.insertImage(format);
+    page->setTextCursor(target);
+  }
+
+  void table() {
+    auto cursor = page->textCursor();
+    if (Markdown::code(cursor.block()))
+      return;
+    auto *table = cursor.currentTable();
+    QDialog dialog(page);
+    dialog.setWindowTitle(table ? "编辑表格" : "插入表格");
+    auto *form = new QFormLayout(&dialog);
+    auto *rows = number(1, 500, table ? table->rows() : 3);
+    auto *columns = number(1, 50, table ? table->columns() : 3);
+    auto *padding =
+        number(0, 60, table ? qRound(table->format().cellPadding()) : 5, " px");
+    auto widths = table ? Markdown::widths(table) : QList<int>();
+    auto *width = number(0, 4000, widths.value(0), " px");
+    width->setSpecialValueText("自适应");
+    form->addRow("行数（含表头）", rows);
+    form->addRow("列数", columns);
+    form->addRow("每列宽度", width);
+    form->addRow("单元格边距", padding);
+    QSpinBox *single = nullptr;
+    int current = 0;
+    if (table) {
+      current = table->cellAt(cursor).column();
+      single = number(0, 4000, widths.value(current), " px");
+      single->setSpecialValueText("同其他列");
+      form->addRow("当前列宽", single);
+    }
+    buttons(dialog, form);
+    if (!dialog.exec())
+      return;
+    if (table &&
+        (rows->value() < table->rows() ||
+         columns->value() < table->columns()) &&
+        QMessageBox::question(page, "缩小表格",
+                              "将删除末尾超出范围的单元格，继续？",
+                              QMessageBox::Yes | QMessageBox::No,
+                              QMessageBox::No) != QMessageBox::Yes)
+      return;
+    cursor.beginEditBlock();
+    if (!table)
+      table = cursor.insertTable(rows->value(), columns->value());
+    else
+      table->resize(rows->value(), columns->value());
+    bool uniform = width->value() != widths.value(0) || widths.isEmpty();
+    if (uniform)
+      widths.fill(width->value(), columns->value());
+    while (widths.size() < columns->value())
+      widths << width->value();
+    if (single && current < columns->value() &&
+        (!uniform ||
+         single->value() != Markdown::widths(table).value(current))) {
+      if (single->value() > 0 && single->value() != width->value()) {
+        for (int &w : widths)
+          if (!w)
+            w = qMax(30, page->viewport()->width() / columns->value());
+        widths[current] = single->value();
+      } else
+        widths[current] = width->value();
+    }
+    Markdown::layoutTable(table, widths, padding->value());
+    cursor.endEditBlock();
+    page->setTextCursor(table->cellAt(0, 0).firstCursorPosition());
+    page->setFocus();
+  }
+};

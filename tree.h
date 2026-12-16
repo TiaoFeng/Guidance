@@ -1,0 +1,191 @@
+#pragma once
+#include <QtWidgets>
+#include <memory>
+#include <unicode/translit.h>
+
+using Item = QTreeWidgetItem;
+enum { Body = Qt::UserRole, Pinyin, Rich, EntryFile, EntryTitle };
+
+inline QString pronunciation(const QString &title) {
+  static const auto converter = [] {
+    UErrorCode status = U_ZERO_ERROR;
+    auto result = std::unique_ptr<icu::Transliterator>(
+        icu::Transliterator::createInstance("Han-Latin; Latin-ASCII; Upper",
+                                            UTRANS_FORWARD, status));
+    if (U_FAILURE(status))
+      qFatal("ICU Han-Latin unavailable");
+    return result;
+  }();
+  const QString name = title.trimmed();
+  icu::UnicodeString str(name.utf16(), name.size());
+  converter->transliterate(str);
+  QString key = QString::fromUtf16(str.getBuffer(), str.length()).simplified();
+  if (key.isEmpty() || key.front() < 'A' || key.front() > 'Z')
+    key.prepend('~');
+  return key;
+}
+
+class Entry : public Item {
+public:
+  Entry(Item *parent, const QString &title) : Item(parent) {
+    setText(0, title);
+    setFlags(flags() | Qt::ItemIsEditable);
+  }
+  void setData(int column, int role, const QVariant &value) override {
+    if (role == Qt::EditRole || role == Qt::DisplayRole)
+      Item::setData(column, Pinyin, pronunciation(value.toString()));
+    Item::setData(column, role, value);
+  }
+  bool operator<(const Item &other) const override {
+    auto a = data(0, Pinyin).toString(), b = other.data(0, Pinyin).toString();
+    return a == b ? text(0) < other.text(0) : a < b;
+  }
+};
+
+class TitleDelegate : public QStyledItemDelegate {
+public:
+  using QStyledItemDelegate::QStyledItemDelegate;
+  void initStyleOption(QStyleOptionViewItem *option,
+                       const QModelIndex &index) const override {
+    QStyledItemDelegate::initStyleOption(option, index);
+    if (option->text.isEmpty())
+      option->text = "未命名";
+    if (!index.parent().isValid())
+      option->text = "关于 " + option->text + "......";
+  }
+};
+
+class Tree : public QTreeWidget {
+public:
+  Tree() {
+    setHeaderHidden(true);
+    setRootIsDecorated(true);
+    setItemsExpandable(true);
+    setIndentation(14);
+    setItemDelegate(new TitleDelegate(this));
+    setEditTriggers(DoubleClicked | EditKeyPressed);
+    setExpandsOnDoubleClick(false);
+    connect(itemDelegate(), &QAbstractItemDelegate::commitData, this,
+            [this] { QTimer::singleShot(0, this, [this] { sortAbout(); }); });
+  }
+  void sortAbout() { invisibleRootItem()->sortChildren(0, Qt::AscendingOrder); }
+  void jump(QChar letter) {
+    for (int i = 0; i < topLevelItemCount(); ++i) {
+      auto *item = topLevelItem(i);
+      if (!item->data(0, Pinyin).toString().startsWith(letter))
+        continue;
+      setCurrentItem(item);
+      scrollToItem(item, PositionAtTop);
+      return;
+    }
+  }
+};
+
+// Both columns use the same model. Only the second view can move children.
+class Branch : public QTreeView {
+  Tree *tree;
+
+public:
+  std::function<void()> moved;
+  explicit Branch(Tree *owner) : tree(owner) {
+    setModel(tree->model());
+    setHeaderHidden(true);
+    setItemDelegate(new TitleDelegate(this));
+    setEditTriggers(DoubleClicked | EditKeyPressed);
+    setExpandsOnDoubleClick(false);
+    setDragDropMode(InternalMove);
+    setDefaultDropAction(Qt::MoveAction);
+    setIndentation(14);
+  }
+  Item *current() const { return tree->itemFromIndex(currentIndex()); }
+  void showBranch(Item *item) {
+    selectionModel()->clear();
+    setRootIndex(tree->indexFromItem(item));
+    setEnabled(item != nullptr);
+    if (item)
+      expandAll();
+  }
+  void selectItem(Item *item) {
+    auto idx = tree->indexFromItem(item);
+    setCurrentIndex(idx);
+    scrollTo(idx);
+  }
+
+protected:
+  void dropEvent(QDropEvent *event) override {
+    auto *item = current();
+    auto *target = tree->itemFromIndex(indexAt(event->position().toPoint()));
+    if (event->source() != this || !item || !item->parent())
+      return;
+    auto *parent = target ? target : tree->itemFromIndex(rootIndex());
+    if (!parent)
+      return;
+    int row = parent->childCount();
+    if (target && target->parent() && dropIndicatorPosition() != OnItem) {
+      parent = target->parent();
+      row =
+          parent->indexOfChild(target) + (dropIndicatorPosition() == BelowItem);
+    }
+    for (auto *p = parent; p; p = p->parent())
+      if (p == item)
+        return;
+    auto *old = item->parent();
+    int from = old->indexOfChild(item);
+    if (old == parent && from < row)
+      --row;
+    bool expanded = isExpanded(currentIndex());
+    {
+      QSignalBlocker block(selectionModel());
+      old->takeChild(from);
+      parent->insertChild(row, item);
+      if (parent->parent())
+        expand(tree->indexFromItem(parent));
+      setExpanded(tree->indexFromItem(item), expanded);
+      selectItem(item);
+    }
+    // The item has already been moved; prevent a second removal by startDrag.
+    event->setDropAction(Qt::IgnoreAction);
+    event->accept();
+    moved();
+  }
+};
+
+class Alphabet : public QWidget {
+  Tree *tree;
+  const QString letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ#";
+  int active = -1;
+  void choose(int y) {
+    int index = qBound(0, y * 27 / height(), 26);
+    if (index == active)
+      return;
+    active = index;
+    tree->jump(index == 26 ? QChar('~') : letters.at(index));
+    update();
+  }
+
+public:
+  explicit Alphabet(Tree *t) : tree(t) {
+    setFixedWidth(fontMetrics().horizontalAdvance('W') + 12);
+    setMinimumHeight(27 * 12);
+    setCursor(Qt::PointingHandCursor);
+  }
+  void mousePressEvent(QMouseEvent *e) override { choose(e->position().y()); }
+  void mouseMoveEvent(QMouseEvent *e) override { choose(e->position().y()); }
+  void mouseReleaseEvent(QMouseEvent *) override {
+    active = -1;
+    update();
+  }
+  void paintEvent(QPaintEvent *) override {
+    QPainter p(this);
+    for (int i = 0; i < 27; ++i) {
+      QRectF cell(0, i * height() / 27., width(), height() / 27.);
+      if (i == active)
+        p.fillRect(cell, palette().highlight());
+      QColor gray = palette().window().color().lightness() > 128
+                        ? QColor("#999999")
+                        : QColor("#858585");
+      p.setPen(i == active ? palette().highlightedText().color() : gray);
+      p.drawText(cell, Qt::AlignCenter, letters.mid(i, 1));
+    }
+  }
+};
