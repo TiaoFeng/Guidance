@@ -129,28 +129,38 @@ inline bool downloadHostBlocked(const QString &host) {
       lower.endsWith(".localhost") || lower.endsWith(".local"))
     return true;
   QHostAddress address;
-  if (!address.setAddress(host))
-    return false;
-  if (address.isLoopback() || address.isLinkLocal() || address.isMulticast())
+  if (!address.setAddress(host)) {
+    // A host containing ':' was meant as an IPv6 literal; if it does
+    // not parse, refuse it instead of treating it as a DNS name.
+    return host.contains(QChar(':'));
+  }
+  // Normalize by address family first: IPv4-mapped IPv6 literals
+  // (::ffff:a.b.c.d) must be judged as the embedded IPv4 address,
+  // otherwise ::ffff:127.0.0.1 slips past the loopback checks.
+  QHostAddress normalized = address;
+  if (address.protocol() == QAbstractSocket::IPv6Protocol) {
+    const auto bytes = address.toIPv6Address();
+    bool mapped = bytes.c[10] == 0xff && bytes.c[11] == 0xff;
+    for (int i = 0; mapped && i < 10; ++i)
+      mapped = bytes.c[i] == 0;
+    if (mapped)
+      normalized = QHostAddress(address.toIPv4Address());
+  }
+  if (normalized.isLoopback() || normalized.isLinkLocal() ||
+      normalized.isMulticast())
     return true;
-  // IPv4-mapped IPv6 literals (e.g. ::ffff:10.0.0.1) evaluate as IPv4.
-  QString text = host;
-  const uint v4 = address.toIPv4Address();
-  if (address.protocol() == QAbstractSocket::IPv6Protocol && v4 != 0)
-    text = QHostAddress(v4).toString();
   static const QList<QPair<const char *, int>> blockedNets = {
-      {"10.0.0.0", 8},        {"172.16.0.0", 12},    {"192.168.0.0", 16},
-      {"100.64.0.0", 10},     {"169.254.0.0", 16},   {"192.0.0.0", 24},
-      {"198.18.0.0", 15},     {"198.51.100.0", 24},  {"203.0.113.0", 24},
-      {"240.0.0.0", 4},       {"fc00::", 7},         {"fe80::", 10},
-      {"ff00::", 8},          {"2001:db8::", 32}};
+      {"0.0.0.0", 8},        {"10.0.0.0", 8},       {"127.0.0.0", 8},
+      {"172.16.0.0", 12},    {"192.168.0.0", 16},   {"100.64.0.0", 10},
+      {"169.254.0.0", 16},   {"192.0.0.0", 24},     {"198.18.0.0", 15},
+      {"198.51.100.0", 24},  {"203.0.113.0", 24},   {"240.0.0.0", 4},
+      {"::", 128},           {"fc00::", 7},         {"fe80::", 10},
+      {"ff00::", 8},         {"2001:db8::", 32}};
   for (const auto &[net, prefix] : blockedNets) {
-    QHostAddress base(net);
-    if (QHostAddress(text).isInSubnet(
-            {base.protocol() == QAbstractSocket::IPv6Protocol
-                 ? base
-                 : QHostAddress(base.toIPv4Address()),
-             prefix}))
+    const QHostAddress base(net);
+    if (base.protocol() != normalized.protocol())
+      continue;
+    if (normalized.isInSubnet({base, prefix}))
       return true;
   }
   return false;
@@ -178,10 +188,22 @@ inline bool isAllowedExternalUrl(const QUrl &url) {
          url.password().isEmpty();
 }
 
+// Resolve a document hyperlink to an openable URL. Deliberately uses
+// plain QUrl parsing, not QUrl::fromUserInput(): its path/domain
+// guessing would turn relative link targets such as "notes/book.md"
+// or bare "www.example.com" into guessed http:// requests. Only
+// explicit http/https/mailto URLs pass isAllowedExternalUrl().
+inline QUrl allowedExternalUrlFromHref(const QString &href) {
+  const QUrl url(href.trimmed());
+  if (!isAllowedExternalUrl(url))
+    return {};
+  return url;
+}
+
 inline bool openExternalUrl(const QString &href) {
-  const QUrl url = QUrl::fromUserInput(href);
-  if (!isAllowedExternalUrl(url)) {
-    qWarning("Refusing to open disallowed URL scheme in link");
+  const QUrl url = allowedExternalUrlFromHref(href);
+  if (url.isEmpty()) {
+    qWarning("Refusing to open disallowed URL in link");
     return false;
   }
   return QDesktopServices::openUrl(url);
@@ -212,6 +234,20 @@ inline QString entryBaseNameForTitle(const QString &title) {
       reserved.contains(name.section('.', 0, 0).toLower()))
     name += "_";
   return name.isEmpty() ? QStringLiteral("未命名") : name;
+}
+
+// Tracked entry files that are no longer referenced. `tracked` keeps
+// the original case of the paths as loaded from disk; `used` holds
+// case-folded paths (as in allocateEntryRelPath), so membership is
+// tested case-insensitively. Files that were never tracked (e.g.
+// created after a restored backup) are never returned here.
+inline QSet<QString> staleTrackedEntryFiles(const QSet<QString> &tracked,
+                                            const QSet<QString> &used) {
+  QSet<QString> stale;
+  for (const QString &rel : tracked)
+    if (!used.contains(rel.toCaseFolded()))
+      stale.insert(rel);
+  return stale;
 }
 
 // `used` holds case-folded relative paths so allocation stays unique

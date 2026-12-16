@@ -52,6 +52,70 @@ private slots:
     QCOMPARE(images, 1);
   }
 
+  void invalidImageNamesAreStrippedFromDocument() {
+    // Names containing '&', spaces, parent traversal or absolute
+    // paths must not survive as image fragments, whatever entry
+    // point produced them (Markdown, HTML or programmatic insert).
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    const QStringList invalid = {
+        QStringLiteral("assets/a&b-desktop/secret.png"),
+        QStringLiteral("/home/user/secret image.png"),
+        QStringLiteral("assets/../secret.png"),
+        QStringLiteral("C:\\secret.png"),
+        QStringLiteral("assets/a b/../../secret.png")};
+    for (const QString &name : invalid) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    }
+    QTextImageFormat valid;
+    valid.setName(QStringLiteral("assets/ok.png"));
+    cursor.insertImage(valid);
+    const auto removed = Markdown::stripInvalidImages(&doc);
+    QCOMPARE(removed.size(), invalid.size());
+    int images = 0;
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    QCOMPARE(images, 1);
+  }
+
+  void exportCloneDropsInvalidImagePaths() {
+    // The export path clones the document and strips invalid images
+    // before serializing; neither Markdown nor HTML output may then
+    // contain the original local paths.
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    for (const QString &name :
+         {QStringLiteral("/srv/private/a&b.png"),
+          QStringLiteral("/srv/private/has space.png")}) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    }
+    QTextImageFormat valid;
+    valid.setName(QStringLiteral("assets/ok.png"));
+    cursor.insertImage(valid);
+
+    std::unique_ptr<QTextDocument> cleaned(doc.clone());
+    Markdown::stripInvalidImages(cleaned.get());
+    const QString markdown = Markdown::write(cleaned.get());
+    QVERIFY(!markdown.contains(QStringLiteral("/srv/private")));
+    QVERIFY(markdown.contains(QStringLiteral("assets/ok.png")));
+    const QString html = cleaned->toHtml();
+    QVERIFY(!html.contains(QStringLiteral("/srv/private")));
+    QVERIFY(!html.contains(QStringLiteral("a&amp;b")));
+  }
+
   void downloadUrlPolicy() {
     QVERIFY(isAllowedDownloadUrl(QUrl("https://example.com/a.png")));
     QVERIFY(!isAllowedDownloadUrl(QUrl("http://example.com/a.png")));
@@ -63,6 +127,15 @@ private slots:
     QVERIFY(!isAllowedDownloadUrl(QUrl("https://foo.local/a.png")));
     QVERIFY(!isAllowedDownloadUrl(QUrl("https://user:pw@example.com/a.png")));
     QVERIFY(!isAllowedDownloadUrl(QUrl("file:///tmp/a.png")));
+    // Unspecified addresses and IPv4-mapped IPv6 loopback.
+    QVERIFY(!isAllowedDownloadUrl(QUrl("https://0.0.0.0/")));
+    QVERIFY(!isAllowedDownloadUrl(QUrl("https://[::]/")));
+    QVERIFY(!isAllowedDownloadUrl(QUrl("https://[::ffff:127.0.0.1]/")));
+    QVERIFY(!isAllowedDownloadUrl(QUrl("https://[::ffff:0.0.0.0]/")));
+    QVERIFY(downloadHostBlocked(QStringLiteral(":::")));
+    QVERIFY(downloadHostBlocked(QStringLiteral("0.1.2.3")));
+    QVERIFY(!downloadHostBlocked(QStringLiteral("8.8.8.8")));
+    QVERIFY(!downloadHostBlocked(QStringLiteral("example.com")));
   }
 
   void externalUrlPolicy() {
@@ -73,6 +146,46 @@ private slots:
     QVERIFY(!isAllowedExternalUrl(QUrl("javascript:alert(1)")));
     QVERIFY(!isAllowedExternalUrl(QUrl("ms-word:foo")));
     QVERIFY(!isAllowedExternalUrl(QUrl("https://user:pw@example.com/")));
+  }
+
+  void externalHrefResolutionRejectsRelativeTargets() {
+    // Document hrefs are parsed with plain QUrl, never
+    // QUrl::fromUserInput(), so relative paths and bare domains
+    // must not be guessed into http:// requests.
+    const QStringList rejected = {
+        QStringLiteral("notes/book.md"), QStringLiteral("foo/bar"),
+        QStringLiteral("www.example.com"), QStringLiteral("/absolute/path"),
+        QStringLiteral("//example.com/path"),
+        QStringLiteral("file:///etc/passwd"), QStringLiteral("")};
+    for (const QString &href : rejected)
+      QVERIFY2(allowedExternalUrlFromHref(href).isEmpty(),
+               qPrintable(href));
+    QCOMPARE(allowedExternalUrlFromHref("https://example.com/x"),
+             QUrl("https://example.com/x"));
+    QCOMPARE(allowedExternalUrlFromHref("http://example.com/"),
+             QUrl("http://example.com/"));
+    QCOMPARE(allowedExternalUrlFromHref("mailto:a@example.com"),
+             QUrl("mailto:a@example.com"));
+  }
+
+  void trackedEntryCleanupOnlyRemovesTrackedStaleFiles() {
+    const QSet<QString> tracked{QStringLiteral("entries/A.json"),
+                                QStringLiteral("entries/B.json"),
+                                QStringLiteral("entries/c.json")};
+    // entries/E.json exists on disk but was never tracked (created
+    // after a restored backup): it is not part of `tracked`, so the
+    // cleanup rule can never select it for deletion.
+    const QSet<QString> used{QStringLiteral("entries/a.json")};
+    QCOMPARE(staleTrackedEntryFiles(tracked, used),
+             QSet<QString>({QStringLiteral("entries/B.json"),
+                            QStringLiteral("entries/c.json")}));
+    QCOMPARE(staleTrackedEntryFiles(tracked, {}), tracked);
+    QCOMPARE(staleTrackedEntryFiles(
+                 tracked,
+                 QSet<QString>{QStringLiteral("entries/a.json"),
+                               QStringLiteral("entries/b.json"),
+                               QStringLiteral("entries/c.json")}),
+             QSet<QString>());
   }
 
   void entryFilenames() {

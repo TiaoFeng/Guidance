@@ -1369,6 +1369,9 @@ private:
       static const QRegularExpression bodySize("<body\\b[^>]*>");
       QString content = html;
       page->setHtml(content.replace(bodySize, "<body>"));
+      // Same boundary as Markdown::read/RichDocument::read: HTML stored by
+      // older versions may reference images outside assets/.
+      Markdown::stripInvalidImages(page->document());
     }
     spaceParagraphs();
     normalizeHeadings();

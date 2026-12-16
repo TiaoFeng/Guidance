@@ -1,6 +1,7 @@
 #pragma once
 #include "formatting.h"
 #include <QSvgRenderer>
+#include <memory>
 #include <QtPrintSupport>
 
 class ElidedLineEdit : public QLineEdit {
@@ -318,21 +319,22 @@ class Office : public QWidget {
       name += "." + type;
     auto *doc = page->document();
     // Images outside assets/ must not leak local paths into exports.
-    QStringList invalidImages;
+    // Count actual fragments (not distinct names) for the prompt, then
+    // strip them from a clone before serializing (see below).
+    int invalidImageCount = 0;
     if (type == "html" || type == "md") {
       for (auto b = doc->begin(); b.isValid(); b = b.next())
         for (auto i = b.begin(); !i.atEnd(); ++i) {
           const auto format = i.fragment().charFormat();
           if (format.isImageFormat() &&
               safeAssetRelativePath(format.toImageFormat().name()).isEmpty())
-            invalidImages << format.toImageFormat().name();
+            ++invalidImageCount;
         }
-      invalidImages.removeDuplicates();
-      if (!invalidImages.isEmpty() &&
+      if (invalidImageCount > 0 &&
           QMessageBox::question(
               this, "导出图片",
               QString("有 %1 张图片不在素材目录中，导出时将被移除。继续？")
-                  .arg(invalidImages.size()),
+                  .arg(invalidImageCount),
               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
               QMessageBox::Yes)
         return;
@@ -355,15 +357,21 @@ class Office : public QWidget {
       QTextDocumentWriter writer(&buffer, "ODF");
       ok = writer.write(doc) && file.write(data) == data.size();
     } else if (ok) {
-      QString result = type == "md"    ? Markdown::write(doc)
-                       : type == "txt" ? doc->toPlainText()
-                                       : doc->toHtml();
-      if (type == "md") {
-        for (const QString &src : invalidImages)
-          result.replace("](" + src + ")", "]()");
+      // Serialize a cleaned clone for md/html so invalid image names
+      // (which may contain characters that HTML-escaping would mangle,
+      // e.g. '&' or spaces) never reach the output string at all.
+      std::unique_ptr<QTextDocument> cleaned;
+      QTextDocument *exportDoc = doc;
+      if (type == "html" || type == "md") {
+        cleaned.reset(doc->clone());
+        Markdown::stripInvalidImages(cleaned.get());
+        exportDoc = cleaned.get();
       }
+      QString result = type == "md"    ? Markdown::write(exportDoc)
+                       : type == "txt" ? doc->toPlainText()
+                                       : exportDoc->toHtml();
       if (type == "html") {
-        for (auto b = doc->begin(); b.isValid(); b = b.next())
+        for (auto b = exportDoc->begin(); b.isValid(); b = b.next())
           for (auto i = b.begin(); !i.atEnd(); ++i) {
             auto format = i.fragment().charFormat();
             if (!format.isImageFormat())
@@ -378,13 +386,6 @@ class Office : public QWidget {
                              "src=\"data:image/png;base64," +
                                  imageFile.readAll().toBase64() + "\"");
           }
-        for (const QString &src : invalidImages) {
-          const QRegularExpression tag(
-              "<img\\b[^>]*\\bsrc\\s*=\\s*\"" +
-                  QRegularExpression::escape(src) + "\"[^>]*>",
-              QRegularExpression::CaseInsensitiveOption);
-          result.remove(tag);
-        }
       }
       auto bytes = result.toUtf8();
       ok = file.write(bytes) == bytes.size();
