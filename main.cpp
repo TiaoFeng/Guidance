@@ -623,6 +623,7 @@ public:
 
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
+  QImageReader::setAllocationLimit(128);
   systemStyleName() = QApplication::style()->objectName();
   app.setApplicationName("Guidance");
   applyInterfaceStyle(preferences().value("style", "Fusion").toString());

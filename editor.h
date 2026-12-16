@@ -345,13 +345,15 @@ public:
                              ? img.property(ImageMeta::WantedHeight).toDouble()
                              : (img.height() > 0 ? img.height() : 0);
         if (wantedW <= 0 || wantedH <= 0) {
-          QImage source(
-              doc->baseUrl().resolved(QUrl(img.name())).toLocalFile());
-          if (!source.isNull()) {
-            if (wantedW <= 0)
-              wantedW = source.width();
-            if (wantedH <= 0)
-              wantedH = source.height();
+          const QString file = resolveAssetFile(img.name());
+          if (!file.isEmpty()) {
+            const QSize size = QImageReader(file).size();
+            if (size.isValid()) {
+              if (wantedW <= 0)
+                wantedW = size.width();
+              if (wantedH <= 0)
+                wantedH = size.height();
+            }
           }
         }
         if (wantedW <= 0 || wantedH <= 0)
@@ -413,8 +415,10 @@ public:
       const int comma = src.indexOf(',');
       if (comma < 0)
         return {};
-      image = QImage::fromData(
-          QByteArray::fromBase64(src.mid(comma + 1).toLatin1()));
+      if (!decodeBoundedImageData(
+              QByteArray::fromBase64(src.mid(comma + 1).toLatin1()), false,
+              image))
+        return {};
     } else {
       QUrl url(src);
       if (src.startsWith("//")) {
@@ -450,7 +454,7 @@ public:
         const QByteArray bytes = reply->readAll();
         reply->deleteLater();
         if (!bytes.isEmpty())
-          image = QImage::fromData(bytes);
+          decodeBoundedImageData(bytes, false, image);
       }
     }
     if (image.isNull())
@@ -705,7 +709,8 @@ public:
       bool handled = false;
       for (auto url : data->urls())
         if (url.isLocalFile()) {
-          QImage image(url.toLocalFile());
+          QImage image;
+          decodeBoundedImageFile(url.toLocalFile(), true, image);
           if (!image.isNull()) {
             if (copyAssets) {
               insertPicture(image);

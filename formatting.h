@@ -1,5 +1,9 @@
 #pragma once
 #include "markdown.h"
+#include <QDesktopServices>
+#include <QHostAddress>
+#include <QImageReader>
+#include <QSet>
 
 inline QSettings &preferences() {
   static QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "Guidance",
@@ -43,6 +47,182 @@ inline void applyInterfaceStyle(const QString &key) {
     }
   if (auto *style = QStyleFactory::create(match.isEmpty() ? target : match))
     QApplication::setStyle(style);
+}
+
+inline QString normalizedPathSeparators(QString path) {
+  return path.replace(QChar('\\'), QChar('/'));
+}
+
+// Canonical path when the target exists (resolves links), otherwise the
+// cleaned absolute path. Separators are normalized for prefix compares.
+inline QString containmentPath(const QString &path) {
+  const QFileInfo info(path);
+  QString result = info.canonicalFilePath();
+  if (result.isEmpty())
+    result = QDir::cleanPath(info.absoluteFilePath());
+  return normalizedPathSeparators(result);
+}
+
+inline bool pathInsideDirectory(const QString &dir, const QString &path) {
+  const QString root = containmentPath(dir);
+  const QString target = containmentPath(path);
+  return target == root || target.startsWith(root + QChar('/'));
+}
+
+// Resolve a document image reference to a file that must live directly
+// under <dataDirectory>/assets. Returns {} for anything else.
+inline QString resolveAssetFile(const QString &name) {
+  const QString rel = safeAssetRelativePath(name);
+  if (rel.isEmpty())
+    return {};
+  const QString absolute = QDir(dataDirectory()).filePath(rel);
+  if (!pathInsideDirectory(QDir(dataDirectory()).filePath("assets"), absolute) ||
+      !QFileInfo(absolute).isFile())
+    return {};
+  return absolute;
+}
+
+inline constexpr int kMaxImageBytes = 32 * 1024 * 1024;
+inline constexpr qint64 kMaxImagePixels = 50'000'000;
+
+// Decode with pre-read size checks so crafted headers cannot force
+// unbounded allocations. The global QImageReader limit set in main()
+// is a second backstop.
+inline bool decodeBoundedImage(QImageReader &reader, bool allowSvg,
+                               QImage &image) {
+  reader.setAutoTransform(true);
+  if (reader.format() == "svg" && !allowSvg)
+    return false;
+  const QSize size = reader.size();
+  if (size.isValid()) {
+    const qint64 pixels = qint64(size.width()) * size.height();
+    if (pixels < 1 || pixels > kMaxImagePixels || size.width() > 16384 ||
+        size.height() > 16384)
+      return false;
+  }
+  image = reader.read();
+  return !image.isNull();
+}
+
+inline bool decodeBoundedImageData(const QByteArray &bytes, bool allowSvg,
+                                   QImage &image) {
+  if (bytes.isEmpty() || bytes.size() > kMaxImageBytes)
+    return false;
+  QBuffer buffer;
+  buffer.setData(bytes);
+  buffer.open(QIODevice::ReadOnly);
+  QImageReader reader(&buffer);
+  return decodeBoundedImage(reader, allowSvg, image);
+}
+
+inline bool decodeBoundedImageFile(const QString &path, bool allowSvg,
+                                   QImage &image) {
+  if (QFileInfo(path).size() > kMaxImageBytes)
+    return false;
+  QImageReader reader(path);
+  return decodeBoundedImage(reader, allowSvg, image);
+}
+
+inline bool downloadHostBlocked(const QString &host) {
+  const QString lower = host.toLower();
+  if (lower.isEmpty() || lower == "localhost" ||
+      lower.endsWith(".localhost") || lower.endsWith(".local"))
+    return true;
+  QHostAddress address;
+  if (!address.setAddress(host))
+    return false;
+  if (address.isLoopback() || address.isLinkLocal() || address.isMulticast())
+    return true;
+  // IPv4-mapped IPv6 literals (e.g. ::ffff:10.0.0.1) evaluate as IPv4.
+  QString text = host;
+  const uint v4 = address.toIPv4Address();
+  if (address.protocol() == QAbstractSocket::IPv6Protocol && v4 != 0)
+    text = QHostAddress(v4).toString();
+  static const QList<QPair<const char *, int>> blockedNets = {
+      {"10.0.0.0", 8},        {"172.16.0.0", 12},    {"192.168.0.0", 16},
+      {"100.64.0.0", 10},     {"169.254.0.0", 16},   {"192.0.0.0", 24},
+      {"198.18.0.0", 15},     {"198.51.100.0", 24},  {"203.0.113.0", 24},
+      {"240.0.0.0", 4},       {"fc00::", 7},         {"fe80::", 10},
+      {"ff00::", 8},          {"2001:db8::", 32}};
+  for (const auto &[net, prefix] : blockedNets) {
+    QHostAddress base(net);
+    if (QHostAddress(text).isInSubnet(
+            {base.protocol() == QAbstractSocket::IPv6Protocol
+                 ? base
+                 : QHostAddress(base.toIPv4Address()),
+             prefix}))
+      return true;
+  }
+  return false;
+}
+
+// Clipboard/network image downloads: HTTPS to public hosts only.
+// Note: a public hostname resolving to a private address (DNS
+// rebinding) is not fully preventable at this layer; the literal
+// checks above cover the direct-address cases.
+inline bool isAllowedDownloadUrl(const QUrl &url) {
+  return url.isValid() && url.scheme() == "https" && !url.host().isEmpty() &&
+         url.userName().isEmpty() && url.password().isEmpty() &&
+         !downloadHostBlocked(url.host());
+}
+
+inline bool isAllowedExternalUrl(const QUrl &url) {
+  if (!url.isValid())
+    return false;
+  const QString scheme = url.scheme();
+  if (scheme == "mailto")
+    return !url.path().isEmpty();
+  if (scheme != "http" && scheme != "https")
+    return false;
+  return !url.host().isEmpty() && url.userName().isEmpty() &&
+         url.password().isEmpty();
+}
+
+inline bool openExternalUrl(const QString &href) {
+  const QUrl url = QUrl::fromUserInput(href);
+  if (!isAllowedExternalUrl(url)) {
+    qWarning("Refusing to open disallowed URL scheme in link");
+    return false;
+  }
+  return QDesktopServices::openUrl(url);
+}
+
+inline QString entryBaseNameForTitle(const QString &title) {
+  QString name = title.trimmed();
+  name.remove(QRegularExpression(QStringLiteral("^关于\\s*")));
+  name.replace(QRegularExpression(QStringLiteral(R"([/\\:*?"<>|\x00-\x1f])")),
+               "_");
+  name.remove(QRegularExpression(QStringLiteral(R"(\.+$)")));
+  name = name.trimmed();
+  while (name.startsWith('.'))
+    name.remove(0, 1);
+  if (name.size() > 80)
+    name.truncate(80);
+  name = name.trimmed();
+  static const QSet<QString> reserved = [] {
+    QSet<QString> names = {"con", "prn", "aux", "nul"};
+    for (int i = 1; i <= 9; ++i) {
+      names.insert("com" + QString::number(i));
+      names.insert("lpt" + QString::number(i));
+    }
+    return names;
+  }();
+  // Windows reserves the stem before any extension dot as well.
+  if (reserved.contains(name.toLower()) ||
+      reserved.contains(name.section('.', 0, 0).toLower()))
+    name += "_";
+  return name.isEmpty() ? QStringLiteral("未命名") : name;
+}
+
+// `used` holds case-folded relative paths so allocation stays unique
+// on case-insensitive filesystems.
+inline QString allocateEntryRelPath(const QString &base, QSet<QString> &used) {
+  for (int n = 1;; ++n) {
+    const QString stem = n == 1 ? base : base + "-" + QString::number(n);
+    const QString rel = QStringLiteral("entries/") + stem + ".json";
+    if (!used.contains(rel.toCaseFolded()))
+      return rel;
+  }
 }
 
 class Formatting {
@@ -524,9 +704,8 @@ public:
       if (path.isEmpty())
         return false;
       QImageReader reader(path);
-      reader.setAutoTransform(true);
-      auto next = reader.read();
-      if (next.isNull()) {
+      QImage next;
+      if (!decodeBoundedImage(reader, true, next)) {
         QMessageBox::warning(page, "图片", reader.errorString());
         return false;
       }
@@ -537,10 +716,15 @@ public:
       return true;
     };
     if (editing) {
-      const QUrl base = page->document()->baseUrl();
-      originalImage = QImage(base.resolved(QUrl(originalName)).toLocalFile());
-      if (originalImage.isNull())
-        originalImage = QImage(base.resolved(QUrl(name)).toLocalFile());
+      QString assetPath = resolveAssetFile(originalName);
+      if (assetPath.isEmpty())
+        assetPath = resolveAssetFile(name);
+      if (!assetPath.isEmpty())
+        decodeBoundedImageFile(assetPath, true, originalImage);
+      if (originalImage.isNull()) {
+        QMessageBox::warning(page, "图片", "图片文件不在素材目录中，无法编辑。");
+        return;
+      }
       image = originalImage;
     } else {
       if (image.isNull() && !choose())
