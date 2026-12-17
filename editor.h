@@ -21,6 +21,7 @@ class WritingPage : public QTextEdit {
   int maxContentWidth = 0;
   int minSideMargin = 16;
   bool fittingImages = false;
+  bool fittingTables = false;
   bool adjustingScrollMargin = false;
   QCursor marginArrow;
   bool marginDragging = false;
@@ -223,6 +224,9 @@ class WritingPage : public QTextEdit {
       widths[dragColumn - 1] = total - widths[dragColumn];
     QTextCursor edit(dragTable->firstCursorPosition());
     edit.beginEditBlock();
+    if (document()->textWidth() > 1)
+      widths = Markdown::fitTableWidths(
+          widths, qRound(document()->textWidth()));
     Markdown::layoutTable(dragTable, widths,
                           qRound(dragTable->format().cellPadding()));
     edit.endEditBlock();
@@ -303,6 +307,7 @@ public:
     updateSideMargins();
     document()->setTextWidth(viewport()->width());
     fitLargeImages();
+    fitTablesToWidth();
     viewport()->update();
   }
   void setFitLargeImages(bool on) {
@@ -395,6 +400,53 @@ public:
     }
     edit.endEditBlock();
     fittingImages = false;
+    viewport()->update();
+  }
+  // Shrink only tables whose resolved total width exceeds the
+  // document width (the percentage-resolution in
+  // tableColumnWidths() can overshoot by a rounding pixel per
+  // column, which is tolerated so percentage tables stay
+  // percentage tables). Fitting tables keep their proportions and
+  // the minimum readable column width; widening never expands
+  // columns back, so user widths are not rewritten casually.
+  void fitTablesToWidth() {
+    if (fittingTables)
+      return;
+    auto *doc = document();
+    if (!doc || doc->textWidth() <= 1)
+      return;
+    const int available = qRound(doc->textWidth());
+    if (available <= 0)
+      return;
+    struct Change {
+      QTextTable *table;
+      QList<int> widths;
+      int padding;
+    };
+    QList<Change> changes;
+    for (auto *table : Markdown::tables(doc)) {
+      const QList<int> widths = tableColumnWidths(table);
+      int total = 0;
+      for (int w : widths)
+        total += w;
+      if (total <= available + table->columns())
+        continue;
+      QList<int> fitted = Markdown::fitTableWidths(widths, available);
+      if (fitted == widths)
+        continue;
+      changes.append(
+          {table, fitted, qRound(table->format().cellPadding())});
+    }
+    if (changes.isEmpty())
+      return;
+    fittingTables = true;
+    for (const auto &change : changes) {
+      QTextCursor edit(change.table->firstCursorPosition());
+      edit.beginEditBlock();
+      Markdown::layoutTable(change.table, change.widths, change.padding);
+      edit.endEditBlock();
+    }
+    fittingTables = false;
     viewport()->update();
   }
   void clearImageSelection() {
@@ -853,6 +905,7 @@ public:
     QTextEdit::resizeEvent(event);
     document()->setTextWidth(viewport()->width());
     fitLargeImages();
+    fitTablesToWidth();
     updateScrollPastEnd();
   }
 };
@@ -1243,6 +1296,7 @@ private:
       normalizeHeadings();
       applyDefaultScriptFonts();
       page->fitLargeImages();
+      page->fitTablesToWidth();
       page->updateScrollPastEnd();
       updateContext();
       updateOutline();
@@ -1267,6 +1321,7 @@ private:
     normalizeHeadings();
     applyDefaultScriptFonts();
     page->fitLargeImages();
+    page->fitTablesToWidth();
     page->updateScrollPastEnd();
     updateContext();
     updateOutline();
@@ -1816,8 +1871,12 @@ private:
           t->removeColumns(cell.column(), 1);
         else
           t->removeRows(0, t->rows());
-        if (!erased)
+        if (!erased) {
+          if (page->document()->textWidth() > 1)
+            widths = Markdown::fitTableWidths(
+                widths, qRound(page->document()->textWidth()));
           Markdown::layoutTable(t, widths, padding);
+        }
         c.endEditBlock();
         page->setFocus();
         updateContext();

@@ -2004,6 +2004,274 @@ private slots:
                 .contains(QStringLiteral("One beta X")));
   }
 
+  void tableWidthsSurviveSavedRoundTrips() {
+    auto widthsOf = [](QTextDocument *doc, int index) {
+      return Markdown::widths(Markdown::tables(doc).at(index));
+    };
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n"
+                   "| D | E |\n|---|---|\n| 4 | 5 |\n\n"
+                   "<!--guidance-tables:[[5,100,201,77],[3,50,60]]-->\n");
+    QCOMPARE(widthsOf(&doc, 0), QList<int>({100, 201, 77}));
+    QCOMPARE(widthsOf(&doc, 1), QList<int>({50, 60}));
+
+    // Repeated Markdown save/reload cycles reproduce the widths
+    // exactly instead of drifting a pixel or two each time.
+    QString markdown = Markdown::write(&doc);
+    for (int i = 0; i < 3; ++i) {
+      QTextDocument next;
+      Markdown::read(&next, markdown);
+      QCOMPARE(widthsOf(&next, 0), QList<int>({100, 201, 77}));
+      QCOMPARE(widthsOf(&next, 1), QList<int>({50, 60}));
+      markdown = Markdown::write(&next);
+    }
+    // The rich representation, which the editor loads preferentially,
+    // is just as stable.
+    QString rich = RichDocument::write(&doc);
+    for (int i = 0; i < 3; ++i) {
+      QTextDocument next;
+      QVERIFY(RichDocument::read(&next, rich));
+      QCOMPARE(widthsOf(&next, 0), QList<int>({100, 201, 77}));
+      QCOMPARE(widthsOf(&next, 1), QList<int>({50, 60}));
+      rich = RichDocument::write(&next);
+    }
+
+    // A table with no stored widths stays automatic (zero widths).
+    QTextDocument automatic;
+    Markdown::read(&automatic,
+                   "| A | B |\n|---|---|\n| 1 | 2 |\n");
+    QCOMPARE(widthsOf(&automatic, 0), QList<int>({0, 0}));
+    QTextDocument automaticReloaded;
+    Markdown::read(&automaticReloaded, Markdown::write(&automatic));
+    QCOMPARE(widthsOf(&automaticReloaded, 0), QList<int>({0, 0}));
+    QCOMPARE(Markdown::tables(&automaticReloaded).at(0)->columns(), 2);
+
+    // Erroneous stored widths keep the existing parser bounds:
+    // oversized values clamp to 4000, non-numbers and negatives to 0.
+    QTextDocument malformed;
+    Markdown::read(&malformed,
+                   "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n"
+                   "<!--guidance-tables:[[0,999999,\"wide\",-3]]-->\n");
+    QCOMPARE(widthsOf(&malformed, 0), QList<int>({4000, 0, 0}));
+  }
+
+  void tableColumnInsertDeleteKeepsWidths() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    // The edited callback must be in place before the editor is
+    // shown: showing may already emit textChanged.
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.resize(1600, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.load("| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n"
+                "<!--guidance-tables:[[5,100,200,300]]-->\n",
+                QString());
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QVERIFY(doc->textWidth() > 1100);
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             QList<int>({100, 200, 300}));
+
+    auto *tableTools = editor.contextToolbars().at(0);
+    auto widthsNow = [&doc] {
+      return Markdown::widths(Markdown::tables(doc).at(0));
+    };
+    auto putCursorInCell = [&editor, doc](int row, int col) {
+      auto *table = Markdown::tables(doc).at(0);
+      editor.setActiveCursor(table->cellAt(row, col).firstCursorPosition());
+    };
+    auto trigger = [&tableTools](const QString &name) {
+      for (auto *action : tableTools->actions())
+        if (action->text() == name) {
+          action->trigger();
+          return true;
+        }
+      return false;
+    };
+
+    putCursorInCell(0, 1);
+    QVERIFY(trigger(QStringLiteral("右侧插列")));
+    QCOMPARE(widthsNow(), QList<int>({100, 200, 200, 300}));
+    putCursorInCell(0, 0);
+    QVERIFY(trigger(QStringLiteral("左侧插列")));
+    QCOMPARE(widthsNow(), QList<int>({100, 100, 200, 200, 300}));
+    putCursorInCell(1, 2);
+    QVERIFY(trigger(QStringLiteral("下方插行")));
+    QCOMPARE(widthsNow(), QList<int>({100, 100, 200, 200, 300}));
+    QCOMPARE(Markdown::tables(doc).at(0)->rows(), 3);
+    putCursorInCell(0, 1);
+    QVERIFY(trigger(QStringLiteral("删列")));
+    QCOMPARE(widthsNow(), QList<int>({100, 200, 200, 300}));
+    putCursorInCell(0, 2);
+    QVERIFY(trigger(QStringLiteral("删列")));
+    QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
+
+    // Repeated insert/delete cycles return to the exact original
+    // widths; no rounding error accumulates.
+    for (int i = 0; i < 3; ++i) {
+      putCursorInCell(0, 0);
+      QVERIFY(trigger(QStringLiteral("右侧插列")));
+      QCOMPARE(widthsNow(), QList<int>({100, 100, 200, 300}));
+      putCursorInCell(0, 1);
+      QVERIFY(trigger(QStringLiteral("删列")));
+      QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
+      putCursorInCell(0, 0);
+      QVERIFY(trigger(QStringLiteral("下方插行")));
+      QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
+      putCursorInCell(1, 0);
+      QVERIFY(trigger(QStringLiteral("删行")));
+      QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
+    }
+    QVERIFY(!edited.isEmpty());
+    QVERIFY(Markdown::write(doc).contains(
+        QStringLiteral("[5,100,200,300]")));
+  }
+
+  void tableFitWidthsOnlyShrinksOverWideTables() {
+    // Within the available width nothing is touched, not even widths
+    // below the readable minimum or automatic (zero) columns.
+    QCOMPARE(Markdown::fitTableWidths({100, 200, 300}, 600),
+             QList<int>({100, 200, 300}));
+    QCOMPARE(Markdown::fitTableWidths({100, 200, 300}, 601),
+             QList<int>({100, 200, 300}));
+    QCOMPARE(Markdown::fitTableWidths({20, 20}, 100),
+             QList<int>({20, 20}));
+    QCOMPARE(Markdown::fitTableWidths({0, 0, 0}, 10),
+             QList<int>({0, 0, 0}));
+    QCOMPARE(Markdown::fitTableWidths({}, 100), QList<int>());
+    QCOMPARE(Markdown::fitTableWidths({100, 200}, 0),
+             QList<int>({100, 200}));
+
+    // Over-wide tables shrink proportionally to exactly the
+    // available width, respecting the minimum column width.
+    const QList<int> fitted = Markdown::fitTableWidths({100, 200, 300}, 300);
+    QCOMPARE(fitted.size(), 3);
+    int sum = 0;
+    for (int w : fitted) {
+      QVERIFY(w >= 30);
+      sum += w;
+    }
+    QCOMPARE(sum, 300);
+    QVERIFY(fitted.at(0) < fitted.at(1));
+    QVERIFY(fitted.at(1) < fitted.at(2));
+    QVERIFY(qAbs(fitted.at(0) - 50) <= 12);
+    QVERIFY(qAbs(fitted.at(1) - 100) <= 12);
+    QVERIFY(qAbs(fitted.at(2) - 150) <= 12);
+
+    QCOMPARE(Markdown::fitTableWidths({200}, 100), QList<int>({100}));
+    QCOMPARE(Markdown::fitTableWidths({100, 200, 300}, 90),
+             QList<int>({30, 30, 30}));
+    // Below three minimum widths the minimum wins instead of
+    // squeezing columns under the readable floor.
+    QCOMPARE(Markdown::fitTableWidths({100, 200, 300}, 60),
+             QList<int>({30, 30, 30}));
+    // An automatic column in an over-wide mixed table materializes
+    // at the average width before proportional shrinking.
+    QCOMPARE(Markdown::fitTableWidths({0, 300}, 150),
+             QList<int>({75, 75}));
+  }
+
+  void overWideTableFitsEditorWidthOnLoadResizeAndInsert() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+
+    // A table that fits keeps its stored widths untouched on load.
+    editor.load("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                "<!--guidance-tables:[[5,50,60]]-->\n",
+                QString());
+    const int wideAvailable = qRound(doc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             QList<int>({50, 60}));
+
+    // A table twice the available width is compressed on load to
+    // fit, keeping every column at or above the minimum.
+    const QString overWide =
+        QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                       "<!--guidance-tables:[[5,%1,%1]]-->\n")
+            .arg(wideAvailable);
+    editor.load(overWide, QString());
+    QList<int> widths = Markdown::widths(Markdown::tables(doc).at(0));
+    QCOMPARE(widths.size(), 2);
+    for (int w : widths)
+      QVERIFY(w >= 30);
+    QVERIFY(widths.at(0) + widths.at(1) <= wideAvailable);
+    QVERIFY(qAbs(widths.at(0) - widths.at(1)) <= 1);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("1")));
+
+    // Narrowing the window compresses further; restoring the width
+    // does not expand the columns again or change them at all.
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    const int narrowAvailable = qRound(doc->textWidth());
+    widths = Markdown::widths(Markdown::tables(doc).at(0));
+    for (int w : widths)
+      QVERIFY(w >= 30);
+    QVERIFY(widths.at(0) + widths.at(1) <= qMax(narrowAvailable, 60));
+    const QList<int> narrowed = widths;
+
+    editor.resize(1200, 700);
+    QCoreApplication::processEvents();
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)), narrowed);
+    QVERIFY(qRound(doc->textWidth()) >= wideAvailable - 400);
+
+    // Inserting a column into a fitted table at narrow width keeps
+    // the result inside the available width.
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    const int insertAvailable = qRound(doc->textWidth());
+    auto *tableTools = editor.contextToolbars().at(0);
+    editor.setActiveCursor(
+        Markdown::tables(doc).at(0)->cellAt(0, 0).firstCursorPosition());
+    bool triggered = false;
+    for (auto *action : tableTools->actions())
+      if (action->text() == QStringLiteral("右侧插列")) {
+        action->trigger();
+        triggered = true;
+        break;
+      }
+    QVERIFY(triggered);
+    widths = Markdown::widths(Markdown::tables(doc).at(0));
+    QCOMPARE(widths.size(), 3);
+    int sum = 0;
+    for (int w : widths) {
+      QVERIFY(w >= 30);
+      sum += w;
+    }
+    QVERIFY(sum <= qMax(insertAvailable, 90));
+  }
+
   void lastSelectedEntryRestoresTopAndChild() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

@@ -95,6 +95,65 @@ inline QList<int> widths(QTextTable *table) {
     result << (w.type() == QTextLength::FixedLength ? qRound(w.rawValue()) : 0);
   return result;
 }
+// Smallest width a column is shrunk to when a table must fit a
+// narrower area; the drag-to-resize boundary uses the same floor.
+inline constexpr int kMinimumTableColumnWidth = 30;
+// Compress widths proportionally only when their total exceeds the
+// available width. Widths that already fit -- including automatic
+// (zero) columns and positive totals at or below the available
+// width -- are returned untouched, so stored user widths are never
+// rewritten unconditionally. Shrinking keeps every column at or
+// above the minimum readable width (which wins when the available
+// width cannot hold even the minimums) and lands exactly on the
+// available width otherwise.
+inline QList<int> fitTableWidths(QList<int> widths, int availableWidth) {
+  if (availableWidth <= 0 || widths.isEmpty())
+    return widths;
+  qint64 positiveSum = 0;
+  int positiveCount = 0;
+  for (int w : widths)
+    if (w > 0) {
+      positiveSum += w;
+      ++positiveCount;
+    }
+  if (positiveCount == 0 || positiveSum <= availableWidth)
+    return widths;
+  if (positiveCount < widths.size()) {
+    const int average =
+        qMax(1, qRound(double(positiveSum) / positiveCount));
+    for (int &w : widths)
+      if (w <= 0)
+        w = average;
+  }
+  const int count = widths.size();
+  const int minimum = kMinimumTableColumnWidth;
+  const qint64 minimumTotal = qint64(minimum) * count;
+  if (availableWidth < minimumTotal)
+    return QList<int>(count, minimum);
+  qint64 excessTotal = 0;
+  QList<int> excesses;
+  for (int w : widths) {
+    const int excess = qMax(0, w - minimum);
+    excesses << excess;
+    excessTotal += excess;
+  }
+  const qint64 remaining = availableWidth - minimumTotal;
+  QList<int> result;
+  qint64 allocated = 0;
+  for (int i = 0; i < count; ++i) {
+    const qint64 extra = excessTotal > 0
+                             ? remaining * excesses.at(i) / excessTotal
+                             : remaining / count;
+    result << minimum + int(extra);
+    allocated += minimum + extra;
+  }
+  for (int i = 0, leftover = int(availableWidth - allocated); leftover > 0;
+       ++i) {
+    result[i % count] += 1;
+    --leftover;
+  }
+  return result;
+}
 // Remove image fragments whose name is not a plain assets/ file.
 // Returns the ascending positions that were removed.
 inline QList<int> stripInvalidImages(QTextDocument *doc) {
