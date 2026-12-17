@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       # Kept in its own workflow file: an invalid ci.yml is rejected as a
       # whole by GitHub, so a lint job inside it would never run.

@@ -17,9 +17,12 @@ jobs:
     env:
       # QT_ROOT is resolved in a step below: the runner context is not
       # available in job-level env.
+      # windows-latest ships vcpkg at C:\vcpkg and exports
+      # VCPKG_INSTALLATION_ROOT; VCPKG_ROOT itself is not set.
+      VCPKG_ROOT: C:\vcpkg
       QT_VERSION: "6.10.3"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Resolve Qt root
         shell: pwsh
@@ -27,7 +30,7 @@ jobs:
 
       - name: Cache Qt ${{ env.QT_VERSION }} (aqtinstall)
         id: qt-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}\Qt
           key: qt-${{ env.QT_VERSION }}-windows-win64_msvc2022_64-v1
@@ -43,9 +46,10 @@ jobs:
 
       - name: Cache ICU (vcpkg)
         id: icu-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
-          # windows-latest runners provide vcpkg at C:\vcpkg (VCPKG_ROOT).
+          # Matches VCPKG_ROOT at job level (windows-latest ships vcpkg at
+          # C:\vcpkg and exports VCPKG_INSTALLATION_ROOT instead).
           path: C:\vcpkg\installed
           key: vcpkg-icu-x64-windows-v1
           restore-keys: |
@@ -88,7 +92,7 @@ jobs:
       # available in job-level env.
       QT_VERSION: "6.10.3"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Resolve Qt root
         run: echo "QT_ROOT=$RUNNER_TEMP/Qt" >> "$GITHUB_ENV"
@@ -100,10 +104,10 @@ jobs:
 
       - name: Cache Qt ${{ env.QT_VERSION }} (aqtinstall)
         id: qt-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/Qt
-          key: qt-${{ env.QT_VERSION }}-linux-gcc_64-v1
+          key: qt-${{ env.QT_VERSION }}-linux-gcc_64-v2
           restore-keys: |
             qt-${{ env.QT_VERSION }}-linux-gcc_64-
 
@@ -111,7 +115,9 @@ jobs:
         if: steps.qt-cache.outputs.cache-hit != 'true'
         run: |
           python3 -m pip install --upgrade aqtinstall
-          aqt install-qt linux desktop $QT_VERSION gcc_64 --outputdir $QT_ROOT
+          # Qt 6.10+ names the Linux desktop arch "linux_gcc_64"; aqt still
+          # installs it under the "gcc_64" directory.
+          aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 --outputdir "$QT_ROOT"
 
       - name: Configure (Release, tests on)
         run: |
