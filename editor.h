@@ -1678,6 +1678,7 @@ private:
   }
   void showSource(bool raw) {
     QScopedValueRollback<bool> guard(loading, true);
+    office->updateSourceModeActions(raw);
     tools->setEnabled(!raw);
     if (sourceExtraTools)
       sourceExtraTools->setDisabled(raw);
@@ -2654,6 +2655,12 @@ public:
     };
     office->build(layout, tools, extra, tableTools, codeTools, inlineTools,
                   mode, bar, [this](int level) { heading(level); });
+    // The source editor drives the same status-line sync as the
+    // rich page (Office::sync follows the visible document).
+    connect(source, &QPlainTextEdit::cursorPositionChanged, office,
+            &Office::sync);
+    connect(source, &QPlainTextEdit::selectionChanged, office, &Office::sync);
+    connect(source, &QPlainTextEdit::textChanged, office, &Office::sync);
     navPane->setVisible(office->navAction && office->navAction->isChecked());
     if (!preferences().value("cursorBlink", true).toBool())
       QApplication::setCursorFlashTime(0);

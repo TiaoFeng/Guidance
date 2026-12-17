@@ -3504,6 +3504,134 @@ private slots:
                 .contains(QStringLiteral("One beta X")));
   }
 
+  void sourceModeSearchActionsAndStatusStayUsable() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.show();
+    QCoreApplication::processEvents();
+    const QString body =
+        QStringLiteral("Alpha beta Alpha\nBeta alpha BETA\n");
+    editor.load(body, QString());
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(office->isStatusVisible());
+    QVERIFY(!office->isSearchVisible());
+    office->showSearch();
+    QVERIFY(office->isSearchVisible());
+    auto actionByText = [office](const QString &text) {
+      for (auto *action : office->findChildren<QAction *>())
+        if (action->text() == text)
+          return action;
+      return static_cast<QAction *>(nullptr);
+    };
+    QVERIFY(actionByText(QStringLiteral("保存")));
+    QVERIFY(actionByText(QStringLiteral("保存"))->isEnabled());
+
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    // Status line and search bar stay visible in source mode.
+    QVERIFY(office->isStatusVisible());
+    QVERIFY(office->isSearchVisible());
+    // Only Find, Replace and the undo-limit action stay enabled,
+    // in both the edit menu and the standard toolbar.
+    QVERIFY(actionByText(QStringLiteral("查找"))->isEnabled());
+    QVERIFY(actionByText(QStringLiteral("替换"))->isEnabled());
+    QVERIFY(actionByText(QStringLiteral("撤销历史次数…"))->isEnabled());
+    QVERIFY(!actionByText(QStringLiteral("保存"))->isEnabled());
+    QVERIFY(!actionByText(QStringLiteral("剪切"))->isEnabled());
+    QVERIFY(!actionByText(QStringLiteral("定位到段落…"))->isEnabled());
+    for (auto *action : editor.toolbars().at(0)->actions()) {
+      if (action->isSeparator())
+        continue;
+      const bool kept = action->text() == QStringLiteral("查找") ||
+                        action->text() == QStringLiteral("替换");
+      QVERIFY2(action->isEnabled() == kept,
+               qPrintable(action->text()));
+    }
+    auto menuByTitle = [office](const QString &title) {
+      for (auto *menu : office->findChildren<QMenu *>())
+        if (menu->title() == title)
+          return menu;
+      return static_cast<QMenu *>(nullptr);
+    };
+    QVERIFY(menuByTitle(QStringLiteral("文件(&F)")));
+    QVERIFY(!menuByTitle(QStringLiteral("文件(&F)"))->isEnabled());
+    QVERIFY(!menuByTitle(QStringLiteral("插入(&I)"))->isEnabled());
+    QVERIFY(!menuByTitle(QStringLiteral("格式(&O)"))->isEnabled());
+    QVERIFY(!menuByTitle(QStringLiteral("工具(&T)"))->isEnabled());
+    QVERIFY(!menuByTitle(QStringLiteral("表格(&A)"))->isEnabled());
+    QVERIFY(menuByTitle(QStringLiteral("编辑(&E)"))->isEnabled());
+    for (auto *action : menuByTitle(QStringLiteral("编辑(&E)"))->actions()) {
+      if (action->isSeparator())
+        continue;
+      const bool kept = action->text() == QStringLiteral("查找") ||
+                        action->text() == QStringLiteral("替换") ||
+                        action->text() == QStringLiteral("撤销历史次数…");
+      QVERIFY2(action->isEnabled() == kept,
+               qPrintable(action->text()));
+    }
+    // The status line follows the source cursor (paragraph,
+    // column, character count, selection).
+    // (The source text itself is whatever the rich round trip
+    // serialized, so expectations are derived from the source
+    // document rather than the originally loaded body.)
+    auto expectedStatus = [&editor, office] {
+      const auto cursor = editor.activeCursor();
+      return QString("  第 %1 段    第 %2 列    %3 字符%4")
+          .arg(cursor.blockNumber() + 1)
+          .arg(cursor.positionInBlock() + 1)
+          .arg(editor.activeDocument()->characterCount() - 1)
+          .arg(cursor.hasSelection()
+                   ? QString("    已选 %1 字符")
+                         .arg(cursor.selectionEnd() - cursor.selectionStart())
+                   : "");
+    };
+    setActivePosition(editor, 19);
+    QCoreApplication::processEvents();
+    QCOMPARE(office->statusText(), expectedStatus());
+    {
+      QTextCursor cursor(editor.activeDocument());
+      cursor.setPosition(17);
+      cursor.setPosition(22, QTextCursor::KeepAnchor);
+      editor.setActiveCursor(cursor);
+    }
+    QCoreApplication::processEvents();
+    QCOMPARE(office->statusText(), expectedStatus());
+    QVERIFY(office->statusText().contains(QStringLiteral("已选 5 字符")));
+    // Find works from the source mode action.
+    setActivePosition(editor, 0);
+    office->setMatchCase(true);
+    office->setSearchText(QStringLiteral("Beta"));
+    QVERIFY(actionByText(QStringLiteral("查找")));
+    actionByText(QStringLiteral("查找"))->trigger();
+    QVERIFY(office->isSearchVisible());
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("Beta"));
+
+    // Back in rich mode everything is enabled again.
+    editor.setSourceMode(false);
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(office->isStatusVisible());
+    QVERIFY(actionByText(QStringLiteral("保存"))->isEnabled());
+    QVERIFY(actionByText(QStringLiteral("剪切"))->isEnabled());
+    QVERIFY(actionByText(QStringLiteral("定位到段落…"))->isEnabled());
+    QVERIFY(menuByTitle(QStringLiteral("文件(&F)"))->isEnabled());
+  }
+
   void tableWidthsSurviveSavedRoundTrips() {
     auto widthsOf = [](QTextDocument *doc, int index) {
       return Markdown::widths(Markdown::tables(doc).at(index));
