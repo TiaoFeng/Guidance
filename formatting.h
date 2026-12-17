@@ -2,6 +2,8 @@
 #include "markdown.h"
 #include <QDesktopServices>
 #include <QImageReader>
+#include <QJsonDocument>
+#include <QSaveFile>
 #include <QSet>
 
 inline QSettings &preferences() {
@@ -30,6 +32,31 @@ inline QString dataDirForLocationKey(const QString &key) {
       return custom;
   }
   return QDir(QDir::homePath()).filePath(".Guidance");
+}
+
+// Write a JSON object atomically with owner-only permissions
+// where the platform supports them. Permissions are restricted
+// after opening the QSaveFile target (setting them before open
+// does not reliably apply on Unix); failure there only warns and
+// never blocks the save (e.g. Windows relies on directory ACLs).
+inline bool writeJson(const QString &filePath, const QJsonObject &object,
+                      QString *error = nullptr) {
+  const QByteArray data = QJsonDocument(object).toJson();
+  QSaveFile file(filePath);
+  if (!file.open(QIODevice::WriteOnly)) {
+    if (error)
+      *error = file.errorString();
+    return false;
+  }
+  if (!file.setPermissions(QFileDevice::ReadOwner |
+                           QFileDevice::WriteOwner))
+    qWarning("Could not restrict permissions on %s", qPrintable(filePath));
+  if (file.write(data) != data.size() || !file.commit()) {
+    if (error)
+      *error = file.errorString();
+    return false;
+  }
+  return true;
 }
 
 inline void applyInterfaceStyle(const QString &key) {
@@ -206,10 +233,17 @@ inline QString entryBaseNameForTitle(const QString &title) {
     }
     return names;
   }();
-  // Windows reserves the stem before any extension dot as well.
-  if (reserved.contains(name.toLower()) ||
-      reserved.contains(name.section('.', 0, 0).toLower()))
-    name += "_";
+  // Windows reserves the stem before the first dot as well, so
+  // the underscore goes before that dot: con.txt -> con_.txt,
+  // nul.tar.gz -> nul_.tar.gz. Trailing spaces/dots on the stem
+  // itself are stripped first ("con .txt" is still reserved).
+  const int dot = name.indexOf('.');
+  QString stem = (dot < 0 ? name : name.left(dot)).trimmed();
+  while (stem.endsWith('.'))
+    stem.chop(1);
+  if (reserved.contains(stem.toLower())) {
+    name = stem + "_" + (dot < 0 ? QString() : name.mid(dot));
+  }
   return name.isEmpty() ? QStringLiteral("未命名") : name;
 }
 
@@ -228,14 +262,31 @@ inline QSet<QString> staleTrackedEntryFiles(const QSet<QString> &tracked,
 }
 
 // `used` holds case-folded relative paths so allocation stays unique
-// on case-insensitive filesystems.
-inline QString allocateEntryRelPath(const QString &base, QSet<QString> &used) {
+// on case-insensitive filesystems. `unavailable` is the set of files
+// already present on disk (also case-folded by the caller, though
+// this function folds defensively): a freshly restored backup must
+// never allocate over an untracked entry file that happens to share
+// the new title's base name. Callers keep storedFile reuse separate
+// from allocation, so loaded entries can still reuse their own file.
+inline QString allocateEntryRelPath(const QString &base,
+                                    const QSet<QString> &used,
+                                    const QSet<QString> &unavailable) {
+  QSet<QString> blocked;
+  blocked.reserve(unavailable.size());
+  for (const QString &rel : unavailable)
+    blocked.insert(rel.toCaseFolded());
   for (int n = 1;; ++n) {
     const QString stem = n == 1 ? base : base + "-" + QString::number(n);
     const QString rel = QStringLiteral("entries/") + stem + ".json";
-    if (!used.contains(rel.toCaseFolded()))
+    const QString folded = rel.toCaseFolded();
+    if (!used.contains(folded) && !blocked.contains(folded))
       return rel;
   }
+}
+inline QString allocateEntryRelPath(const QString &base,
+                                    const QSet<QString> &used) {
+  static const QSet<QString> none;
+  return allocateEntryRelPath(base, used, none);
 }
 
 class Formatting {

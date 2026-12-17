@@ -430,11 +430,89 @@ private slots:
   void entryFilenames() {
     QCOMPARE(entryBaseNameForTitle("关于 Foto"), QStringLiteral("Foto"));
     QCOMPARE(entryBaseNameForTitle("关于 CON"), QStringLiteral("CON_"));
+    // The underscore rewrites the stem before the first dot, not
+    // the end of the name: con.txt_ would still be reserved.
     QCOMPARE(entryBaseNameForTitle("关于 con.txt"),
-             QStringLiteral("con.txt_"));
+             QStringLiteral("con_.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 CON.txt"),
+             QStringLiteral("CON_.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 NUL.tar.gz"),
+             QStringLiteral("NUL_.tar.gz"));
+    QCOMPARE(entryBaseNameForTitle("关于 COM1"), QStringLiteral("COM1_"));
+    QCOMPARE(entryBaseNameForTitle("关于 lpt9.txt"),
+             QStringLiteral("lpt9_.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 aux.tar.gz"),
+             QStringLiteral("aux_.tar.gz"));
+    // Trailing dot/space titles are trimmed, then still reserved.
+    QCOMPARE(entryBaseNameForTitle("关于 con."), QStringLiteral("con_"));
+    QCOMPARE(entryBaseNameForTitle("关于 con "), QStringLiteral("con_"));
+    QCOMPARE(entryBaseNameForTitle("关于 con .txt"),
+             QStringLiteral("con_.txt"));
+    // Near-reserved names are untouched.
+    QCOMPARE(entryBaseNameForTitle("关于 console.txt"),
+             QStringLiteral("console.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 con2.txt"),
+             QStringLiteral("con2.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 com10"), QStringLiteral("com10"));
     QSet<QString> used{QStringLiteral("entries/foto.json")};
     QCOMPARE(allocateEntryRelPath("Foto", used),
              QStringLiteral("entries/Foto-2.json"));
+  }
+
+  void allocateEntryRelPathAvoidsOnDiskUntrackedFiles() {
+    const QSet<QString> used;
+    // A file left on disk after a restored backup must not be
+    // overwritten by a newly allocated entry with the same base.
+    const QSet<QString> onDisk{QStringLiteral("entries/foto.json")};
+    QCOMPARE(allocateEntryRelPath("Foto", used, onDisk),
+             QStringLiteral("entries/Foto-2.json"));
+    // Case-insensitive filesystems: folding applies to the disk set
+    // even when the caller did not pre-fold it.
+    const QSet<QString> onDiskUpper{QStringLiteral("entries/FOTO.JSON")};
+    QCOMPARE(allocateEntryRelPath("Foto", used, onDiskUpper),
+             QStringLiteral("entries/Foto-2.json"));
+    // Both the in-memory used set and the disk set are avoided.
+    const QSet<QString> used2{QStringLiteral("entries/foto-2.json")};
+    QCOMPARE(allocateEntryRelPath("Foto", used2, onDisk),
+             QStringLiteral("entries/Foto-3.json"));
+  }
+
+  void writeJsonRestrictsPermissionsOnUnix() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString filePath = QDir(dir.path()).filePath("diary.json");
+    const QJsonObject object{{"format", 2}, {"about", QJsonArray()}};
+    QString error;
+    QVERIFY2(writeJson(filePath, object, &error), qPrintable(error));
+    QFile file(filePath);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QJsonDocument parsed = QJsonDocument::fromJson(file.readAll());
+    QVERIFY(parsed.isObject());
+    QCOMPARE(parsed.object()["format"].toInt(), 2);
+    file.close();
+#if defined(Q_OS_UNIX)
+    const auto permissions = QFileInfo(filePath).permissions();
+    QVERIFY(permissions & QFileDevice::ReadOwner);
+    QVERIFY(permissions & QFileDevice::WriteOwner);
+    const int groupOther = int(permissions &
+                               (QFileDevice::ReadGroup |
+                                QFileDevice::WriteGroup |
+                                QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                QFileDevice::WriteOther |
+                                QFileDevice::ExeOther));
+    QCOMPARE(groupOther, 0);
+#else
+    QSKIP("POSIX permission bits are not available on this platform");
+#endif
+  }
+
+  void writeJsonReportsErrors() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QString error;
+    QVERIFY(!writeJson(QDir(dir.path()).filePath("missing/out.json"),
+                       QJsonObject{{"format", 2}}, &error));
+    QVERIFY(!error.isEmpty());
   }
 
   void pathContainment() {

@@ -30,28 +30,13 @@ class Diary : public QMainWindow {
     item->setData(0, Body, body);
     return item;
   }
-  // entryBaseNameForTitle/allocateEntryRelPath live in formatting.h;
-  // `used` there holds case-folded paths (case-insensitive filesystems).
-  static bool writeJson(const QString &filePath, const QJsonObject &object,
-                        QString *error = nullptr) {
-    const QByteArray data = QJsonDocument(object).toJson();
-    QSaveFile file(filePath);
-    // Best-effort on platforms without POSIX permissions (Windows
-    // relies on directory ACLs); warn instead of failing the save.
-    if (!file.setPermissions(QFileDevice::ReadOwner |
-                             QFileDevice::WriteOwner))
-      qWarning("Could not restrict permissions on %s", qPrintable(filePath));
-    if (!file.open(QIODevice::WriteOnly) ||
-        file.write(data) != data.size() || !file.commit()) {
-      if (error)
-        *error = file.errorString();
-      return false;
-    }
-    return true;
-  }
+  // entryBaseNameForTitle/allocateEntryRelPath/writeJson live in
+  // formatting.h; `used` there holds case-folded paths
+  // (case-insensitive filesystems), and writeJson is shared by the
+  // index and entry files so both get owner-only permissions.
   QJsonObject saveEntry(Item *item, const QString &dir, QSet<QString> &used,
-                        bool &ok, int depth = 0,
-                        QSet<QString> *written = nullptr) {
+                        const QSet<QString> &existingOnDisk, bool &ok,
+                        int depth = 0, QSet<QString> *written = nullptr) {
     if (!ok)
       return {};
     if (depth > 64) {
@@ -63,12 +48,17 @@ class Diary : public QMainWindow {
     const QString storedFile = item->data(0, EntryFile).toString();
     const QString storedTitle = item->data(0, EntryTitle).toString();
     QString rel;
+    // storedFile reuse deliberately ignores existingOnDisk: it is
+    // this entry's own already-tracked file. Only fresh allocations
+    // must avoid overwriting untracked files left on disk (e.g.
+    // after restoring an older backup).
     if (!storedFile.isEmpty() && storedTitle == title &&
         storedFile.startsWith(QStringLiteral("entries/")) &&
         !used.contains(storedFile.toCaseFolded()))
       rel = storedFile;
     else
-      rel = allocateEntryRelPath(entryBaseNameForTitle(title), used);
+      rel = allocateEntryRelPath(entryBaseNameForTitle(title), used,
+                                 existingOnDisk);
     used.insert(rel.toCaseFolded());
     if (written)
       written->insert(rel);
@@ -91,8 +81,8 @@ class Diary : public QMainWindow {
     item->setData(0, EntryTitle, title);
     QJsonArray children;
     for (int i = 0; i < item->childCount(); ++i) {
-      const auto child =
-          saveEntry(item->child(i), dir, used, ok, depth + 1, written);
+      const auto child = saveEntry(item->child(i), dir, used,
+                                   existingOnDisk, ok, depth + 1, written);
       if (!ok)
         return {};
       children.append(child);
@@ -167,12 +157,25 @@ class Diary : public QMainWindow {
                             "无法备份现有索引，已停止保存：\n" + path);
       return false;
     }
+    // Snapshot entry files already on disk (case-folded) before any
+    // allocation writes. Fresh names must avoid these so an
+    // untracked file (e.g. created after a restored backup) is
+    // never overwritten; storedFile reuse is unaffected (see
+    // saveEntry) and the snapshot is not merged into `used`.
+    QSet<QString> existingOnDisk;
+    const QStringList diskEntries =
+        QDir(QDir(dir).filePath("entries"))
+            .entryList({"*.json"}, QDir::Files);
+    for (const QString &name : diskEntries)
+      existingOnDisk.insert(
+          (QStringLiteral("entries/") + name).toCaseFolded());
     QSet<QString> used, written;
     bool ok = true;
     QJsonArray about;
     auto *root = tree->invisibleRootItem();
     for (int i = 0; i < root->childCount() && ok; ++i)
-      about.append(saveEntry(root->child(i), dir, used, ok, 0, &written));
+      about.append(saveEntry(root->child(i), dir, used, existingOnDisk, ok,
+                             0, &written));
     if (!ok)
       return false;
     const QJsonObject index{{"format", 2}, {"about", about}};
