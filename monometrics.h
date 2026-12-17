@@ -1,5 +1,7 @@
 #pragma once
+#include <QApplication>
 #include <QFont>
+#include <QFontDatabase>
 #include <QFontInfo>
 #include <QFontMetrics>
 #include <QTextFormat>
@@ -43,7 +45,6 @@ inline constexpr double kMaxMeasurablePointSize = 400.0;
 struct Cluster {
   int start = 0;
   int length = 0;
-  char32_t codePoint = 0;
   bool wide = false;
 };
 
@@ -167,7 +168,7 @@ inline QList<Cluster> clusters(const QString &text) {
       wide = true;
     else if (sawEmojiPresentation && currentBase >= 0x2000)
       wide = true;
-    result.append(Cluster{start, pos - start, base, wide});
+    result.append(Cluster{start, pos - start, wide});
   }
   return result;
 }
@@ -263,6 +264,44 @@ inline Adjustment adjustmentForCodePoint(const QFont &font, char32_t cp) {
     return {};
   char32_t buffer[1] = {cp};
   return adjustmentForFont(font, QString::fromUcs4(buffer, 1));
+}
+
+// The font a code fragment will actually be laid out with: its own
+// families/point size when set, the document default size (zoom
+// lives there) otherwise, and the system fixed font family when
+// the fragment carries none (Markdown-loaded code blocks). Shared
+// by the rich editor, the source highlighter and the tests so all
+// three measure spacing against the same effective font.
+inline QFont codeFontFor(const QTextCharFormat &format,
+                         const QFont &defaultFont) {
+  QFont font = defaultFont;
+  const QStringList families =
+      format.property(QTextFormat::FontFamilies).toStringList();
+  if (!families.isEmpty()) {
+    font.setFamilies(families);
+  } else {
+    const QFont fixed =
+        QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (!fixed.families().isEmpty())
+      font.setFamilies(fixed.families());
+  }
+  font.setFixedPitch(true);
+  font.setStyleHint(QFont::Monospace);
+  if (format.fontPointSize() > 0) {
+    font.setPointSizeF(format.fontPointSize());
+  } else if (!(font.pointSizeF() > 0)) {
+    const double fixedSize =
+        QFontInfo(QFontDatabase::systemFont(QFontDatabase::FixedFont))
+            .pointSizeF();
+    font.setPointSizeF(fixedSize > 0 ? fixedSize
+                                     : QFontInfo(QApplication::font())
+                                           .pointSizeF());
+  }
+  if (format.hasProperty(QTextFormat::FontWeight))
+    font.setWeight(QFont::Weight(format.fontWeight()));
+  if (format.hasProperty(QTextFormat::FontItalic))
+    font.setItalic(format.fontItalic());
+  return font;
 }
 
 } // namespace MonoMetrics

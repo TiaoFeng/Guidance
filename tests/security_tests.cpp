@@ -62,24 +62,6 @@ class SecurityTests : public QObject {
       last = it;
     return last.fragment().charFormat();
   }
-  // The font MonoMetrics sees for a fragment: its own families and
-  // point size when set, otherwise the fixed system family and the
-  // document default size (where zoom lives).
-  QFont monoFontFor(const QTextCharFormat &format, QTextDocument *doc) {
-    QFont font = doc->defaultFont();
-    const QStringList families =
-        format.property(QTextFormat::FontFamilies).toStringList();
-    if (!families.isEmpty())
-      font.setFamilies(families);
-    else
-      font.setFamilies(
-          QFontDatabase::systemFont(QFontDatabase::FixedFont).families());
-    font.setFixedPitch(true);
-    font.setStyleHint(QFont::Monospace);
-    if (format.fontPointSize() > 0)
-      font.setPointSizeF(format.fontPointSize());
-    return font;
-  }
   // QFile::link() on Windows may create a shortcut/hardlink instead
   // of a symbolic link, so ask the OS directly for a true symlink.
   // Returns false when the platform cannot create one (tests skip).
@@ -1656,7 +1638,6 @@ private slots:
     QCOMPARE(emoji.size(), 1);
     QCOMPARE(emoji.at(0).length, 2);
     QVERIFY(emoji.at(0).wide);
-    QCOMPARE(emoji.at(0).codePoint, char32_t(0x1F600));
     // combining acute stays with its ASCII base, still one cell wide.
     const auto combined = MonoMetrics::clusters(QStringLiteral("e\u0301x"));
     QCOMPARE(combined.size(), 2);
@@ -1886,7 +1867,7 @@ private slots:
 
     const int b0 = doc->findBlockByNumber(0).position();
     const auto format0 = charFormatAt(doc, b0);
-    const QFont expectedFont = monoFontFor(format0, doc);
+    const QFont expectedFont = MonoMetrics::codeFontFor(format0, doc->defaultFont());
     const double cell = MonoMetrics::asciiAdvancePx(expectedFont);
     QVERIFY(cell > 0);
     // ASCII cells carry no derived spacing.
@@ -1943,7 +1924,7 @@ private slots:
     doc->setDefaultFont(bigger);
     page.applyMonoSpacing();
     const QFont expected18 =
-        monoFontFor(charFormatAt(doc, b0), doc);
+        MonoMetrics::codeFontFor(charFormatAt(doc, b0), doc->defaultFont());
     const double cell18 = MonoMetrics::asciiAdvancePx(expected18);
     const auto adj18 =
         MonoMetrics::adjustmentForFont(expected18, QStringLiteral("中"));
@@ -2160,7 +2141,8 @@ private slots:
     // point size, so its spacing must still match that effective
     // font exactly (stability, not necessarily growth).
     const auto zoomedAdj = MonoMetrics::adjustmentForFont(
-        monoFontFor(charFormatAt(doc, codePos), doc), QStringLiteral("中"));
+        MonoMetrics::codeFontFor(charFormatAt(doc, codePos),
+                                   doc->defaultFont()), QStringLiteral("中"));
     QVERIFY(zoomedAdj.valid);
     QVERIFY(qAbs(spacingZoomed - zoomedAdj.letterSpacingPoints) < 1e-6);
     // Zoom preserves the user's undo step and dirty state, and does
@@ -2190,7 +2172,7 @@ private slots:
     const double toolbarSpacing =
         charFormatAt(doc, 2).fontLetterSpacing();
     const auto toolbarAdj = MonoMetrics::adjustmentForFont(
-        monoFontFor(charFormatAt(doc, 2), doc), QStringLiteral("中"));
+        MonoMetrics::codeFontFor(charFormatAt(doc, 2), doc->defaultFont()), QStringLiteral("中"));
     QVERIFY(toolbarAdj.valid);
     QVERIFY(qAbs(toolbarSpacing - toolbarAdj.letterSpacingPoints) < 1e-6);
     const int stepsAfterCodeBlock = doc->availableUndoSteps();
@@ -2199,7 +2181,7 @@ private slots:
     QVERIFY(!qFuzzyCompare(charFormatAt(doc, 2).fontLetterSpacing(),
                            toolbarSpacing));
     const auto toolbarZoomAdj = MonoMetrics::adjustmentForFont(
-        monoFontFor(charFormatAt(doc, 2), doc), QStringLiteral("中"));
+        MonoMetrics::codeFontFor(charFormatAt(doc, 2), doc->defaultFont()), QStringLiteral("中"));
     QVERIFY(toolbarZoomAdj.valid);
     QVERIFY(qAbs(charFormatAt(doc, 2).fontLetterSpacing() -
                  toolbarZoomAdj.letterSpacingPoints) < 1e-6);
@@ -2581,7 +2563,7 @@ private slots:
       if (!f.hasProperty(MonoMeta::CjkSpacing))
         return false;
       const auto adj = MonoMetrics::adjustmentForFont(
-          monoFontFor(f, srcDoc), glyph);
+          MonoMetrics::codeFontFor(f, srcDoc->defaultFont()), glyph);
       return adj.valid &&
              qAbs(f.fontLetterSpacing() - adj.letterSpacingPoints) < 1e-6;
     };
@@ -2671,7 +2653,7 @@ private slots:
     const auto richFormat = charFormatAt(richDoc, richCodePos);
     QVERIFY(richFormat.hasProperty(MonoMeta::CjkSpacing));
     const auto richAdj = MonoMetrics::adjustmentForFont(
-        monoFontFor(richFormat, richDoc), QStringLiteral("中"));
+        MonoMetrics::codeFontFor(richFormat, richDoc->defaultFont()), QStringLiteral("中"));
     QVERIFY(richAdj.valid);
     QVERIFY(qAbs(richFormat.fontLetterSpacing() -
                  richAdj.letterSpacingPoints) < 1e-6);

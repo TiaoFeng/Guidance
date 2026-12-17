@@ -3,11 +3,11 @@ project(Guidance LANGUAGES CXX)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
-find_package(Qt6 REQUIRED COMPONENTS Widgets Svg PrintSupport GuiPrivate)
+find_package(Qt6 6.10 REQUIRED COMPONENTS Widgets Svg PrintSupport GuiPrivate)
 find_package(ICU REQUIRED COMPONENTS i18n uc)
 # https://github.com/pbek/qmarkdowntextedit @ 1cf4547b33ab3dbb29f4cf76a3a0ecbf3f8e2a98 (MIT)
 set(md third_party/qmarkdowntextedit)
-add_executable(Guidance WIN32 main.cpp resources.qrc
+set(GUIDANCE_MD_SOURCES
     ${md}/qmarkdowntextedit.cpp
     ${md}/markdownhighlighter.cpp
     ${md}/qownlanguagedata.cpp
@@ -15,6 +15,7 @@ add_executable(Guidance WIN32 main.cpp resources.qrc
     ${md}/qplaintexteditsearchwidget.cpp
     ${md}/qplaintexteditsearchwidget.ui
     ${md}/media.qrc)
+add_executable(Guidance WIN32 main.cpp resources.qrc ${GUIDANCE_MD_SOURCES})
 if(WIN32)
     target_sources(Guidance PRIVATE resources/Guidance.rc)
 endif()
@@ -42,15 +43,9 @@ endif()
 option(GUIDANCE_BUILD_TESTS "Build security regression tests" OFF)
 if(GUIDANCE_BUILD_TESTS)
     enable_testing()
-    find_package(Qt6 REQUIRED COMPONENTS Test)
+    find_package(Qt6 6.10 REQUIRED COMPONENTS Test)
     add_executable(security_tests tests/security_tests.cpp
-        ${md}/qmarkdowntextedit.cpp
-        ${md}/markdownhighlighter.cpp
-        ${md}/qownlanguagedata.cpp
-        ${md}/linenumberarea.h
-        ${md}/qplaintexteditsearchwidget.cpp
-        ${md}/qplaintexteditsearchwidget.ui
-        ${md}/media.qrc)
+        ${GUIDANCE_MD_SOURCES})
     target_include_directories(security_tests PRIVATE ${CMAKE_SOURCE_DIR} ${md})
     set_target_properties(security_tests PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
     target_link_libraries(security_tests PRIVATE Qt6::Test Qt6::Widgets

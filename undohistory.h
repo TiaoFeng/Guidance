@@ -11,8 +11,7 @@
 #include <QtGui/private/qtextdocument_p.h>
 #undef private
 
-inline void trimUndoHistory(QTextDocument *doc, int undoLimit,
-                            int redoLimit = -1) {
+inline void trimUndoHistory(QTextDocument *doc, int undoLimit) {
   if (!doc || undoLimit <= 0)
     return;
   auto *priv = QTextDocumentPrivate::get(doc);
@@ -66,30 +65,6 @@ inline void trimUndoHistory(QTextDocument *doc, int undoLimit,
         priv->modifiedState -= removeEnd;
       else
         priv->modifiedState = -1;
-    }
-  }
-  // Optional redo cap, disabled unless the caller asks for one.
-  if (redoLimit > 0 && priv->undoState < priv->undoStack.size()) {
-    int seen = 0;
-    int end = priv->undoState;
-    for (int i = priv->undoState; i < priv->undoStack.size();) {
-      const int next = stepEnd(i);
-      if (next <= i)
-        break;
-      if (seen == redoLimit) {
-        end = i;
-        break;
-      }
-      i = next;
-      end = i;
-      ++seen;
-    }
-    if (end < priv->undoStack.size()) {
-      priv->undoStack.resize(end);
-      if (priv->modifiedState > end)
-        priv->modifiedState = -1;
-      priv->emitUndoAvailable(priv->isUndoAvailable());
-      priv->emitRedoAvailable(priv->isRedoAvailable());
     }
   }
 }

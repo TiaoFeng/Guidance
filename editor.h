@@ -310,40 +310,6 @@ class WritingPage : public QTextEdit {
     viewport()->update();
   }
 
-  // Font a code fragment will actually be laid out with: its own
-  // families/point size when set, the document default size (zoom
-  // lives there) otherwise, and the system fixed font family when
-  // the fragment carries none (Markdown-loaded code blocks).
-  QFont resolveMonoFont(const QTextCharFormat &format) const {
-    QFont font = document()->defaultFont();
-    const QStringList families =
-        format.property(QTextFormat::FontFamilies).toStringList();
-    if (!families.isEmpty()) {
-      font.setFamilies(families);
-    } else {
-      const QFont fixed =
-          QFontDatabase::systemFont(QFontDatabase::FixedFont);
-      if (!fixed.families().isEmpty())
-        font.setFamilies(fixed.families());
-    }
-    font.setFixedPitch(true);
-    font.setStyleHint(QFont::Monospace);
-    if (format.fontPointSize() > 0) {
-      font.setPointSizeF(format.fontPointSize());
-    } else if (!(font.pointSizeF() > 0)) {
-      const double fixedSize = QFontInfo(QFontDatabase::systemFont(
-                                             QFontDatabase::FixedFont))
-                                   .pointSizeF();
-      font.setPointSizeF(fixedSize > 0 ? fixedSize
-                                       : QFontInfo(QApplication::font())
-                                             .pointSizeF());
-    }
-    if (format.hasProperty(QTextFormat::FontWeight))
-      font.setWeight(QFont::Weight(format.fontWeight()));
-    if (format.hasProperty(QTextFormat::FontItalic))
-      font.setItalic(format.fontItalic());
-    return font;
-  }
   static QTextCharFormat clearedMonoFormat(QTextCharFormat format) {
     format.clearProperty(QTextFormat::FontLetterSpacing);
     format.clearProperty(QTextFormat::FontLetterSpacingType);
@@ -409,7 +375,8 @@ class WritingPage : public QTextEdit {
                           clearedMonoFormat(cf)});
         continue;
       }
-      const QFont font = resolveMonoFont(cf);
+      const QFont font =
+          MonoMetrics::codeFontFor(cf, document()->defaultFont());
       const QString fontKey =
           font.families().join(QChar(0x1f)) +
           QLatin1Char('|') + QString::number(font.pointSizeF()) +
@@ -767,16 +734,6 @@ public:
       viewport()->update();
     }
   }
-  // Clipboard image sources are untrusted: never fetch them. Only
-  // an existing assets/ file or a strictly validated data: image
-  // (see saveEmbeddedImageSource) is kept; remote, protocol-relative
-  // and file:// sources return empty and are stripped after insert.
-  QString copyImageSourceToAsset(const QString &source) {
-    return saveEmbeddedImageSource(source);
-  }
-  QString localizeHtmlImages(const QString &html) {
-    return localizeEmbeddedImagesInHtml(html);
-  }
   void copyPlain() {
     auto c = textCursor();
     if (!c.hasSelection())
@@ -834,7 +791,7 @@ public:
     const int startPos = c.hasSelection() ? c.selectionStart() : c.position();
     QString normalized = normalizeClipboardHtml(html);
     if (preferences().value("copyPastedImages", true).toBool())
-      normalized = localizeHtmlImages(normalized);
+      normalized = localizeEmbeddedImagesInHtml(normalized);
     c.insertHtml(normalized);
     const int endPos = c.position();
     const auto removed = Markdown::stripInvalidImages(document());
@@ -1430,8 +1387,8 @@ class Editor : public QFrame {
     source->QPlainTextEdit::zoomIn(next - zoomSteps);
     zoomSteps = next;
     preferences().setValue("zoom", next);
-    applyCursorOptions();
     refreshSourceHighlightFormats();
+    applyCursorOptions();
     page->applyMonoSpacing();
     scale->setText(QString::number(qRound(100 * (baseSize + next) / baseSize)) +
                    "%");
