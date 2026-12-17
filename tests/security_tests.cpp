@@ -34,13 +34,15 @@ class SecurityTests : public QObject {
   // QFile::link() on Windows may create a shortcut/hardlink instead
   // of a symbolic link, so ask the OS directly for a true symlink.
   // Returns false when the platform cannot create one (tests skip).
-  bool createSymlinkFile(const QString &target, const QString &linkPath) {
+  bool createSymlinkFile(const QString &target, const QString &linkPath,
+                         bool directory = false) {
 #if defined(Q_OS_WIN)
     return CreateSymbolicLinkW(
                reinterpret_cast<const wchar_t *>(linkPath.utf16()),
                reinterpret_cast<const wchar_t *>(target.utf16()),
-               0) != 0;
+               directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) != 0;
 #else
+    Q_UNUSED(directory);
     return QFile::link(target, linkPath);
 #endif
   }
@@ -1206,6 +1208,119 @@ private slots:
     QCOMPARE(restored.findBlockByNumber(1).blockFormat().headingLevel(), 2);
     QVERIFY(restored.toPlainText().contains(QStringLiteral("alpha")));
     QVERIFY(restored.toPlainText().contains(QStringLiteral("beta")));
+  }
+
+  void assetSymlinkOutsideAssetsIsRejected() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(12, 12, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    QVERIFY(image.save(QDir(dir.path()).filePath("secret.png"), "PNG"));
+    const QString outsideLink =
+        QDir(dir.path()).filePath("assets/link.png");
+    const QString insideLink =
+        QDir(dir.path()).filePath("assets/alias.png");
+    if (!createSymlinkFile(QDir(dir.path()).filePath("secret.png"),
+                           outsideLink) ||
+        !createSymlinkFile(QDir(dir.path()).filePath("assets/ok.png"),
+                           insideLink))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(outsideLink).isSymLink());
+    QVERIFY(QFileInfo(insideLink).isSymLink());
+
+    // Export embeds images only through resolveAssetFile(); a link
+    // leaving assets/ must not resolve, however it is reached.
+    QVERIFY2(resolveAssetFile(QStringLiteral("assets/link.png")).isEmpty(),
+             "symlink to outside assets/ must not resolve");
+    QVERIFY(!resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
+    QVERIFY(!resolveAssetFile(QStringLiteral("assets/alias.png")).isEmpty());
+
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/link.png")))
+                 .isValid());
+    QVERIFY(!doc.resource(QTextDocument::ImageResource,
+                          QUrl(QStringLiteral("assets/link.png")))
+                 .isValid());
+    const QVariant loaded = doc.loadResource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("assets/ok.png")));
+    QVERIFY(loaded.isValid());
+    QVERIFY(!loaded.value<QImage>().isNull());
+    QVERIFY(doc.loadResource(QTextDocument::ImageResource,
+                             QUrl(QStringLiteral("assets/alias.png")))
+                .isValid());
+  }
+
+  void assetSymlinkedDirectoryIsRejected() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("realassets"));
+    QImage image(12, 12, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("realassets/ok.png"),
+                       "PNG"));
+    if (!createSymlinkFile(QDir(dir.path()).filePath("realassets"),
+                           QDir(dir.path()).filePath("assets"), true))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(QDir(dir.path()).filePath("assets")).isSymLink());
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/ok.png")))
+                 .isValid());
+  }
+
+  void resolveAssetFileMissingPathsReturnEmpty() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    // No assets/ directory at all.
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/missing.png")).isEmpty());
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/missing.png")))
+                 .isValid());
+    // assets/ present but the file is not; a broken symlink too.
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/missing.png")).isEmpty());
+    const QString brokenLink = QDir(dir.path()).filePath("assets/broken.png");
+    if (createSymlinkFile(QDir(dir.path()).filePath("assets/absent.png"),
+                          brokenLink))
+      QVERIFY(resolveAssetFile(QStringLiteral("assets/broken.png"))
+                  .isEmpty());
+    QFile::remove(brokenLink);
+    // assets is a regular file, not a directory.
+    QVERIFY(QDir(dir.path()).rmdir("assets"));
+    QFile notDir(QDir(dir.path()).filePath("assets"));
+    QVERIFY(notDir.open(QIODevice::WriteOnly));
+    QVERIFY(notDir.write("x") > 0);
+    notDir.close();
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
   }
 };
 
