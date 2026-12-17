@@ -1663,6 +1663,10 @@ private:
     updateContext();
     setFocusProxy(pages->currentWidget());
     pages->currentWidget()->setFocus();
+    // The text swap above ran against the old page, so refresh the
+    // status line for the newly visible document immediately
+    // instead of waiting for its next cursor movement.
+    office->sync();
   }
   void codeAppearance(QTextBlockFormat &format) {
     format.setBackground(palette().base().color().lightness() > 128

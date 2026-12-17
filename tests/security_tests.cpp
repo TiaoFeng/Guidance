@@ -3836,6 +3836,9 @@ private slots:
                          .arg(cursor.selectionEnd() - cursor.selectionStart())
                    : "");
     };
+    // Already refreshed at the moment of the switch, before any
+    // cursor movement in the source editor.
+    QCOMPARE(office->statusText(), expectedStatus());
     setActivePosition(editor, 19);
     QCoreApplication::processEvents();
     QCOMPARE(office->statusText(), expectedStatus());
@@ -3859,7 +3862,9 @@ private slots:
     QCOMPARE(editor.activeCursor().selectedText(),
              QStringLiteral("Beta"));
 
-    // Back in rich mode everything is enabled again.
+    // Back in rich mode the other actions are enabled again, but
+    // undo/redo keep their real (unavailable) state: this document
+    // has no undo steps, so both stay disabled.
     editor.setSourceMode(false);
     QVERIFY(!editor.isSourceMode());
     QVERIFY(office->isStatusVisible());
@@ -3867,6 +3872,16 @@ private slots:
     QVERIFY(actionByText(QStringLiteral("剪切"))->isEnabled());
     QVERIFY(actionByText(QStringLiteral("定位到段落…"))->isEnabled());
     QVERIFY(menuByTitle(QStringLiteral("文件(&F)"))->isEnabled());
+    auto standardByText = [&editor](const QString &text) {
+      for (auto *action : editor.toolbars().at(0)->actions())
+        if (action->text() == text)
+          return action;
+      return static_cast<QAction *>(nullptr);
+    };
+    QVERIFY(standardByText(QStringLiteral("撤销")));
+    QVERIFY(!standardByText(QStringLiteral("撤销"))->isEnabled());
+    QVERIFY(standardByText(QStringLiteral("重做")));
+    QVERIFY(!standardByText(QStringLiteral("重做"))->isEnabled());
   }
 
   void tableWidthsSurviveSavedRoundTrips() {

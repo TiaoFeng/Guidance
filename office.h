@@ -91,6 +91,11 @@ class Office : public QWidget {
         *formatMenu = nullptr, *toolsMenu = nullptr, *tableMenu = nullptr;
   QAction *findAction = nullptr, *replaceAction = nullptr,
           *undoLimitAction = nullptr;
+  // Enabled states captured on entering source mode, restored on
+  // leaving it (undo/redo availability is signal-driven and must
+  // not be reset to enabled unconditionally).
+  bool sourceActionsTaken = false;
+  QHash<QAction *, bool> savedActionEnabled;
   bool painterActive = false;
   bool painterLocked = false;
   bool painterApplying = false;
@@ -457,11 +462,33 @@ public:
       if (menu)
         menu->setEnabled(!on);
     const QList<QAction *> kept{findAction, replaceAction, undoLimitAction};
+    QList<QAction *> all;
+    auto collect = [&all](const QList<QAction *> &actions) {
+      for (auto *action : actions)
+        if (action && !all.contains(action))
+          all << action;
+    };
     if (editMenu)
-      for (auto *action : editMenu->actions())
-        action->setEnabled(!on || kept.contains(action));
-    for (auto *action : standard->actions())
-      action->setEnabled(!on || kept.contains(action));
+      collect(editMenu->actions());
+    collect(standard->actions());
+    if (on) {
+      // Remember each action's own enabled state (undo/redo are
+      // availability-driven and may legitimately be disabled) so
+      // leaving source mode restores it instead of enabling all.
+      if (!sourceActionsTaken) {
+        savedActionEnabled.clear();
+        for (auto *action : all)
+          savedActionEnabled[action] = action->isEnabled();
+        sourceActionsTaken = true;
+      }
+      for (auto *action : all)
+        action->setEnabled(kept.contains(action));
+    } else if (sourceActionsTaken) {
+      for (auto *action : all)
+        action->setEnabled(savedActionEnabled.value(action, true));
+      savedActionEnabled.clear();
+      sourceActionsTaken = false;
+    }
   }
   void sync() {
     // In source mode the visible document is not the rich page:
