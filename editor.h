@@ -22,7 +22,6 @@ class WritingPage : public QTextEdit {
   int maxContentWidth = 0;
   int minSideMargin = 16;
   bool fittingImages = false;
-  bool fittingTables = false;
   bool adjustingScrollMargin = false;
   QCursor marginArrow;
   bool marginDragging = false;
@@ -217,6 +216,35 @@ class WritingPage : public QTextEdit {
     }
     return result;
   }
+  // Pixel widths a constraint list resolves to: fixed columns at
+  // their raw value, percentage columns against the fixed total
+  // when there is one (the layoutTable rule for mixed tables),
+  // otherwise against the table's own percentage width.
+  QList<int> resolvedWidths(QTextTable *table,
+                            const QList<QTextLength> &constraints) const {
+    if (constraints.size() != table->columns())
+      return tableColumnWidths(table);
+    qreal fixedSum = 0;
+    for (const auto &length : constraints)
+      if (length.type() == QTextLength::FixedLength)
+        fixedSum += length.rawValue();
+    qreal total = fixedSum;
+    if (total <= 0) {
+      const auto width = table->format().width();
+      total = width.type() == QTextLength::FixedLength
+                  ? width.rawValue()
+                  : document()->textWidth() * width.rawValue() / 100.0;
+      if (total <= 0)
+        total = qMax(1, viewport()->width());
+    }
+    QList<int> result;
+    for (const auto &length : constraints) {
+      result << (length.type() == QTextLength::FixedLength
+                     ? qRound(length.rawValue())
+                     : qRound(total * length.rawValue() / 100.0));
+    }
+    return result;
+  }
   void resizeTableTo(const QPoint &pos) {
     if (!dragTable || dragStartWidths.size() < dragTable->columns())
       return;
@@ -234,6 +262,11 @@ class WritingPage : public QTextEdit {
       widths[dragColumn - 1] = total - widths[dragColumn];
     QTextCursor edit(dragTable->firstCursorPosition());
     edit.beginEditBlock();
+    // The dragged widths become the stored originals; only the
+    // laid-out display widths are fitted to the window.
+    Markdown::setOriginalConstraints(
+        dragTable,
+        Markdown::constraintsFromWidths(widths, dragTable->columns()));
     if (document()->textWidth() > 1)
       widths = Markdown::fitTableWidths(
           widths, qRound(document()->textWidth()));
@@ -568,7 +601,14 @@ public:
     maxContentWidth = qMax(0, maxWidth);
     minSideMargin = qMax(0, minMargin);
     updateSideMargins();
-    document()->setTextWidth(viewport()->width());
+    // Viewport-width sync is derived state, like in resizeEvent:
+    // it must not leave an undo step or a dirty mark behind.
+    const bool wasApplyingDerivedState = applyingDerivedState;
+    applyingDerivedState = true;
+    applyWithoutUndo(document(), [&] {
+      document()->setTextWidth(viewport()->width());
+    });
+    applyingDerivedState = wasApplyingDerivedState;
     fitLargeImages();
     fitTablesToWidth();
     scheduleMonoApply();
@@ -666,15 +706,20 @@ public:
     fittingImages = false;
     viewport()->update();
   }
-  // Shrink only tables whose resolved total width exceeds the
-  // document width (the percentage-resolution in
-  // tableColumnWidths() can overshoot by a rounding pixel per
-  // column, which is tolerated so percentage tables stay
-  // percentage tables). Fitting tables keep their proportions and
-  // the minimum readable column width; widening never expands
-  // columns back, so user widths are not rewritten casually.
+  // Display-only fitting against the stored original widths: a
+  // table whose original widths fit is shown at its original
+  // widths (restoring them after a narrower stay), a table that
+  // does not fit is compressed proportionally with the minimum
+  // readable column width for display only. The percentage-
+  // resolution rounding overshoot of a pixel per column is
+  // tolerated, as before. The whole round runs through
+  // applyWithoutUndo as derived state: no undo step, no dirty
+  // mark, and no edited() callback (the derived-state flag keeps
+  // the Editor's textChanged handler out). Tables without
+  // recorded originals adopt their current constraints as the
+  // originals first.
   void fitTablesToWidth() {
-    if (fittingTables)
+    if (applyingDerivedState)
       return;
     auto *doc = document();
     if (!doc || doc->textWidth() <= 1)
@@ -682,35 +727,33 @@ public:
     const int available = qRound(doc->textWidth());
     if (available <= 0)
       return;
-    struct Change {
-      QTextTable *table;
-      QList<int> widths;
-      int padding;
-    };
-    QList<Change> changes;
-    for (auto *table : Markdown::tables(doc)) {
-      const QList<int> widths = tableColumnWidths(table);
-      int total = 0;
-      for (int w : widths)
-        total += w;
-      if (total <= available + table->columns())
-        continue;
-      QList<int> fitted = Markdown::fitTableWidths(widths, available);
-      if (fitted == widths)
-        continue;
-      changes.append(
-          {table, fitted, qRound(table->format().cellPadding())});
-    }
-    if (changes.isEmpty())
-      return;
-    fittingTables = true;
-    for (const auto &change : changes) {
-      QTextCursor edit(change.table->firstCursorPosition());
-      edit.beginEditBlock();
-      Markdown::layoutTable(change.table, change.widths, change.padding);
-      edit.endEditBlock();
-    }
-    fittingTables = false;
+    applyingDerivedState = true;
+    applyWithoutUndo(doc, [&] {
+      for (auto *table : Markdown::tables(doc)) {
+        QList<QTextLength> original = Markdown::originalConstraints(table);
+        if (original.size() != table->columns()) {
+          original = table->format().columnWidthConstraints();
+          if (original.size() != table->columns())
+            continue;
+          Markdown::setOriginalConstraints(table, original);
+        }
+        const QList<int> px = resolvedWidths(table, original);
+        int sum = 0;
+        for (int w : px)
+          sum += w;
+        const QList<QTextLength> desired =
+            sum <= available + table->columns()
+                ? original
+                : Markdown::constraintsFromWidths(
+                      Markdown::fitTableWidths(px, available),
+                      table->columns());
+        if (desired != table->format().columnWidthConstraints() ||
+            Markdown::tableWidthForConstraints(desired) !=
+                table->format().width())
+          Markdown::applyConstraints(table, desired);
+      }
+    });
+    applyingDerivedState = false;
     viewport()->update();
   }
   void clearImageSelection() {
@@ -760,8 +803,11 @@ public:
     // Both clipboard flavors come from the trimmed clone without
     // runtime CJK spacing: the Guidance payload is recomputed on
     // load, and the plain HTML flavor must not leak our derived
-    // letter-spacing either.
+    // letter-spacing either. Table widths are restored to the
+    // stored originals for the same reason (RichDocument::write
+    // does it again for its own clone).
     Markdown::stripMonoSpacing(copy.get());
+    Markdown::restoreTableWidths(copy.get());
     {
       QTextCursor whole(copy.get());
       whole.setPosition(0);
@@ -1175,9 +1221,23 @@ public:
     adjustingScrollMargin = false;
   }
   void resizeEvent(QResizeEvent *event) override {
-    updateSideMargins();
-    QTextEdit::resizeEvent(event);
-    document()->setTextWidth(viewport()->width());
+    // QTextEdit synchronizes the document text width with the
+    // viewport inside its own resize handling (and a viewport
+    // margin change can do the same before any nested resizeEvent
+    // runs); that width sync changes the root frame format and
+    // would otherwise leave a GroupFormatChange undo step and a
+    // dirty mark for what is only a window resize. Treat the
+    // margins/base/sync segment as derived state. A nested
+    // resizeEvent triggered from inside it sees the flag already
+    // set and restores it on the way out.
+    const bool wasApplyingDerivedState = applyingDerivedState;
+    applyingDerivedState = true;
+    applyWithoutUndo(document(), [&] {
+      updateSideMargins();
+      QTextEdit::resizeEvent(event);
+      document()->setTextWidth(viewport()->width());
+    });
+    applyingDerivedState = wasApplyingDerivedState;
     fitLargeImages();
     fitTablesToWidth();
     scheduleMonoApply();
@@ -2145,7 +2205,10 @@ private:
           return;
         auto cell = t->cellAt(c);
         c.beginEditBlock();
-        auto widths = Markdown::widths(t);
+        // Base the edit on the stored original widths, not the
+        // possibly fitted display widths, so inserting or deleting
+        // a column while fitted keeps the original scale.
+        auto widths = Markdown::storedWidths(t);
         auto padding = qRound(t->format().cellPadding());
         bool erased = i == 6 || (i == 4 && t->rows() == 1) ||
                       (i == 5 && t->columns() == 1);
@@ -2166,6 +2229,10 @@ private:
         else
           t->removeRows(0, t->rows());
         if (!erased) {
+          // The edited (pre-fit) widths become the new originals;
+          // the table is then laid out at fitted display widths.
+          Markdown::setOriginalConstraints(
+              t, Markdown::constraintsFromWidths(widths, t->columns()));
           if (page->document()->textWidth() > 1)
             widths = Markdown::fitTableWidths(
                 widths, qRound(page->document()->textWidth()));

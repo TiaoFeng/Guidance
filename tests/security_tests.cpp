@@ -3607,7 +3607,8 @@ private slots:
              QList<int>({50, 60}));
 
     // A table twice the available width is compressed on load to
-    // fit, keeping every column at or above the minimum.
+    // fit, keeping every column at or above the minimum, while its
+    // stored original widths stay untouched.
     const QString overWide =
         QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
                        "<!--guidance-tables:[[5,%1,%1]]-->\n")
@@ -3619,10 +3620,13 @@ private slots:
       QVERIFY(w >= 30);
     QVERIFY(widths.at(0) + widths.at(1) <= wideAvailable);
     QVERIFY(qAbs(widths.at(0) - widths.at(1)) <= 1);
+    QTRY_COMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+                 QList<int>({wideAvailable, wideAvailable}));
     QVERIFY(doc->toPlainText().contains(QStringLiteral("1")));
 
-    // Narrowing the window compresses further; restoring the width
-    // does not expand the columns again or change them at all.
+    // Narrowing the window compresses the display further; the
+    // stored originals are unchanged, and widening again restores
+    // the display to exactly the original widths.
     editor.resize(500, 700);
     QCoreApplication::processEvents();
     const int narrowAvailable = qRound(doc->textWidth());
@@ -3630,12 +3634,27 @@ private slots:
     for (int w : widths)
       QVERIFY(w >= 30);
     QVERIFY(widths.at(0) + widths.at(1) <= qMax(narrowAvailable, 60));
-    const QList<int> narrowed = widths;
+    QCOMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable}));
 
+    // Back at the wide width the display is fitted to it again
+    // (the originals total twice that width, so they still do not
+    // fit), and widening far beyond it restores the exact originals.
     editor.resize(1200, 700);
     QCoreApplication::processEvents();
-    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)), narrowed);
-    QVERIFY(qRound(doc->textWidth()) >= wideAvailable - 400);
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             Markdown::fitTableWidths(
+                 QList<int>({wideAvailable, wideAvailable}), wideAvailable));
+    QCOMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable}));
+
+    editor.resize(2800, 700);
+    QCoreApplication::processEvents();
+    QVERIFY(qRound(doc->textWidth()) >= 2 * wideAvailable - 400);
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             Markdown::storedWidths(Markdown::tables(doc).at(0)));
+    QCOMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable}));
 
     // Inserting a column into a fitted table at narrow width keeps
     // the result inside the available width.
@@ -3661,6 +3680,175 @@ private slots:
       sum += w;
     }
     QVERIFY(sum <= qMax(insertAvailable, 90));
+    // The insert recorded the edited (pre-fit) widths as the new
+    // originals at the original scale: the inserted column copies
+    // the stored width of its neighbour, not the fitted display one.
+    QCOMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable, wideAvailable}));
+  }
+
+  void tableFittingDoesNotDirtyUndoOrEdited() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const int wideAvailable = qRound(doc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                               "<!--guidance-tables:[[5,%1,%1]]-->\n")
+                    .arg(wideAvailable),
+                QString());
+    QCoreApplication::processEvents();
+    const int stepsAfterLoad = doc->availableUndoSteps();
+    const bool modifiedAfterLoad = doc->isModified();
+    edited.clear();
+
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+    QVERIFY(Markdown::widths(Markdown::tables(doc).at(0)).at(0) <
+            wideAvailable);
+
+    editor.resize(2800, 700);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable}));
+  }
+
+  void tableOriginalWidthsSurviveSerializationPaths() {
+    // Unit level: tokens round-trip, storedWidths prefers the
+    // originals, and applyConstraints only touches width data.
+    {
+      QTextDocument doc;
+      Markdown::read(&doc, "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                           "<!--guidance-tables:[[5,120,0]]-->\n");
+      auto *table = Markdown::tables(&doc).at(0);
+      Markdown::setOriginalConstraints(
+          table, Markdown::constraintsFromWidths({120, 0}, 2));
+      QCOMPARE(Markdown::storedWidths(table), QList<int>({120, 0}));
+      QCOMPARE(Markdown::originalConstraints(table).size(), 2);
+      QCOMPARE(Markdown::originalConstraints(table).at(0).type(),
+               QTextLength::FixedLength);
+      QCOMPARE(Markdown::originalConstraints(table).at(0).rawValue(), 120.0);
+      QCOMPARE(Markdown::originalConstraints(table).at(1).type(),
+               QTextLength::PercentageLength);
+      Markdown::applyConstraints(
+          table, Markdown::constraintsFromWidths({60, 60}, 2));
+      QCOMPARE(Markdown::widths(table), QList<int>({60, 60}));
+      QCOMPARE(Markdown::storedWidths(table), QList<int>({120, 0}));
+      QVERIFY(Markdown::write(&doc).contains(
+          QStringLiteral("[5,120,0]")));
+      Markdown::restoreTableWidths(&doc);
+      QCOMPARE(Markdown::widths(table), QList<int>({120, 0}));
+    }
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const int wideAvailable = qRound(doc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                               "<!--guidance-tables:[[5,%1,%1]]-->\n")
+                    .arg(wideAvailable),
+                QString());
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    auto *table = Markdown::tables(doc).at(0);
+    QVERIFY(table);
+    const QList<int> originals{wideAvailable, wideAvailable};
+    QCOMPARE(Markdown::storedWidths(table), originals);
+    // The live display is fitted, narrower than the originals.
+    const QList<int> display = Markdown::widths(table);
+    QVERIFY(display.at(0) + display.at(1) <
+            originals.at(0) + originals.at(1));
+
+    // Markdown path: the sizes comment carries the originals even
+    // though the display is fitted, without mutating the live doc.
+    QVERIFY(Markdown::write(doc)
+                .contains(QStringLiteral("[5,%1,%1]").arg(wideAvailable)));
+    QCOMPARE(Markdown::widths(table), display);
+
+    // Rich path: writing the fitted live document restores the
+    // originals into the stored HTML.
+    {
+      QTextDocument restored;
+      QVERIFY(RichDocument::read(&restored, RichDocument::write(doc)));
+      QCOMPARE(Markdown::widths(Markdown::tables(&restored).at(0)),
+               originals);
+      QCOMPARE(Markdown::storedWidths(Markdown::tables(&restored).at(0)),
+               originals);
+    }
+    // Export path: the cleaned clone (office.h) restores widths
+    // before every format is written from it.
+    {
+      std::unique_ptr<QTextDocument> cleaned(doc->clone());
+      Markdown::stripInvalidImages(cleaned.get());
+      Markdown::stripMonoSpacing(cleaned.get());
+      Markdown::restoreTableWidths(cleaned.get());
+      QCOMPARE(Markdown::widths(Markdown::tables(cleaned.get()).at(0)),
+               originals);
+      QVERIFY(Markdown::write(cleaned.get())
+                  .contains(QStringLiteral("[5,%1,%1]").arg(wideAvailable)));
+    }
+    // Clipboard path: the Guidance payload goes through
+    // RichDocument::write, so it carries the originals too.
+    {
+      auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+      QVERIFY(page);
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      editor.setActiveCursor(all);
+      page->copyRich();
+      QCoreApplication::processEvents();
+      const auto *mime = QApplication::clipboard()->mimeData();
+      if (!mime ||
+          !mime->hasFormat(QStringLiteral("application/x-guidance-rich")))
+        QSKIP("native clipboard unavailable in this environment");
+      QTextDocument restored;
+      QVERIFY(RichDocument::read(
+          &restored,
+          QString::fromUtf8(mime->data(
+              QStringLiteral("application/x-guidance-rich")))));
+      QCOMPARE(Markdown::widths(Markdown::tables(&restored).at(0)),
+               originals);
+    }
   }
 
   void lastSelectedEntryRestoresTopAndChild() {

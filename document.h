@@ -167,6 +167,10 @@ inline QString write(QTextDocument *doc) {
     fc.setPosition(cleanup.to, QTextCursor::KeepAnchor);
     fc.setCharFormat(cleanup.format);
   }
+  // The HTML carries the table widths, so restore the original
+  // (stored) widths on the clone before writing: display-only
+  // fitting must never shrink what gets saved.
+  Markdown::restoreTableWidths(htmlDoc.get());
   QString html = htmlDoc->toHtml();
   // Drop Qt's body font attributes (the editor re-supplies them on
   // load), but keep whitespace preservation on the stored body

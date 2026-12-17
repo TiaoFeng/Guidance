@@ -328,6 +328,9 @@ class Office : public QWidget {
     // Runtime CJK spacing is display-only derived state; exports
     // (HTML/Markdown/PDF/ODT alike) carry the clean document.
     Markdown::stripMonoSpacing(cleaned.get());
+    // Table fitting is display-only too: exports carry the original
+    // stored column widths, not the fitted display widths.
+    Markdown::restoreTableWidths(cleaned.get());
     if (!removed.isEmpty() &&
         QMessageBox::question(
             this, "导出图片",

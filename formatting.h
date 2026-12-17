@@ -1058,6 +1058,10 @@ public:
       } else
         widths[current] = width->value();
     }
+    // Dialog widths are user edits, so they become the stored
+    // originals before the table is laid out with them.
+    Markdown::setOriginalConstraints(
+        table, Markdown::constraintsFromWidths(widths, table->columns()));
     Markdown::layoutTable(table, widths, padding->value());
     cursor.endEditBlock();
     page->setTextCursor(table->cellAt(0, 0).firstCursorPosition());
