@@ -4,11 +4,13 @@
 #include "tree.h"
 #include "assetrefs.h"
 #include "formatting.h"
+#include "monometrics.h"
 #include "undohistory.h"
 #include <QApplication>
 #include <QMimeData>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <limits>
 #if defined(Q_OS_WIN)
 #define NOMINMAX
 #include <windows.h>
@@ -1236,6 +1238,201 @@ private slots:
     QCOMPARE(restored.findBlockByNumber(1).blockFormat().headingLevel(), 2);
     QVERIFY(restored.toPlainText().contains(QStringLiteral("alpha")));
     QVERIFY(restored.toPlainText().contains(QStringLiteral("beta")));
+  }
+
+  void monoMetricsWideClassification() {
+    QVERIFY(!MonoMetrics::isWideCodePoint(U'a'));
+    QVERIFY(!MonoMetrics::isWideCodePoint(U'1'));
+    QVERIFY(!MonoMetrics::isWideCodePoint(0x00E9)); // e-acute, narrow
+    QVERIFY(MonoMetrics::isWideCodePoint(0x4E2D));  // CJK ideograph
+    QVERIFY(MonoMetrics::isWideCodePoint(0x3042));  // hiragana
+    QVERIFY(MonoMetrics::isWideCodePoint(0x3002));  // fullwidth full stop
+    QVERIFY(MonoMetrics::isWideCodePoint(0xFF21));  // fullwidth A
+    QVERIFY(!MonoMetrics::isWideCodePoint(0xFF71)); // halfwidth kana
+    QVERIFY(MonoMetrics::isWideCodePoint(0x1F600)); // emoji
+    QVERIFY(!MonoMetrics::isWideCodePoint(0));
+    QVERIFY(!MonoMetrics::isWideCodePoint(0xD83D)); // lone surrogate half
+  }
+
+  void monoMetricsClustersKeepSurrogatesAndCombining() {
+    auto fromCps = [](std::initializer_list<char32_t> cps) {
+      return QString::fromUcs4(cps.begin(), int(cps.size()));
+    };
+    // emoji is one surrogate pair, one wide cluster.
+    const auto emoji = MonoMetrics::clusters(fromCps({0x1F600}));
+    QCOMPARE(emoji.size(), 1);
+    QCOMPARE(emoji.at(0).length, 2);
+    QVERIFY(emoji.at(0).wide);
+    QCOMPARE(emoji.at(0).codePoint, char32_t(0x1F600));
+    // combining acute stays with its ASCII base, still one cell wide.
+    const auto combined = MonoMetrics::clusters(QStringLiteral("e\u0301x"));
+    QCOMPARE(combined.size(), 2);
+    QCOMPARE(combined.at(0).start, 0);
+    QCOMPARE(combined.at(0).length, 2);
+    QVERIFY(!combined.at(0).wide);
+    QCOMPARE(combined.at(1).start, 2);
+    // skin-tone modifier joins the base emoji.
+    const auto toned = MonoMetrics::clusters(fromCps({0x1F44D, 0x1F3FD}));
+    QCOMPARE(toned.size(), 1);
+    QVERIFY(toned.at(0).wide);
+    // a regional-indicator pair is one flag glyph.
+    const auto flag = MonoMetrics::clusters(fromCps({0x1F1E6, 0x1F1F7}));
+    QCOMPARE(flag.size(), 1);
+    QCOMPARE(flag.at(0).length, 4);
+    QVERIFY(flag.at(0).wide);
+    // ZWJ sequence is one glyph.
+    const auto family =
+        MonoMetrics::clusters(fromCps({0x1F468, 0x200D, 0x1F469, 0x200D,
+                                       0x1F467}));
+    QCOMPARE(family.size(), 1);
+    QVERIFY(family.at(0).wide);
+    // VS16 (and bare form) heart: presentation decides the width.
+    const auto bareHeart = MonoMetrics::clusters(fromCps({0x2764}));
+    QCOMPARE(bareHeart.size(), 1);
+    QVERIFY(!bareHeart.at(0).wide);
+    const auto emojiHeart = MonoMetrics::clusters(fromCps({0x2764, 0xFE0F}));
+    QCOMPARE(emojiHeart.size(), 1);
+    QVERIFY(emojiHeart.at(0).wide);
+    // keycap sequence is one wide glyph.
+    const auto keycap =
+        MonoMetrics::clusters(fromCps({U'1', 0xFE0F, 0x20E3}));
+    QCOMPARE(keycap.size(), 1);
+    QVERIFY(keycap.at(0).wide);
+  }
+
+  void monoMetricsSegmentsGroupByWidth() {
+    const char32_t cps[] = {U'a', U'b', 0x4E2D, 0xFF21, 0x3002,
+                            U'x', 0x1F600, U'y'};
+    const QString text = QString::fromUcs4(cps, 8);
+    const auto segs = MonoMetrics::segments(text);
+    QCOMPARE(segs.size(), 5);
+    QVERIFY(!segs.at(0).wide);
+    QCOMPARE(segs.at(0).start, 0);
+    QCOMPARE(segs.at(0).length, 2);
+    QVERIFY(segs.at(1).wide);
+    QCOMPARE(segs.at(1).length, 3);
+    QVERIFY(!segs.at(2).wide);
+    QCOMPARE(segs.at(2).length, 1);
+    QVERIFY(segs.at(3).wide);
+    QCOMPARE(segs.at(3).length, 2); // surrogate pair, one glyph
+    QVERIFY(!segs.at(4).wide);
+    // A wide segment absorbs combining marks on its last glyph.
+    const char32_t marked[] = {0x4E2D, 0x0301, U'x'};
+    const auto withMark =
+        MonoMetrics::segments(QString::fromUcs4(marked, 3));
+    QCOMPARE(withMark.size(), 2);
+    QVERIFY(withMark.at(0).wide);
+    QCOMPARE(withMark.at(0).length, 2);
+    QVERIFY(MonoMetrics::segments(QString()).isEmpty());
+    QVERIFY(MonoMetrics::clusters(QString()).isEmpty());
+  }
+
+  void monoMetricsAdjustmentArithmetic() {
+    const double ppi = 96.0 / 72.0;
+    // cell 10px, wide glyph 16px at 12pt: spacing closes 4px.
+    const auto adj = MonoMetrics::adjustmentFromAdvances(10, 16, 12, ppi);
+    QVERIFY(adj.valid);
+    QVERIFY(adj.needsAdjustment);
+    QVERIFY(qAbs(adj.letterSpacingPixels - 4.0) < 1e-9);
+    QVERIFY(qAbs(adj.letterSpacingPoints - 3.0) < 1e-9);
+    QVERIFY(qAbs(adj.adjustedFontPointSize - 15.0) < 1e-9);
+    QVERIFY(qAbs(16 + adj.letterSpacingPixels - 20) < 1e-9);
+    // already two cells: nothing to do.
+    const auto exact = MonoMetrics::adjustmentFromAdvances(10, 20, 12, ppi);
+    QVERIFY(exact.valid);
+    QVERIFY(!exact.needsAdjustment);
+    QVERIFY(qAbs(exact.letterSpacingPixels) < 1e-9);
+    QVERIFY(qAbs(exact.adjustedFontPointSize - 12.0) < 1e-9);
+    // oversize wide glyph (emoji fallback): bounded negative spacing.
+    const auto over = MonoMetrics::adjustmentFromAdvances(10, 22, 12, ppi);
+    QVERIFY(over.valid);
+    QVERIFY(over.needsAdjustment);
+    QVERIFY(qAbs(over.letterSpacingPixels + 2.0) < 1e-9);
+    QVERIFY(over.adjustedFontPointSize > 10.0 &&
+            over.adjustedFontPointSize < 12.0);
+    // absurd advances are capped, never amplified without bound.
+    const auto tiny = MonoMetrics::adjustmentFromAdvances(10, 1, 12, ppi);
+    QVERIFY(tiny.valid);
+    QVERIFY(qAbs(tiny.letterSpacingPixels - 16.0) < 1e-9); // 1em cap
+    QVERIFY(qAbs(tiny.adjustedFontPointSize - 24.0) < 1e-9); // 2x cap
+    const auto huge = MonoMetrics::adjustmentFromAdvances(10, 1000, 12, ppi);
+    QVERIFY(huge.valid);
+    QVERIFY(qAbs(huge.letterSpacingPixels + 16.0) < 1e-9);
+    QVERIFY(qAbs(huge.adjustedFontPointSize - 6.0) < 1e-9); // 0.5x cap
+    // invariant: uncapped results land wide glyphs on two cells.
+    for (double wide : {12.0, 16.0, 18.5, 20.0, 22.0}) {
+      const auto a = MonoMetrics::adjustmentFromAdvances(10, wide, 12, ppi);
+      QVERIFY(qAbs(wide + a.letterSpacingPixels - 20.0) < 1e-9);
+    }
+  }
+
+  void monoMetricsAdjustmentRejectsDegenerateInputs() {
+    const double ppi = 96.0 / 72.0;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    for (const auto &a : {
+             MonoMetrics::adjustmentFromAdvances(0, 16, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 0, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, 0, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, 12, 0),
+             MonoMetrics::adjustmentFromAdvances(-10, 16, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, -16, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, -12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, 12, -ppi),
+             MonoMetrics::adjustmentFromAdvances(nan, 16, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, inf, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, nan, ppi),
+         }) {
+      QVERIFY(!a.valid);
+      QVERIFY(!a.needsAdjustment);
+      QCOMPARE(a.letterSpacingPoints, 0.0);
+      QCOMPARE(a.adjustedFontPointSize, 0.0);
+    }
+  }
+
+  void monoMetricsFontAdjustmentInvariants() {
+    QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (font.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    font.setFixedPitch(true);
+    font.setStyleHint(QFont::Monospace);
+    font.setPointSizeF(12.0);
+    const double cell = MonoMetrics::asciiAdvancePx(font);
+    if (!(cell > 0))
+      QSKIP("fixed-pitch font has no measurable ASCII advance");
+    const double ppi = MonoMetrics::pixelsPerPointForFont(font);
+    if (!(ppi > 0))
+      QSKIP("fixed-pitch font has no usable point size");
+    const double capPx = 12.0 * ppi * MonoMetrics::kMaxLetterSpacingEm;
+    const char32_t emojiCp[] = {0x1F600};
+    const QStringList glyphs = {
+        QStringLiteral("中"), QStringLiteral("Ａ"), QStringLiteral("，"),
+        QString::fromUcs4(emojiCp, 1)};
+    for (const QString &glyph : glyphs) {
+      const double wide = MonoMetrics::advancePx(font, glyph);
+      QVERIFY(wide > 0);
+      const auto adj = MonoMetrics::adjustmentForFont(font, glyph);
+      QVERIFY(adj.valid);
+      QVERIFY(adj.adjustedFontPointSize >= 12.0 * MonoMetrics::kMinFontScale &&
+              adj.adjustedFontPointSize <=
+                  12.0 * MonoMetrics::kMaxFontScale);
+      QVERIFY(qAbs(adj.letterSpacingPixels) <= capPx + 1e-9);
+      QVERIFY(qAbs(adj.letterSpacingPoints * ppi -
+                   adj.letterSpacingPixels) < 1e-9);
+      const double raw = 2.0 * cell - wide;
+      if (qAbs(raw) <= capPx)
+        QVERIFY2(qAbs(wide + adj.letterSpacingPixels - 2.0 * cell) < 1e-9,
+                 qPrintable(glyph));
+      else
+        QCOMPARE(adj.letterSpacingPixels, raw > 0 ? capPx : -capPx);
+    }
+    QVERIFY(!MonoMetrics::adjustmentForFont(font, QString()).valid);
+    QVERIFY(!MonoMetrics::adjustmentForCodePoint(font, 0).valid);
+    QVERIFY(!MonoMetrics::adjustmentForCodePoint(font, 0xD800).valid);
+    const auto byCp = MonoMetrics::adjustmentForCodePoint(font, 0x4E2D);
+    const auto byText = MonoMetrics::adjustmentForFont(font, QStringLiteral("中"));
+    QVERIFY(byCp.valid);
+    QCOMPARE(byCp.letterSpacingPixels, byText.letterSpacingPixels);
   }
 
   void assetSymlinkOutsideAssetsIsRejected() {
