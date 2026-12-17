@@ -110,6 +110,24 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 - Linux（必过）：`ubuntu-latest` + Qt 6.10.3（aqtinstall）+
   `libicu-dev` + `fonts-dejavu-core`，offscreen 运行。
 
+runner 镜像的两个坑（首次运行已踩）：
+
+- Windows 的 `windows-latest` 自带 vcpkg 于 `C:\vcpkg` 并导出
+  `VCPKG_INSTALLATION_ROOT`，**不再设置 `VCPKG_ROOT`**；
+  workflow 在 Windows job 级 `env` 显式指明 `VCPKG_ROOT:
+  C:\vcpkg`（与缓存路径 `C:\vcpkg\installed` 一致）。
+- Qt 6.10 起 Linux 桌面架构名是 `linux_gcc_64`，但 aqtinstall
+  仍解压到 `<outputdir>/<version>/gcc_64`（见其 `metadata.py`
+  的 `get_arch_dir_name`）；因此 `aqt install-qt` 传
+  `linux_gcc_64`，而 `CMAKE_PREFIX_PATH` / `PATH` /
+  `QT_PLUGIN_PATH` 继续用 `gcc_64`。aqt 版本过低会报
+  `packages ['qt_base'] were not found`。Windows 架构
+  `win64_msvc2022_64` 不变。
+
+action 版本：`actions/checkout@v6`、`actions/cache@v5`
+（当前各主版本均运行于 node24；v4 系是 node20，会被强制升级
+运行并产生弃用警告）。
+
 两个作业的 `QT_ROOT` 都在 checkout 后的 `Resolve Qt root`
 步骤里由 `RUNNER_TEMP` 计算并经 `GITHUB_ENV` 导出：`runner`
 上下文在 job 级 `env` 不可用，写在那里会导致整个 workflow
@@ -128,12 +146,14 @@ rhysd.actionlint -e`，新开终端生效）后在仓库根目录直接执行
 `actionlint`；Windows 本地无 shellcheck 时会跳过 bash 片段
 检查。
 
-CI 首次运行状态：Windows 作业的 vcpkg ICU 路径（runner 自带
-`C:\vcpkg`，workflow 以字面路径缓存、pwsh 内用
-`$env:VCPKG_ROOT`）与 offscreen 平台插件（Qt 官方安装包包含
-`qoffscreen`）、Linux 作业的系统库组合均待首次运行验证；
-本地以同一组命令（Release + tests + ctest）复现。推送后请把
-首次结果记录在本节。
+CI 运行记录：首次运行（提交 `072636f`）lint 因 Linux aqt 步骤
+的 `$QT_VERSION`/`$QT_ROOT` 未加引号（shellcheck SC2086）失败，
+Windows 因 `$env:VCPKG_ROOT` 为空失败，Linux 因架构名
+`gcc_64` 失败；均已在上文对应处修复。后续仍需观察 Linux
+预编译 Qt（上游按 RHEL 9.4 构建）在 `ubuntu-latest` 的运行时
+动态库依赖，以及 Windows 首次构建 ICU 的耗时（vcpkg 缓存
+生效后会缩短）。本地以同一组命令（Release + tests + ctest）
+复现；推送后请继续在本节记录结果。
 
 ## vendored 代码规则
 
