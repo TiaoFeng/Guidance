@@ -1,6 +1,8 @@
 #pragma once
 #include "markdown.h"
+#include <QApplication>
 #include <QDateTime>
+#include <QFontDatabase>
 #include <QDesktopServices>
 #include <QImageReader>
 #include <QJsonDocument>
@@ -8,6 +10,46 @@
 #include <QSet>
 #include <algorithm>
 #include <functional>
+
+// The effective code font for a fragment (its own families/size
+// when set, the document default size otherwise, the system fixed
+// family when it carries none). Lives here rather than in
+// monometrics.h so that header stays a pure, application-free
+// metrics module; reopening the MonoMetrics namespace keeps the
+// call sites (rich editor, source highlighter, tests) unchanged.
+namespace MonoMetrics {
+inline QFont codeFontFor(const QTextCharFormat &format,
+                         const QFont &defaultFont) {
+  QFont font = defaultFont;
+  const QStringList families =
+      format.property(QTextFormat::FontFamilies).toStringList();
+  if (!families.isEmpty()) {
+    font.setFamilies(families);
+  } else {
+    const QFont fixed =
+        QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (!fixed.families().isEmpty())
+      font.setFamilies(fixed.families());
+  }
+  font.setFixedPitch(true);
+  font.setStyleHint(QFont::Monospace);
+  if (format.fontPointSize() > 0) {
+    font.setPointSizeF(format.fontPointSize());
+  } else if (!(font.pointSizeF() > 0)) {
+    const double fixedSize =
+        QFontInfo(QFontDatabase::systemFont(QFontDatabase::FixedFont))
+            .pointSizeF();
+    font.setPointSizeF(fixedSize > 0 ? fixedSize
+                                     : QFontInfo(QApplication::font())
+                                           .pointSizeF());
+  }
+  if (format.hasProperty(QTextFormat::FontWeight))
+    font.setWeight(QFont::Weight(format.fontWeight()));
+  if (format.hasProperty(QTextFormat::FontItalic))
+    font.setItalic(format.fontItalic());
+  return font;
+}
+} // namespace MonoMetrics
 
 inline QSettings &preferences() {
   static QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "Guidance",
