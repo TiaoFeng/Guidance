@@ -5114,6 +5114,83 @@ private slots:
     QCOMPARE(editor.activeDocument()->toPlainText().trimmed(),
              QStringLiteral("fresh"));
   }
+
+  void assetCleanupSkipsLoadedEntryFiles() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    // A loaded entry whose on-disk copy is unreadable garbage: it
+    // is in the skip set, so cleanup must not read/parse it (its
+    // references come from memory instead).
+    {
+      QFile loaded(QDir(dir.path()).filePath("entries/loaded.json"));
+      QVERIFY(loaded.open(QIODevice::WriteOnly));
+      QVERIFY(loaded.write("not json{") > 0);
+    }
+    QVERIFY(writeEntryFile(dir.path(), "untracked.json",
+                           QStringLiteral("![x](assets/keep.png)")));
+    QVERIFY(writeAssetFile(dir.path(), "keep.png"));
+    QVERIFY(writeAssetFile(dir.path(), "inmem.png"));
+    QVERIFY(writeAssetFile(dir.path(), "unused.png"));
+    // Without the skip the corrupt loaded file fails the scan; with
+    // it (matched case-insensitively) the scan succeeds, the
+    // untracked reference and the in-memory reference protect
+    // their assets, and only the unreferenced one is deleted.
+    QSet<QString> refs;
+    QVERIFY(!collectAssetRefsFromEntryFiles(dir.path(), refs));
+    const QSet<QString> skip{QStringLiteral("Entries/LOADED.JSON")};
+    refs.clear();
+    QVERIFY(collectAssetRefsFromEntryFiles(dir.path(), refs, nullptr,
+                                           &skip));
+    QVERIFY(refs.contains(QStringLiteral("assets/keep.png")));
+    QVERIFY(removeUnreferencedAssets(
+        dir.path(), QSet<QString>{QStringLiteral("assets/inmem.png")},
+        true, {}, skip));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/keep.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/inmem.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/unused.png")));
+  }
+
+  void assetCleanupStillFailsOnUntrackedBadFileWhenSkippingLoaded() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    {
+      QFile loaded(QDir(dir.path()).filePath("entries/loaded.json"));
+      QVERIFY(loaded.open(QIODevice::WriteOnly));
+      QVERIFY(loaded.write("not json{") > 0);
+      QFile bad(QDir(dir.path()).filePath("entries/bad.json"));
+      QVERIFY(bad.open(QIODevice::WriteOnly));
+      QVERIFY(bad.write("broken[") > 0);
+    }
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    const QSet<QString> skip{QStringLiteral("entries/loaded.json")};
+    // The untracked bad file is not skipped: cleanup is skipped
+    // entirely and deletes nothing.
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}, true, {}, skip));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+  }
+
+  void assetCleanupStillFailsOnUntrackedSymlinkWhenSkippingLoaded() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    const QString target = QDir(dir.path()).filePath("outside.json");
+    {
+      QFile outside(target);
+      QVERIFY(outside.open(QIODevice::WriteOnly));
+      QVERIFY(outside.write("{}") > 0);
+    }
+    if (!createSymlinkFile(target,
+                             QDir(dir.path()).filePath("entries/link.json")))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    const QSet<QString> skip{QStringLiteral("entries/loaded.json")};
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}, true, {}, skip));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+  }
 };
 
 int main(int argc, char **argv) {

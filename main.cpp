@@ -208,8 +208,14 @@ class Diary : public QMainWindow {
                  complete;
     // Skipped entirely when any entry that should be scanned could
     // not be (assetrefs.h), so untracked entries' assets survive.
-    removeUnreferencedAssets(store.directory(), referenced,
-                             complete, sources);
+    // Tracked (loaded/written) entry files are skipped in the
+    // on-disk scan: their references were collected from memory
+    // above. That is safe only because cleanup runs after a
+    // successful save (closeEvent returns without cleaning up when
+    // save fails), when memory and disk agree; untracked files are
+    // still scanned and a bad one still skips cleanup entirely.
+    removeUnreferencedAssets(store.directory(), referenced, complete,
+                             sources, store.trackedEntryFiles());
   }
   void closeEvent(QCloseEvent *event) override {
     tree->setFocus(); // Commit an in-progress rename before writing.

@@ -77,14 +77,27 @@ inline bool collectAssetRefsFromRich(const QString &rich,
 }
 
 // Scan every ordinary .json file directly under <dataDir>/entries/,
-// tracked or not. Symlinks are never followed: a symlinked entry
-// file (or a symlinked entries/ directory) makes the scan incomplete
-// instead of being silently skipped or read through the link.
+// tracked or not, except those named in `skipEntryFiles` (relative
+// "entries/<name>" paths, matched case-insensitively): the caller
+// passes entry files whose references it has already collected from
+// memory, so their on-disk copies need not be read or parsed again.
+// Skipping is safe only under that calling convention -- the memory
+// refs must cover the skipped files (Diary passes its tracked set,
+// and only ever cleans up after a successful save, when memory and
+// disk agree). Symlinks are never followed and are checked before
+// the skip test: a symlinked entry file (or a symlinked entries/
+// directory) makes the scan incomplete instead of being silently
+// skipped or read through the link.
 // Returns false when the scan is incomplete; `refs` may then be
 // partial and must be discarded by the caller.
 inline bool collectAssetRefsFromEntryFiles(const QString &dataDir,
                                            QSet<QString> &refs,
-                                           QStringList *sources = nullptr) {
+                                           QStringList *sources = nullptr,
+                                           const QSet<QString> *skipEntryFiles = nullptr) {
+  QSet<QString> foldedSkip;
+  if (skipEntryFiles)
+    for (const QString &rel : *skipEntryFiles)
+      foldedSkip.insert(rel.toCaseFolded());
   const QString entriesPath = QDir(dataDir).filePath("entries");
   const QFileInfo entriesInfo(entriesPath);
   if (entriesInfo.isSymLink())
@@ -101,6 +114,10 @@ inline bool collectAssetRefsFromEntryFiles(const QString &dataDir,
     if (info.isSymLink() || !info.isFile() ||
         info.size() > kMaxEntryJsonBytes)
       return false;
+    if (foldedSkip.contains((QStringLiteral("entries/") +
+                              info.fileName())
+                                .toCaseFolded()))
+      continue;
     QFile file(info.absoluteFilePath());
     if (!file.open(QIODevice::ReadOnly))
       return false;
@@ -138,32 +155,28 @@ inline bool collectAssetRefsFromEntryFiles(const QString &dataDir,
 // Sources are checked one by one instead of being joined into one
 // large string, to keep the close-time memory peak down.
 // `sources` may be omitted when the caller has none beyond what
-// the on-disk entry scan collects. Symlinked files and directories
-// are left alone and never followed. Returns false -- deleting
-// nothing -- when the reference scan is incomplete (see above) or
-// the assets path itself is a symlink.
+// the on-disk entry scan collects. `skipEntryFiles` is forwarded
+// to the entry scan (see collectAssetRefsFromEntryFiles).
+// Symlinked files and directories are left alone and never
+// followed. Returns false -- deleting nothing -- when the
+// reference scan is incomplete (see above) or the assets path
+// itself is a symlink.
 inline bool removeUnreferencedAssets(const QString &dataDir,
                                      const QSet<QString> &referenced,
                                      bool referencedComplete = true,
-                                     const QStringList &sources = {}) {
+                                     const QStringList &sources = {},
+                                     const QSet<QString> &skipEntryFiles = {}) {
   if (!referencedComplete)
     return false;
   QSet<QString> refs = referenced;
   QStringList allSources = sources;
-  if (!collectAssetRefsFromEntryFiles(dataDir, refs, &allSources))
+  if (!collectAssetRefsFromEntryFiles(dataDir, refs, &allSources,
+                                      &skipEntryFiles))
     return false;
   QSet<QString> foldedRefs;
   foldedRefs.reserve(refs.size());
   for (const QString &ref : refs)
     foldedRefs.insert(ref.toCaseFolded());
-  auto isReferenced = [&](const QString &rel) {
-    if (foldedRefs.contains(rel.toCaseFolded()))
-      return true;
-    for (const QString &source : allSources)
-      if (source.contains(rel, Qt::CaseInsensitive))
-        return true;
-    return false;
-  };
   const QString assetsPath = QDir(dataDir).filePath("assets");
   const QFileInfo assetsInfo(assetsPath);
   if (assetsInfo.isSymLink())
@@ -174,12 +187,33 @@ inline bool removeUnreferencedAssets(const QString &dataDir,
     return false;
   const auto infos = QDir(assetsPath).entryInfoList(
       QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+  // Pre-fold each candidate "assets/<name>" once, then fold each
+  // source once and test it against the still-unmatched
+  // candidates; matched candidates drop out of later sources.
+  // Same conservative containment semantics as before.
+  struct Candidate {
+    QString folded;
+    QString path;
+    bool referenced = false;
+  };
+  QList<Candidate> candidates;
   for (const QFileInfo &info : infos) {
     if (info.isSymLink() || !info.isFile())
       continue;
     const QString rel = QStringLiteral("assets/") + info.fileName();
-    if (!isReferenced(rel))
-      QFile::remove(info.absoluteFilePath());
+    Candidate candidate{rel.toCaseFolded(), info.absoluteFilePath(),
+                        foldedRefs.contains(rel.toCaseFolded())};
+    candidates.append(candidate);
   }
+  for (const QString &source : allSources) {
+    const QString foldedSource = source.toCaseFolded();
+    for (Candidate &candidate : candidates)
+      if (!candidate.referenced &&
+          foldedSource.contains(candidate.folded))
+        candidate.referenced = true;
+  }
+  for (const Candidate &candidate : candidates)
+    if (!candidate.referenced)
+      QFile::remove(candidate.path);
   return true;
 }
