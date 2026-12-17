@@ -57,7 +57,7 @@ target_link_libraries(guidance_core PUBLIC
 add_library(guidance_res OBJECT resources.qrc ${md}/media.qrc)
 guidance_target_defaults(guidance_res)
 
-add_executable(Guidance WIN32 main.cpp)
+add_executable(Guidance WIN32 main.cpp src/app/diary_window.cpp)
 guidance_target_defaults(Guidance)
 if(WIN32)
     target_sources(Guidance PRIVATE resources/Guidance.rc)
