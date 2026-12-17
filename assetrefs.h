@@ -19,9 +19,21 @@
 // Same per-entry size cap as the load paths in main.cpp.
 inline constexpr qint64 kMaxEntryJsonBytes = 64 * 1024 * 1024;
 
+// Extract assets/ references from free text. The pattern stops at
+// whitespace and the delimiters that terminate a reference in HTML
+// attributes, Markdown destinations and prose, but otherwise accepts
+// any filename characters (including non-ASCII). It is only a first
+// pass: names containing spaces or delimiter characters are caught
+// by the conservative full-name containment check in
+// removeUnreferencedAssets(), which scans the retained sources.
+// When `sources` is given, the scanned text itself is appended to
+// it for that containment check.
 inline void collectAssetRefsFromText(const QString &text,
-                                     QSet<QString> &refs) {
-  static const QRegularExpression assetRe("assets/[A-Za-z0-9._-]+");
+                                     QSet<QString> &refs,
+                                     QStringList *sources = nullptr) {
+  if (sources)
+    sources->append(text);
+  static const QRegularExpression assetRe("assets/[^\\s\"'<>\\]\\)},;]+");
   auto it = assetRe.globalMatch(text);
   while (it.hasNext())
     refs.insert(it.next().captured(0));
@@ -34,8 +46,9 @@ inline void collectAssetRefsFromText(const QString &text,
 // metadata tail is present but cannot be decoded within the limits;
 // `refs` may then be partial and must be discarded by the caller.
 inline bool collectAssetRefsFromRich(const QString &rich,
-                                     QSet<QString> &refs) {
-  collectAssetRefsFromText(rich, refs);
+                                     QSet<QString> &refs,
+                                     QStringList *sources = nullptr) {
+  collectAssetRefsFromText(rich, refs, sources);
   if (!rich.contains(QStringLiteral("\n<!--Guidance:")))
     return true;
   QJsonArray blocks;
@@ -44,8 +57,20 @@ inline bool collectAssetRefsFromRich(const QString &rich,
   for (const auto &block : blocks) {
     for (const auto &image : block.toObject()["images"].toArray()) {
       const auto values = image.toArray();
-      if (values.size() >= 2)
-        collectAssetRefsFromText(values.at(1).toString(), refs);
+      if (values.size() < 2)
+        continue;
+      // Metadata image names are complete strings, not embedded in
+      // prose: take them verbatim when valid (this keeps spaces and
+      // non-ASCII names intact), and retain them as sources either
+      // way for the containment check.
+      const QString name = values.at(1).toString();
+      if (sources)
+        sources->append(name);
+      const QString safe = safeAssetRelativePath(name);
+      if (!safe.isEmpty())
+        refs.insert(safe);
+      else
+        collectAssetRefsFromText(name, refs);
     }
   }
   return true;
@@ -58,7 +83,8 @@ inline bool collectAssetRefsFromRich(const QString &rich,
 // Returns false when the scan is incomplete; `refs` may then be
 // partial and must be discarded by the caller.
 inline bool collectAssetRefsFromEntryFiles(const QString &dataDir,
-                                           QSet<QString> &refs) {
+                                           QSet<QString> &refs,
+                                           QStringList *sources = nullptr) {
   const QString entriesPath = QDir(dataDir).filePath("entries");
   const QFileInfo entriesInfo(entriesPath);
   if (entriesInfo.isSymLink())
@@ -90,26 +116,37 @@ inline bool collectAssetRefsFromEntryFiles(const QString &dataDir,
     if (!entry["body"].isString() ||
         (entry.contains("rich") && !entry["rich"].isString()))
       return false;
-    collectAssetRefsFromText(entry["body"].toString(), refs);
-    if (!collectAssetRefsFromRich(entry["rich"].toString(), refs))
+    collectAssetRefsFromText(entry["body"].toString(), refs, sources);
+    if (!collectAssetRefsFromRich(entry["rich"].toString(), refs, sources))
       return false;
   }
   return true;
 }
 
 // Delete regular files directly under <dataDir>/assets/ that no
-// scanned entry references. Symlinked files and directories are
-// left alone and never followed. Returns false -- deleting nothing
-// -- when the reference scan is incomplete (see above) or the
-// assets path itself is a symlink.
+// scanned entry references. A file counts as referenced when its
+// full "assets/<name>" path is in the collected reference set OR
+// appears verbatim in any scanned source text (`sources` extends
+// the in-memory texts with the on-disk entry scan): filenames with
+// spaces or non-ASCII characters must survive even where the
+// extracting regex cannot represent them, so deletion requires the
+// conservative absence of the complete name everywhere.
+// `sources` may be omitted when the caller has none beyond what
+// the on-disk entry scan collects. Symlinked files and directories
+// are left alone and never followed. Returns false -- deleting
+// nothing -- when the reference scan is incomplete (see above) or
+// the assets path itself is a symlink.
 inline bool removeUnreferencedAssets(const QString &dataDir,
                                      const QSet<QString> &referenced,
-                                     bool referencedComplete = true) {
+                                     bool referencedComplete = true,
+                                     const QStringList &sources = {}) {
   if (!referencedComplete)
     return false;
   QSet<QString> refs = referenced;
-  if (!collectAssetRefsFromEntryFiles(dataDir, refs))
+  QStringList allSources = sources;
+  if (!collectAssetRefsFromEntryFiles(dataDir, refs, &allSources))
     return false;
+  const QString joinedSources = allSources.join(QChar('\0'));
   const QString assetsPath = QDir(dataDir).filePath("assets");
   const QFileInfo assetsInfo(assetsPath);
   if (assetsInfo.isSymLink())
@@ -123,7 +160,8 @@ inline bool removeUnreferencedAssets(const QString &dataDir,
   for (const QFileInfo &info : infos) {
     if (info.isSymLink() || !info.isFile())
       continue;
-    if (!refs.contains(QStringLiteral("assets/") + info.fileName()))
+    const QString rel = QStringLiteral("assets/") + info.fileName();
+    if (!refs.contains(rel) && !joinedSources.contains(rel))
       QFile::remove(info.absoluteFilePath());
   }
   return true;

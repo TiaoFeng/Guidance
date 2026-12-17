@@ -336,24 +336,28 @@ class Diary : public QMainWindow {
   }
   // In-memory references come from the loaded tree; the on-disk half
   // (including untracked entry files) is scanned by assetrefs.h.
-  static bool collectItemAssetRefs(Item *item, QSet<QString> &refs) {
+  static bool collectItemAssetRefs(Item *item, QSet<QString> &refs,
+                                   QStringList &sources) {
     bool complete = collectAssetRefsFromRich(item->data(0, Rich).toString(),
-                                             refs);
-    collectAssetRefsFromText(item->data(0, Body).toString(), refs);
+                                             refs, &sources);
+    collectAssetRefsFromText(item->data(0, Body).toString(), refs, &sources);
     for (int i = 0; i < item->childCount(); ++i)
-      complete = collectItemAssetRefs(item->child(i), refs) && complete;
+      complete =
+          collectItemAssetRefs(item->child(i), refs, sources) && complete;
     return complete;
   }
   void cleanupUnusedAssets() {
     QSet<QString> referenced;
+    QStringList sources;
     bool complete = true;
     for (int i = 0; i < tree->topLevelItemCount(); ++i)
-      complete = collectItemAssetRefs(tree->topLevelItem(i), referenced) &&
+      complete = collectItemAssetRefs(tree->topLevelItem(i), referenced,
+                                      sources) &&
                  complete;
     // Skipped entirely when any entry that should be scanned could
     // not be (assetrefs.h), so untracked entries' assets survive.
     removeUnreferencedAssets(QFileInfo(path).absolutePath(), referenced,
-                             complete);
+                             complete, sources);
   }
   void closeEvent(QCloseEvent *event) override {
     tree->setFocus(); // Commit an in-progress rename before writing.

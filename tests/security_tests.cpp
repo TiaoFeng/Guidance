@@ -1562,6 +1562,62 @@ private slots:
     QCOMPARE(headerTables.at(0)->columns(), 2);
     QCOMPARE(headerTables.at(0)->format().headerRowCount(), 1);
   }
+
+  void assetRefsWithUnicodeAndSpaceNamesAreProtected() {
+    // The extracting regex captures non-ASCII names in full...
+    QSet<QString> refs;
+    collectAssetRefsFromText(
+        QStringLiteral("![x](assets/图片.png) seen in prose"), refs);
+    QVERIFY(refs.contains(QStringLiteral("assets/图片.png")));
+    // ...and metadata image names are complete strings, kept
+    // verbatim even with spaces and non-ASCII characters.
+    QJsonArray imageRun;
+    imageRun << 0 << QStringLiteral("assets/a b.png") << 0.0;
+    QJsonArray secondRun;
+    secondRun << 1 << QStringLiteral("assets/图 片.png") << 0.0;
+    QJsonArray images;
+    images << imageRun << secondRun;
+    QJsonObject blockObject;
+    blockObject["block"] = 0;
+    blockObject["images"] = images;
+    QJsonArray blocks;
+    blocks << blockObject;
+    const QString rich = QStringLiteral("<p>x</p>\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QVERIFY(collectAssetRefsFromRich(rich, refs));
+    QVERIFY(refs.contains(QStringLiteral("assets/a b.png")));
+    QVERIFY(refs.contains(QStringLiteral("assets/图 片.png")));
+
+    // Cleanup must keep files whose full name appears in an entry
+    // body or metadata (space names included) and still delete
+    // genuinely unreferenced ones.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(
+        dir.path(), "u.json",
+        QStringLiteral("![x](assets/图片.png)\n![y](assets/a b.png)")));
+    QVERIFY(writeEntryFile(dir.path(), "m.json", QString(), rich));
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("图片.png")));
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("a b.png")));
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("图 片.png")));
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("stale.png")));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/图片.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/a b.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/图 片.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+
+    // Names carried only by in-memory source texts (no entry file
+    // references them) are likewise protected by containment.
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("in mem.png")));
+    QVERIFY(removeUnreferencedAssets(
+        dir.path(), {}, true,
+        QStringList{QStringLiteral("prose assets/in mem.png here")}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/in mem.png")));
+  }
 };
 
 int main(int argc, char **argv) {
