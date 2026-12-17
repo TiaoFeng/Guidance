@@ -170,6 +170,45 @@ inline bool decodeBoundedImageFile(const QString &path, bool allowSvg,
   return decodeBoundedImage(reader, allowSvg, image);
 }
 
+// Pre-resolve every image fragment of an export clone before any
+// format writer (HTML, Markdown, PDF, ODT, plain text) sees it,
+// and remove the ones that cannot be exported safely: names that
+// are not plain assets/ files, asset files whose final target
+// leaves assets/ (symlinks included), oversized files, and files
+// that do not decode within the same bounds the document loader
+// applies. Checking only the name is not enough -- a clone handed
+// to a printer or ODF writer must never be able to pull an
+// outside-system file through a link planted in assets/, and an
+// undecodable or oversized asset must not reach any format as a
+// dangling reference either. Returns how many fragments were
+// removed so the caller can report them.
+inline int stripImagesFailingExportValidation(QTextDocument *doc) {
+  QList<int> invalid;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      const auto format = frag.charFormat();
+      if (!format.isImageFormat())
+        continue;
+      const QString file = resolveAssetFile(format.toImageFormat().name());
+      bool ok = !file.isEmpty();
+      if (ok) {
+        QImage image;
+        ok = decodeBoundedImageFile(file, false, image);
+      }
+      if (!ok)
+        invalid << frag.position();
+    }
+  }
+  for (int i = invalid.size() - 1; i >= 0; --i) {
+    QTextCursor cursor(doc);
+    cursor.setPosition(invalid.at(i));
+    cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+    cursor.removeSelectedText();
+  }
+  return invalid.size();
+}
+
 // Document resource backstop: only plain files under
 // <dataDirectory>/assets may be loaded as images, within the
 // size/pixel/decode limits. Returning an invalid QVariant for

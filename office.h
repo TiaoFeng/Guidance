@@ -319,23 +319,27 @@ class Office : public QWidget {
     if (!name.endsWith("." + type, Qt::CaseInsensitive))
       name += "." + type;
     auto *doc = page->document();
-    // Every export format goes through a clone stripped of invalid
-    // images, so no path can leak a local/remote image reference or
-    // embed a non-assets file (html/md serialization, PDF printing
-    // and ODT writing alike). Prompt on the actual fragment count.
+    // Every export format goes through a clone whose images are
+    // pre-resolved and validated, so no path can leak a local/
+    // remote image reference, follow a symlink out of assets/, or
+    // embed an oversized/undecodable file (html/md serialization,
+    // PDF printing and ODT writing alike). Prompt on the actual
+    // removed fragment count.
     std::unique_ptr<QTextDocument> cleaned(doc->clone());
-    const auto removed = Markdown::stripInvalidImages(cleaned.get());
+    const int removed = stripImagesFailingExportValidation(cleaned.get());
     // Runtime CJK spacing is display-only derived state; exports
     // (HTML/Markdown/PDF/ODT alike) carry the clean document.
     Markdown::stripMonoSpacing(cleaned.get());
     // Table fitting is display-only too: exports carry the original
     // stored column widths, not the fitted display widths.
     Markdown::restoreTableWidths(cleaned.get());
-    if (!removed.isEmpty() &&
+    if (removed > 0 &&
         QMessageBox::question(
             this, "导出图片",
-            QString("有 %1 张图片不在素材目录中，导出时将被移除。继续？")
-                .arg(removed.size()),
+            QString("有 %1 张图片无法导出（不在素材目录中、经符号"
+                    "链接指向外部、过大或无法解码），导出时将被移除。"
+                    "继续？")
+                .arg(removed),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
             QMessageBox::Yes)
       return;

@@ -2811,6 +2811,84 @@ private slots:
     QVERIFY(!markdown.contains(secretPath));
   }
 
+  void exportValidationStripsSymlinkOversizedUndecodableAndNonAsset() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    const QString secretPath = QDir(dir.path()).filePath("secret.png");
+    QVERIFY(image.save(secretPath, "PNG"));
+    // Oversized asset: header size alone puts it over the byte cap.
+    {
+      QFile big(QDir(dir.path()).filePath("assets/big.png"));
+      QVERIFY(big.open(QIODevice::WriteOnly));
+      QVERIFY(big.write("x") > 0);
+      QVERIFY(big.resize(kMaxImageBytes + 1));
+      big.close();
+    }
+    // Undecodable asset: present in assets/ but not an image.
+    {
+      QFile bad(QDir(dir.path()).filePath("assets/bad.png"));
+      QVERIFY(bad.open(QIODevice::WriteOnly));
+      QVERIFY(bad.write("not really a png") > 0);
+      bad.close();
+    }
+    const QString linkPath = QDir(dir.path()).filePath("assets/link.png");
+    const bool linked = createSymlinkFile(secretPath, linkPath);
+
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    auto addImage = [&cursor](const QString &name) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    };
+    addImage(secretPath); // non-asset name (absolute local path)
+    addImage(QStringLiteral("assets/big.png"));
+    addImage(QStringLiteral("assets/bad.png"));
+    if (linked)
+      addImage(QStringLiteral("assets/link.png")); // symlink out of assets/
+    addImage(QStringLiteral("assets/ok.png"));
+
+    std::unique_ptr<QTextDocument> cleaned(doc.clone());
+    const int removed = stripImagesFailingExportValidation(cleaned.get());
+    QCOMPARE(removed, linked ? 4 : 3);
+    int images = 0;
+    for (auto b = cleaned->begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    QCOMPARE(images, 1);
+    const QString markdown = Markdown::write(cleaned.get());
+    QVERIFY(markdown.contains(QStringLiteral("assets/ok.png")));
+    QVERIFY(!markdown.contains(secretPath));
+    QVERIFY(!markdown.contains(QStringLiteral("assets/big.png")));
+    QVERIFY(!markdown.contains(QStringLiteral("assets/bad.png")));
+    QVERIFY(!markdown.contains(QStringLiteral("assets/link.png")));
+    const QString html = cleaned->toHtml();
+    QVERIFY(!html.contains(QStringLiteral("big.png")));
+    QVERIFY(!html.contains(QStringLiteral("bad.png")));
+    QVERIFY(!html.contains(QStringLiteral("link.png")));
+    QVERIFY(!html.contains(secretPath));
+    if (!linked)
+      QSKIP("cannot create symlinks on this platform");
+  }
+
   void malformedTableMetadataDoesNotCrash() {
     // Two tables but a short, partly malformed sizes comment: fewer
     // widths than columns, non-array entries and wild numbers. The
