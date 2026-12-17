@@ -305,7 +305,8 @@ class Office : public QWidget {
       Markdown::stripInvalidImages(page->document());
     }
     else {
-      QTextDocument doc;
+      GuidanceDocument doc;
+      doc.setBaseUrl(page->document()->baseUrl());
       Markdown::read(&doc, content);
       page->textCursor().insertFragment(QTextDocumentFragment(&doc));
     }
@@ -318,33 +319,26 @@ class Office : public QWidget {
     if (!name.endsWith("." + type, Qt::CaseInsensitive))
       name += "." + type;
     auto *doc = page->document();
-    // Images outside assets/ must not leak local paths into exports.
-    // Count actual fragments (not distinct names) for the prompt, then
-    // strip them from a clone before serializing (see below).
-    int invalidImageCount = 0;
-    if (type == "html" || type == "md") {
-      for (auto b = doc->begin(); b.isValid(); b = b.next())
-        for (auto i = b.begin(); !i.atEnd(); ++i) {
-          const auto format = i.fragment().charFormat();
-          if (format.isImageFormat() &&
-              safeAssetRelativePath(format.toImageFormat().name()).isEmpty())
-            ++invalidImageCount;
-        }
-      if (invalidImageCount > 0 &&
-          QMessageBox::question(
-              this, "导出图片",
-              QString("有 %1 张图片不在素材目录中，导出时将被移除。继续？")
-                  .arg(invalidImageCount),
-              QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
-              QMessageBox::Yes)
-        return;
-    }
+    // Every export format goes through a clone stripped of invalid
+    // images, so no path can leak a local/remote image reference or
+    // embed a non-assets file (html/md serialization, PDF printing
+    // and ODT writing alike). Prompt on the actual fragment count.
+    std::unique_ptr<QTextDocument> cleaned(doc->clone());
+    const auto removed = Markdown::stripInvalidImages(cleaned.get());
+    if (!removed.isEmpty() &&
+        QMessageBox::question(
+            this, "导出图片",
+            QString("有 %1 张图片不在素材目录中，导出时将被移除。继续？")
+                .arg(removed.size()),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+            QMessageBox::Yes)
+      return;
     if (type == "pdf") {
       QPrinter pdf(QPrinter::HighResolution);
       pdf.setOutputFormat(QPrinter::PdfFormat);
       pdf.setPageLayout(printer.pageLayout());
       pdf.setOutputFileName(name);
-      doc->print(&pdf);
+      cleaned->print(&pdf);
       if (pdf.printerState() == QPrinter::Error || !QFileInfo::exists(name))
         QMessageBox::warning(this, "导出失败", name);
       return;
@@ -355,20 +349,14 @@ class Office : public QWidget {
       QByteArray data;
       QBuffer buffer(&data);
       QTextDocumentWriter writer(&buffer, "ODF");
-      ok = writer.write(doc) && file.write(data) == data.size();
+      ok = writer.write(cleaned.get()) && file.write(data) == data.size();
     } else if (ok) {
-      // Serialize a cleaned clone for md/html so invalid image names
+      // Serialize only the cleaned clone so invalid image names
       // (which may contain characters that HTML-escaping would mangle,
       // e.g. '&' or spaces) never reach the output string at all.
-      std::unique_ptr<QTextDocument> cleaned;
-      QTextDocument *exportDoc = doc;
-      if (type == "html" || type == "md") {
-        cleaned.reset(doc->clone());
-        Markdown::stripInvalidImages(cleaned.get());
-        exportDoc = cleaned.get();
-      }
+      QTextDocument *exportDoc = cleaned.get();
       QString result = type == "md"    ? Markdown::write(exportDoc)
-                       : type == "txt" ? doc->toPlainText()
+                       : type == "txt" ? exportDoc->toPlainText()
                                        : exportDoc->toHtml();
       if (type == "html") {
         for (auto b = exportDoc->begin(); b.isValid(); b = b.next())

@@ -122,6 +122,37 @@ inline bool decodeBoundedImageFile(const QString &path, bool allowSvg,
   return decodeBoundedImage(reader, allowSvg, image);
 }
 
+// Document resource backstop: only plain files under
+// <dataDirectory>/assets may be loaded as images, within the
+// size/pixel/decode limits. Returning an invalid QVariant for
+// everything else (including data: URIs and local files outside
+// assets/) prevents QTextDocument's default data:/file fallback
+// from loading resources the document should never reference.
+class GuidanceDocument : public QTextDocument {
+public:
+  using QTextDocument::QTextDocument;
+  QVariant loadResource(int type, const QUrl &name) override {
+    if (type != QTextDocument::ImageResource)
+      return {};
+    const QUrl resolved = baseUrl().resolved(name);
+    QString localPath;
+    if (resolved.isLocalFile())
+      localPath = resolved.toLocalFile();
+    else if (name.isRelative() && name.scheme().isEmpty())
+      localPath = QDir(dataDirectory()).filePath(name.path());
+    else
+      return {};
+    const QString rel =
+        QDir(dataDirectory()).relativeFilePath(localPath);
+    const QString file = resolveAssetFile(rel);
+    if (file.isEmpty())
+      return {};
+    QImage image;
+    return decodeBoundedImageFile(file, false, image) ? QVariant(image)
+                                                     : QVariant();
+  }
+};
+
 inline bool isAllowedExternalUrl(const QUrl &url) {
   if (!url.isValid())
     return false;

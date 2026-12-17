@@ -265,24 +265,11 @@ class WritingPage : public QTextEdit {
 
 public:
   std::function<void(QImage)> insertPicture;
-  // Display-layer backstop: only plain files under <data>/assets may
-  // be loaded as document images, whatever the document claims.
-  QVariant loadResource(int type, const QUrl &name) override {
-    if (type != QTextDocument::ImageResource)
-      return {};
-    const QUrl resolved = document()->baseUrl().resolved(name);
-    if (!resolved.isLocalFile())
-      return {};
-    const QString rel =
-        QDir(dataDirectory()).relativeFilePath(resolved.toLocalFile());
-    const QString file = resolveAssetFile(rel);
-    if (file.isEmpty())
-      return {};
-    QImage image;
-    return decodeBoundedImageFile(file, false, image) ? QVariant(image)
-                                                     : QVariant();
-  }
   WritingPage() {
+    // GuidanceDocument confines image loading to bounded assets/
+    // files; QTextEdit's own loadResource() override was fail-open
+    // because an empty QVariant fell back to the document loader.
+    setDocument(new GuidanceDocument(this));
     setFrameShape(QFrame::NoFrame);
     setBackgroundRole(QPalette::Base);
     setAutoFillBackground(true);
@@ -459,41 +446,57 @@ public:
                   RichDocument::write(copy.get()).toUtf8());
     QApplication::clipboard()->setMimeData(mime);
   }
+  // Unified HTML insertion entry point for paste, drag-and-drop
+  // and Shift+Insert: size limit, font-size normalization, bounded
+  // data: image localization and invalid-image stripping all happen
+  // here so no caller can bypass cleanup with a crafted fragment.
+  bool pasteHtml(const QString &html) {
+    if (html.size() > 16 * 1024 * 1024)
+      return false;
+    auto c = textCursor();
+    const int startPos = c.hasSelection() ? c.selectionStart() : c.position();
+    QString normalized = normalizeClipboardHtml(html);
+    if (preferences().value("copyPastedImages", true).toBool())
+      normalized = localizeHtmlImages(normalized);
+    c.insertHtml(normalized);
+    const int endPos = c.position();
+    const auto removed = Markdown::stripInvalidImages(document());
+    int shift = 0;
+    for (int pos : removed)
+      if (pos >= startPos && pos < endPos)
+        ++shift;
+    c.setPosition(qMax(startPos, endPos - shift));
+    setTextCursor(c);
+    return true;
+  }
+  bool insertGuidanceRich(const QMimeData *mime) {
+    if (!mime->hasFormat("application/x-guidance-rich") ||
+        mime->data("application/x-guidance-rich").size() > 64 * 1024 * 1024)
+      return false;
+    // GuidanceDocument confines loading during parsing; RichDocument
+    // additionally strips any invalid image fragments.
+    GuidanceDocument temp;
+    temp.setBaseUrl(document()->baseUrl());
+    if (!RichDocument::read(
+            &temp, QString::fromUtf8(
+                       mime->data("application/x-guidance-rich"))))
+      return false;
+    QTextCursor c = textCursor();
+    c.insertFragment(QTextDocumentFragment(&temp));
+    setTextCursor(c);
+    return true;
+  }
   void pasteRich() {
     auto *mime = QApplication::clipboard()->mimeData();
     if (!mime)
       return;
-    if (mime->hasHtml() && mime->html().size() > 16 * 1024 * 1024)
-      return;
     if (mime->hasFormat("application/x-guidance-rich") &&
         mime->data("application/x-guidance-rich").size() > 64 * 1024 * 1024)
       return;
-    if (mime->hasFormat("application/x-guidance-rich")) {
-      QTextDocument temp;
-      temp.setBaseUrl(document()->baseUrl());
-      if (RichDocument::read(
-              &temp, QString::fromUtf8(
-                         mime->data("application/x-guidance-rich")))) {
-        QTextCursor c = textCursor();
-        c.insertFragment(QTextDocumentFragment(&temp));
-        setTextCursor(c);
-        return;
-      }
-    }
+    if (insertGuidanceRich(mime))
+      return;
     if (mime->hasHtml()) {
-      auto c = textCursor();
-      QString html = normalizeClipboardHtml(mime->html());
-      if (preferences().value("copyPastedImages", true).toBool())
-        html = localizeHtmlImages(html);
-      c.insertHtml(html);
-      const int endPos = c.position();
-      const auto removed = Markdown::stripInvalidImages(document());
-      int shift = 0;
-      for (int p : removed)
-        if (p < endPos)
-          ++shift;
-      c.setPosition(qMax(0, endPos - shift));
-      setTextCursor(c);
+      pasteHtml(mime->html());
       return;
     }
     if (mime->hasImage() || mime->hasUrls()) {
@@ -630,10 +633,9 @@ public:
            QTextEdit::canInsertFromMimeData(data);
   }
   void insertFromMimeData(const QMimeData *data) override {
-    const bool copyAssets =
-        preferences().value("copyPastedImages", true).toBool();
     if (data->hasImage()) {
-      insertPicture(qvariant_cast<QImage>(data->imageData()));
+      if (insertPicture)
+        insertPicture(qvariant_cast<QImage>(data->imageData()));
       return;
     }
     if (data->hasUrls()) {
@@ -642,17 +644,28 @@ public:
         if (url.isLocalFile()) {
           QImage image;
           decodeBoundedImageFile(url.toLocalFile(), true, image);
-          if (!image.isNull()) {
+          if (!image.isNull() && insertPicture) {
             // Always store a copy under assets/: embedding the dropped
             // file's absolute path would leak local paths into saved
             // documents and exports, and display is asset-only now.
-            Q_UNUSED(copyAssets);
             insertPicture(image);
             handled = true;
           }
         }
       if (handled)
         return;
+    }
+    if (insertGuidanceRich(data))
+      return;
+    if (data->hasHtml()) {
+      pasteHtml(data->html());
+      return;
+    }
+    if (data->hasText()) {
+      auto c = textCursor();
+      c.insertText(data->text());
+      setTextCursor(c);
+      return;
     }
     QTextEdit::insertFromMimeData(data);
   }
