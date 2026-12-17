@@ -103,6 +103,11 @@ bool handleBoundaryArrowNavigation(QPlainTextEdit *textEdit, QKeyEvent *event) {
 
 }    // namespace
 
+// Guidance hook (see PATCHES.md): default highlighter factory.
+MarkdownHighlighter *QMarkdownTextEdit::createHighlighter(QTextDocument *doc) {
+    return new MarkdownHighlighter(doc);
+}
+
 QMarkdownTextEdit::QMarkdownTextEdit(QWidget *parent, bool initHighlighter)
     : QPlainTextEdit(parent) {
     installEventFilter(this);
@@ -115,7 +120,7 @@ QMarkdownTextEdit::QMarkdownTextEdit(QWidget *parent, bool initHighlighter)
     // Markdown highlighting is enabled by default
     _highlightingEnabled = initHighlighter;
     if (initHighlighter) {
-        _highlighter = new MarkdownHighlighter(document());
+        _highlighter = createHighlighter(document());
     }
 
     QFont font = this->font();

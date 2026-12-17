@@ -1,0 +1,176 @@
+#pragma once
+#include <QCursor>
+#include <QHash>
+#include <QList>
+#include <QPoint>
+#include <QRect>
+#include <QSet>
+#include <QTextBlock>
+#include <QTextEdit>
+
+class WritingPage : public QTextEdit {
+  enum DragMode { None, ImageResize, TableResize };
+  DragMode dragMode = None;
+  int selectedImage = -1;
+  int dragImagePos = -1;
+  int dragHandle = 0;
+  QPoint dragStartPos;
+  QRect dragStartRect;
+  QTextTable *dragTable = nullptr;
+  int dragColumn = 0;
+  // Original-scale column widths at drag start, plus the
+  // original/display total ratio used to map the mouse delta
+  // (display pixels) onto original pixels while fitted.
+  QList<int> dragStartWidths;
+  double dragWidthScale = 1.0;
+  int maxContentWidth = 0;
+  int minSideMargin = 16;
+  bool fittingImages = false;
+  bool adjustingScrollMargin = false;
+  QCursor marginArrow;
+  bool marginDragging = false;
+  int marginAnchorBlock = -1;
+  bool marginCursorActive = false;
+  // Derived formatting (runtime CJK monospace spacing, display-only
+  // table fitting): while applying, document signals must not
+  // re-enter, and the Editor must not treat the derived change as a
+  // user edit. Signatures remember which blocks were already brought
+  // up to date so a keystroke in one code block does not rescan the
+  // whole document.
+  bool applyingDerivedState = false;
+  bool monoApplyPending = false;
+  QHash<int, quint64> monoBlockSignatures;
+  // Range invalidation on top of the signature cache: a
+  // contentsChange marks only the affected block numbers dirty
+  // (shifting cached signatures when blocks were inserted or
+  // removed), so a keystroke pass need not re-hash every block in
+  // a long document -- it hashes only dirty blocks. Tracking is
+  // valid only between completed passes; anything the range logic
+  // cannot account for (a contentsChanged with no preceding
+  // contentsChange, e.g. a block-format-only change, or a range
+  // that does not line up) falls back to a full signature scan.
+  int monoKnownBlockCount = 0;
+  bool monoTrackingValid = false;
+  bool monoFullScanNeeded = true;
+  bool monoSawContentsChange = false;
+  QSet<int> monoDirtyBlocks;
+
+  static QCursor mirroredArrowCursor();
+  bool inLeftMargin(const QPoint &pagePos) const;
+  QTextBlock blockAtPageY(int pageY) const;
+  void selectMarginLines(int pageY);
+  void updateSideMargins();
+
+  bool imageRectFor(int imagePos, QRect *rect) const;
+  bool imageAt(const QPoint &pos, int *imagePos, QRect *rect) const;
+  static bool nearImageHandle(const QRect &r, const QPoint &p, int &handle);
+  bool tableBoundaryAt(const QPoint &pos, QTextTable **tableOut,
+                       int *columnOut) const;
+  QList<int> tableColumnWidths(QTextTable *table) const;
+  // Pixel widths a constraint list resolves to: fixed columns at
+  // their raw value, percentage columns against the fixed total
+  // when there is one (the layoutTable rule for mixed tables),
+  // otherwise against the table's own percentage width.
+  QList<int> resolvedWidths(QTextTable *table,
+                            const QList<QTextLength> &constraints) const;
+  void resizeTableTo(const QPoint &pos);
+  void resizeImageTo(const QPoint &pos);
+
+  static QTextCharFormat clearedMonoFormat(QTextCharFormat format);
+  // Everything applyMonoSpacingBlocks reads for one block, hashed:
+  // text, code/inline status per fragment, and the formatting that
+  // influences measurement. The document default point size is part
+  // of the hash because zoom changes it without touching fragments.
+  quint64 monoBlockSignature(const QTextBlock &block) const;
+  struct MonoChange {
+    int from, to;
+    QTextCharFormat format;
+  };
+  // Desired derived formatting for one block, as format changes
+  // only. Wide clusters in code (block or inline) get absolute
+  // letter spacing when MonoMetrics can measure them; everything
+  // else keeps its format except that a stale derived spacing
+  // (MonoMeta::CjkSpacing) is cleared. Non-derived letter spacing
+  // from other sources is never touched.
+  QList<MonoChange> monoChangesForBlock(const QTextBlock &block) const;
+  // Record the block range a contentsChange just affected, in
+  // current-document block numbers. Signatures of blocks after
+  // the affected range shift by the block-count delta; affected
+  // entries are dropped and their numbers marked dirty. Ranges
+  // that do not line up with the tracked block count invalidate
+  // tracking instead of guessing.
+  void noteMonoContentsChange(int position, int charsRemoved,
+                              int charsAdded);
+  // Queue a cached pass for the next event-loop turn. Used where
+  // running now would nest inside Qt's own layout/edit handling
+  // (contentsChanged, resize).
+  void scheduleMonoApply();
+  // Recompute derived spacing for code ranges. The format changes
+  // are collected first; if there are none, nothing is touched.
+  // Otherwise they are applied in one edit block through
+  // applyWithoutUndo(): derived formatting leaves no undo step, no
+  // dirty mark, and no truncated redo tail (a custom undo item in
+  // the tail included), whether the trigger was load, zoom or a
+  // keystroke. Text, cursor and selection never move (format-only
+  // edits on a side cursor). Re-entrant calls return immediately.
+  // With force=false and valid range tracking, only blocks marked
+  // dirty by contentsChange are reworked (the rest keep their
+  // cached signatures unhashed); otherwise a full pass skips
+  // blocks whose signature is unchanged since the last pass.
+  void applyMonoSpacingBlocks(bool force);
+
+public:
+  std::function<void(QImage)> insertPicture;
+  // Reports how many images a paste dropped (over the per-paste
+  // localization cap, with localization turned off, or otherwise
+  // not storable under assets/); the Editor wires this to a status
+  // line notice, standalone pages leave it unset.
+  std::function<void(int)> droppedPasteImages;
+  // Reports a paste rejected wholesale for exceeding the size cap.
+  std::function<void()> pasteTooLarge;
+  WritingPage();
+  // Force a full recompute of the runtime CJK spacing (load, font,
+  // size, zoom and view switches call this from Editor).
+  void applyMonoSpacing();
+  bool isApplyingDerivedState() const;
+  void setSideLayout(int maxWidth, int minMargin);
+  void setFitLargeImages(bool on);
+  void fitLargeImages();
+  // Display-only fitting against the stored original widths: a
+  // table whose original widths fit is shown at its original
+  // widths (restoring them after a narrower stay), a table that
+  // does not fit is compressed proportionally with the minimum
+  // readable column width for display only. The percentage-
+  // resolution rounding overshoot of a pixel per column is
+  // tolerated, as before. The whole round runs through
+  // applyWithoutUndo as derived state: no undo step, no dirty
+  // mark, and no edited() callback (the derived-state flag keeps
+  // the Editor's textChanged handler out). Tables without
+  // recorded originals adopt their current constraints as the
+  // originals first.
+  void fitTablesToWidth();
+  void clearImageSelection();
+  void copyPlain();
+  void copyRich();
+  // Unified HTML insertion entry point for paste, drag-and-drop
+  // and Shift+Insert: size limit, font-size normalization, bounded
+  // data: image localization and invalid-image stripping all happen
+  // here so no caller can bypass cleanup with a crafted fragment.
+  bool pasteHtml(const QString &html);
+  bool insertGuidanceRich(const QMimeData *mime);
+  void pasteRich();
+  void pastePlain();
+  QString normalizeClipboardHtml(QString html) const;
+  void keyPressEvent(QKeyEvent *event) override;
+  void contextMenuEvent(QContextMenuEvent *event) override;
+  bool canInsertFromMimeData(const QMimeData *data) const override;
+  void insertFromMimeData(const QMimeData *data) override;
+  void paintEvent(QPaintEvent *event) override;
+  void mousePressEvent(QMouseEvent *event) override;
+  void mouseMoveEvent(QMouseEvent *event) override;
+  bool eventFilter(QObject *watched, QEvent *event) override;
+  void mouseReleaseEvent(QMouseEvent *event) override;
+  void updateScrollPastEnd();
+  void resizeEvent(QResizeEvent *event) override;
+};
+

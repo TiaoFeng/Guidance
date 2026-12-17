@@ -1,0 +1,102 @@
+#pragma once
+// Shared fixtures for the guidance_tests suites: synthetic temp
+// directories / entry files, document accessors, and symlink helpers.
+#include "assetrefs.h"
+#include "diary_store.h"
+#include "document.h"
+#include "editor.h"
+#include "entry_files.h"
+#include "formatting.h"
+#include "image_utils.h"
+#include "monometrics.h"
+#include "path_utils.h"
+#include "preferences.h"
+#include "tree.h"
+#include "undohistory.h"
+#include <QDir>
+#include <QFile>
+#include <QJsonObject>
+#include <QMimeData>
+#include <QTemporaryDir>
+#if defined(Q_OS_WIN)
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+// Helpers (free functions; formerly SecurityTests members).
+inline bool writeEntryFile(const QString &dir, const QString &name,
+                    const QString &body, const QString &rich = {}) {
+  if (!QDir(dir).mkpath("entries"))
+    return false;
+  const QJsonObject entry{
+      {"title", QStringLiteral("t")}, {"body", body}, {"rich", rich}};
+  QString error;
+  return writeJson(QDir(QDir(dir).filePath("entries")).filePath(name),
+                   entry, &error);
+}
+inline bool writeAssetFile(const QString &dir, const QString &name) {
+  if (!QDir(dir).mkpath("assets"))
+    return false;
+  QFile file(QDir(QDir(dir).filePath("assets")).filePath(name));
+  return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+}
+inline QTextDocument *richDocumentOf(Editor &editor) {
+  auto *view = editor.findChild<QTextEdit *>();
+  return view ? view->document() : nullptr;
+}
+inline QTextDocument *sourceDocumentOf(Editor &editor) {
+  auto *view = editor.findChild<QPlainTextEdit *>();
+  return view ? view->document() : nullptr;
+}
+inline void setActivePosition(Editor &editor, int position) {
+  QTextCursor cursor(editor.activeDocument());
+  cursor.setPosition(position);
+  editor.setActiveCursor(cursor);
+}
+inline QTextCharFormat charFormatAt(QTextDocument *doc, int position) {
+  const auto block = doc->findBlock(position);
+  if (!block.isValid())
+    return {};
+  for (auto it = block.begin(); !it.atEnd(); ++it) {
+    const auto frag = it.fragment();
+    if (position >= frag.position() &&
+        position < frag.position() + frag.length())
+      return frag.charFormat();
+  }
+  auto last = block.begin();
+  for (auto it = block.begin(); !it.atEnd(); ++it)
+    last = it;
+  return last.fragment().charFormat();
+}
+// QFile::link() on Windows may create a shortcut/hardlink instead
+// of a symbolic link, so ask the OS directly for a true symlink.
+// Returns false when the platform cannot create one (tests skip).
+inline bool createSymlinkFile(const QString &target, const QString &linkPath,
+                       bool directory = false) {
+#if defined(Q_OS_WIN)
+  return CreateSymbolicLinkW(
+             reinterpret_cast<const wchar_t *>(linkPath.utf16()),
+             reinterpret_cast<const wchar_t *>(target.utf16()),
+             directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) != 0;
+#else
+  Q_UNUSED(directory);
+  return QFile::link(target, linkPath);
+#endif
+}
+
+// Restores dataDirectory() on scope exit (tests point it at a temp dir).
+struct RestoreDir {
+  explicit RestoreDir(QString value) : saved(std::move(value)) {}
+  ~RestoreDir() { dataDirectory() = saved; }
+  QString saved;
+};
+
+// Suite factories, defined in each test_*.cpp, driven by test_main.cpp.
+QObject *createCoreTests();
+QObject *createMarkdownDocumentTests();
+QObject *createMonoUndoTests();
+QObject *createAssetsExportTests();
+QObject *createEditorTests();
+QObject *createSearchTablesTests();
+QObject *createStorageRecoveryTests();
+QObject *createNamingTests();

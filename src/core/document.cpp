@@ -1,22 +1,17 @@
-#pragma once
-#include "markdown.h"
+#include "document.h"
 #include <QCryptographicHash>
 #include <QHash>
+#include <QJsonDocument>
+#include <QMap>
 #include <QSet>
+#include <QTextCursor>
 #include <climits>
 #include <cmath>
 #include <memory>
 
-// HTML carries the rich formatting. A trailing comment preserves Qt properties
-// which have no reliable HTML round trip (notably code fences and task
-// markers).
+
 namespace RichDocument {
-// Identity of a block for relocation after an HTML round trip: its
-// text plus the names of any images it contains. Block numbers shift
-// when Qt re-parses HTML (merged/split paragraphs), so metadata is
-// matched back by this hash when present; metadata written before
-// this field existed has no hash and is matched by block number.
-inline QString blockTextHash(const QTextBlock &block) {
+QString blockTextHash(const QTextBlock &block) {
   QByteArray data = block.text().toUtf8();
   data.append("\n--images--");
   for (auto it = block.begin(); !it.atEnd(); ++it) {
@@ -29,11 +24,8 @@ inline QString blockTextHash(const QTextBlock &block) {
   return QString::fromLatin1(
       QCryptographicHash::hash(data, QCryptographicHash::Sha1).toHex());
 }
-// Metadata numbers must be whole JSON numbers within int range.
-// Anything else (strings, booleans, fractions like 1.9, 1e20, ...)
-// is malformed and rejected instead of being coerced or truncated
-// through QJsonValue::toInt().
-inline bool metadataInt(const QJsonValue &value, qint64 &out) {
+
+bool metadataInt(const QJsonValue &value, qint64 &out) {
   if (!value.isDouble())
     return false;
   const double number = value.toDouble();
@@ -43,7 +35,8 @@ inline bool metadataInt(const QJsonValue &value, qint64 &out) {
   out = qint64(number);
   return true;
 }
-inline QString write(QTextDocument *doc) {
+
+QString write(QTextDocument *doc) {
   // Adjacent fragments with identical run payloads coalesce into one
   // metadata run. Runtime formatting (e.g. CJK letter spacing) can
   // split a fragment without changing any stored property, and the
@@ -183,14 +176,9 @@ inline QString write(QTextDocument *doc) {
          QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
          "-->";
 }
-// Strictly decode the trailing Guidance metadata comment. Stored
-// metadata is proportional to the number of fragments, but a crafted
-// clipboard payload must not be able to force unbounded work, hence
-// the 32 MiB encoded-size cap and abort-on-error Base64. On success
-// *contentEnd (if given) is the index where the metadata starts, so
-// callers can recover the HTML portion via html.left(*contentEnd).
-inline bool decodeGuidanceMetadata(const QString &html, QJsonArray *blocks,
-                                   int *contentEnd = nullptr) {
+
+bool decodeGuidanceMetadata(const QString &html, QJsonArray *blocks,
+                                   int *contentEnd) {
   if (!blocks)
     return false;
   const int pos = html.lastIndexOf("\n<!--Guidance:");
@@ -211,12 +199,9 @@ inline bool decodeGuidanceMetadata(const QString &html, QJsonArray *blocks,
     *contentEnd = pos;
   return true;
 }
-// Entries/runs that cannot be matched or are malformed are skipped
-// (never applied to the wrong block); when skippedMetadata is
-// given it receives their count, and a warning is logged whenever
-// anything was skipped so silent metadata loss is visible.
-inline bool read(QTextDocument *doc, const QString &html,
-                 int *skippedMetadata = nullptr) {
+
+bool read(QTextDocument *doc, const QString &html,
+                 int *skippedMetadata) {
   if (skippedMetadata)
     *skippedMetadata = 0;
   int skipped = 0;
@@ -379,4 +364,5 @@ inline bool read(QTextDocument *doc, const QString &html,
              skipped, skipped == 1 ? "y" : "ies");
   return true;
 }
+
 } // namespace RichDocument

@@ -1,41 +1,14 @@
-#pragma once
-#include "monometrics.h"
-#include <QtWidgets>
+#include "markdown.h"
+#include <QApplication>
+#include <QDir>
+#include <QJsonArray>
+#include <QPalette>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QTextCursor>
 
-namespace InlineMeta {
-constexpr int FamilySet = QTextFormat::UserProperty + 50;
-constexpr int Family = QTextFormat::UserProperty + 51;
-constexpr int PointSize = QTextFormat::UserProperty + 52;
-}
-
-namespace ImageMeta {
-constexpr int Original = QTextFormat::UserProperty + 60;
-constexpr int Rotation = QTextFormat::UserProperty + 61;
-constexpr int WantedWidth = QTextFormat::UserProperty + 62;
-constexpr int WantedHeight = QTextFormat::UserProperty + 63;
-}
-
-namespace FontMeta {
-constexpr int AutoFamily = QTextFormat::UserProperty + 70;
-constexpr int Queue = QTextFormat::UserProperty + 71;
-constexpr int English = QTextFormat::UserProperty + 72;
-}
-
-// Original (stored) column constraints of a table, kept on the
-// table format so display-only fitting can compress the visible
-// widths for a narrow window without losing the user's widths:
-// widening restores them, and serialization writes them back. Each
-// column is one token, "F:<raw>" for a fixed length or "P:<raw>"
-// for a percentage length.
-namespace TableMeta {
-constexpr int OriginalConstraints = QTextFormat::UserProperty + 90;
-}
-
-// Only plain files directly under assets/ are trusted image references.
-// Anything absolute, parent-traversing or nested is rejected at the
-// document boundary so a crafted file cannot point the editor at
-// arbitrary local paths.
-inline QString safeAssetRelativePath(const QString &name) {
+QString safeAssetRelativePath(const QString &name) {
   if (name.isEmpty() || name.contains(QChar('\\')))
     return {};
   const QString clean = QDir::cleanPath(name);
@@ -47,27 +20,28 @@ inline QString safeAssetRelativePath(const QString &name) {
   return clean;
 }
 
+
 namespace Markdown {
-inline bool code(const QTextBlock &b) {
+bool code(const QTextBlock &b) {
   return b.isValid() &&
          (b.blockFormat().hasProperty(QTextFormat::BlockCodeLanguage) ||
           b.blockFormat().hasProperty(QTextFormat::BlockCodeFence));
 }
-inline bool special(const QTextCharFormat &f) {
+
+bool special(const QTextCharFormat &f) {
   return f.isImageFormat() || f.fontFixedPitch() || f.isAnchor() ||
          f.objectType() != QTextFormat::NoObject;
 }
-inline QList<QTextTable *> tables(QTextDocument *doc) {
+
+QList<QTextTable *> tables(QTextDocument *doc) {
   QList<QTextTable *> result;
   for (auto *frame : doc->rootFrame()->childFrames())
     if (auto *table = qobject_cast<QTextTable *>(frame))
       result << table;
   return result;
 }
-// Column constraints for a pixel-width list, the rule layoutTable
-// has always used: a positive width is a fixed column, a missing
-// or zero width shares the table equally as a percentage.
-inline QList<QTextLength> constraintsFromWidths(const QList<int> &widths,
+
+QList<QTextLength> constraintsFromWidths(const QList<int> &widths,
                                                 int columns) {
   QList<QTextLength> sizes;
   for (int i = 0; i < columns; ++i) {
@@ -78,9 +52,8 @@ inline QList<QTextLength> constraintsFromWidths(const QList<int> &widths,
   }
   return sizes;
 }
-// Table width matching a constraint list under the same rule: the
-// fixed total when any column is fixed, otherwise 100%.
-inline QTextLength tableWidthForConstraints(
+
+QTextLength tableWidthForConstraints(
     const QList<QTextLength> &constraints) {
   qreal total = 0;
   for (const auto &length : constraints)
@@ -89,7 +62,8 @@ inline QTextLength tableWidthForConstraints(
   return total > 0 ? QTextLength(QTextLength::FixedLength, total)
                    : QTextLength(QTextLength::PercentageLength, 100);
 }
-inline QStringList encodeConstraints(const QList<QTextLength> &constraints) {
+
+QStringList encodeConstraints(const QList<QTextLength> &constraints) {
   QStringList tokens;
   for (const auto &length : constraints) {
     const bool fixed = length.type() == QTextLength::FixedLength;
@@ -98,9 +72,8 @@ inline QStringList encodeConstraints(const QList<QTextLength> &constraints) {
   }
   return tokens;
 }
-// Empty result for a malformed token list, which callers treat as
-// "no original constraints recorded".
-inline QList<QTextLength> decodeConstraints(const QStringList &tokens) {
+
+QList<QTextLength> decodeConstraints(const QStringList &tokens) {
   QList<QTextLength> constraints;
   for (const QString &token : tokens) {
     bool ok = false;
@@ -115,16 +88,16 @@ inline QList<QTextLength> decodeConstraints(const QStringList &tokens) {
   }
   return constraints;
 }
-// The decoded original constraints, or empty when none (or only
-// malformed ones) are recorded on the table.
-inline QList<QTextLength> originalConstraints(QTextTable *table) {
+
+QList<QTextLength> originalConstraints(QTextTable *table) {
   if (!table || !table->format().hasProperty(
                      TableMeta::OriginalConstraints))
     return {};
   return decodeConstraints(
       table->format().property(TableMeta::OriginalConstraints).toStringList());
 }
-inline void setOriginalConstraints(QTextTable *table,
+
+void setOriginalConstraints(QTextTable *table,
                                    const QList<QTextLength> &constraints) {
   if (!table)
     return;
@@ -136,10 +109,8 @@ inline void setOriginalConstraints(QTextTable *table,
                        encodeConstraints(constraints));
   table->setFormat(format);
 }
-// Apply column constraints (and the matching table width) only:
-// cell formats, borders and padding are left alone, unlike
-// layoutTable. This is the display-only fitting primitive.
-inline void applyConstraints(QTextTable *table,
+
+void applyConstraints(QTextTable *table,
                                const QList<QTextLength> &constraints) {
   if (!table)
     return;
@@ -148,16 +119,16 @@ inline void applyConstraints(QTextTable *table,
   format.setWidth(tableWidthForConstraints(constraints));
   table->setFormat(format);
 }
-// Restore every table's original widths on the given document
-// (a clone, before serializing or exporting it).
-inline void restoreTableWidths(QTextDocument *doc) {
+
+void restoreTableWidths(QTextDocument *doc) {
   for (auto *table : tables(doc)) {
     const QList<QTextLength> original = originalConstraints(table);
     if (original.size() == table->columns())
       applyConstraints(table, original);
   }
 }
-inline void layoutTable(QTextTable *table, const QList<int> &widths,
+
+void layoutTable(QTextTable *table, const QList<int> &widths,
                         int padding) {
   auto f = table->format();
   f.setHeaderRowCount(1);
@@ -184,17 +155,15 @@ inline void layoutTable(QTextTable *table, const QList<int> &widths,
       cell.setFormat(fmt);
     }
 }
-inline QList<int> widths(QTextTable *table) {
+
+QList<int> widths(QTextTable *table) {
   QList<int> result;
   for (auto w : table->format().columnWidthConstraints())
     result << (w.type() == QTextLength::FixedLength ? qRound(w.rawValue()) : 0);
   return result;
 }
-// Widths as they must be written back to storage: the original
-// widths when recorded for this column count (fixed columns at
-// their pixel value, percentage columns as 0/auto, exactly as
-// widths() has always reported them), otherwise the current ones.
-inline QList<int> storedWidths(QTextTable *table) {
+
+QList<int> storedWidths(QTextTable *table) {
   const QList<QTextLength> original = originalConstraints(table);
   if (table && original.size() == table->columns()) {
     QList<int> result;
@@ -206,18 +175,8 @@ inline QList<int> storedWidths(QTextTable *table) {
   }
   return widths(table);
 }
-// Smallest width a column is shrunk to when a table must fit a
-// narrower area; the drag-to-resize boundary uses the same floor.
-inline constexpr int kMinimumTableColumnWidth = 30;
-// Compress widths proportionally only when their total exceeds the
-// available width. Widths that already fit -- including automatic
-// (zero) columns and positive totals at or below the available
-// width -- are returned untouched, so stored user widths are never
-// rewritten unconditionally. Shrinking keeps every column at or
-// above the minimum readable width (which wins when the available
-// width cannot hold even the minimums) and lands exactly on the
-// available width otherwise.
-inline QList<int> fitTableWidths(QList<int> widths, int availableWidth) {
+
+QList<int> fitTableWidths(QList<int> widths, int availableWidth) {
   if (availableWidth <= 0 || widths.isEmpty())
     return widths;
   qint64 positiveSum = 0;
@@ -265,9 +224,8 @@ inline QList<int> fitTableWidths(QList<int> widths, int availableWidth) {
   }
   return result;
 }
-// Remove image fragments whose name is not a plain assets/ file.
-// Returns the ascending positions that were removed.
-inline QList<int> stripInvalidImages(QTextDocument *doc) {
+
+QList<int> stripInvalidImages(QTextDocument *doc) {
   QList<int> invalid;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
     for (auto it = b.begin(); !it.atEnd(); ++it) {
@@ -287,13 +245,8 @@ inline QList<int> stripInvalidImages(QTextDocument *doc) {
   }
   return invalid;
 }
-// The runtime CJK letter spacing (MonoMeta::CjkSpacing plus the
-// standard letter-spacing properties it sets) is derived state:
-// recomputed after every load and never serialized. Exporters call
-// this on their working clone so saved/exported HTML and Markdown
-// stay clean; the live document keeps its spacing. Letter spacing
-// without our marker is not ours and is left alone.
-inline bool hasMonoSpacing(const QTextDocument *doc) {
+
+bool hasMonoSpacing(const QTextDocument *doc) {
   if (!doc)
     return false;
   for (auto b = doc->begin(); b.isValid(); b = b.next())
@@ -302,7 +255,8 @@ inline bool hasMonoSpacing(const QTextDocument *doc) {
         return true;
   return false;
 }
-inline void stripMonoSpacing(QTextDocument *doc) {
+
+void stripMonoSpacing(QTextDocument *doc) {
   if (!doc)
     return;
   struct Range {
@@ -333,16 +287,8 @@ inline void stripMonoSpacing(QTextDocument *doc) {
   }
   cursor.endEditBlock();
 }
-// Markdown image destination for an asset name. Plain names keep
-// the historical form. Names with spaces or parentheses go into
-// an angle-bracket destination (<assets/a b.png>), which Qt's
-// Markdown parser reads back verbatim (spaces, parentheses,
-// '&' and non-ASCII included); a plain destination would end the
-// image at the space. Names containing '<', '>' or control
-// characters cannot use angle brackets either, so those (plus
-// '%', spaces and parentheses) are percent-encoded instead and
-// decodeMarkdownImageName() restores them on read.
-inline QString encodeMarkdownImageDestination(const QString &name) {
+
+QString encodeMarkdownImageDestination(const QString &name) {
   const auto needsPercent = [&name] {
     for (const QChar ch : name)
       if (ch == QChar('<') || ch == QChar('>') || ch.unicode() < 0x20 ||
@@ -370,12 +316,8 @@ inline QString encodeMarkdownImageDestination(const QString &name) {
     return QChar('<') + name + QChar('>');
   return name;
 }
-// Restore a percent-encoded image name (see above). Qt leaves
-// %XX sequences untouched when parsing, and legacy files may
-// contain literal '%' names (a%20b.png is a real file name), so
-// decoding applies only to names carrying the fallback markers
-// for '<', '>' or control characters.
-inline QString decodeMarkdownImageName(const QString &name) {
+
+QString decodeMarkdownImageName(const QString &name) {
   static const QRegularExpression marker(
       QStringLiteral("%(?:3c|3e|0[0-9a-f]|1[0-9a-f]|7f)"),
       QRegularExpression::CaseInsensitiveOption);
@@ -384,7 +326,7 @@ inline QString decodeMarkdownImageName(const QString &name) {
   return QUrl::fromPercentEncoding(name.toUtf8());
 }
 
-inline void read(QTextDocument *doc, QString source) {
+void read(QTextDocument *doc, QString source) {
   // Table layout is an optional comment; the table itself stays ordinary GFM.
   static const QRegularExpression layout(
       R"(\n*<!--guidance-tables:(\[[^\n]*\])-->\s*$)");
@@ -461,7 +403,7 @@ inline void read(QTextDocument *doc, QString source) {
   stripInvalidImages(doc);
 }
 
-inline QString span(const QTextFragment &frag) {
+QString span(const QTextFragment &frag) {
   auto f = frag.charFormat();
   if (special(f))
     return {};
@@ -499,9 +441,7 @@ inline QString span(const QTextFragment &frag) {
   return "<span style=\"" + css.join(';') + "\">" + text + "</span>";
 }
 
-// Let Qt write the Markdown structure. Replace only runs its writer cannot
-// express.
-inline QString write(QTextDocument *doc) {
+QString write(QTextDocument *doc) {
   struct Replacement {
     int pos, length;
     QString text;
@@ -598,4 +538,5 @@ inline QString write(QTextDocument *doc) {
   }
   return result;
 }
+
 } // namespace Markdown

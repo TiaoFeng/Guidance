@@ -1,0 +1,131 @@
+#pragma once
+#include "formatting.h"
+#include "guidance_highlighter.h"
+#include "office.h"
+#include "writing_page.h"
+#include <QFrame>
+#include <QIcon>
+#include <QKeySequence>
+#include <QStringList>
+#include <QTextCursor>
+#include <QTextFormat>
+#include <QTimer>
+#include <functional>
+#include <qmarkdowntextedit.h>
+
+class QMenuBar;
+class QListWidgetItem;
+class QTextDocument;
+class QAction;
+
+class Editor : public QFrame {
+  WritingPage *page = new WritingPage;
+  Formatting formatting{page};
+  Office *office = new Office(page, &formatting);
+  QMarkdownTextEdit *source = new GuidanceSourceEdit;
+  QStackedWidget *pages = new QStackedWidget;
+  QToolBar *tools = new QToolBar;
+  QToolBar *tableTools = new QToolBar;
+  QToolBar *codeTools = new QToolBar;
+  QToolBar *inlineTools = new QToolBar;
+  QToolBar *sourceExtraTools = nullptr;
+  QToolButton *modeButton = nullptr;
+  QAction *language = nullptr;
+  QTimer outlineTimer;
+  // Rich/source serialization is debounced: textChanged only marks
+  // the visible document dirty, and a single 120ms timer coalesces
+  // a burst of keystrokes into one Markdown+rich serialization.
+  // flushPendingEdits() forces the pending serialization out at
+  // every point where the content is about to be consumed
+  // elsewhere (save, entry switch, mode switch, load); without it
+  // the last keystrokes would be lost when the pending timer is
+  // stopped by a page switch or the window closes.
+  QTimer serializeTimer;
+  bool serializePending = false;
+  QAction *bold, *italic, *strike;
+  bool loading = false;
+  QString markdown, html;
+  QToolButton *scale = new QToolButton;
+  QStringList appliedDefaultQueue;
+  QString appliedEnglishOverride;
+  bool applyingScriptFonts = false;
+  qreal baseSize = QFontInfo(page->font()).pointSizeF();
+  int zoomSteps = 0;
+  int wheelDelta = 0;
+  QWidget *navPane = new QWidget;
+  QListWidget *outline = new QListWidget;
+
+  static int &cursorFlashDefault();
+  void refreshSourceHighlightFormats();
+  void applyCursorOptions();
+  void setCursorBlink(bool on);
+  void trimUndoStacks();
+  void configureUndoLimit();
+  void applyMarginPreset();
+  void customizeMarginPresets();
+  void zoom(int steps);
+  void applyDefaultScriptFonts();
+  void applyGlobal();
+
+public:
+  QIcon icon(const QString &path) const;
+
+private:
+  void spaceParagraphs();
+  double headingSize(int level) const;
+  void normalizeHeadings();
+  void updateOutline();
+  void goToHeading(QListWidgetItem *item);
+  void render();
+  void showSource(bool raw);
+  void codeAppearance(QTextBlockFormat &format);
+  bool hasInlineCode() const;
+  void updateContext();
+  QTextCursor codeRange();
+  void exitCode();
+  void blockStyle(bool code, QString lang = {});
+  void codeActions();
+  void task();
+  static void rememberInlineBase(QTextCharFormat &f);
+  static bool restoreInlineBase(QTextCharFormat &f);
+  void setInlineCode(bool enable);
+  void toggleInlineCode();
+  void extraTools(QToolBar *bar);
+  void syncTools();
+  void heading(int level);
+  void list(QTextListFormat::Style type);
+  QAction *toggle(const QString &name, QKeySequence key,
+                  std::function<void(QTextCharFormat &, bool)> change);
+  void insertLink();
+  bool eventFilter(QObject *object, QEvent *event) override;
+
+public:
+  std::function<void(const QString &, const QString &)> edited;
+  void setupFileActions(std::function<void()> create,
+                        std::function<void()> save);
+  QMenuBar *takeMenuBar();
+  void setupResetLayout(std::function<void()> reset);
+  void setupDataLocation(std::function<bool(const QString &)> choose);
+  void resetLayoutState();
+  QList<QToolBar *> toolbars() const;
+  QList<QToolBar *> contextToolbars() const;
+  void syncToolbarChecks();
+  void matchMenuBarStyle();
+  void refreshContext();
+  explicit Editor();
+  bool isSourceMode() const;
+  void setSourceMode(bool raw);
+  // The currently visible editor's document and cursor. Office uses
+  // these for find/replace so search never touches the hidden page.
+  QTextDocument *activeDocument() const;
+  QTextCursor activeCursor() const;
+  void setActiveCursor(const QTextCursor &cursor);
+  void focusActiveEditor();
+  Office *officeWidget() const;
+  // Serialize pending edits now and deliver them through edited().
+  // Returns true when a pending serialization was flushed. No-op
+  // while loading (load-time text changes never mark pending, and
+  // every flush point flushes before loading is set).
+  bool flushPendingEdits();
+  void load(const QString &body, const QString &rich);
+};

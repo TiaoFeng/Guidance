@@ -1,0 +1,138 @@
+#pragma once
+#include <QHash>
+#include <QLineEdit>
+#include <QTextCharFormat>
+#include <QToolButton>
+#include <QWidget>
+#include <QtPrintSupport>
+#include <QtWidgets>
+#include <functional>
+
+class QTextEdit;
+class Formatting;
+
+
+class ElidedLineEdit : public QLineEdit {
+public:
+  using QLineEdit::QLineEdit;
+
+protected:
+  void paintEvent(QPaintEvent *event) override;
+};
+
+class FormatPainterButton : public QToolButton {
+public:
+  std::function<void()> singleClick;
+  std::function<void()> doubleClick;
+  bool ignoreNextRelease = false;
+  explicit FormatPainterButton(QWidget *parent = nullptr);
+
+protected:
+  void mouseReleaseEvent(QMouseEvent *event) override;
+  void mouseDoubleClickEvent(QMouseEvent *event) override;
+};
+
+class Office : public QWidget {
+  QTextEdit *page;
+  Formatting *formatting;
+  QMenuBar *menus = new QMenuBar;
+  QToolBar *standard = new QToolBar("常用");
+  QToolBar *formatBar = nullptr, *extraBar = nullptr, *tableBar = nullptr,
+           *codeBar = nullptr, *inlineBar = nullptr, *zoomBar = nullptr;
+  QHash<QToolBar *, QAction *> visibilityChecks;
+  QComboBox *family = new QComboBox, *size = new QComboBox,
+            *styles = new QComboBox;
+  QLabel *status = new QLabel;
+  QLineEdit *findText = new QLineEdit, *replacement = new QLineEdit;
+  QCheckBox *matchCase = new QCheckBox("区分大小写");
+  QWidget *search = new QWidget;
+  QTextCharFormat brush;
+  QAction *painter = nullptr;
+  // Menus and the search-related actions whose enabled state the
+  // source-mode switch drives (see updateSourceModeActions).
+  QMenu *fileMenu = nullptr, *editMenu = nullptr, *insertMenu = nullptr,
+        *formatMenu = nullptr, *toolsMenu = nullptr, *tableMenu = nullptr;
+  QAction *findAction = nullptr, *replaceAction = nullptr,
+          *undoLimitAction = nullptr;
+  // Enabled states captured on entering source mode, restored on
+  // leaving it (undo/redo availability is signal-driven and must
+  // not be reset to enabled unconditionally).
+  bool sourceActionsTaken = false;
+  QHash<QAction *, bool> savedActionEnabled;
+  bool painterActive = false;
+  bool painterLocked = false;
+  bool painterApplying = false;
+  std::function<void()> applyPainterSelection;
+  QActionGroup *alignments = new QActionGroup(this);
+  QPrinter printer{QPrinter::HighResolution};
+  QFont defaultFont() const;
+  static QIcon image(QString name, QIcon fallback = {});
+  static QIcon colorSwatchIcon(const QColor &color);
+  void applyMenuBarStyle(const QColor &sampled = {});
+  void matchMenuBarToToolbar();
+  static void decorate(QAction *action, const QString &name);
+  void fillFonts();
+  void changeFont(bool changeSize);
+  void paragraph();
+  void openFile();
+  void exportFile(QString type);
+  // Search acts on the currently visible editor, supplied by Editor
+  // through the activeDocument/activeCursor/setActiveCursor callbacks
+  // below. Office never decides which page is showing; without those
+  // callbacks it falls back to the rich-text page it was built with.
+  QTextDocument *searchDocument() const;
+  QTextCursor searchCursor() const;
+  void setSearchCursor(const QTextCursor &cursor);
+  void buildSearch();
+public:
+  // Source mode formally supports searching: the file, insert,
+  // format, tools and table menus go away, but the edit menu and
+  // the standard toolbar stay usable with only Find, Replace and
+  // the undo-limit action enabled (per action, since those actions
+  // are shared between the menu and the toolbar). The status line
+  // and the search bar stay visible in both modes. Editor calls
+  // this from its mode switch, which also covers programmatic
+  // switches that never fire the mode button's toggled signal.
+  void updateSourceModeActions(bool on);
+  void sync();
+
+public:
+  std::function<void()> save, newEntry, resetLayout;
+  std::function<void(int)> setMarginPreset;
+  std::function<void()> editMarginPresets, openFontOptions, configureUndoLimit;
+  std::function<void(bool)> setFitLargeImages;
+  std::function<void()> copyRich, copyPlain, pasteRich, pastePlain;
+  std::function<bool(const QString &)> chooseDataLocation;
+  std::function<void(bool)> navigation, cursorBlink, blockCursor;
+  // Currently visible editor, wired up by Editor. When unset the
+  // search helpers above fall back to the rich-text page.
+  std::function<QTextDocument *()> activeDocument;
+  std::function<QTextCursor()> activeCursor;
+  std::function<void(const QTextCursor &)> setActiveCursor;
+  std::function<void()> focusActiveEditor;
+  QAction *navAction = nullptr;
+  QMenuBar *menuWidget() const;
+  void matchMenuBarStyle();
+  QList<QToolBar *> toolbars() const;
+  QList<QToolBar *> contextToolbars() const;
+  void syncToolbarChecks();
+  void setSearchText(const QString &text);
+  QString searchText() const;
+  void setReplacementText(const QString &text);
+  void setMatchCase(bool on);
+  QString statusText() const;
+  // Transient status-line notice (replaced by the next sync).
+  void flashStatus(const QString &message);
+  bool isSearchVisible() const;
+  bool isStatusVisible() const;
+  void runFind(bool backwards = false);
+  void runReplace();
+  void runReplaceAll();
+  void showSearch();
+  explicit Office(QTextEdit *p, Formatting *f);
+  bool eventFilter(QObject *watched, QEvent *event) override;
+  void build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
+             QToolBar *tables, QToolBar *code, QToolBar *inlineTools,
+             QToolButton *mode, QToolBar *zoom,
+             std::function<void(int)> heading);
+};
