@@ -367,6 +367,11 @@ class Diary : public QMainWindow {
       event->ignore();
       return;
     }
+    // Only a successfully saved diary may record its selection, so
+    // the restored entry on the next start is one that reached disk.
+    persistLastSelectedEntryFile(
+        true, active ? active->data(0, EntryFile).toString() : QString(),
+        QFileInfo(path).absolutePath());
     // Images whose reference count has dropped to zero are kept for the
     // session so Ctrl+Z still works; finally release them on close.
     cleanupUnusedAssets();
@@ -790,7 +795,10 @@ public:
     }
     tree->sortAbout();
     tree->expandAll();
-    if (tree->topLevelItemCount())
+    if (Item *restored = restoredLastSelectedEntry(
+            tree->invisibleRootItem(), QFileInfo(path).absolutePath()))
+      selectRestoredEntry(tree, branch, restored);
+    else if (tree->topLevelItemCount())
       tree->setCurrentItem(tree->topLevelItem(0));
     else {
       branch->showBranch(nullptr);

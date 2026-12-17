@@ -55,7 +55,7 @@ if(GUIDANCE_BUILD_TESTS)
     set_target_properties(security_tests PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
     target_link_libraries(security_tests PRIVATE Qt6::Test Qt6::Widgets
                                                      Qt6::Svg Qt6::PrintSupport
-                                                     Qt6::GuiPrivate)
+                                                     Qt6::GuiPrivate ICU::i18n ICU::uc)
     target_compile_features(security_tests PRIVATE cxx_std_17)
     add_custom_command(TARGET security_tests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

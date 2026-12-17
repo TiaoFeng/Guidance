@@ -1,6 +1,7 @@
 // Regression tests for security boundaries. All fixtures are synthetic.
 #include "document.h"
 #include "editor.h"
+#include "tree.h"
 #include "assetrefs.h"
 #include "formatting.h"
 #include "undohistory.h"
@@ -2001,6 +2002,176 @@ private slots:
     QVERIFY(editor.activeDocument()
                 ->toPlainText()
                 .contains(QStringLiteral("One beta X")));
+  }
+
+  void lastSelectedEntryRestoresTopAndChild() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+
+    Tree tree;
+    Branch branch(&tree);
+    auto *top = new Entry(tree.invisibleRootItem(), QStringLiteral("Alpha"));
+    top->setData(0, EntryFile, QStringLiteral("entries/alpha.json"));
+    auto *child = new Entry(top, QStringLiteral("Beta"));
+    child->setData(0, EntryFile, QStringLiteral("entries/beta.json"));
+    auto *second = new Entry(tree.invisibleRootItem(),
+                             QStringLiteral("Gamma"));
+    second->setData(0, EntryFile, QStringLiteral("entries/gamma.json"));
+    tree.expandAll();
+
+    // A second-level entry is selected again after a restart, with
+    // the first-level entry current in the tree and the child current
+    // in the branch column.
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/beta.json"), dir.path()));
+    Item *restored = restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                               dir.path());
+    QCOMPARE(restored, child);
+    selectRestoredEntry(&tree, &branch, restored);
+    QCOMPARE(tree.currentItem(), top);
+    QCOMPARE(branch.current(), child);
+
+    // A first-level entry restores with no branch selection.
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/alpha.json"), dir.path()));
+    restored = restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                         dir.path());
+    QCOMPARE(restored, top);
+    selectRestoredEntry(&tree, &branch, restored);
+    QCOMPARE(tree.currentItem(), top);
+    QVERIFY(branch.current() == nullptr);
+
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/gamma.json"), dir.path()));
+    restored = restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                         dir.path());
+    QCOMPARE(restored, second);
+    selectRestoredEntry(&tree, &branch, restored);
+    QCOMPARE(tree.currentItem(), second);
+  }
+
+  void lastSelectedEntryRejectsInvalidOrUnloadedIdentifiers() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(dir.path(), "ghost.json",
+                           QStringLiteral("ghost")));
+
+    Tree tree;
+    auto *top = new Entry(tree.invisibleRootItem(), QStringLiteral("Alpha"));
+    top->setData(0, EntryFile, QStringLiteral("entries/alpha.json"));
+
+    const QStringList invalid = {
+        QString(),
+        QStringLiteral("."),
+        QStringLiteral("entries"),
+        QStringLiteral("entries/"),
+        QStringLiteral("entries/../secret.json"),
+        QStringLiteral("../entries/alpha.json"),
+        QStringLiteral("../../etc/passwd"),
+        QStringLiteral("/absolute/entries/alpha.json"),
+        QStringLiteral("C:/temp/entries/alpha.json"),
+        QStringLiteral("//server/share/entries/alpha.json"),
+        QDir(dir.path()).filePath("entries/alpha.json"),
+        QStringLiteral("assets/alpha.json"),
+        QStringLiteral("entries\\alpha.json"),
+        QStringLiteral("entries/../../etc/passwd"),
+    };
+    for (const QString &saved : invalid) {
+      QCOMPARE(validatedLastSelectedEntryFile(saved, dir.path()),
+               QString());
+      preferences().setValue(lastSelectedEntryPreferenceKey(dir.path()),
+                             saved);
+      QVERIFY2(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                         dir.path()) == nullptr,
+               qPrintable(saved));
+    }
+
+    // A well-formed identifier whose file exists on disk but which
+    // was never loaded into the tree must not be selected: restore
+    // only ever looks inside the loaded set, never at the saved path.
+    QCOMPARE(validatedLastSelectedEntryFile(
+                 QStringLiteral("entries/ghost.json"), dir.path()),
+             QStringLiteral("entries/ghost.json"));
+    preferences().setValue(lastSelectedEntryPreferenceKey(dir.path()),
+                           QStringLiteral("entries/ghost.json"));
+    QVERIFY(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                      dir.path()) == nullptr);
+    preferences().setValue(lastSelectedEntryPreferenceKey(dir.path()),
+                           QStringLiteral("entries/missing.json"));
+    QVERIFY(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                      dir.path()) == nullptr);
+
+    // An empty index has nothing to restore.
+    preferences().setValue(lastSelectedEntryPreferenceKey(dir.path()),
+                           QStringLiteral("entries/alpha.json"));
+    Tree emptyTree;
+    QVERIFY(restoredLastSelectedEntry(emptyTree.invisibleRootItem(),
+                                      dir.path()) == nullptr);
+    QVERIFY(restoredLastSelectedEntry(nullptr, dir.path()) == nullptr);
+    preferences().remove(lastSelectedEntryPreferenceKey(dir.path()));
+  }
+
+  void lastSelectedEntryIsPerDirectoryAndSavedOnlyAfterDiarySave() {
+    QTemporaryDir dirA;
+    QTemporaryDir dirB;
+    QVERIFY(dirA.isValid());
+    QVERIFY(dirB.isValid());
+
+    Tree tree;
+    auto *top = new Entry(tree.invisibleRootItem(), QStringLiteral("Alpha"));
+    top->setData(0, EntryFile, QStringLiteral("entries/alpha.json"));
+    auto *second = new Entry(tree.invisibleRootItem(),
+                             QStringLiteral("Gamma"));
+    second->setData(0, EntryFile, QStringLiteral("entries/gamma.json"));
+
+    const QString keyA = lastSelectedEntryPreferenceKey(dirA.path());
+    const QString keyB = lastSelectedEntryPreferenceKey(dirB.path());
+    QVERIFY(!keyA.isEmpty());
+    QVERIFY(keyA != keyB);
+    // Trailing separators spell the same directory.
+    QCOMPARE(lastSelectedEntryPreferenceKey(dirA.path() + QStringLiteral("/")),
+             keyA);
+    QCOMPARE(lastSelectedEntryPreferenceKey(dirA.path() + QStringLiteral("/.")),
+             keyA);
+
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/alpha.json"), dirA.path()));
+    QCOMPARE(preferences().value(keyA).toString(),
+             QStringLiteral("entries/alpha.json"));
+    QVERIFY(preferences().value(keyB).isNull());
+    // Switching data directory must not apply the old directory's
+    // selection there, even when the same relative entry exists.
+    QVERIFY(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                      dirB.path()) == nullptr);
+    QCOMPARE(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                       dirA.path()),
+             top);
+
+    // A failed diary save must not replace the recorded selection.
+    QVERIFY(!persistLastSelectedEntryFile(
+        false, QStringLiteral("entries/gamma.json"), dirA.path()));
+    QCOMPARE(preferences().value(keyA).toString(),
+             QStringLiteral("entries/alpha.json"));
+
+    // Each directory keeps its own record after both have been used.
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/gamma.json"), dirB.path()));
+    QCOMPARE(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                       dirB.path()),
+             second);
+    QCOMPARE(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                       dirA.path()),
+             top);
+
+    // Saving no selection (or an invalid one) clears only that key.
+    QVERIFY(!persistLastSelectedEntryFile(true, QString(), dirA.path()));
+    QVERIFY(preferences().value(keyA).isNull());
+    QCOMPARE(preferences().value(keyB).toString(),
+             QStringLiteral("entries/gamma.json"));
+    QVERIFY(!persistLastSelectedEntryFile(
+        true, QStringLiteral("../evil.json"), dirB.path()));
+    QVERIFY(preferences().value(keyB).isNull());
   }
 };
 
