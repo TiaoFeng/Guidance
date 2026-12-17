@@ -116,28 +116,6 @@ private slots:
     QVERIFY(!html.contains(QStringLiteral("a&amp;b")));
   }
 
-  void downloadUrlPolicy() {
-    QVERIFY(isAllowedDownloadUrl(QUrl("https://example.com/a.png")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("http://example.com/a.png")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://127.0.0.1/a.png")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://10.0.0.5/a.png")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://192.168.1.1/a.png")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://[::1]/a.png")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://[::ffff:10.0.0.1]/a.png")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://foo.local/a.png")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://user:pw@example.com/a.png")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("file:///tmp/a.png")));
-    // Unspecified addresses and IPv4-mapped IPv6 loopback.
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://0.0.0.0/")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://[::]/")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://[::ffff:127.0.0.1]/")));
-    QVERIFY(!isAllowedDownloadUrl(QUrl("https://[::ffff:0.0.0.0]/")));
-    QVERIFY(downloadHostBlocked(QStringLiteral(":::")));
-    QVERIFY(downloadHostBlocked(QStringLiteral("0.1.2.3")));
-    QVERIFY(!downloadHostBlocked(QStringLiteral("8.8.8.8")));
-    QVERIFY(!downloadHostBlocked(QStringLiteral("example.com")));
-  }
-
   void externalUrlPolicy() {
     QVERIFY(isAllowedExternalUrl(QUrl("https://example.com/")));
     QVERIFY(isAllowedExternalUrl(QUrl("http://example.com/")));
@@ -166,6 +144,154 @@ private slots:
              QUrl("http://example.com/"));
     QCOMPARE(allowedExternalUrlFromHref("mailto:a@example.com"),
              QUrl("mailto:a@example.com"));
+  }
+
+  void embeddedImageSourceRejectsRemoteAndLocalPaths() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    // No source may trigger a network request or a local read
+    // outside an existing assets/ file.
+    for (const QString &src :
+         {QStringLiteral("https://example.com/a.png"),
+          QStringLiteral("http://example.com/a.png"),
+          QStringLiteral("//example.com/a.png"),
+          QStringLiteral("file:///tmp/a.png"),
+          QStringLiteral("file:///etc/passwd.png"),
+          QStringLiteral("../secret.png"),
+          QStringLiteral("/etc/passwd.png"),
+          QStringLiteral("data:image/png,not-base64-header")}) {
+      QVERIFY2(saveEmbeddedImageSource(src).isEmpty(), qPrintable(src));
+    }
+    QFile existing(QDir(dir.path()).filePath("assets/existing.png"));
+    QVERIFY(existing.open(QIODevice::WriteOnly));
+    QVERIFY(existing.write("not really a png") > 0);
+    existing.close();
+    QCOMPARE(saveEmbeddedImageSource("assets/existing.png"),
+             QStringLiteral("assets/existing.png"));
+    QVERIFY(saveEmbeddedImageSource("assets/missing.png").isEmpty());
+  }
+
+  void embeddedImageSourceAcceptsValidDataImage() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage source(16, 16, QImage::Format_ARGB32);
+    source.fill(Qt::red);
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    QVERIFY(source.save(&buffer, "PNG"));
+    const QString dataUrl = QStringLiteral("data:image/png;base64,") +
+                            QString::fromLatin1(bytes.toBase64());
+    const QString stored = saveEmbeddedImageSource(dataUrl);
+    QVERIFY(!stored.isEmpty());
+    QVERIFY(stored.startsWith(QStringLiteral("assets/")));
+    QVERIFY(!resolveAssetFile(stored).isEmpty());
+  }
+
+  void embeddedImageSourceRejectsSvgOversizedAndInvalidBase64() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    const QByteArray svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" "
+        "height=\"4\"><rect width=\"4\" height=\"4\"/></svg>";
+    QVERIFY(saveEmbeddedImageSource(
+                QStringLiteral("data:image/svg+xml;base64,") +
+                QString::fromLatin1(svg.toBase64()))
+                .isEmpty());
+    QVERIFY(saveEmbeddedImageSource(
+                QStringLiteral("data:image/png;base64,!!!not-base64!!!"))
+                .isEmpty());
+    // Forged PNG header declaring 10000x10000 pixels (> pixel cap).
+    QByteArray png("\x89PNG\r\n\x1a\n", 8);
+    auto put32 = [&png](quint32 v) {
+      png.append(char(v >> 24));
+      png.append(char(v >> 16));
+      png.append(char(v >> 8));
+      png.append(char(v));
+    };
+    put32(13);
+    png.append("IHDR");
+    put32(10000);
+    put32(10000);
+    png.append(char(8));
+    png.append(char(6));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(QByteArray(4, '\0'));
+    QVERIFY(saveEmbeddedImageSource(
+                QStringLiteral("data:image/png;base64,") +
+                QString::fromLatin1(png.toBase64()))
+                .isEmpty());
+  }
+
+  void localizeEmbeddedImagesOnlyRewritesDataImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    auto dataUrlFor = [](const QColor &color) {
+      QImage image(8, 8, QImage::Format_ARGB32);
+      image.fill(color);
+      QByteArray bytes;
+      QBuffer buffer(&bytes);
+      buffer.open(QIODevice::WriteOnly);
+      if (!image.save(&buffer, "PNG"))
+        return QString();
+      return QStringLiteral("data:image/png;base64,") +
+             QString::fromLatin1(bytes.toBase64());
+    };
+    const QString valid = dataUrlFor(QColor(Qt::blue));
+    QVERIFY(!valid.isEmpty());
+    const QString html =
+        QStringLiteral("<p>x</p><img src=\"https://example.com/a.png\">"
+                       "<img src=\"%1\">"
+                       "<img src=\"file:///tmp/a.png\">")
+            .arg(valid);
+    const QString localized = localizeEmbeddedImagesInHtml(html);
+    // The data: image is stored; remote/file images are untouched
+    // here and are removed later by stripInvalidImages().
+    QVERIFY(!localized.contains(valid));
+    QVERIFY(localized.contains(QStringLiteral("src=\"assets/")));
+    QVERIFY(localized.contains(QStringLiteral("https://example.com/a.png")));
+    QVERIFY(localized.contains(QStringLiteral("file:///tmp/a.png")));
+    // The attempt cap bounds decoding work for oversized HTML.
+    QString many;
+    for (int i = 0; i < 21; ++i)
+      many += QStringLiteral("<img src=\"%1\">")
+                  .arg(dataUrlFor(QColor(i, i * 3, i * 7)));
+    const QString capped = localizeEmbeddedImagesInHtml(many);
+    QCOMPARE(capped.count(QStringLiteral("data:image/png;base64,")), 1);
   }
 
   void trackedEntryCleanupOnlyRemovesTrackedStaleFiles() {

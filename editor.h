@@ -2,10 +2,6 @@
 #include "document.h"
 #include "office.h"
 #include "undohistory.h"
-#include <QEventLoop>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QSvgRenderer>
 #include <climits>
 #include <QtWidgets>
@@ -420,136 +416,15 @@ public:
       viewport()->update();
     }
   }
-  // Clipboard image sources are untrusted: already-stored assets are
-  // kept, data: URIs must be base64 images within the byte cap, and
-  // remote images must be HTTPS to public hosts (each redirect hop is
-  // revalidated). Local file URLs from clipboard HTML are not read.
-  QString copyImageSourceToAsset(const QString &source,
-                                 const QUrl &baseUrl = {}) {
-    const QString src = source.trimmed();
-    if (src.isEmpty())
-      return {};
-    if (!safeAssetRelativePath(src).isEmpty())
-      return resolveAssetFile(src).isEmpty()
-                 ? QString()
-                 : safeAssetRelativePath(src);
-    QImage image;
-    if (src.startsWith("data:", Qt::CaseInsensitive)) {
-      const int comma = src.indexOf(',');
-      if (comma < 0)
-        return {};
-      const QString header = src.left(comma).toLower();
-      if (!header.startsWith("data:image/") || header.contains("svg") ||
-          !header.contains(";base64"))
-        return {};
-      const QString payload = src.mid(comma + 1);
-      if (payload.size() > kMaxImageBytes / 3 * 4 + 1024)
-        return {};
-      const auto decoded = QByteArray::fromBase64Encoding(
-          payload.toLatin1(),
-          QByteArray::Base64Option::AbortOnBase64DecodingErrors);
-      if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok ||
-          !decodeBoundedImageData(decoded.decoded, false, image))
-        return {};
-    } else {
-      QUrl url(src);
-      if (src.startsWith("//"))
-        url = QUrl(QStringLiteral("https:") + src);
-      else if (url.isRelative() && baseUrl.isValid())
-        url = baseUrl.resolved(url);
-      for (int hop = 0; hop < 5 && image.isNull(); ++hop) {
-        if (!isAllowedDownloadUrl(url))
-          return {};
-        QNetworkAccessManager manager;
-        QNetworkRequest request(url);
-        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-                             QNetworkRequest::ManualRedirectPolicy);
-        request.setHeader(QNetworkRequest::UserAgentHeader,
-                          "Mozilla/5.0 Guidance");
-        request.setRawHeader("Accept", "image/*");
-        QNetworkReply *reply = manager.get(request);
-        bool tooLarge = false;
-        connect(reply, &QNetworkReply::downloadProgress, this,
-                [&, reply](qint64 bytesReceived, qint64) {
-                  if (bytesReceived > kMaxImageBytes) {
-                    tooLarge = true;
-                    reply->abort();
-                  }
-                });
-        QEventLoop loop;
-        QTimer timer;
-        timer.setSingleShot(true);
-        connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-        connect(&timer, &QTimer::timeout, reply, &QNetworkReply::abort);
-        timer.start(8000);
-        if (reply->isRunning())
-          loop.exec();
-        const QVariant redirect =
-            reply->attribute(QNetworkRequest::RedirectionTargetAttribute);
-        const bool failed = tooLarge || reply->error() != QNetworkReply::NoError;
-        QByteArray bytes;
-        if (!failed && !redirect.isValid())
-          bytes = reply->readAll();
-        reply->deleteLater();
-        if (redirect.isValid()) {
-          url = url.resolved(redirect.toUrl());
-          continue;
-        }
-        if (failed || bytes.isEmpty() || bytes.size() > kMaxImageBytes ||
-            !decodeBoundedImageData(bytes, false, image))
-          return {};
-      }
-      if (image.isNull())
-        return {};
-    }
-    return Formatting::saveAsset(image);
+  // Clipboard image sources are untrusted: never fetch them. Only
+  // an existing assets/ file or a strictly validated data: image
+  // (see saveEmbeddedImageSource) is kept; remote, protocol-relative
+  // and file:// sources return empty and are stripped after insert.
+  QString copyImageSourceToAsset(const QString &source) {
+    return saveEmbeddedImageSource(source);
   }
   QString localizeHtmlImages(const QString &html) {
-    static const QRegularExpression tagRe(
-        "<img\\b[^>]*>", QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression srcRe(
-        "\\bsrc\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
-        QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression baseRe(
-        "<base\\b[^>]*\\bhref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
-        QRegularExpression::CaseInsensitiveOption);
-    QUrl baseUrl;
-    const auto baseMatch = baseRe.match(html);
-    if (baseMatch.hasMatch()) {
-      QString href = baseMatch.captured(1);
-      if (href.isEmpty())
-        href = baseMatch.captured(2);
-      if (href.isEmpty())
-        href = baseMatch.captured(3);
-      baseUrl = QUrl(href);
-    }
-    QString result;
-    int last = 0;
-    int attempts = 0;
-    auto it = tagRe.globalMatch(html);
-    while (it.hasNext() && attempts < 20) {
-      const auto match = it.next();
-      const QString tag = match.captured(0);
-      const auto srcMatch = srcRe.match(tag);
-      if (!srcMatch.hasMatch())
-        continue;
-      QString src = srcMatch.captured(1);
-      if (src.isEmpty())
-        src = srcMatch.captured(2);
-      if (src.isEmpty())
-        src = srcMatch.captured(3);
-      ++attempts;
-      const QString stored = copyImageSourceToAsset(src, baseUrl);
-      if (stored.isEmpty())
-        continue;
-      QString newTag = tag;
-      newTag.replace(srcMatch.capturedStart(), srcMatch.capturedLength(),
-                     "src=\"" + stored + "\"");
-      result += html.mid(last, match.capturedStart() - last) + newTag;
-      last = match.capturedEnd();
-    }
-    result += html.mid(last);
-    return result;
+    return localizeEmbeddedImagesInHtml(html);
   }
   void copyPlain() {
     auto c = textCursor();

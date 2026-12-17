@@ -1,7 +1,6 @@
 #pragma once
 #include "markdown.h"
 #include <QDesktopServices>
-#include <QHostAddress>
 #include <QImageReader>
 #include <QSet>
 
@@ -121,59 +120,6 @@ inline bool decodeBoundedImageFile(const QString &path, bool allowSvg,
     return false;
   QImageReader reader(path);
   return decodeBoundedImage(reader, allowSvg, image);
-}
-
-inline bool downloadHostBlocked(const QString &host) {
-  const QString lower = host.toLower();
-  if (lower.isEmpty() || lower == "localhost" ||
-      lower.endsWith(".localhost") || lower.endsWith(".local"))
-    return true;
-  QHostAddress address;
-  if (!address.setAddress(host)) {
-    // A host containing ':' was meant as an IPv6 literal; if it does
-    // not parse, refuse it instead of treating it as a DNS name.
-    return host.contains(QChar(':'));
-  }
-  // Normalize by address family first: IPv4-mapped IPv6 literals
-  // (::ffff:a.b.c.d) must be judged as the embedded IPv4 address,
-  // otherwise ::ffff:127.0.0.1 slips past the loopback checks.
-  QHostAddress normalized = address;
-  if (address.protocol() == QAbstractSocket::IPv6Protocol) {
-    const auto bytes = address.toIPv6Address();
-    bool mapped = bytes.c[10] == 0xff && bytes.c[11] == 0xff;
-    for (int i = 0; mapped && i < 10; ++i)
-      mapped = bytes.c[i] == 0;
-    if (mapped)
-      normalized = QHostAddress(address.toIPv4Address());
-  }
-  if (normalized.isLoopback() || normalized.isLinkLocal() ||
-      normalized.isMulticast())
-    return true;
-  static const QList<QPair<const char *, int>> blockedNets = {
-      {"0.0.0.0", 8},        {"10.0.0.0", 8},       {"127.0.0.0", 8},
-      {"172.16.0.0", 12},    {"192.168.0.0", 16},   {"100.64.0.0", 10},
-      {"169.254.0.0", 16},   {"192.0.0.0", 24},     {"198.18.0.0", 15},
-      {"198.51.100.0", 24},  {"203.0.113.0", 24},   {"240.0.0.0", 4},
-      {"::", 128},           {"fc00::", 7},         {"fe80::", 10},
-      {"ff00::", 8},         {"2001:db8::", 32}};
-  for (const auto &[net, prefix] : blockedNets) {
-    const QHostAddress base(net);
-    if (base.protocol() != normalized.protocol())
-      continue;
-    if (normalized.isInSubnet({base, prefix}))
-      return true;
-  }
-  return false;
-}
-
-// Clipboard/network image downloads: HTTPS to public hosts only.
-// Note: a public hostname resolving to a private address (DNS
-// rebinding) is not fully preventable at this layer; the literal
-// checks above cover the direct-address cases.
-inline bool isAllowedDownloadUrl(const QUrl &url) {
-  return url.isValid() && url.scheme() == "https" && !url.host().isEmpty() &&
-         url.userName().isEmpty() && url.password().isEmpty() &&
-         !downloadHostBlocked(url.host());
 }
 
 inline bool isAllowedExternalUrl(const QUrl &url) {
@@ -973,3 +919,80 @@ public:
     page->setFocus();
   }
 };
+
+// Clipboard image sources are untrusted and must never trigger a
+// network request or a local-file read. Only an existing assets/
+// file or a strictly validated data:image/*;base64 URI (byte,
+// pixel and decode limits, no SVG) is stored; every other source
+// (http/https, protocol-relative, file://, relative paths ...) is
+// rejected here and left for stripInvalidImages() to remove.
+inline QString saveEmbeddedImageSource(const QString &source) {
+  const QString src = source.trimmed();
+  if (src.isEmpty())
+    return {};
+  const QString safe = safeAssetRelativePath(src);
+  if (!safe.isEmpty())
+    return resolveAssetFile(src).isEmpty() ? QString() : safe;
+  if (!src.startsWith("data:", Qt::CaseInsensitive))
+    return {};
+  const int comma = src.indexOf(',');
+  if (comma < 0)
+    return {};
+  const QString header = src.left(comma).toLower();
+  if (!header.startsWith("data:image/") || header.contains("svg") ||
+      !header.contains(";base64"))
+    return {};
+  const QString payload = src.mid(comma + 1);
+  if (payload.size() > kMaxImageBytes / 3 * 4 + 1024)
+    return {};
+  const auto decoded = QByteArray::fromBase64Encoding(
+      payload.toLatin1(),
+      QByteArray::Base64Option::AbortOnBase64DecodingErrors);
+  if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok)
+    return {};
+  QImage image;
+  if (!decodeBoundedImageData(decoded.decoded, false, image))
+    return {};
+  return Formatting::saveAsset(image);
+}
+
+// Rewrite acceptable data: <img> sources in clipboard HTML to
+// stored assets/ files. Other <img> tags are left untouched for
+// stripInvalidImages() after insertion. The attempt cap bounds
+// decoding work for oversized crafted HTML.
+inline QString localizeEmbeddedImagesInHtml(const QString &html) {
+  static const QRegularExpression tagRe(
+      "<img\\b[^>]*>", QRegularExpression::CaseInsensitiveOption);
+  static const QRegularExpression srcRe(
+      "\\bsrc\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
+      QRegularExpression::CaseInsensitiveOption);
+  QString result;
+  int last = 0;
+  int attempts = 0;
+  auto it = tagRe.globalMatch(html);
+  while (it.hasNext() && attempts < 20) {
+    const auto match = it.next();
+    const QString tag = match.captured(0);
+    const auto srcMatch = srcRe.match(tag);
+    if (!srcMatch.hasMatch())
+      continue;
+    QString src = srcMatch.captured(1);
+    if (src.isEmpty())
+      src = srcMatch.captured(2);
+    if (src.isEmpty())
+      src = srcMatch.captured(3);
+    if (!src.trimmed().startsWith("data:", Qt::CaseInsensitive))
+      continue;
+    ++attempts;
+    const QString stored = saveEmbeddedImageSource(src);
+    if (stored.isEmpty())
+      continue;
+    QString newTag = tag;
+    newTag.replace(srcMatch.capturedStart(), srcMatch.capturedLength(),
+                   "src=\"" + stored + "\"");
+    result += html.mid(last, match.capturedStart() - last) + newTag;
+    last = match.capturedEnd();
+  }
+  result += html.mid(last);
+  return result;
+}
