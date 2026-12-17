@@ -1322,6 +1322,246 @@ private slots:
     notDir.close();
     QVERIFY(resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
   }
+
+  void failedRecoveryPreservesIndexAndUntrackedEntries() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    const QString indexPath = QDir(dir.path()).filePath("diary.json");
+    const QByteArray indexContent = QByteArrayLiteral("{\"format\":2}");
+    {
+      QFile index(indexPath);
+      QVERIFY(index.open(QIODevice::WriteOnly));
+      QCOMPARE(index.write(indexContent), qint64(indexContent.size()));
+    }
+    QVERIFY(writeEntryFile(dir.path(), "A.json", QStringLiteral("a")));
+    QVERIFY(writeEntryFile(dir.path(), "E.json", QStringLiteral("e")));
+
+    // A failed recovery attempt must leave the original index byte
+    // for byte intact and create no corrupt-index copy.
+    const auto failed = recoverThenPreserve(
+        [] { return false; },
+        [&] { return moveCorruptIndexAside(dir.path(), indexPath); });
+    QVERIFY(!failed.recovered);
+    QVERIFY(!failed.preserved);
+    QVERIFY(QFile::exists(indexPath));
+    {
+      QFile index(indexPath);
+      QVERIFY(index.open(QIODevice::ReadOnly));
+      QCOMPARE(index.readAll(), indexContent);
+    }
+    QVERIFY(QDir(dir.path())
+                .entryList({QStringLiteral("diary.corrupt-*.json")})
+                .isEmpty());
+
+    // Successful recovery moves the original aside unchanged; the
+    // untracked entry file (never loaded this session) survives the
+    // stale-tracked cleanup that removes A.json.
+    QString preservedPath;
+    const auto succeeded = recoverThenPreserve(
+        [] { return true; }, [&] {
+          return moveCorruptIndexAside(dir.path(), indexPath,
+                                       &preservedPath);
+        });
+    QVERIFY(succeeded.recovered);
+    QVERIFY(succeeded.preserved);
+    QVERIFY(!QFile::exists(indexPath));
+    {
+      QFile preserved(preservedPath);
+      QVERIFY(preserved.open(QIODevice::ReadOnly));
+      QCOMPARE(preserved.readAll(), indexContent);
+    }
+    const QSet<QString> tracked{QStringLiteral("entries/A.json")};
+    const QSet<QString> used;
+    for (const QString &rel : staleTrackedEntryFiles(tracked, used))
+      QVERIFY(QFile::remove(QDir(dir.path()).filePath(rel)));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/A.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/E.json")));
+  }
+
+  void entryAllocationAvoidsUnicodeAndCollidingNames() {
+    QCOMPARE(entryBaseNameForTitle(QStringLiteral("关于 照片")),
+             QStringLiteral("照片"));
+    QCOMPARE(entryBaseNameForTitle(QStringLiteral("关于 笔记  ")),
+             QStringLiteral("笔记"));
+    QCOMPARE(entryBaseNameForTitle(QStringLiteral("关于 笔记.")),
+             QStringLiteral("笔记"));
+    // Overlong titles truncate to 80 characters; two different long
+    // titles sharing that prefix must not allocate the same file.
+    const QString longBase = entryBaseNameForTitle(
+        QStringLiteral("关于 ") + QString(100, QChar(0x6807)) +
+        QStringLiteral("尾巴"));
+    QCOMPARE(longBase.size(), 80);
+    const QSet<QString> longUsed{
+        (QStringLiteral("entries/") + longBase + QStringLiteral(".json"))
+            .toCaseFolded()};
+    QCOMPARE(allocateEntryRelPath(longBase, longUsed),
+             QStringLiteral("entries/") + longBase +
+                 QStringLiteral("-2.json"));
+    // Unicode names collide with their case-folded forms and with
+    // untracked files already on disk.
+    const QSet<QString> photoUsed{QStringLiteral("entries/照片.json")};
+    QCOMPARE(allocateEntryRelPath(QStringLiteral("照片"), photoUsed),
+             QStringLiteral("entries/照片-2.json"));
+    const QSet<QString> disk{QStringLiteral("entries/照片.json")};
+    QCOMPARE(allocateEntryRelPath(QStringLiteral("照片"), {}, disk),
+             QStringLiteral("entries/照片-2.json"));
+    const QSet<QString> folded{QStringLiteral("entries/ä.json")};
+    QCOMPARE(allocateEntryRelPath(QStringLiteral("Ä"), folded),
+             QStringLiteral("entries/Ä-2.json"));
+  }
+
+  void richMetadataTruncatedAndOversizedDoNotCrash() {
+    // Truncated JSON inside a valid Base64 tail: decodes to no
+    // blocks, HTML is applied, no metadata is.
+    const QString truncatedJson =
+        QStringLiteral("<p>alpha</p>\n<!--Guidance:") +
+        QByteArrayLiteral("[{\"block\":0,\"heading\":2").toBase64() +
+        QStringLiteral("-->");
+    QTextDocument truncated;
+    QVERIFY(RichDocument::read(&truncated, truncatedJson));
+    QVERIFY(truncated.toPlainText().contains(QStringLiteral("alpha")));
+    QCOMPARE(truncated.findBlockByNumber(0).blockFormat().headingLevel(),
+             0);
+    // Invalid Base64: read refuses and leaves the document untouched.
+    QTextDocument untouched;
+    untouched.setPlainText(QStringLiteral("keep"));
+    QVERIFY(!RichDocument::read(
+        &untouched,
+        QStringLiteral("<p>alpha</p>\n<!--Guidance:!!!abc-->"
+                       )));
+    QCOMPARE(untouched.toPlainText(), QStringLiteral("keep"));
+    // Oversized encoded tail: refused by the 32 MiB cap, untouched.
+    const QString oversized =
+        QStringLiteral("<p>alpha</p>\n<!--Guidance:") +
+        QString(32 * 1024 * 1024 + 1, QChar('A')) +
+        QStringLiteral("-->");
+    QVERIFY(!RichDocument::read(&untouched, oversized));
+    QCOMPARE(untouched.toPlainText(), QStringLiteral("keep"));
+  }
+
+  void richHtmlBaseHrefStaysConfined() {
+    // A <base href> in stored/clipboard HTML must not retarget image
+    // resolution outside assets/: whatever survives parsing is
+    // either the plain assets/ok.png fragment or nothing at all.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    const QString rich =
+        QStringLiteral("<base href=\"https://example.com/evil/\">"
+                       "<p>hi</p><p><img src=\"assets/ok.png\"></p>"
+                       "\n<!--Guidance:") +
+        QJsonDocument(QJsonArray{}).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(RichDocument::read(&doc, rich));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("hi")));
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("https://example.com/"
+                                                  "evil/assets/ok.png")))
+                 .isValid());
+  }
+
+  void exportEmbedGateUsesValidatedAssetsOnly() {
+    // The HTML export embeds an image only when resolveAssetFile()
+    // accepts the fragment name on the stripped clone (office.h).
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    QImage secret(8, 8, QImage::Format_ARGB32);
+    secret.fill(Qt::red);
+    const QString secretPath = QDir(dir.path()).filePath("secret.png");
+    QVERIFY(secret.save(secretPath, "PNG"));
+
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    QTextImageFormat invalid;
+    invalid.setName(secretPath);
+    cursor.insertImage(invalid);
+    cursor.insertText(QStringLiteral(" "));
+    QTextImageFormat valid;
+    valid.setName(QStringLiteral("assets/ok.png"));
+    cursor.insertImage(valid);
+    // The embed gate itself rejects the outside file.
+    QVERIFY(resolveAssetFile(secretPath).isEmpty());
+
+    std::unique_ptr<QTextDocument> cleaned(doc.clone());
+    QCOMPARE(Markdown::stripInvalidImages(cleaned.get()).size(), 1);
+    int embedded = 0;
+    for (auto b = cleaned->begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++embedded;
+        QVERIFY(!resolveAssetFile(format.toImageFormat().name()).isEmpty());
+      }
+    QCOMPARE(embedded, 1);
+    const QString markdown = Markdown::write(cleaned.get());
+    QVERIFY(markdown.contains(QStringLiteral("assets/ok.png")));
+    QVERIFY(!markdown.contains(secretPath));
+  }
+
+  void malformedTableMetadataDoesNotCrash() {
+    // Two tables but a short, partly malformed sizes comment: fewer
+    // widths than columns, non-array entries and wild numbers. The
+    // tables parse with bounded/default layout and intact cells.
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                   "| C |\n|---|\n| 3 |\n\n"
+                   "<!--guidance-tables:[[5],[999999,\"wide\",null,-3],7]"
+                   "-->\n");
+    const auto tables = Markdown::tables(&doc);
+    QCOMPARE(tables.size(), 2);
+    QCOMPARE(tables.at(0)->rows(), 2);
+    QCOMPARE(tables.at(0)->columns(), 2);
+    QCOMPARE(tables.at(0)->format().headerRowCount(), 1);
+    QCOMPARE(tables.at(1)->rows(), 2);
+    QCOMPARE(tables.at(1)->columns(), 1);
+    for (int w : Markdown::widths(tables.at(0)))
+      QVERIFY(w >= 0 && w <= 4000);
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("1")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("3")));
+
+    // Header-only table with no sizes entry at all.
+    QTextDocument headerOnly;
+    Markdown::read(&headerOnly, "| A | B |\n|---|---|\n\n"
+                                "<!--guidance-tables:[]-->\n");
+    const auto headerTables = Markdown::tables(&headerOnly);
+    QCOMPARE(headerTables.size(), 1);
+    QCOMPARE(headerTables.at(0)->columns(), 2);
+    QCOMPARE(headerTables.at(0)->format().headerRowCount(), 1);
+  }
 };
 
 int main(int argc, char **argv) {
