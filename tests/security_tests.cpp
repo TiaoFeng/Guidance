@@ -3232,9 +3232,11 @@ private slots:
       QVERIFY(doc.isRedoAvailable());
       QVERIFY(doc.isModified());
       const int steps = doc.availableUndoSteps();
-      QList<bool> seen;
+      // Listener state starts at the current value; a signal is
+      // only owed when the derived edit flipped it mid-apply.
+      bool listenerModified = doc.isModified();
       connect(&doc, &QTextDocument::modificationChanged, &doc,
-              [&seen](bool m) { seen << m; });
+              [&](bool m) { listenerModified = m; });
       applyWithoutUndo(&doc, [&] {
         QTextCursor edit(&doc);
         edit.beginEditBlock();
@@ -3249,8 +3251,7 @@ private slots:
       QCOMPARE(doc.availableUndoSteps(), steps);
       QVERIFY(doc.isRedoAvailable());
       QVERIFY(doc.isModified());
-      QVERIFY(!seen.isEmpty());
-      QCOMPARE(seen.last(), doc.isModified());
+      QCOMPARE(listenerModified, doc.isModified());
       doc.redo();
       QCOMPARE(CustomItem::redoCount(), 1);
       doc.redo();
@@ -3326,20 +3327,114 @@ private slots:
       doc->undo();
       doc->undo();
       QVERIFY(doc->isRedoAvailable());
-      QList<bool> seen;
+      bool listenerModified = doc->isModified();
       connect(doc, &QTextDocument::modificationChanged, doc,
-              [&seen](bool m) { seen << m; });
+              [&](bool m) { listenerModified = m; });
       page.applyMonoSpacing();
       QVERIFY(charFormatAt(doc, 0).hasProperty(MonoMeta::CjkSpacing));
       QCOMPARE(CustomItem::destroyCount(), 0);
       QVERIFY(doc->isRedoAvailable());
-      QVERIFY(!seen.isEmpty());
-      QCOMPARE(seen.last(), doc->isModified());
+      QCOMPARE(listenerModified, doc->isModified());
       doc->redo();
       QCOMPARE(CustomItem::redoCount(), 1);
       doc->redo();
       QCOMPARE(doc->toPlainText(), QStringLiteral("中aBC"));
     }
+  }
+
+  void derivedSpacingAtUndoLimitKeepsUserSteps() {
+    // Regression: at the undo limit, a derived spacing pass used
+    // to fire undoCommandAdded, the trimmer then dropped the
+    // oldest *user* step mid-apply, and the restored stack ended
+    // up holding the derived format commands instead. The Editor
+    // is required here (a bare WritingPage has no trimmer wired).
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    struct UndoLimitGuard {
+      ~UndoLimitGuard() { preferences().remove("undoLimit"); }
+    };
+    UndoLimitGuard undoLimitGuard;
+    preferences().setValue("undoLimit", 2);
+
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("```cpp\n") + QStringLiteral("中a") +
+                    QStringLiteral("\n```\n"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    auto codeBlock = [doc] {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        if (Markdown::code(b))
+          return b;
+      return QTextBlock();
+    };
+    QVERIFY(codeBlock().isValid());
+    QCOMPARE(doc->availableUndoSteps(), 0);
+    auto appendInCode = [&codeBlock, doc](const QString &text) {
+      const auto block = codeBlock();
+      QTextCursor cursor(doc);
+      cursor.setPosition(block.position() + block.length() - 1);
+      cursor.beginEditBlock();
+      cursor.insertText(text);
+      cursor.endEditBlock();
+    };
+    appendInCode(QStringLiteral("1"));
+    QCoreApplication::processEvents();
+    appendInCode(QStringLiteral("2"));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), 2);
+
+    // Typing a wide glyph queues a derived spacing pass; at the
+    // undo limit that pass must not consume or replace user steps.
+    appendInCode(QStringLiteral("中"));
+    QCoreApplication::processEvents();
+    QCOMPARE(codeBlock().text(),
+             QStringLiteral("中a12") + QStringLiteral("中"));
+    const int wideAt = codeBlock().text().lastIndexOf(QStringLiteral("中"));
+    QVERIFY(wideAt > 0);
+    QVERIFY(charFormatAt(doc, codeBlock().position() + wideAt)
+                .hasProperty(MonoMeta::CjkSpacing));
+    QCOMPARE(doc->availableUndoSteps(), 2);
+    const auto *priv = QTextDocumentPrivate::get(doc);
+    for (const auto &command : priv->undoStack) {
+      QVERIFY(int(command.command) !=
+              int(QTextUndoCommand::CharFormatChanged));
+      QVERIFY(int(command.command) !=
+              int(QTextUndoCommand::GroupFormatChange));
+    }
+    // The retained steps are the user's: undoing twice removes the
+    // wide glyph and then "2", leaving the trimmed-away "1" edit
+    // (the oldest) as the floor.
+    doc->undo();
+    QCOMPARE(codeBlock().text(), QStringLiteral("中a12"));
+    doc->undo();
+    QCOMPARE(codeBlock().text(), QStringLiteral("中a1"));
+    QVERIFY(!doc->isUndoAvailable());
+    doc->redo();
+    doc->redo();
+    QCOMPARE(codeBlock().text(),
+             QStringLiteral("中a12") + QStringLiteral("中"));
   }
 
   void assetCleanupMatchesNamesCaseInsensitively() {

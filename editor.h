@@ -1283,6 +1283,12 @@ class Editor : public QFrame {
     QApplication::setCursorFlashTime(on ? normal : 0);
   }
   void trimUndoStacks() {
+    // Derived edits run with undo recording off, so they should
+    // never reach here; guard anyway -- trimming the live stack
+    // mid-apply would shift it under applyWithoutUndo's saved
+    // state and corrupt the history.
+    if (page->isApplyingDerivedState())
+      return;
     const int limit =
         qBound(1, preferences().value("undoLimit", 50).toInt(), 2000);
     trimUndoHistory(page->document(), limit);
