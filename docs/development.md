@@ -153,6 +153,30 @@ tag `archive/2026-fix-security-clean`（指向 `7b57565`，未
 `origin/test/alpha`、`upstream/main` 及工作分支
 `refactor/phase3-modular`；远程分支不删除。
 
+## 第三阶段验收记录
+
+- 全新构建目录（Release、`GUIDANCE_BUILD_TESTS=ON`，Ninja +
+  MSVC 2022 + Qt 6.10.3）构建成功；`ctest --output-on-failure`
+  全绿。`guidance_tests` 需要 Qt 与 ICU 的 `bin` 在 `PATH`
+  （或经部署的目录）中——CI 与本地验证均已按此设置；缺失时
+  进程以 `0xC0000135`（DLL 未找到）退出。
+- 测试覆盖：拆分前后 `-functions` 集合一致（101 个槽位）；
+  本地结果 94 通过、7 跳过（环境性，含 Windows 符号链接与
+  Unix 权限用例），无新失败。`test_main` 断言
+  `:/icons`/`:/media` 资源已链入两个可执行文件。
+- 手工检查项的自动化对应：代码块 CJK 间距/缩放/撤销与
+  源码-排版切换（`test_mono_undo`）、表格过宽自适应与拖动列
+  边界（`test_search_tables`）、图片插入/粘贴/导出与素材清理
+  （`test_editor`/`test_assets_export`/`test_core`）、词条
+  保存/备份/损坏恢复/重建/未跟踪保护
+  （`test_storage_recovery`）、源码模式查找替换与状态栏
+  （`test_search_tables`）。本轮未做真实 GUI 人工冒烟（无头
+  环境且避免触碰用户真实数据目录），建议合并前在本机按
+  README 快速过一遍上述清单。
+- CI：`.github/workflows/ci.yml` 已提交；Windows 作业为
+  必过门槛，Linux 作业为 best-effort，尚待首次在 GitHub
+  Actions 上实际运行后记录结果（本分支按要求未推送）。
+
 ## 仓库卫生
 
 - `.gitignore` 覆盖 `build/`、`.vs/`、`CMakeUserPresets.json`、
