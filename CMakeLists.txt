@@ -44,9 +44,11 @@ if(GUIDANCE_BUILD_TESTS)
     enable_testing()
     find_package(Qt6 REQUIRED COMPONENTS Test)
     add_executable(security_tests tests/security_tests.cpp)
-    target_include_directories(security_tests PRIVATE ${CMAKE_SOURCE_DIR})
+    target_include_directories(security_tests PRIVATE ${CMAKE_SOURCE_DIR} ${md})
     set_target_properties(security_tests PROPERTIES AUTOMOC ON)
-    target_link_libraries(security_tests PRIVATE Qt6::Test Qt6::Widgets)
+    target_link_libraries(security_tests PRIVATE Qt6::Test Qt6::Widgets
+                                                     Qt6::Svg Qt6::PrintSupport
+                                                     Qt6::GuiPrivate)
     target_compile_features(security_tests PRIVATE cxx_std_17)
     add_custom_command(TARGET security_tests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

@@ -1,7 +1,9 @@
 // Regression tests for security boundaries. All fixtures are synthetic.
 #include "document.h"
+#include "editor.h"
 #include "formatting.h"
-#include <QGuiApplication>
+#include <QApplication>
+#include <QMimeData>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -285,9 +287,9 @@ private slots:
     QVERIFY(localized.contains(QStringLiteral("src=\"assets/")));
     QVERIFY(localized.contains(QStringLiteral("https://example.com/a.png")));
     QVERIFY(localized.contains(QStringLiteral("file:///tmp/a.png")));
-    // The attempt cap bounds decoding work for oversized HTML.
+    // The per-paste cap bounds decoding work for oversized HTML.
     QString many;
-    for (int i = 0; i < 21; ++i)
+    for (int i = 0; i < kMaxEmbeddedDataImagesPerPaste + 1; ++i)
       many += QStringLiteral("<img src=\"%1\">")
                   .arg(dataUrlFor(QColor(i, i * 3, i * 7)));
     const QString capped = localizeEmbeddedImagesInHtml(many);
@@ -343,6 +345,17 @@ private slots:
     QVERIFY(!doc.loadResource(QTextDocument::HtmlResource,
                                QUrl(QStringLiteral("assets/ok.png")))
                  .isValid());
+    // The public resource() path must not fall back to Qt's data:/file loader.
+    QVERIFY(doc.resource(QTextDocument::ImageResource,
+                         QUrl(QStringLiteral("assets/ok.png")))
+                .isValid());
+    for (const QUrl &url :
+         {QUrl(QStringLiteral("secret.png")),
+          QUrl::fromLocalFile(QDir(dir.path()).filePath("secret.png")),
+          QUrl(dataUrl)}) {
+      QVERIFY2(!doc.resource(QTextDocument::ImageResource, url).isValid(),
+               qPrintable(url.toString()));
+    }
   }
 
   void htmlRemoteAndFileImagesAreStrippedFromDocument() {
@@ -405,6 +418,131 @@ private slots:
                       .name()
                       .startsWith(QStringLiteral("assets/")));
       }
+  }
+
+  void writingPageInsertFromMimeDataStripsDisallowedImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage good(8, 8, QImage::Format_ARGB32);
+    good.fill(Qt::green);
+    QVERIFY(good.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    QImage secret(8, 8, QImage::Format_ARGB32);
+    secret.fill(Qt::red);
+    QVERIFY(secret.save(QDir(dir.path()).filePath("secret.png"), "PNG"));
+
+    WritingPage page;
+    QVERIFY(dynamic_cast<GuidanceDocument *>(page.document()));
+    QMimeData mime;
+    mime.setHtml(QStringLiteral(
+        "<p>hello</p>"
+        "<img src=\"https://example.com/a.png\">"
+        "<img src=\"file:///tmp/secret.png\">"
+        "<img src=\"assets/../secret.png\">"
+        "<img src=\"assets/ok.png\">"));
+    page.insertFromMimeData(&mime);
+
+    int images = 0;
+    for (auto b = page.document()->begin(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    }
+    QCOMPARE(images, 1);
+    QVERIFY(page.toPlainText().contains(QStringLiteral("hello")));
+    QVERIFY(!page.document()
+                 ->resource(QTextDocument::ImageResource,
+                            QUrl::fromLocalFile(
+                                QDir(dir.path()).filePath("secret.png")))
+                 .isValid());
+  }
+
+  void recoveryPreservesIndexOnlyAfterSuccess() {
+    QStringList calls;
+    const auto failed = recoverThenPreserve(
+        [&] {
+          calls << QStringLiteral("recover");
+          return false;
+        },
+        [&] {
+          calls << QStringLiteral("preserve");
+          return true;
+        });
+    QVERIFY(!failed.recovered);
+    QVERIFY(!failed.preserved);
+    QCOMPARE(calls, QStringList{QStringLiteral("recover")});
+
+    calls.clear();
+    const auto succeeded = recoverThenPreserve(
+        [&] {
+          calls << QStringLiteral("recover");
+          return true;
+        },
+        [&] {
+          calls << QStringLiteral("preserve");
+          return true;
+        });
+    QVERIFY(succeeded.recovered);
+    QVERIFY(succeeded.preserved);
+    QCOMPARE(calls, QStringList({QStringLiteral("recover"),
+                                 QStringLiteral("preserve")}));
+
+    calls.clear();
+    const auto preserveFailed = recoverThenPreserve(
+        [&] {
+          calls << QStringLiteral("recover");
+          return true;
+        },
+        [&] {
+          calls << QStringLiteral("preserve");
+          return false;
+        });
+    QVERIFY(preserveFailed.recovered);
+    QVERIFY(!preserveFailed.preserved);
+    QCOMPARE(calls, QStringList({QStringLiteral("recover"),
+                                 QStringLiteral("preserve")}));
+  }
+
+  void moveCorruptIndexAsideKeepsContent() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString indexPath = QDir(dir.path()).filePath("diary.json");
+    QString dest = QStringLiteral("unchanged");
+    QVERIFY(moveCorruptIndexAside(dir.path(), indexPath, &dest));
+    QVERIFY(dest.isEmpty());
+
+    QFile original(indexPath);
+    QVERIFY(original.open(QIODevice::WriteOnly));
+    const QByteArray content = QByteArrayLiteral("{\"format\":2}");
+    QCOMPARE(original.write(content), qint64(content.size()));
+    original.close();
+
+    QString error;
+    QVERIFY2(moveCorruptIndexAside(dir.path(), indexPath, &dest, &error),
+             qPrintable(error));
+    QVERIFY(!QFile::exists(indexPath));
+    QVERIFY(dest.startsWith(QDir(dir.path()).filePath("diary.corrupt-")));
+    QVERIFY(dest.endsWith(QStringLiteral(".json")));
+    QFile preserved(dest);
+    QVERIFY(preserved.open(QIODevice::ReadOnly));
+    QCOMPARE(preserved.readAll(), content);
+    preserved.close();
+
+    dest = QStringLiteral("stale");
+    QVERIFY(moveCorruptIndexAside(dir.path(), indexPath, &dest));
+    QVERIFY(dest.isEmpty());
   }
 
   void trackedEntryCleanupOnlyRemovesTrackedStaleFiles() {
@@ -566,7 +704,7 @@ int main(int argc, char **argv) {
   // Platform is chosen by the environment (offscreen on headless CI,
   // native elsewhere); forcing offscreen here breaks when the plugin
   // is not deployed next to the test binary.
-  QGuiApplication app(argc, argv);
+  QApplication app(argc, argv);
   SecurityTests tests;
   return QTest::qExec(&tests, argc, argv);
 }
