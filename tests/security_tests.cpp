@@ -31,6 +31,19 @@ class SecurityTests : public QObject {
     QFile file(QDir(QDir(dir).filePath("assets")).filePath(name));
     return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
   }
+  QTextDocument *richDocumentOf(Editor &editor) {
+    auto *view = editor.findChild<QTextEdit *>();
+    return view ? view->document() : nullptr;
+  }
+  QTextDocument *sourceDocumentOf(Editor &editor) {
+    auto *view = editor.findChild<QPlainTextEdit *>();
+    return view ? view->document() : nullptr;
+  }
+  void setActivePosition(Editor &editor, int position) {
+    QTextCursor cursor(editor.activeDocument());
+    cursor.setPosition(position);
+    editor.setActiveCursor(cursor);
+  }
   // QFile::link() on Windows may create a shortcut/hardlink instead
   // of a symbolic link, so ask the OS directly for a true symlink.
   // Returns false when the platform cannot create one (tests skip).
@@ -1724,13 +1737,288 @@ private slots:
     QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/meta.png")));
     QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
   }
+
+  void findReplaceActOnRichEditor() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.resize(900, 600);
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.load(QStringLiteral("Alpha beta Alpha\nBeta alpha BETA\n"),
+                QString());
+    edited.clear();
+    QVERIFY(!editor.isSourceMode());
+    QCOMPARE(editor.activeDocument(), richDocumentOf(editor));
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+    QVERIFY(sourceDocumentOf(editor));
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().isEmpty());
+
+    office->setSearchText(QStringLiteral("Alpha"));
+    office->setMatchCase(true);
+    office->setReplacementText(QStringLiteral("One"));
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("Alpha"));
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    // Forward search wraps to the first match.
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    // Backward search from the end, then again, then wrapping.
+    setActivePosition(editor, editor.activeDocument()->characterCount() - 1);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    // Case-insensitive search also reaches the lowercase occurrence.
+    office->setMatchCase(false);
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 22);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("alpha"));
+
+    // No match restores the original cursor and reports it, both ways.
+    office->setSearchText(QStringLiteral("gamma"));
+    setActivePosition(editor, 3);
+    office->runFind(false);
+    QCOMPARE(office->statusText(), QStringLiteral("找不到：gamma"));
+    QCOMPARE(editor.activeCursor().position(), 3);
+    QVERIFY(!editor.activeCursor().hasSelection());
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().position(), 3);
+    // Empty search text changes nothing.
+    office->setSearchText(QString());
+    office->runFind(false);
+    office->runReplaceAll();
+    QCOMPARE(editor.activeCursor().position(), 3);
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("Alpha beta Alpha")));
+
+    // Single replace only touches the rich document and calls edited().
+    office->setSearchText(QStringLiteral("Alpha"));
+    office->setMatchCase(true);
+    office->setReplacementText(QStringLiteral("One"));
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    edited.clear();
+    office->runReplace();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("One beta Alpha")));
+    QVERIFY(!edited.isEmpty());
+    QVERIFY(edited.last().contains(QStringLiteral("One beta Alpha")));
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().isEmpty());
+    editor.activeDocument()->undo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("Alpha beta Alpha")));
+    editor.activeDocument()->redo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("One beta Alpha")));
+
+    // Replace all is one edit block and still leaves the source alone.
+    office->setSearchText(QStringLiteral("alpha"));
+    office->setMatchCase(false);
+    office->setReplacementText(QStringLiteral("X"));
+    edited.clear();
+    office->runReplaceAll();
+    QCOMPARE(office->statusText(), QStringLiteral("已替换 2 处"));
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta X")));
+    QVERIFY(!edited.isEmpty());
+    QVERIFY(!edited.last().contains(QStringLiteral("alpha"),
+                                     Qt::CaseInsensitive));
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().isEmpty());
+    editor.activeDocument()->undo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta Alpha")));
+    editor.activeDocument()->redo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta X")));
+  }
+
+  void findReplaceActOnSourceEditor() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.resize(900, 600);
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    const QString body =
+        QStringLiteral("Alpha beta Alpha\nBeta alpha BETA\n");
+    editor.load(body, QString());
+    edited.clear();
+    const QString richBefore = richDocumentOf(editor)->toPlainText();
+
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(editor.activeDocument(), sourceDocumentOf(editor));
+    QCOMPARE(editor.activeDocument()->toPlainText(), body);
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+
+    office->setSearchText(QStringLiteral("Alpha"));
+    office->setMatchCase(true);
+    office->setReplacementText(QStringLiteral("One"));
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("Alpha"));
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    setActivePosition(editor, editor.activeDocument()->characterCount() - 1);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->setMatchCase(false);
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    office->runFind(false);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 22);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("alpha"));
+    // Searching alone neither edits nor reaches the hidden document.
+    QVERIFY(edited.isEmpty());
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
+
+    office->setSearchText(QStringLiteral("gamma"));
+    setActivePosition(editor, 3);
+    office->runFind(false);
+    QCOMPARE(office->statusText(), QStringLiteral("找不到：gamma"));
+    QCOMPARE(editor.activeCursor().position(), 3);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().position(), 3);
+    office->setSearchText(QString());
+    office->runFind(false);
+    office->runReplaceAll();
+    QCOMPARE(editor.activeCursor().position(), 3);
+    QCOMPARE(editor.activeDocument()->toPlainText(), body);
+    QVERIFY(edited.isEmpty());
+
+    // Opening search seeds the find field from the source selection.
+    {
+      QTextCursor cursor(editor.activeDocument());
+      cursor.setPosition(6);
+      cursor.setPosition(10, QTextCursor::KeepAnchor);
+      editor.setActiveCursor(cursor);
+    }
+    office->showSearch();
+    QCOMPARE(office->searchText(), QStringLiteral("beta"));
+
+    // Single replace goes through the source document, firing edited()
+    // with the source text; the hidden rich document is untouched.
+    office->setSearchText(QStringLiteral("Alpha"));
+    office->setMatchCase(true);
+    office->setReplacementText(QStringLiteral("One"));
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    edited.clear();
+    office->runReplace();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("One beta Alpha")));
+    QVERIFY(!edited.isEmpty());
+    QCOMPARE(edited.last(), editor.activeDocument()->toPlainText());
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
+    editor.activeDocument()->undo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("Alpha beta Alpha")));
+    editor.activeDocument()->redo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("One beta Alpha")));
+
+    office->setSearchText(QStringLiteral("alpha"));
+    office->setMatchCase(false);
+    office->setReplacementText(QStringLiteral("X"));
+    edited.clear();
+    office->runReplaceAll();
+    QCOMPARE(office->statusText(), QStringLiteral("已替换 2 处"));
+    QCOMPARE(editor.activeDocument()->toPlainText(),
+             QStringLiteral("One beta X\nBeta X BETA\n"));
+    QVERIFY(!edited.isEmpty());
+    QCOMPARE(edited.last(), editor.activeDocument()->toPlainText());
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
+    editor.activeDocument()->undo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta Alpha")));
+    editor.activeDocument()->redo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta X")));
+
+    // Returning to the rich view renders the edited source.
+    editor.setSourceMode(false);
+    QVERIFY(!editor.isSourceMode());
+    QCOMPARE(editor.activeDocument(), richDocumentOf(editor));
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta X")));
+  }
 };
 
 int main(int argc, char **argv) {
+  // Keep preferences() inside a throwaway profile: widget
+  // constructors read and write settings, and tests must never
+  // depend on, or mutate, the real user's configuration.
+  static QTemporaryDir settingsDir;
+  if (!settingsDir.isValid())
+    return 1;
+  QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                     settingsDir.path());
   // Platform is chosen by the environment (offscreen on headless CI,
   // native elsewhere); forcing offscreen here breaks when the plugin
   // is not deployed next to the test binary.
   QApplication app(argc, argv);
+  app.setOrganizationName(QStringLiteral("Guidance"));
+  app.setApplicationName(QStringLiteral("Guidance"));
   SecurityTests tests;
   return QTest::qExec(&tests, argc, argv);
 }

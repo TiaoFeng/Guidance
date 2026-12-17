@@ -867,6 +867,8 @@ class Editor : public QFrame {
   QToolBar *tableTools = new QToolBar;
   QToolBar *codeTools = new QToolBar;
   QToolBar *inlineTools = new QToolBar;
+  QToolBar *sourceExtraTools = nullptr;
+  QToolButton *modeButton = nullptr;
   QAction *language = nullptr;
   QTimer outlineTimer;
   QAction *bold, *italic, *strike;
@@ -1268,6 +1270,23 @@ private:
     page->updateScrollPastEnd();
     updateContext();
     updateOutline();
+  }
+  void showSource(bool raw) {
+    QScopedValueRollback<bool> guard(loading, true);
+    tools->setEnabled(!raw);
+    if (sourceExtraTools)
+      sourceExtraTools->setDisabled(raw);
+    if (modeButton)
+      modeButton->setToolTip(raw ? QStringLiteral("返回排版")
+                                 : QStringLiteral("源码"));
+    if (raw)
+      source->setPlainText(markdown);
+    else
+      render();
+    pages->setCurrentWidget(raw ? static_cast<QWidget *>(source) : page);
+    updateContext();
+    setFocusProxy(pages->currentWidget());
+    pages->currentWidget()->setFocus();
   }
   void codeAppearance(QTextBlockFormat &format) {
     format.setBackground(palette().base().color().lightness() > 128
@@ -2071,12 +2090,14 @@ public:
     addAction("恢复默认大小", QKeySequence("Ctrl+0"), scale,
               &QToolButton::click);
     auto *mode = new QToolButton;
+    modeButton = mode;
     mode->setAutoRaise(true);
     mode->setIcon(icon("M7 6l-6 6 6 6M17 6l6 6-6 6M14 3l-4 18"));
     mode->setToolTip("源码");
     mode->setCheckable(true);
     bar->addWidget(mode);
     auto *extra = new QToolBar;
+    sourceExtraTools = extra;
     extra->setIconSize(tools->iconSize());
     extraTools(extra);
     for (auto *context : {tableTools, codeTools, inlineTools}) {
@@ -2168,20 +2189,8 @@ public:
     // having a receiver also suppresses the vendored openUrl fallback.
     connect(source, &QMarkdownTextEdit::urlClicked, this,
             [](const QString &url) { openExternalUrl(url); });
-    connect(mode, &QToolButton::toggled, this, [this, mode](bool raw) {
-      loading = true;
-      tools->setEnabled(!raw);
-      mode->setToolTip(raw ? "返回排版" : "源码");
-      if (raw)
-        source->setPlainText(markdown);
-      else
-        render();
-      pages->setCurrentWidget(raw ? static_cast<QWidget *>(source) : page);
-      updateContext();
-      setFocusProxy(pages->currentWidget());
-      pages->currentWidget()->setFocus();
-      loading = false;
-    });
+    connect(mode, &QToolButton::toggled, this,
+            [this](bool raw) { showSource(raw); });
     outlineTimer.setSingleShot(true);
     connect(&outlineTimer, &QTimer::timeout, this, &Editor::updateOutline);
     connect(page->document(), &QTextDocument::contentsChanged, this, [this] {
@@ -2192,6 +2201,12 @@ public:
             [this](QListWidgetItem *item) { goToHeading(item); });
     connect(outline, &QListWidget::itemActivated, this,
             [this](QListWidgetItem *item) { goToHeading(item); });
+    office->activeDocument = [this] { return activeDocument(); };
+    office->activeCursor = [this] { return activeCursor(); };
+    office->setActiveCursor = [this](const QTextCursor &cursor) {
+      setActiveCursor(cursor);
+    };
+    office->focusActiveEditor = [this] { focusActiveEditor(); };
     office->navigation = [this](bool on) { navPane->setVisible(on); };
     office->openFontOptions = [this] {
       formatting.fonts([this] { applyGlobal(); });
@@ -2227,6 +2242,42 @@ public:
     trimUndoStacks();
     updateOutline();
   }
+  bool isSourceMode() const {
+    return pages && pages->currentWidget() == source;
+  }
+  void setSourceMode(bool raw) {
+    if (modeButton && modeButton->isChecked() != raw) {
+      QSignalBlocker block(modeButton);
+      modeButton->setChecked(raw);
+    }
+    if (isSourceMode() == raw)
+      return;
+    showSource(raw);
+  }
+  // The currently visible editor's document and cursor. Office uses
+  // these for find/replace so search never touches the hidden page.
+  QTextDocument *activeDocument() const {
+    return isSourceMode() ? source->document() : page->document();
+  }
+  QTextCursor activeCursor() const {
+    return isSourceMode() ? source->textCursor() : page->textCursor();
+  }
+  void setActiveCursor(const QTextCursor &cursor) {
+    if (cursor.isNull() || cursor.document() != activeDocument())
+      return;
+    if (isSourceMode()) {
+      source->setTextCursor(cursor);
+      source->centerCursor();
+    } else {
+      page->setTextCursor(cursor);
+      page->ensureCursorVisible();
+    }
+  }
+  void focusActiveEditor() {
+    if (auto *widget = pages->currentWidget())
+      widget->setFocus();
+  }
+  Office *officeWidget() const { return office; }
   void load(const QString &body, const QString &rich) {
     page->clearImageSelection();
     loading = true;
