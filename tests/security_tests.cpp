@@ -1273,6 +1273,96 @@ private slots:
     QVERIFY(restored.toPlainText().contains(QStringLiteral("beta")));
   }
 
+  void richWhitespaceHeavyRoundTripPreservesTextAndMetadata() {
+    auto roundTrip = [](QTextDocument &doc, QTextDocument &out) {
+      const QString rich = RichDocument::write(&doc);
+      return RichDocument::read(&out, rich);
+    };
+    // Repeated spaces, tabs, leading/trailing spaces and
+    // whitespace-only lines in plain paragraphs.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("a   b\t\tc\n  leading\ntrailing   \n"
+                                      "   \n\ttab lead\n"));
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(restored.blockCount(), doc.blockCount());
+      for (int i = 0; i < doc.blockCount(); ++i)
+        QCOMPARE(restored.findBlockByNumber(i).text(),
+                 doc.findBlockByNumber(i).text());
+      // A second cycle is a fixed point as well.
+      QTextDocument again;
+      QVERIFY(roundTrip(restored, again));
+      QCOMPARE(again.toPlainText(), doc.toPlainText());
+    }
+    // Soft line breaks (U+2028) inside one block, with spaces and a
+    // tab around them.
+    {
+      QTextDocument doc;
+      QTextCursor cursor(&doc);
+      cursor.insertText(
+          QStringLiteral("x\u2028  ind\ty  \u2028\u2028z"));
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.blockCount(), 1);
+      QCOMPARE(restored.begin().text(), doc.begin().text());
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+    }
+    // Leading spaces, tabs and trailing spaces inside a code block.
+    {
+      QTextDocument doc;
+      Markdown::read(&doc, "```cpp\n  int   x\t= 1;  \n\tTabbed  \n```\n");
+      QVERIFY(!doc.begin().text().isEmpty());
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(restored.blockCount(), doc.blockCount());
+      for (auto b = restored.begin(); b.isValid(); b = b.next())
+        QVERIFY(Markdown::code(b));
+    }
+    // Metadata (heading and an inline-code run sitting on the
+    // spaces) must still land on the right characters after the
+    // round trip: block hashes and run offsets are computed over
+    // the whitespace-heavy text.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("head   ing  x\nbody  text\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      QTextBlockFormat heading;
+      heading.setHeadingLevel(2);
+      cursor.setBlockFormat(heading);
+      cursor.setPosition(4);
+      cursor.setPosition(11, QTextCursor::KeepAnchor);
+      QTextCharFormat code;
+      code.setFontFixedPitch(true);
+      code.setFontFamilies({QStringLiteral("Courier New")});
+      cursor.setCharFormat(code);
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(restored.findBlockByNumber(0).blockFormat().headingLevel(), 2);
+      const int base = restored.findBlockByNumber(0).position();
+      QVERIFY(charFormatAt(&restored, base + 4).fontFixedPitch());
+      QVERIFY(charFormatAt(&restored, base + 10).fontFixedPitch());
+      QVERIFY(!charFormatAt(&restored, base + 0).fontFixedPitch());
+      QVERIFY(!charFormatAt(&restored, base + 12).fontFixedPitch());
+      QVERIFY(!charFormatAt(&restored, base + 12).hasProperty(
+          InlineMeta::FamilySet));
+    }
+    // Whitespace inside table cells.
+    {
+      QTextDocument doc;
+      Markdown::read(&doc, "| A  B | C |\n|---|---|\n|  1\t2  | 3 |\n");
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(Markdown::tables(&restored).size(),
+               Markdown::tables(&doc).size());
+    }
+  }
+
   void monoMetricsWideClassification() {
     QVERIFY(!MonoMetrics::isWideCodePoint(U'a'));
     QVERIFY(!MonoMetrics::isWideCodePoint(U'1'));
