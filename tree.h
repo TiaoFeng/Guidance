@@ -1,12 +1,11 @@
 #pragma once
-#include "formatting.h"
+#include "diary_store.h"
+#include "path_utils.h"
+#include "preferences.h"
 #include <QCryptographicHash>
 #include <QtWidgets>
 #include <memory>
 #include <unicode/translit.h>
-
-using Item = QTreeWidgetItem;
-enum { Body = Qt::UserRole, Pinyin, Rich, EntryFile, EntryTitle };
 
 inline QString pronunciation(const QString &title) {
   static const auto converter = [] {

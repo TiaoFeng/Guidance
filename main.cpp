@@ -1,6 +1,7 @@
 #include "assetrefs.h"
+#include "diary_store.h"
 #include "editor.h"
-#include "storage.h"
+#include "entry_files.h"
 #include "tree.h"
 #include <QSet>
 

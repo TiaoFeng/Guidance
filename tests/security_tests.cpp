@@ -1,12 +1,20 @@
 // Regression tests for security boundaries. All fixtures are synthetic.
 #include "document.h"
 #include "editor.h"
+#include "entry_files.h"
+#include "image_utils.h"
+#include "path_utils.h"
+#include "preferences.h"
 #include "tree.h"
 #include "assetrefs.h"
 #include "formatting.h"
-#include "storage.h"
+#include "diary_store.h"
 #include "monometrics.h"
 #include "undohistory.h"
+// Undo-stack tests inspect QTextDocument internals directly.
+#define private public
+#include <QtGui/private/qtextdocument_p.h>
+#undef private
 #include <QApplication>
 #include <QMimeData>
 #include <QTemporaryDir>
