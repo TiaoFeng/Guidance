@@ -6,6 +6,7 @@
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <QSet>
+#include <algorithm>
 #include <functional>
 
 inline QSettings &preferences() {
@@ -464,6 +465,55 @@ inline QString uniqueStampedPath(const QString &dir, const QString &prefix,
     dest = QDir(dir).filePath(
         QStringLiteral("%1%2-%3%4").arg(prefix, stamp).arg(n).arg(suffix));
   return dest;
+}
+
+// Backup files in dir, oldest first, ordered by (timestamp,
+// numeric collision suffix). Plain lexicographic order is wrong
+// here: '-' sorts before '.', so diary.before-<stamp>-1.json
+// would precede the plain <stamp>.json from the same millisecond
+// and "latest backup" / pruning would pick the older file.
+inline QStringList sortedBackupFiles(const QString &dir) {
+  static const QRegularExpression pattern(
+      QStringLiteral(R"(^diary\.before-(\d{8}-\d{6}-\d{3})(?:-(\d+))?\.json$)"));
+  struct Keyed {
+    QString stamp;
+    int suffix = 0;
+    QString path;
+  };
+  QList<Keyed> keyed;
+  const QStringList names =
+      QDir(dir).entryList({"diary.before-*.json"}, QDir::Files);
+  for (const QString &name : names) {
+    const auto match = pattern.match(name);
+    Keyed entry;
+    entry.path = QDir(dir).filePath(name);
+    if (match.hasMatch()) {
+      entry.stamp = match.captured(1);
+      entry.suffix = match.captured(2).toInt();
+    }
+    keyed << entry;
+  }
+  std::sort(keyed.begin(), keyed.end(), [](const Keyed &a, const Keyed &b) {
+    if (a.stamp != b.stamp)
+      return a.stamp < b.stamp;
+    if (a.suffix != b.suffix)
+      return a.suffix < b.suffix;
+    return a.path < b.path;
+  });
+  QStringList result;
+  for (const auto &entry : keyed)
+    result << entry.path;
+  return result;
+}
+
+// Newest backup not in `tried` (full paths), or empty.
+inline QString latestBackupFile(const QString &dir,
+                                const QSet<QString> &tried) {
+  const QStringList backups = sortedBackupFiles(dir);
+  for (int i = backups.size() - 1; i >= 0; --i)
+    if (!tried.contains(backups.at(i)))
+      return backups.at(i);
+  return {};
 }
 
 // Human-readable timestamp of a diary.before-<stamp>[-n].json

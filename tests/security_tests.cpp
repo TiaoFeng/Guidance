@@ -802,6 +802,23 @@ private slots:
     QCOMPARE(uniqueStampedPath(dir.path(), QStringLiteral("diary.before-"),
                                stamp, QStringLiteral(".json")),
              QDir(dir.path()).filePath("diary.before-" + stamp + "-2.json"));
+    QVERIFY(touch(QDir(dir.path()).filePath("diary.before-" + stamp +
+                                            "-2.json")));
+    // Ordering is (timestamp, suffix), not lexicographic: '-'
+    // sorts before '.', so name order would rank -1/-2 *before*
+    // the plain file and pick the wrong "latest" backup.
+    const QString plain = QDir(dir.path()).filePath("diary.before-" + stamp +
+                                                    ".json");
+    const QString minus1 = QDir(dir.path()).filePath("diary.before-" + stamp +
+                                                     "-1.json");
+    const QString minus2 = QDir(dir.path()).filePath("diary.before-" + stamp +
+                                                     "-2.json");
+    QCOMPARE(sortedBackupFiles(dir.path()),
+             QStringList({plain, minus1, minus2}));
+    QCOMPARE(latestBackupFile(dir.path(), {}), minus2);
+    QCOMPARE(latestBackupFile(dir.path(), {minus2}), minus1);
+    QCOMPARE(latestBackupFile(dir.path(), {minus2, minus1}), plain);
+    QVERIFY(latestBackupFile(dir.path(), {plain, minus1, minus2}).isEmpty());
 
     QCOMPARE(backupTimestampText("diary.before-20260102-030405-006.json"),
              QStringLiteral("2026-01-02 03:04:05.006"));

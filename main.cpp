@@ -607,7 +607,7 @@ public:
     return true;
   }
   // Copy the current index aside before it is overwritten; keep the
-  // newest five backups (lexicographic order matches the timestamp).
+  // newest five backups (ordered by timestamp, then collision suffix).
   bool backupIndex(const QString &dir) {
     if (!QFile::exists(path))
       return true;
@@ -619,21 +619,15 @@ public:
                                            stamp, QStringLiteral(".json"));
     if (!QFile::copy(path, dest))
       return false;
-    const QStringList backups =
-        QDir(dir).entryList({"diary.before-*.json"}, QDir::Files, QDir::Name);
+    // Prune oldest-first by (timestamp, collision suffix): plain
+    // name order would misrank same-millisecond "-1" backups.
+    const QStringList backups = sortedBackupFiles(dir);
     for (int i = 0; i + 5 < backups.size(); ++i)
-      QFile::remove(QDir(dir).filePath(backups.at(i)));
+      QFile::remove(backups.at(i));
     return true;
   }
   QString latestBackup(const QString &dir, const QSet<QString> &tried) {
-    const QStringList backups =
-        QDir(dir).entryList({"diary.before-*.json"}, QDir::Files, QDir::Name);
-    for (int i = backups.size() - 1; i >= 0; --i) {
-      const QString full = QDir(dir).filePath(backups.at(i));
-      if (!tried.contains(full))
-        return full;
-    }
-    return {};
+    return latestBackupFile(dir, tried);
   }
   // Move the unreadable index aside before any auto-save can overwrite
   // it. Callers invoke this only after a recovery path has fully
