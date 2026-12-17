@@ -54,9 +54,17 @@ inline void trimUndoHistory(QTextDocument *doc, int undoLimit,
     if (removeEnd > 0) {
       priv->undoStack.remove(0, removeEnd);
       priv->undoState -= removeEnd;
-      // Keep the saved-state marker pointing at the same logical state.
-      if (priv->modifiedState > 0)
-        priv->modifiedState = qMax(0, priv->modifiedState - removeEnd);
+      // Keep the saved-state marker pointing at the same logical
+      // state. A marker at or past the removed prefix shifts with
+      // it (the boundary lands exactly on the new stack bottom);
+      // a marker inside the removed prefix -- including the initial
+      // 0 -- names a state that no longer exists, so invalidate it
+      // with -1 instead of clamping to 0, which would falsely
+      // report "unmodified" once the retained steps are undone.
+      if (priv->modifiedState >= removeEnd)
+        priv->modifiedState -= removeEnd;
+      else
+        priv->modifiedState = -1;
     }
   }
   // Optional redo cap, disabled unless the caller asks for one.

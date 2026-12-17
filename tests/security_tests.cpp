@@ -1618,6 +1618,59 @@ private slots:
         QStringList{QStringLiteral("prose assets/in mem.png here")}));
     QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/in mem.png")));
   }
+
+  void undoTrimSavedMarkerInsideRemovedPrefix() {
+    auto insertBlock = [](QTextDocument &document, const QString &text) {
+      QTextCursor cursor(&document);
+      cursor.setPosition(0);
+      cursor.beginEditBlock();
+      cursor.insertText(text);
+      cursor.endEditBlock();
+    };
+    // Initial saved marker (position 0): trimming the first block
+    // makes the original empty state unreachable, so undoing the
+    // retained block must still report the document as modified.
+    {
+      QTextDocument doc;
+      insertBlock(doc, QStringLiteral("1"));
+      insertBlock(doc, QStringLiteral("2"));
+      QVERIFY(doc.isModified());
+      trimUndoHistory(&doc, 1);
+      doc.undo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("1"));
+      QVERIFY(doc.isModified());
+    }
+    // Marker saved after the first block, then two more blocks:
+    // trimming to one step removes the marked state itself.
+    {
+      QTextDocument doc;
+      insertBlock(doc, QStringLiteral("1"));
+      doc.setModified(false);
+      QVERIFY(!doc.isModified());
+      insertBlock(doc, QStringLiteral("2"));
+      insertBlock(doc, QStringLiteral("3"));
+      trimUndoHistory(&doc, 1);
+      doc.undo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("21"));
+      QVERIFY(doc.isModified());
+    }
+    // Boundary: the marked state is exactly at the end of the
+    // removed prefix, so it becomes the new stack bottom and
+    // undoing everything retained reaches it again.
+    {
+      QTextDocument doc;
+      insertBlock(doc, QStringLiteral("1"));
+      doc.setModified(false);
+      insertBlock(doc, QStringLiteral("2"));
+      insertBlock(doc, QStringLiteral("3"));
+      trimUndoHistory(&doc, 2);
+      doc.undo();
+      QVERIFY(doc.isModified());
+      doc.undo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("1"));
+      QVERIFY(!doc.isModified());
+    }
+  }
 };
 
 int main(int argc, char **argv) {
