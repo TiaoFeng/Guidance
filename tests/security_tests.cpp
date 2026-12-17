@@ -5236,6 +5236,86 @@ private slots:
     const QString exact = QString(78, QChar('a')) + emoji;
     QCOMPARE(entryBaseNameForTitle(exact), exact);
   }
+
+  void markdownImageDestinationsRoundTrip() {
+    auto imageNames = [](QTextDocument *doc) {
+      QStringList names;
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const auto format = it.fragment().charFormat();
+          if (format.isImageFormat())
+            names << format.toImageFormat().name();
+        }
+      return names;
+    };
+    auto docWithImage = [](const QString &name) {
+      auto doc = std::unique_ptr<QTextDocument>(new QTextDocument);
+      QTextCursor cursor(doc.get());
+      QTextImageFormat format;
+      format.setName(name);
+      format.setProperty(QTextFormat::ImageAltText, QStringLiteral("x"));
+      format.setWidth(42);
+      cursor.insertImage(format);
+      return doc;
+    };
+
+    const QStringList names = {
+        QStringLiteral("assets/plain.png"),
+        QStringLiteral("assets/a b.png"),
+        QStringLiteral("assets/a(b).png"),
+        QStringLiteral("assets/a&b.png"),
+        QStringLiteral("assets/照片.png"),
+        QStringLiteral("assets/a b(c)&照片.png"),
+        QStringLiteral("assets/a<b>.png"),
+        QStringLiteral("assets/a%20b.png"),
+    };
+    for (const QString &name : names) {
+      const auto doc = docWithImage(name);
+      const QString written = Markdown::write(doc.get());
+      QTextDocument back;
+      Markdown::read(&back, written);
+      QCOMPARE(imageNames(&back), QStringList{name});
+      // The |42 size comment in the alt text still parses.
+      double width = 0;
+      for (auto b = back.begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            width = it.fragment().charFormat().toImageFormat().width();
+      QCOMPARE(width, 42.0);
+    }
+
+    // Simple names keep the historical plain form; spaces and
+    // parentheses use angle brackets; '&' and non-ASCII stay raw.
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/plain.png")).get())
+                .contains(QStringLiteral("![x|42](assets/plain.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a b.png")).get())
+                .contains(QStringLiteral("](<assets/a b.png>)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a(b).png")).get())
+                .contains(QStringLiteral("](<assets/a(b).png>)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a&b.png")).get())
+                .contains(QStringLiteral("](assets/a&b.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/照片.png")).get())
+                .contains(QStringLiteral("](assets/照片.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a<b>.png")).get())
+                .contains(QStringLiteral("](assets/a%3Cb%3E.png)")));
+
+    // Legacy forms still read: a literal %20 file name stays
+    // literal, angle destinations and percent fallbacks decode,
+    // and the size comment keeps working throughout.
+    auto readOne = [&imageNames](const QString &source) {
+      QTextDocument doc;
+      Markdown::read(&doc, source + QStringLiteral("\n"));
+      return imageNames(&doc);
+    };
+    QCOMPARE(readOne(QStringLiteral("![x|42](assets/a%20b.png)")),
+             QStringList{QStringLiteral("assets/a%20b.png")});
+    QCOMPARE(readOne(QStringLiteral("![x](<assets/a b.png>)")),
+             QStringList{QStringLiteral("assets/a b.png")});
+    QCOMPARE(readOne(QStringLiteral("![x](assets/a%3Cb%3E.png)")),
+             QStringList{QStringLiteral("assets/a<b>.png")});
+    QCOMPARE(readOne(QStringLiteral("![x|7](assets/plain.png)")),
+             QStringList{QStringLiteral("assets/plain.png")});
+  }
 };
 
 int main(int argc, char **argv) {
