@@ -2,6 +2,7 @@
 #include "document.h"
 #include "editor.h"
 #include "formatting.h"
+#include "undohistory.h"
 #include <QApplication>
 #include <QMimeData>
 #include <QTemporaryDir>
@@ -697,6 +698,128 @@ private slots:
     QImage decoded;
     QVERIFY(decodeBoundedImageData(buffer.data(), false, decoded));
     QCOMPARE(decoded.size(), QSize(16, 16));
+  }
+
+  void undoTrimKeepsMultiCommandBlockIntact() {
+    // The middle edit block holds three commands (insertions at
+    // disjoint positions, so Qt cannot merge them into one). Trimming
+    // to two steps must drop only the oldest whole block, leaving the
+    // multi-command block undoable/redoable as a single step. The old
+    // per-command trimming cut that block in half.
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    cursor.beginEditBlock();
+    cursor.insertText(QStringLiteral("A"));
+    cursor.endEditBlock();
+    cursor.beginEditBlock();
+    cursor.insertText(QStringLiteral("B"));
+    cursor.setPosition(0);
+    cursor.insertText(QStringLiteral("X"));
+    cursor.setPosition(2);
+    cursor.insertText(QStringLiteral("Y"));
+    cursor.endEditBlock();
+    cursor.setPosition(4);
+    cursor.beginEditBlock();
+    cursor.insertText(QStringLiteral("E"));
+    cursor.endEditBlock();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("XAYBE"));
+    const int rawBefore =
+        QTextDocumentPrivate::get(&doc)->undoStack.size();
+    QVERIFY(rawBefore >= 5);
+
+    trimUndoHistory(&doc, 2);
+    // Only the oldest single-command block was removed.
+    QCOMPARE(QTextDocumentPrivate::get(&doc)->undoStack.size(),
+             rawBefore - 1);
+    doc.undo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("XAYB"));
+    QVERIFY(doc.isUndoAvailable());
+    doc.undo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("A"));
+    QVERIFY(!doc.isUndoAvailable());
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("XAYB"));
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("XAYBE"));
+    QVERIFY(!doc.isRedoAvailable());
+  }
+
+  void undoTrimRemovesOldestWholeBlocks() {
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    for (const QString &text :
+         {QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3")}) {
+      cursor.setPosition(0);
+      cursor.beginEditBlock();
+      cursor.insertText(text);
+      cursor.endEditBlock();
+    }
+    QCOMPARE(doc.toPlainText(), QStringLiteral("321"));
+    doc.setModified(false);
+    QVERIFY(!doc.isModified());
+
+    trimUndoHistory(&doc, 2);
+    QCOMPARE(doc.availableUndoSteps(), 2);
+    QVERIFY(!doc.isModified());
+    doc.undo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("21"));
+    QVERIFY(doc.isModified());
+    doc.undo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("1"));
+    QVERIFY(!doc.isUndoAvailable());
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("21"));
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("321"));
+    QVERIFY(!doc.isRedoAvailable());
+  }
+
+  void undoTrimEdgeCases() {
+    trimUndoHistory(nullptr, 5);
+    QTextDocument empty;
+    trimUndoHistory(&empty, 5);
+    trimUndoHistory(&empty, 0);
+    trimUndoHistory(&empty, -1);
+    QVERIFY(!empty.isUndoAvailable());
+    QVERIFY(empty.toPlainText().isEmpty());
+
+    // Zero/negative limits are a no-op, and an oversized limit keeps
+    // every step.
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    cursor.insertText(QStringLiteral("hi"));
+    trimUndoHistory(&doc, 0);
+    trimUndoHistory(&doc, -3);
+    trimUndoHistory(&doc, 100);
+    doc.undo();
+    QVERIFY(doc.toPlainText().isEmpty());
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("hi"));
+
+    // Commands in the redo tail do not count towards the undo limit:
+    // after undoing "C", trimming to one step drops only "A".
+    QTextDocument redoDoc;
+    QTextCursor redoCursor(&redoDoc);
+    for (const QString &text :
+         {QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C")}) {
+      redoCursor.setPosition(0);
+      redoCursor.beginEditBlock();
+      redoCursor.insertText(text);
+      redoCursor.endEditBlock();
+    }
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("CBA"));
+    redoDoc.undo();
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("BA"));
+    trimUndoHistory(&redoDoc, 1);
+    QVERIFY(redoDoc.isUndoAvailable());
+    QVERIFY(redoDoc.isRedoAvailable());
+    redoDoc.undo();
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("A"));
+    redoDoc.redo();
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("BA"));
+    redoDoc.redo();
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("CBA"));
+    QVERIFY(!redoDoc.isRedoAvailable());
   }
 };
 
