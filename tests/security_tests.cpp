@@ -5316,6 +5316,110 @@ private slots:
     QCOMPARE(readOne(QStringLiteral("![x|7](assets/plain.png)")),
              QStringList{QStringLiteral("assets/plain.png")});
   }
+
+  void monoRangeInvalidationKeepsSpacingCorrect() {
+    WritingPage page;
+    page.resize(900, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    auto *doc = page.document();
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setStyleHint(QFont::Monospace);
+    fixed.setPointSizeF(12.0);
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0) ||
+        !(MonoMetrics::pixelsPerPointForFont(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+
+    doc->setPlainText(QStringLiteral("MM中MM\nplain中\n中x"));
+    auto makeCodeBlock = [&doc, &fixed](int number) {
+      const auto block = doc->findBlockByNumber(number);
+      QTextCursor all(block);
+      all.setPosition(block.position());
+      all.setPosition(block.position() + block.length() - 1,
+                      QTextCursor::KeepAnchor);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      all.setCharFormat(codeFormat);
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QStringLiteral("cpp"));
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      QTextCursor cursor(block);
+      cursor.setBlockFormat(bf);
+    };
+    makeCodeBlock(0);
+    makeCodeBlock(2);
+    doc->clearUndoRedoStacks();
+    doc->setModified(false);
+    page.applyMonoSpacing();
+    QCoreApplication::processEvents();
+    const int b0 = doc->findBlockByNumber(0).position();
+    QVERIFY(charFormatAt(doc, b0 + 2).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(!charFormatAt(doc, doc->findBlockByNumber(1).position() + 5)
+                 .hasProperty(MonoMeta::CjkSpacing));
+
+    // Editing inside a code block: the pass is range-scheduled,
+    // and the newly typed wide glyph gets its spacing.
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(b0 + 5);
+      cursor.insertText(QStringLiteral("中"));
+      QCoreApplication::processEvents();
+      QVERIFY(charFormatAt(doc, b0 + 5).hasProperty(MonoMeta::CjkSpacing));
+    }
+    // Editing plain text stays unspaced.
+    {
+      const int b1 = doc->findBlockByNumber(1).position();
+      QTextCursor cursor(doc);
+      cursor.setPosition(b1 + 6);
+      cursor.insertText(QStringLiteral("中"));
+      QCoreApplication::processEvents();
+      QVERIFY(!charFormatAt(doc, b1 + 6).hasProperty(MonoMeta::CjkSpacing));
+    }
+    // Switching the plain block to a code block (block-format
+    // change) brings its wide glyphs under spacing.
+    makeCodeBlock(1);
+    QCoreApplication::processEvents();
+    const int b1 = doc->findBlockByNumber(1).position();
+    QVERIFY(charFormatAt(doc, b1 + 5).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(charFormatAt(doc, b1 + 6).hasProperty(MonoMeta::CjkSpacing));
+
+    // Splitting a code block: the new block is processed too, and
+    // blocks after it keep their (shifted) cached state.
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(b0 + 3);
+      cursor.insertText(QStringLiteral("\n中"));
+      QCoreApplication::processEvents();
+      QCOMPARE(doc->blockCount(), 4);
+      const int nb = doc->findBlockByNumber(1).position();
+      QVERIFY(charFormatAt(doc, nb).hasProperty(MonoMeta::CjkSpacing));
+      const int last = doc->findBlockByNumber(3).position();
+      QVERIFY(charFormatAt(doc, last).hasProperty(MonoMeta::CjkSpacing));
+    }
+    // Undoing the split restores the earlier layout and spacing.
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 3);
+    QVERIFY(charFormatAt(doc, b0 + 2).hasProperty(MonoMeta::CjkSpacing));
+
+    // Zoom (default font size + forced pass) restabilises values.
+    QFont bigger = fixed;
+    bigger.setPointSizeF(18.0);
+    doc->setDefaultFont(bigger);
+    page.applyMonoSpacing();
+    const QFont expected =
+        MonoMetrics::codeFontFor(charFormatAt(doc, b0), doc->defaultFont());
+    const auto adj =
+        MonoMetrics::adjustmentForFont(expected, QStringLiteral("中"));
+    QVERIFY(adj.valid);
+    QVERIFY(qAbs(charFormatAt(doc, b0 + 2).fontLetterSpacing() -
+                 adj.letterSpacingPoints) < 1e-6);
+  }
 };
 
 int main(int argc, char **argv) {
