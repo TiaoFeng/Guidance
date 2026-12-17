@@ -104,15 +104,22 @@ inline QString write(QTextDocument *doc) {
          QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
          "-->";
 }
-inline bool read(QTextDocument *doc, const QString &html) {
-  int pos = html.lastIndexOf("\n<!--Guidance:");
+// Strictly decode the trailing Guidance metadata comment. Stored
+// metadata is proportional to the number of fragments, but a crafted
+// clipboard payload must not be able to force unbounded work, hence
+// the 32 MiB encoded-size cap and abort-on-error Base64. On success
+// *contentEnd (if given) is the index where the metadata starts, so
+// callers can recover the HTML portion via html.left(*contentEnd).
+inline bool decodeGuidanceMetadata(const QString &html, QJsonArray *blocks,
+                                   int *contentEnd = nullptr) {
+  if (!blocks)
+    return false;
+  const int pos = html.lastIndexOf("\n<!--Guidance:");
   if (pos < 0)
     return false;
   QString encoded = html.mid(pos + 14);
   if (encoded.endsWith("-->"))
     encoded.chop(3);
-  // Stored metadata is proportional to the number of fragments, but a
-  // crafted clipboard payload must not be able to force unbounded work.
   if (encoded.size() > 32 * 1024 * 1024)
     return false;
   const auto decoded = QByteArray::fromBase64Encoding(
@@ -120,8 +127,17 @@ inline bool read(QTextDocument *doc, const QString &html) {
       QByteArray::Base64Option::AbortOnBase64DecodingErrors);
   if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok)
     return false;
-  auto blocks = QJsonDocument::fromJson(decoded.decoded).array();
-  doc->setHtml(html.left(pos));
+  *blocks = QJsonDocument::fromJson(decoded.decoded).array();
+  if (contentEnd)
+    *contentEnd = pos;
+  return true;
+}
+inline bool read(QTextDocument *doc, const QString &html) {
+  QJsonArray blocks;
+  int contentEnd = 0;
+  if (!decodeGuidanceMetadata(html, &blocks, &contentEnd))
+    return false;
+  doc->setHtml(html.left(contentEnd));
   for (const auto &entry : blocks) {
     auto meta = entry.toObject();
     auto b = doc->findBlockByNumber(meta["block"].toInt());

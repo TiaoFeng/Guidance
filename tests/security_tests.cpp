@@ -1,15 +1,50 @@
 // Regression tests for security boundaries. All fixtures are synthetic.
 #include "document.h"
 #include "editor.h"
+#include "assetrefs.h"
 #include "formatting.h"
 #include "undohistory.h"
 #include <QApplication>
 #include <QMimeData>
 #include <QTemporaryDir>
 #include <QtTest>
+#if defined(Q_OS_WIN)
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 class SecurityTests : public QObject {
   Q_OBJECT
+  bool writeEntryFile(const QString &dir, const QString &name,
+                      const QString &body, const QString &rich = {}) {
+    if (!QDir(dir).mkpath("entries"))
+      return false;
+    const QJsonObject entry{
+        {"title", QStringLiteral("t")}, {"body", body}, {"rich", rich}};
+    QString error;
+    return writeJson(QDir(QDir(dir).filePath("entries")).filePath(name),
+                     entry, &error);
+  }
+  bool writeAssetFile(const QString &dir, const QString &name) {
+    if (!QDir(dir).mkpath("assets"))
+      return false;
+    QFile file(QDir(QDir(dir).filePath("assets")).filePath(name));
+    return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+  }
+  // QFile::link() on Windows may create a shortcut/hardlink instead
+  // of a symbolic link, so ask the OS directly for a true symlink.
+  // Returns false when the platform cannot create one (tests skip).
+  bool createSymlinkFile(const QString &target, const QString &linkPath) {
+#if defined(Q_OS_WIN)
+    return CreateSymbolicLinkW(
+               reinterpret_cast<const wchar_t *>(linkPath.utf16()),
+               reinterpret_cast<const wchar_t *>(target.utf16()),
+               0) != 0;
+#else
+    return QFile::link(target, linkPath);
+#endif
+  }
+
 private slots:
   void malformedRichMetadataDoesNotCrash() {
     QTextDocument doc;
@@ -820,6 +855,161 @@ private slots:
     redoDoc.redo();
     QCOMPARE(redoDoc.toPlainText(), QStringLiteral("CBA"));
     QVERIFY(!redoDoc.isRedoAvailable());
+  }
+
+  void untrackedEntryRefsProtectAssetsOnDisk() {
+    // entries/untracked.json was never loaded this session (e.g.
+    // created after a restored backup), yet it references keep.png.
+    // Closing cleanup must keep that asset while still deleting the
+    // genuinely unreferenced one.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(dir.path(), "untracked.json",
+                           QStringLiteral("![x](assets/keep.png)")));
+    QVERIFY(writeAssetFile(dir.path(), "keep.png"));
+    QVERIFY(writeAssetFile(dir.path(), "unused.png"));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/keep.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/unused.png")));
+  }
+
+  void assetCleanupDeletesOnlyConfirmedUnreferenced() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(dir.path(), "a.json",
+                           QStringLiteral("![a](assets/ondisk.png)")));
+    QVERIFY(writeAssetFile(dir.path(), "ondisk.png"));
+    QVERIFY(writeAssetFile(dir.path(), "inmem.png"));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    // Nested files are not direct assets/ children: never touched.
+    QVERIFY(QDir(dir.path()).mkpath("assets/subdir"));
+    QFile nested(QDir(dir.path()).filePath("assets/subdir/inner.png"));
+    QVERIFY(nested.open(QIODevice::WriteOnly));
+    QVERIFY(nested.write("x") > 0);
+    nested.close();
+    QVERIFY(removeUnreferencedAssets(
+        dir.path(), QSet<QString>{QStringLiteral("assets/inmem.png")}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/ondisk.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/inmem.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+    QVERIFY(QFile::exists(
+        QDir(dir.path()).filePath("assets/subdir/inner.png")));
+  }
+
+  void assetCleanupSkipsOnCorruptEntryFile() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    QFile bad(QDir(dir.path()).filePath("entries/bad.json"));
+    QVERIFY(bad.open(QIODevice::WriteOnly));
+    QVERIFY(bad.write("not json{") > 0);
+    bad.close();
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+  }
+
+  void assetCleanupSkipsOnInvalidRichMetadata() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(
+        dir.path(), "a.json", QString(),
+        QStringLiteral("<p>x</p>\n<!--Guidance:!!!not-base64!!! -->")));
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+  }
+
+  void assetCleanupSkipsOnOversizedEntryFile() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    QFile big(QDir(dir.path()).filePath("entries/big.json"));
+    QVERIFY(big.open(QIODevice::WriteOnly));
+    QVERIFY(big.write("x") > 0);
+    QVERIFY(big.resize(kMaxEntryJsonBytes + 1));
+    big.close();
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+  }
+
+  void assetCleanupSkipsOnSymlinkEntryFile() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    const QString target = QDir(dir.path()).filePath("outside.json");
+    const QJsonObject entry{{"title", QStringLiteral("t")},
+                            {"body", QStringLiteral("assets/victim.png")}};
+    QString error;
+    QVERIFY2(writeJson(target, entry, &error), qPrintable(error));
+    if (!createSymlinkFile(target,
+                           QDir(dir.path()).filePath("entries/link.json")))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(QDir(dir.path()).filePath("entries/link.json"))
+                .isSymLink());
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+  }
+
+  void richMetadataImageRefsAreCollected() {
+    // The image name exists only inside the Base64 metadata tail, so
+    // the plain text scan alone cannot find it.
+    QJsonArray imageRun;
+    imageRun << 0 << QStringLiteral("assets/meta-only.png") << 0.0;
+    QJsonArray images;
+    images << imageRun;
+    QJsonObject blockObject;
+    blockObject["block"] = 0;
+    blockObject["images"] = images;
+    QJsonArray blocks;
+    blocks << blockObject;
+    const QString rich =
+        QStringLiteral("<p>x</p>\n<!--Guidance:") +
+        QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    QSet<QString> refs;
+    QVERIFY(collectAssetRefsFromRich(rich, refs));
+    QVERIFY(refs.contains(QStringLiteral("assets/meta-only.png")));
+    // Invalid Base64 in the tail is reported, not silently skipped.
+    QVERIFY(!collectAssetRefsFromRich(
+        QStringLiteral("<p>x</p>\n<!--Guidance:!!!not-base64!!! -->"),
+        refs));
+
+    // The same reference protects the asset when it comes from an
+    // untracked entry file on disk.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(dir.path(), "meta.json", QString(), rich));
+    QVERIFY(writeAssetFile(dir.path(), "meta-only.png"));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/meta-only.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+  }
+
+  void assetCleanupDoesNotFollowAssetSymlink() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString precious = QDir(dir.path()).filePath("precious.png");
+    QFile target(precious);
+    QVERIFY(target.open(QIODevice::WriteOnly));
+    QVERIFY(target.write("x") > 0);
+    target.close();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    const QString linkPath = QDir(dir.path()).filePath("assets/link.png");
+    if (!createSymlinkFile(precious, linkPath))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(linkPath).isSymLink());
+    QVERIFY(writeEntryFile(dir.path(), "a.json", QString()));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFileInfo(linkPath).isSymLink());
+    QVERIFY(QFile::exists(precious));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
   }
 };
 
