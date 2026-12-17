@@ -645,7 +645,10 @@ public:
     return {};
   }
   // Move the unreadable index aside before any auto-save can overwrite
-  // it. Returns false (and reports) when the rename fails, so callers
+  // it. Callers invoke this only after a recovery path has fully
+  // succeeded and always before changed() starts the auto-save timer,
+  // so backupIndex() can never treat the corrupt file as a new backup.
+  // Returns false (and reports) when the rename fails, so callers
   // abort recovery instead of destroying the original file.
   bool preserveCorruptIndex(const QString &dir) {
     if (!QFile::exists(path))
@@ -763,10 +766,14 @@ public:
           box.exec();
           if (box.clickedButton() == restoreButton && restoreButton) {
             triedBackups.insert(backup);
-            if (!preserveCorruptIndex(dir))
-              return false;
+            // Verify the backup read-only first. Only once it loads
+            // may the corrupt index move aside; on failure (or if
+            // the user later cancels) diary.json stays in place so
+            // the next start offers recovery again.
             QString backupFailure;
             recovered = loadIndexFile(backup, &backupFailure);
+            if (recovered && !preserveCorruptIndex(dir))
+              return false;
             if (!recovered) {
               loadFailure = backupFailure;
               QMessageBox::warning(
@@ -781,9 +788,13 @@ public:
                                      QStringLiteral("\n")));
             }
           } else if (box.clickedButton() == rebuildButton) {
-            if (!preserveCorruptIndex(dir))
-              return false;
+            // Same ordering as backup restore: rebuild fully first,
+            // preserve the corrupt index only on success. A failed
+            // rebuild leaves diary.json untouched for the next loop
+            // iteration and the next start.
             recovered = rebuildFromEntries(dir);
+            if (recovered && !preserveCorruptIndex(dir))
+              return false;
             if (!recovered)
               QMessageBox::warning(this, "重建失败",
                                    "entries/ 中没有可用的词条文件。");
