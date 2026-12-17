@@ -556,6 +556,117 @@ private slots:
                  .isValid());
   }
 
+  void pasteReportsDroppedImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    auto dataUrlFor = [](const QColor &color) {
+      QImage image(8, 8, QImage::Format_ARGB32);
+      image.fill(color);
+      QByteArray bytes;
+      QBuffer buffer(&bytes);
+      buffer.open(QIODevice::WriteOnly);
+      if (!image.save(&buffer, "PNG"))
+        return QString();
+      return QStringLiteral("data:image/png;base64,") +
+             QString::fromLatin1(bytes.toBase64());
+    };
+    auto countImages = [](QTextDocument *document) {
+      int count = 0;
+      for (auto b = document->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            ++count;
+      return count;
+    };
+    const QString one = dataUrlFor(QColor(Qt::blue));
+    QVERIFY(!one.isEmpty());
+
+    // Under the cap with localization on: kept, nothing reported.
+    {
+      WritingPage page;
+      int dropped = -1;
+      page.droppedPasteImages = [&dropped](int n) { dropped = n; };
+      QVERIFY(page.pasteHtml(
+          QStringLiteral("<p>x</p><img src=\"%1\">").arg(one)));
+      QCOMPARE(dropped, -1);
+      QCOMPARE(countImages(page.document()), 1);
+    }
+    // Over the per-paste cap: the excess data: images are dropped
+    // and the exact count is reported.
+    {
+      QString html = QStringLiteral("<p>x</p>");
+      for (int i = 0; i < kMaxEmbeddedDataImagesPerPaste + 2; ++i)
+        html += QStringLiteral("<img src=\"%1\">")
+                    .arg(dataUrlFor(QColor(i, i * 3, i * 7)));
+      WritingPage page;
+      int dropped = -1;
+      page.droppedPasteImages = [&dropped](int n) { dropped = n; };
+      QVERIFY(page.pasteHtml(html));
+      QCOMPARE(dropped, 2);
+      QCOMPARE(countImages(page.document()),
+               kMaxEmbeddedDataImagesPerPaste);
+    }
+    // Localization turned off: data: images are dropped instead of
+    // being stored, and that is reported too.
+    {
+      preferences().setValue("copyPastedImages", false);
+      WritingPage page;
+      int dropped = -1;
+      page.droppedPasteImages = [&dropped](int n) { dropped = n; };
+      QVERIFY(page.pasteHtml(
+          QStringLiteral("<p>x</p><img src=\"%1\"><img src=\"%1\">")
+              .arg(one)));
+      preferences().remove("copyPastedImages");
+      QCOMPARE(dropped, 2);
+      QCOMPARE(countImages(page.document()), 0);
+      QVERIFY(page.toPlainText().contains(QStringLiteral("x")));
+    }
+  }
+
+  void multiLineSelectionDoesNotSeedSearch() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QStringLiteral("Alpha beta\n\nGamma delta\n"), QString());
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+    auto selectRange = [&editor](int from, int to) {
+      QTextCursor cursor(editor.activeDocument());
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      editor.setActiveCursor(cursor);
+    };
+    // Single-line selection seeds the find field as before.
+    selectRange(6, 10);
+    office->showSearch();
+    QCOMPARE(office->searchText(), QStringLiteral("beta"));
+    // A selection spanning paragraphs does not seed (and clears
+    // whatever was there) instead of inserting line breaks.
+    selectRange(6, 14);
+    office->setSearchText(QStringLiteral("previous"));
+    office->showSearch();
+    QCOMPARE(office->searchText(), QString());
+  }
+
   void recoveryPreservesIndexOnlyAfterSuccess() {
     QStringList calls;
     const auto failed = recoverThenPreserve(

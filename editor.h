@@ -552,6 +552,11 @@ class WritingPage : public QTextEdit {
 
 public:
   std::function<void(QImage)> insertPicture;
+  // Reports how many images a paste dropped (over the per-paste
+  // localization cap, with localization turned off, or otherwise
+  // not storable under assets/); the Editor wires this to a user
+  // notice, standalone pages leave it unset.
+  std::function<void(int)> droppedPasteImages;
   WritingPage() {
     // GuidanceDocument confines image loading to bounded assets/
     // files; QTextEdit's own loadResource() override was fail-open
@@ -839,6 +844,8 @@ public:
         ++shift;
     c.setPosition(qMax(startPos, endPos - shift));
     setTextCursor(c);
+    if (shift > 0 && droppedPasteImages)
+      droppedPasteImages(shift);
     return true;
   }
   bool insertGuidanceRich(const QMimeData *mime) {
@@ -2531,6 +2538,16 @@ public:
     page->insertPicture = [this](QImage image) {
       formatting.picture(image);
       page->fitLargeImages();
+    };
+    page->droppedPasteImages = [this](int count) {
+      QMessageBox::information(
+          this, "粘贴图片",
+          QStringLiteral("有 %1 张图片未能保存到素材目录，已丢弃。%2")
+              .arg(count)
+              .arg(preferences().value("copyPastedImages", true).toBool()
+                       ? QString()
+                       : QStringLiteral("可在「视图」菜单开启“粘贴时保存"
+                                        "内嵌图片到素材目录”后重试。")));
     };
     applyGlobal();
     auto *line = new QFrame;

@@ -666,9 +666,17 @@ public:
   void showSearch() {
     search->show();
     const auto cursor = searchCursor();
-    if (cursor.hasSelection())
-      findText->setText(cursor.selectedText().replace(
-          QChar::ParagraphSeparator, QChar('\n')));
+    if (cursor.hasSelection()) {
+      const QString selected = cursor.selectedText().replace(
+          QChar::ParagraphSeparator, QChar('\n'));
+      // A multi-line selection cannot seed a single-line find
+      // field usefully; clear it instead of seeding the break.
+      if (selected.contains(QChar('\n')) ||
+          selected.contains(QChar(0x2028)))
+        findText->clear();
+      else
+        findText->setText(selected);
+    }
     findText->setFocus();
     findText->selectAll();
   }
