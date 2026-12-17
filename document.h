@@ -168,7 +168,13 @@ inline QString write(QTextDocument *doc) {
     fc.setCharFormat(cleanup.format);
   }
   QString html = htmlDoc->toHtml();
-  html.replace(QRegularExpression("<body\\b[^>]*>"), "<body>");
+  // Drop Qt's body font attributes (the editor re-supplies them on
+  // load), but keep whitespace preservation on the stored body
+  // itself instead of relying only on the p/li rule in the head
+  // style, so leading/trailing/repeated spaces and tabs survive
+  // the round trip wherever they appear.
+  html.replace(QRegularExpression("<body\\b[^>]*>"),
+               "<body style=\"white-space: pre-wrap;\">");
   return html + "\n<!--Guidance:" +
          QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
          "-->";
@@ -201,7 +207,15 @@ inline bool decodeGuidanceMetadata(const QString &html, QJsonArray *blocks,
     *contentEnd = pos;
   return true;
 }
-inline bool read(QTextDocument *doc, const QString &html) {
+// Entries/runs that cannot be matched or are malformed are skipped
+// (never applied to the wrong block); when skippedMetadata is
+// given it receives their count, and a warning is logged whenever
+// anything was skipped so silent metadata loss is visible.
+inline bool read(QTextDocument *doc, const QString &html,
+                 int *skippedMetadata = nullptr) {
+  if (skippedMetadata)
+    *skippedMetadata = 0;
+  int skipped = 0;
   QJsonArray blocks;
   int contentEnd = 0;
   if (!decodeGuidanceMetadata(html, &blocks, &contentEnd))
@@ -241,14 +255,18 @@ inline bool read(QTextDocument *doc, const QString &html) {
           bestDist = dist;
         }
       }
-      if (best < 0)
+      if (best < 0) {
+        ++skipped;
         continue;
+      }
       blockNumber = best;
     }
     usedBlocks.insert(blockNumber);
     auto b = doc->findBlockByNumber(blockNumber);
-    if (!b.isValid())
+    if (!b.isValid()) {
+      ++skipped;
       continue;
+    }
     QTextCursor c(b);
     auto f = b.blockFormat();
     if (meta.contains("code")) {
@@ -265,14 +283,20 @@ inline bool read(QTextDocument *doc, const QString &html) {
     c.setBlockFormat(f);
     for (auto run : meta["inline"].toArray()) {
       const auto range = run.toArray();
-      if (range.size() < 2)
+      if (range.size() < 2) {
+        ++skipped;
         continue;
+      }
       qint64 start = 0, length = 0;
       if (!metadataInt(range.at(0), start) ||
-          !metadataInt(range.at(1), length))
+          !metadataInt(range.at(1), length)) {
+        ++skipped;
         continue;
-      if (start < 0 || length < 1 || start + length > b.length() - 1)
+      }
+      if (start < 0 || length < 1 || start + length > b.length() - 1) {
+        ++skipped;
         continue;
+      }
       c.setPosition(b.position() + int(start));
       c.setPosition(c.position() + int(length), QTextCursor::KeepAnchor);
       QTextCharFormat fixed;
@@ -286,18 +310,26 @@ inline bool read(QTextDocument *doc, const QString &html) {
     }
     for (auto run : meta["images"].toArray()) {
       const auto range = run.toArray();
-      if (range.size() < 3)
+      if (range.size() < 3) {
+        ++skipped;
         continue;
+      }
       qint64 start = 0;
-      if (!metadataInt(range.at(0), start))
+      if (!metadataInt(range.at(0), start)) {
+        ++skipped;
         continue;
-      if (start < 0 || start > b.length() - 2)
+      }
+      if (start < 0 || start > b.length() - 2) {
+        ++skipped;
         continue;
+      }
       c.setPosition(b.position() + int(start));
       c.setPosition(c.position() + 1, QTextCursor::KeepAnchor);
       auto imageFormat = c.charFormat();
-      if (!imageFormat.isImageFormat())
+      if (!imageFormat.isImageFormat()) {
+        ++skipped;
         continue;
+      }
       imageFormat.setProperty(ImageMeta::Original, range.at(1).toString());
       imageFormat.setProperty(ImageMeta::Rotation, range.at(2).toDouble());
       if (range.size() >= 5) {
@@ -308,14 +340,20 @@ inline bool read(QTextDocument *doc, const QString &html) {
     }
     for (auto run : meta["fontQueues"].toArray()) {
       const auto range = run.toArray();
-      if (range.size() < 4)
+      if (range.size() < 4) {
+        ++skipped;
         continue;
+      }
       qint64 start = 0, length = 0;
       if (!metadataInt(range.at(0), start) ||
-          !metadataInt(range.at(1), length))
+          !metadataInt(range.at(1), length)) {
+        ++skipped;
         continue;
-      if (start < 0 || length < 1 || start + length > b.length() - 1)
+      }
+      if (start < 0 || length < 1 || start + length > b.length() - 1) {
+        ++skipped;
         continue;
+      }
       c.setPosition(b.position() + int(start));
       c.setPosition(c.position() + int(length), QTextCursor::KeepAnchor);
       QTextCharFormat format;
@@ -329,6 +367,12 @@ inline bool read(QTextDocument *doc, const QString &html) {
   }
   Markdown::stripInvalidImages(doc);
   doc->clearUndoRedoStacks();
+  if (skippedMetadata)
+    *skippedMetadata = skipped;
+  if (skipped > 0)
+    qWarning("Guidance: skipped %d invalid or unmatched rich metadata "
+             "entr%s while reading a document",
+             skipped, skipped == 1 ? "y" : "ies");
   return true;
 }
 } // namespace RichDocument

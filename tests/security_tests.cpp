@@ -1361,6 +1361,85 @@ private slots:
       QCOMPARE(Markdown::tables(&restored).size(),
                Markdown::tables(&doc).size());
     }
+    // The stored body carries whitespace preservation itself.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("  spaced  \n"));
+      QVERIFY(RichDocument::write(&doc)
+                  .contains(QStringLiteral("<body style=\"white-space: "
+                                           "pre-wrap;\">")));
+    }
+  }
+
+  void richSkippedMetadataIsCountedAndReported() {
+    // A clean round trip skips nothing.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("alpha\nbeta\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(doc.findBlockByNumber(1).position());
+      QTextBlockFormat format;
+      format.setHeadingLevel(2);
+      cursor.setBlockFormat(format);
+      QTextDocument restored;
+      int skipped = -1;
+      QVERIFY(RichDocument::read(&restored, RichDocument::write(&doc),
+                                 &skipped));
+      QCOMPARE(skipped, 0);
+      QCOMPARE(restored.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    }
+    // One unmatched entry plus six malformed runs: every skip is
+    // counted, a warning names the total, and no skipped run is
+    // applied anywhere.
+    QJsonObject bogus;
+    bogus["block"] = 0;
+    bogus["text"] = QString(40, QChar('0'));
+    bogus["heading"] = 5;
+    QJsonObject meta;
+    meta["block"] = 1;
+    meta["heading"] = 2;
+    meta["inline"] = QJsonArray{QJsonArray{0}, QJsonArray{0.5, 2},
+                                QJsonArray{0, 9999}};
+    meta["images"] = QJsonArray{QJsonArray{0},
+                                QJsonArray{-1, QStringLiteral("assets/x.png"),
+                                           0.0}};
+    {
+      QJsonArray fontRuns;
+      fontRuns << QJsonArray{0, 1};
+      meta["fontQueues"] = fontRuns;
+    }
+    QJsonArray blocks{bogus, meta};
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta gamma</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    static QStringList captured;
+    captured.clear();
+    const auto previous = qInstallMessageHandler(
+        [](QtMsgType, const QMessageLogContext &, const QString &message) {
+          captured << message;
+        });
+    QTextDocument doc;
+    int skipped = -1;
+    const bool ok = RichDocument::read(&doc, rich, &skipped);
+    qInstallMessageHandler(previous);
+    QVERIFY(ok);
+    QCOMPARE(skipped, 7);
+    bool reported = false;
+    for (const QString &message : captured)
+      if (message.contains(QStringLiteral("skipped 7")))
+        reported = true;
+    QVERIFY(reported);
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().fontFixedPitch());
+        QVERIFY(!it.fragment().charFormat().isImageFormat());
+        QVERIFY(!it.fragment().charFormat().hasProperty(FontMeta::Queue));
+      }
   }
 
   void monoMetricsWideClassification() {
