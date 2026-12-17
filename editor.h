@@ -521,9 +521,11 @@ public:
   std::function<void(QImage)> insertPicture;
   // Reports how many images a paste dropped (over the per-paste
   // localization cap, with localization turned off, or otherwise
-  // not storable under assets/); the Editor wires this to a user
-  // notice, standalone pages leave it unset.
+  // not storable under assets/); the Editor wires this to a status
+  // line notice, standalone pages leave it unset.
   std::function<void(int)> droppedPasteImages;
+  // Reports a paste rejected wholesale for exceeding the size cap.
+  std::function<void()> pasteTooLarge;
   WritingPage() {
     // GuidanceDocument confines image loading to bounded assets/
     // files; QTextEdit's own loadResource() override was fail-open
@@ -785,8 +787,11 @@ public:
   // data: image localization and invalid-image stripping all happen
   // here so no caller can bypass cleanup with a crafted fragment.
   bool pasteHtml(const QString &html) {
-    if (html.size() > 16 * 1024 * 1024)
+    if (html.size() > 16 * 1024 * 1024) {
+      if (pasteTooLarge)
+        pasteTooLarge();
       return false;
+    }
     auto c = textCursor();
     const int startPos = c.hasSelection() ? c.selectionStart() : c.position();
     QString normalized = normalizeClipboardHtml(html);
@@ -2506,15 +2511,20 @@ public:
       formatting.picture(image);
       page->fitLargeImages();
     };
+    // Paste notices go to the status line, never a modal dialog:
+    // pasting must not interrupt the input flow.
     page->droppedPasteImages = [this](int count) {
-      QMessageBox::information(
-          this, "粘贴图片",
-          QStringLiteral("有 %1 张图片未能保存到素材目录，已丢弃。%2")
+      office->flashStatus(
+          QStringLiteral("粘贴：有 %1 张图片未保存到素材目录，已丢弃%2")
               .arg(count)
               .arg(preferences().value("copyPastedImages", true).toBool()
                        ? QString()
-                       : QStringLiteral("可在「视图」菜单开启“粘贴时保存"
-                                        "内嵌图片到素材目录”后重试。")));
+                       : QStringLiteral("（可在「视图」开启粘贴保存内嵌图"
+                                        "片后重试）")));
+    };
+    page->pasteTooLarge = [this] {
+      office->flashStatus(
+          QStringLiteral("粘贴内容过大，已取消粘贴。"));
     };
     applyGlobal();
     auto *line = new QFrame;

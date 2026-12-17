@@ -613,6 +613,8 @@ public:
   void setReplacementText(const QString &text) { replacement->setText(text); }
   void setMatchCase(bool on) { matchCase->setChecked(on); }
   QString statusText() const { return status->text(); }
+  // Transient status-line notice (replaced by the next sync).
+  void flashStatus(const QString &message) { status->setText(message); }
   bool isSearchVisible() const { return search->isVisible(); }
   bool isStatusVisible() const { return status->isVisible(); }
   void runFind(bool backwards = false) {

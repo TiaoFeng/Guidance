@@ -611,6 +611,42 @@ private slots:
       QCOMPARE(countImages(page.document()), 0);
       QVERIFY(page.toPlainText().contains(QStringLiteral("x")));
     }
+    // Oversized paste is rejected wholesale and reported, not
+    // silently dropped.
+    {
+      WritingPage page;
+      bool tooLarge = false;
+      int dropped = -1;
+      page.pasteTooLarge = [&tooLarge] { tooLarge = true; };
+      page.droppedPasteImages = [&dropped](int n) { dropped = n; };
+      const QString huge = QStringLiteral("<p>") +
+                           QString(16 * 1024 * 1024 + 1, QChar('x')) +
+                           QStringLiteral("</p>");
+      QVERIFY(!page.pasteHtml(huge));
+      QVERIFY(tooLarge);
+      QCOMPARE(dropped, -1);
+      QVERIFY(page.toPlainText().isEmpty());
+    }
+    // Through the Editor the notices land on the status line.
+    {
+      Editor editor;
+      editor.resize(900, 600);
+      editor.edited = [](const QString &, const QString &) {};
+      editor.load(QStringLiteral("start\n"), QString());
+      auto *page = static_cast<WritingPage *>(
+          editor.findChild<QTextEdit *>());
+      QVERIFY(page);
+      auto *office = editor.officeWidget();
+      QVERIFY(office);
+      QVERIFY(page->pasteHtml(
+          QStringLiteral("<p>x</p><img src=\"https://example.com/a.png\">")));
+      QVERIFY(office->statusText().contains(QStringLiteral("已丢弃")));
+      const QString huge = QStringLiteral("<p>") +
+                           QString(16 * 1024 * 1024 + 1, QChar('y')) +
+                           QStringLiteral("</p>");
+      QVERIFY(!page->pasteHtml(huge));
+      QVERIFY(office->statusText().contains(QStringLiteral("过大")));
+    }
   }
 
   void multiLineSelectionDoesNotSeedSearch() {
