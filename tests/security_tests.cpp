@@ -1011,6 +1011,202 @@ private slots:
     QVERIFY(QFile::exists(precious));
     QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
   }
+
+  void richMetadataRelocatesByHash() {
+    // Recorded block numbers are swapped relative to the parsed HTML
+    // (as happens when an HTML round trip renumbers blocks); the
+    // text hash must route each entry to its own block.
+    QTextDocument reference;
+    reference.setHtml(QStringLiteral("<p>alpha</p><p>beta</p>"));
+    const QString alphaHash = RichDocument::blockTextHash(
+        reference.findBlockByNumber(0));
+    const QString betaHash = RichDocument::blockTextHash(
+        reference.findBlockByNumber(1));
+    QJsonObject alphaMeta;
+    alphaMeta["block"] = 1;
+    alphaMeta["text"] = alphaHash;
+    alphaMeta["heading"] = 3;
+    QJsonObject betaMeta;
+    betaMeta["block"] = 0;
+    betaMeta["text"] = betaHash;
+    betaMeta["heading"] = 2;
+    QJsonArray blocks;
+    blocks << alphaMeta << betaMeta;
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 3);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+  }
+
+  void richMetadataHashPicksNearestUnusedBlock() {
+    // Three identical blocks share one hash. Entries all claim block
+    // 2; each must consume a distinct block, nearest first.
+    QTextDocument reference;
+    reference.setHtml(QStringLiteral("<p>same</p><p>same</p><p>same</p>"));
+    const QString hash = RichDocument::blockTextHash(
+        reference.findBlockByNumber(0));
+    QJsonArray blocks;
+    for (int heading = 2; heading <= 4; ++heading) {
+      QJsonObject meta;
+      meta["block"] = 2;
+      meta["text"] = hash;
+      meta["heading"] = heading;
+      blocks << meta;
+    }
+    const QString rich =
+        QStringLiteral("<p>same</p><p>same</p><p>same</p>"
+                       "\n<!--Guidance:") +
+        QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QCOMPARE(doc.findBlockByNumber(2).blockFormat().headingLevel(), 2);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 3);
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 4);
+  }
+
+  void richMetadataLegacyWithoutHashStillReadsByNumber() {
+    QJsonObject meta;
+    meta["block"] = 1;
+    meta["heading"] = 2;
+    QJsonObject outOfRange;
+    outOfRange["block"] = 99;
+    outOfRange["heading"] = 5;
+    QJsonArray blocks;
+    blocks << meta << outOfRange;
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+  }
+
+  void richMetadataHashMismatchAndMaliciousRunsAreSkipped() {
+    QJsonObject bogus;
+    bogus["block"] = 0;
+    bogus["text"] = QString(40, QChar('0'));
+    bogus["heading"] = 5;
+    QJsonArray inlineRuns;
+    {
+      QJsonArray run;
+      run << 1e20 << 2;
+      inlineRuns << run;
+      QJsonArray stringRun;
+      stringRun << QStringLiteral("0") << 2;
+      inlineRuns << stringRun;
+      QJsonArray negativeRun;
+      negativeRun << 0 << -4;
+      inlineRuns << negativeRun;
+      QJsonArray truncated;
+      truncated << 0;
+      inlineRuns << truncated;
+      QJsonArray hugeRun;
+      hugeRun << 2 << 999999999;
+      inlineRuns << hugeRun;
+    }
+    QJsonArray imageRuns;
+    {
+      QJsonArray run;
+      run << 1e20 << QStringLiteral("assets/x.png") << 0.0;
+      imageRuns << run;
+      QJsonArray negativeRun;
+      negativeRun << -1 << QStringLiteral("assets/x.png") << 0.0;
+      imageRuns << negativeRun;
+      QJsonArray truncated;
+      truncated << 0;
+      imageRuns << truncated;
+    }
+    QJsonArray fontRuns;
+    {
+      QJsonArray truncated;
+      truncated << 0 << 2;
+      fontRuns << truncated;
+      QJsonArray hugeRun;
+      hugeRun << 1e20 << 1 << QJsonArray{QStringLiteral("X")}
+              << QStringLiteral("");
+      fontRuns << hugeRun;
+      QJsonArray stringRun;
+      stringRun << QStringLiteral("0") << 1 << QJsonArray()
+                << QStringLiteral("");
+      fontRuns << stringRun;
+    }
+    QJsonObject meta;
+    meta["block"] = 1;
+    meta["heading"] = 2;
+    meta["inline"] = inlineRuns;
+    meta["images"] = imageRuns;
+    meta["fontQueues"] = fontRuns;
+    QJsonArray blocks;
+    blocks << bogus << meta;
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta gamma</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("beta gamma")));
+    // Hash matching nothing: entry skipped, not applied to block 0.
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    // The valid entry applies; every malformed run inside it is
+    // skipped without marking any text as inline code.
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().fontFixedPitch());
+        QVERIFY(!it.fragment().charFormat().isImageFormat());
+      }
+  }
+
+  void richReadStripsInvalidImages() {
+    const QString rich =
+        QStringLiteral("<p>hi</p><p><img "
+                       "src=\"https://example.com/a.png\"></p>"
+                       "\n<!--Guidance:") +
+        QJsonDocument(QJsonArray{}).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    GuidanceDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("hi")));
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        QVERIFY(!it.fragment().charFormat().isImageFormat());
+  }
+
+  void richWriteReadRoundTripKeepsHashAndHeading() {
+    QTextDocument doc;
+    doc.setPlainText(QStringLiteral("alpha\nbeta\n"));
+    QTextCursor cursor(&doc);
+    cursor.setPosition(doc.findBlockByNumber(1).position());
+    QTextBlockFormat format;
+    format.setHeadingLevel(2);
+    cursor.setBlockFormat(format);
+
+    const QString rich = RichDocument::write(&doc);
+    QJsonArray blocks;
+    QVERIFY(RichDocument::decodeGuidanceMetadata(rich, &blocks));
+    QCOMPARE(blocks.size(), 1);
+    QVERIFY(blocks.at(0).toObject().contains("text"));
+    QCOMPARE(blocks.at(0).toObject()["block"].toInt(), 1);
+
+    QTextDocument restored;
+    QVERIFY(RichDocument::read(&restored, rich));
+    QCOMPARE(restored.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    QVERIFY(restored.toPlainText().contains(QStringLiteral("alpha")));
+    QVERIFY(restored.toPlainText().contains(QStringLiteral("beta")));
+  }
 };
 
 int main(int argc, char **argv) {

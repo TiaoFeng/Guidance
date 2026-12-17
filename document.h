@@ -1,11 +1,47 @@
 #pragma once
 #include "markdown.h"
+#include <QCryptographicHash>
+#include <QHash>
+#include <QSet>
+#include <climits>
+#include <cmath>
 #include <memory>
 
 // HTML carries the rich formatting. A trailing comment preserves Qt properties
 // which have no reliable HTML round trip (notably code fences and task
 // markers).
 namespace RichDocument {
+// Identity of a block for relocation after an HTML round trip: its
+// text plus the names of any images it contains. Block numbers shift
+// when Qt re-parses HTML (merged/split paragraphs), so metadata is
+// matched back by this hash when present; metadata written before
+// this field existed has no hash and is matched by block number.
+inline QString blockTextHash(const QTextBlock &block) {
+  QByteArray data = block.text().toUtf8();
+  data.append("\n--images--");
+  for (auto it = block.begin(); !it.atEnd(); ++it) {
+    const auto cf = it.fragment().charFormat();
+    if (!cf.isImageFormat())
+      continue;
+    data.append('\x1f');
+    data.append(cf.toImageFormat().name().toUtf8());
+  }
+  return QString::fromLatin1(
+      QCryptographicHash::hash(data, QCryptographicHash::Sha1).toHex());
+}
+// Metadata numbers must be JSON numbers within int range. Anything
+// else (strings, booleans, 1e20, ...) is malformed and rejected
+// instead of being coerced through QJsonValue::toInt().
+inline bool metadataInt(const QJsonValue &value, qint64 &out) {
+  if (!value.isDouble())
+    return false;
+  const double number = value.toDouble();
+  if (!std::isfinite(number) || number < double(INT_MIN) ||
+      number > double(INT_MAX))
+    return false;
+  out = qint64(number);
+  return true;
+}
 inline QString write(QTextDocument *doc) {
   QJsonArray blocks;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
@@ -72,6 +108,7 @@ inline QString write(QTextDocument *doc) {
       meta["fontQueues"] = fontQueues;
     if (!meta.isEmpty()) {
       meta["block"] = b.blockNumber();
+      meta["text"] = blockTextHash(b);
       blocks.append(meta);
     }
   }
@@ -138,9 +175,46 @@ inline bool read(QTextDocument *doc, const QString &html) {
   if (!decodeGuidanceMetadata(html, &blocks, &contentEnd))
     return false;
   doc->setHtml(html.left(contentEnd));
+  QHash<QString, QList<int>> blocksByHash;
+  for (auto blk = doc->begin(); blk.isValid(); blk = blk.next())
+    blocksByHash[blockTextHash(blk)].append(blk.blockNumber());
+  QSet<int> usedBlocks;
   for (const auto &entry : blocks) {
     auto meta = entry.toObject();
-    auto b = doc->findBlockByNumber(meta["block"].toInt());
+    qint64 originalValue = -1;
+    const bool haveOriginal =
+        metadataInt(meta["block"], originalValue) && originalValue >= 0;
+    const int originalNumber = haveOriginal ? int(originalValue) : -1;
+    const QString wantedHash = meta["text"].toString();
+    int blockNumber = originalNumber;
+    const auto candidate =
+        haveOriginal ? doc->findBlockByNumber(originalNumber) : QTextBlock();
+    if (!candidate.isValid() || usedBlocks.contains(originalNumber) ||
+        (!wantedHash.isEmpty() && blockTextHash(candidate) != wantedHash)) {
+      // The recorded number no longer points at this block (HTML
+      // round trip renumbered blocks, or it was already consumed by
+      // an earlier entry): relocate to the nearest unused block
+      // whose hash matches, or skip the entry entirely -- never
+      // apply metadata to a block it does not describe. Legacy
+      // entries without a hash have no matches and are skipped here
+      // only when their recorded block is unusable.
+      int best = -1;
+      int bestDist = INT_MAX;
+      for (const int number : blocksByHash.value(wantedHash)) {
+        if (usedBlocks.contains(number))
+          continue;
+        const int dist = qAbs(number - originalNumber);
+        if (dist < bestDist) {
+          best = number;
+          bestDist = dist;
+        }
+      }
+      if (best < 0)
+        continue;
+      blockNumber = best;
+    }
+    usedBlocks.insert(blockNumber);
+    auto b = doc->findBlockByNumber(blockNumber);
     if (!b.isValid())
       continue;
     QTextCursor c(b);
@@ -161,7 +235,10 @@ inline bool read(QTextDocument *doc, const QString &html) {
       const auto range = run.toArray();
       if (range.size() < 2)
         continue;
-      const qint64 start = range.at(0).toInt(), length = range.at(1).toInt();
+      qint64 start = 0, length = 0;
+      if (!metadataInt(range.at(0), start) ||
+          !metadataInt(range.at(1), length))
+        continue;
       if (start < 0 || length < 1 || start + length > b.length() - 1)
         continue;
       c.setPosition(b.position() + int(start));
@@ -179,7 +256,9 @@ inline bool read(QTextDocument *doc, const QString &html) {
       const auto range = run.toArray();
       if (range.size() < 3)
         continue;
-      const qint64 start = range.at(0).toInt();
+      qint64 start = 0;
+      if (!metadataInt(range.at(0), start))
+        continue;
       if (start < 0 || start > b.length() - 2)
         continue;
       c.setPosition(b.position() + int(start));
@@ -199,7 +278,10 @@ inline bool read(QTextDocument *doc, const QString &html) {
       const auto range = run.toArray();
       if (range.size() < 4)
         continue;
-      const qint64 start = range.at(0).toInt(), length = range.at(1).toInt();
+      qint64 start = 0, length = 0;
+      if (!metadataInt(range.at(0), start) ||
+          !metadataInt(range.at(1), length))
+        continue;
       if (start < 0 || length < 1 || start + length > b.length() - 1)
         continue;
       c.setPosition(b.position() + int(start));
