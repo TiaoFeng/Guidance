@@ -2,6 +2,7 @@
 #include "diary_store.h"
 #include "editor.h"
 #include "entry_files.h"
+#include "preferences.h"
 #include "tree.h"
 #include <QSet>
 

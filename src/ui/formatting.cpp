@@ -1,23 +1,21 @@
-#pragma once
+#include "formatting.h"
+#include "document.h"
 #include "image_utils.h"
 #include "markdown.h"
+#include "monometrics.h"
 #include "path_utils.h"
 #include "preferences.h"
-#include <QApplication>
-#include <QFontDatabase>
-#include <QSet>
 #include <QtWidgets>
 
-class Formatting {
-  QTextEdit *page;
-  static QSpinBox *number(int low, int high, int value, QString suffix = {}) {
+QSpinBox *Formatting::number(int low, int high, int value, QString suffix) {
     auto *box = new QSpinBox;
     box->setRange(low, high);
     box->setValue(value);
     box->setSuffix(suffix);
     return box;
   }
-  static QDialogButtonBox *buttons(QDialog &dialog, QFormLayout *form) {
+
+QDialogButtonBox *Formatting::buttons(QDialog &dialog, QFormLayout *form) {
     auto *box =
         new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     QObject::connect(box, &QDialogButtonBox::accepted, &dialog,
@@ -27,11 +25,12 @@ class Formatting {
     form->addRow(box);
     return box;
   }
-public:
-  static QString saveAsset(const QImage &image) { return storeImageAsset(image); }
-  explicit Formatting(QTextEdit *view) : page(view) {}
 
-  void changeSelection(std::function<void(QTextCharFormat &)> update) {
+QString Formatting::saveAsset(const QImage &image) { return storeImageAsset(image); }
+
+Formatting::Formatting(QTextEdit *view) : page(view) {}
+
+void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) {
     auto c = page->textCursor();
     if (!c.hasSelection())
       return;
@@ -73,13 +72,14 @@ public:
     c.endEditBlock();
   }
 
-  static bool isWesternCharacter(QChar ch) {
+bool Formatting::isWesternCharacter(QChar ch) {
     const ushort u = ch.unicode();
     if (u < 0x0250)
       return true;
     return u >= 0x1E00 && u <= 0x1EFF;
   }
-  void applyFontConfig(const QStringList &primary, const QString &english,
+
+void Formatting::applyFontConfig(const QStringList &primary, const QString &english,
                        double points) {
     auto original = page->textCursor();
     if (!original.hasSelection())
@@ -153,7 +153,7 @@ public:
     page->setTextCursor(restored);
   }
 
-  void fonts(std::function<void()> applyGlobal) {
+void Formatting::fonts(std::function<void()> applyGlobal) {
     auto all = QFontDatabase::families();
     if (!all.contains(QApplication::font().family()))
       all.prepend(QApplication::font().family());
@@ -442,7 +442,7 @@ public:
     page->setFocus();
   }
 
-  void picture(QImage image = {}, QTextCursor target = {}) {
+void Formatting::picture(QImage image, QTextCursor target) {
     bool editing = !target.isNull();
     if (!editing)
       target = page->textCursor();
@@ -631,7 +631,7 @@ public:
     page->setTextCursor(target);
   }
 
-  void table() {
+void Formatting::table() {
     auto cursor = page->textCursor();
     if (Markdown::code(cursor.block()))
       return;
@@ -699,5 +699,3 @@ public:
     page->setTextCursor(table->cellAt(0, 0).firstCursorPosition());
     page->setFocus();
   }
-};
-

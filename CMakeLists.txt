@@ -30,6 +30,11 @@ add_library(guidance_core STATIC
     src/core/undohistory.cpp
     src/storage/assetrefs.cpp
     src/storage/diary_store.cpp
+    src/ui/editor.cpp
+    src/ui/formatting.cpp
+    src/ui/office.cpp
+    src/ui/tree.cpp
+    src/ui/writing_page.cpp
     ${md}/qmarkdowntextedit.cpp
     ${md}/markdownhighlighter.cpp
     ${md}/qownlanguagedata.cpp

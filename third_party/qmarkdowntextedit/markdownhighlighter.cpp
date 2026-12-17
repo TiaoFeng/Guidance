@@ -41,9 +41,10 @@
 #include <QHash>
 
 // Guidance: runtime CJK monospace spacing for source-mode code
-// ranges (see applyMonoSpacing below). formatting.h carries
-// MonoMetrics::codeFontFor and includes monometrics.h itself.
-#include "formatting.h"
+// ranges (see applyMonoSpacing below). MonoMetrics::codeFontFor
+// lives in src/core/preferences.h.
+#include "monometrics.h"
+#include "preferences.h"
 
 // We enable QStringView with Qt 5.15.14
 // Note: QStringView::mid wasn't working correctly at least with 5.15.2

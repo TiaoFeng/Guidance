@@ -1,6 +1,7 @@
 #include "diary_store.h"
 #include "assetrefs.h"
 #include "entry_files.h"
+#include "path_utils.h"
 #include "preferences.h"
 #include "tree.h"
 #include <QCryptographicHash>

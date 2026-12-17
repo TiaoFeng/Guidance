@@ -1,15 +1,19 @@
-#pragma once
+#include "office.h"
+#include "document.h"
+#include "entry_files.h"
 #include "formatting.h"
+#include "image_utils.h"
+#include "markdown.h"
+#include "monometrics.h"
+#include "path_utils.h"
+#include "preferences.h"
+#include "undohistory.h"
+#include "writing_page.h"
 #include <QSvgRenderer>
+#include <QtWidgets>
 #include <memory>
-#include <QtPrintSupport>
 
-class ElidedLineEdit : public QLineEdit {
-public:
-  using QLineEdit::QLineEdit;
-
-protected:
-  void paintEvent(QPaintEvent *event) override {
+void ElidedLineEdit::paintEvent(QPaintEvent *event) {
     if (hasFocus()) {
       QLineEdit::paintEvent(event);
       return;
@@ -33,18 +37,11 @@ protected:
                      Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
                      shown);
   }
-};
 
-class FormatPainterButton : public QToolButton {
-public:
-  std::function<void()> singleClick;
-  std::function<void()> doubleClick;
-  bool ignoreNextRelease = false;
-  explicit FormatPainterButton(QWidget *parent = nullptr)
+FormatPainterButton::FormatPainterButton(QWidget *parent)
       : QToolButton(parent) {}
 
-protected:
-  void mouseReleaseEvent(QMouseEvent *event) override {
+void FormatPainterButton::mouseReleaseEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton) {
       setDown(false);
       if (ignoreNextRelease) {
@@ -57,7 +54,8 @@ protected:
     }
     QToolButton::mouseReleaseEvent(event);
   }
-  void mouseDoubleClickEvent(QMouseEvent *event) override {
+
+void FormatPainterButton::mouseDoubleClickEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton) {
       ignoreNextRelease = true;
       if (doubleClick)
@@ -67,43 +65,10 @@ protected:
     }
     QToolButton::mouseDoubleClickEvent(event);
   }
-};
 
-class Office : public QWidget {
-  QTextEdit *page;
-  Formatting *formatting;
-  QMenuBar *menus = new QMenuBar;
-  QToolBar *standard = new QToolBar("常用");
-  QToolBar *formatBar = nullptr, *extraBar = nullptr, *tableBar = nullptr,
-           *codeBar = nullptr, *inlineBar = nullptr, *zoomBar = nullptr;
-  QHash<QToolBar *, QAction *> visibilityChecks;
-  QComboBox *family = new QComboBox, *size = new QComboBox,
-            *styles = new QComboBox;
-  QLabel *status = new QLabel;
-  QLineEdit *findText = new QLineEdit, *replacement = new QLineEdit;
-  QCheckBox *matchCase = new QCheckBox("区分大小写");
-  QWidget *search = new QWidget;
-  QTextCharFormat brush;
-  QAction *painter = nullptr;
-  // Menus and the search-related actions whose enabled state the
-  // source-mode switch drives (see updateSourceModeActions).
-  QMenu *fileMenu = nullptr, *editMenu = nullptr, *insertMenu = nullptr,
-        *formatMenu = nullptr, *toolsMenu = nullptr, *tableMenu = nullptr;
-  QAction *findAction = nullptr, *replaceAction = nullptr,
-          *undoLimitAction = nullptr;
-  // Enabled states captured on entering source mode, restored on
-  // leaving it (undo/redo availability is signal-driven and must
-  // not be reset to enabled unconditionally).
-  bool sourceActionsTaken = false;
-  QHash<QAction *, bool> savedActionEnabled;
-  bool painterActive = false;
-  bool painterLocked = false;
-  bool painterApplying = false;
-  std::function<void()> applyPainterSelection;
-  QActionGroup *alignments = new QActionGroup(this);
-  QPrinter printer{QPrinter::HighResolution};
-  QFont defaultFont() const { return page->document()->defaultFont(); }
-  static QIcon image(QString name, QIcon fallback = {}) {
+QFont Office::defaultFont() const { return page->document()->defaultFont(); }
+
+QIcon Office::image(QString name, QIcon fallback) {
     // Keep the coloured Oxygen artwork, but use thin Breeze line icons only
     // for monochrome text-formatting controls.
     static const QStringList darkIcons = {
@@ -141,7 +106,8 @@ class Office : public QWidget {
       return QIcon(oxygen);
     return QIcon::fromTheme(name, fallback);
   }
-  static QIcon colorSwatchIcon(const QColor &color) {
+
+QIcon Office::colorSwatchIcon(const QColor &color) {
     QPixmap pixmap(32, 32);
     pixmap.fill(Qt::transparent);
     QPainter painter(&pixmap);
@@ -154,7 +120,8 @@ class Office : public QWidget {
     pixmap.setDevicePixelRatio(2);
     return QIcon(pixmap);
   }
-  void applyMenuBarStyle(const QColor &sampled = {}) {
+
+void Office::applyMenuBarStyle(const QColor &sampled) {
     const QPalette appPalette = QApplication::palette();
     const QColor barColor =
         sampled.isValid() ? sampled : appPalette.color(QPalette::Button);
@@ -169,7 +136,8 @@ class Office : public QWidget {
         QString("QMenuBar { background-color: %1; color: palette(window-text); }")
             .arg(barColor.name()));
   }
-  void matchMenuBarToToolbar() {
+
+void Office::matchMenuBarToToolbar() {
     QColor background;
     for (auto *bar : {standard, extraBar, zoomBar, formatBar}) {
       if (!bar || bar->width() < 4 || bar->height() < 4)
@@ -192,14 +160,16 @@ class Office : public QWidget {
     }
     applyMenuBarStyle(background);
   }
-  static void decorate(QAction *action, const QString &name) {
+
+void Office::decorate(QAction *action, const QString &name) {
     action->setIcon(image(name, action->icon()));
     action->setToolTip(action->text() +
                        (action->shortcut().isEmpty()
                             ? ""
                             : " (" + action->shortcut().toString() + ")"));
   }
-  void fillFonts() {
+
+void Office::fillFonts() {
     QSignalBlocker block(family);
     auto value = family->currentText();
     auto recent = preferences().value("recentFonts").toStringList();
@@ -220,7 +190,8 @@ class Office : public QWidget {
         family->addItem(s);
     family->setCurrentText(value);
   }
-  void changeFont(bool changeSize) {
+
+void Office::changeFont(bool changeSize) {
     const auto c = page->textCursor();
     if (Markdown::code(c.block()) && !c.hasSelection())
       return;
@@ -258,7 +229,8 @@ class Office : public QWidget {
     }
     page->setFocus();
   }
-  void paragraph() {
+
+void Office::paragraph() {
     auto f = page->textCursor().blockFormat();
     QDialog dialog(this);
     dialog.setWindowTitle("段落");
@@ -292,7 +264,8 @@ class Office : public QWidget {
     b.setLineHeight(height->value(), QTextBlockFormat::ProportionalHeight);
     page->textCursor().mergeBlockFormat(b);
   }
-  void openFile() {
+
+void Office::openFile() {
     auto name = QFileDialog::getOpenFileName(
         this, "在光标处插入文档", {},
         "文档 (*.md *.markdown *.txt *.html *.htm)");
@@ -322,7 +295,8 @@ class Office : public QWidget {
       page->textCursor().insertFragment(QTextDocumentFragment(&doc));
     }
   }
-  void exportFile(QString type) {
+
+void Office::exportFile(QString type) {
     auto name = QFileDialog::getSaveFileName(this, "导出当前词条",
                                              "日记." + type, "*." + type);
     if (name.isEmpty())
@@ -387,17 +361,16 @@ class Office : public QWidget {
     if (!ok || !file.commit())
       QMessageBox::warning(this, "导出失败", file.errorString());
   }
-  // Search acts on the currently visible editor, supplied by Editor
-  // through the activeDocument/activeCursor/setActiveCursor callbacks
-  // below. Office never decides which page is showing; without those
-  // callbacks it falls back to the rich-text page it was built with.
-  QTextDocument *searchDocument() const {
+
+QTextDocument *Office::searchDocument() const {
     return activeDocument ? activeDocument() : page->document();
   }
-  QTextCursor searchCursor() const {
+
+QTextCursor Office::searchCursor() const {
     return activeCursor ? activeCursor() : page->textCursor();
   }
-  void setSearchCursor(const QTextCursor &cursor) {
+
+void Office::setSearchCursor(const QTextCursor &cursor) {
     if (cursor.isNull() || cursor.document() != searchDocument())
       return;
     if (setActiveCursor)
@@ -405,7 +378,8 @@ class Office : public QWidget {
     else
       page->setTextCursor(cursor);
   }
-  void buildSearch() {
+
+void Office::buildSearch() {
     auto *row = new QHBoxLayout(search);
     row->setContentsMargins(3, 2, 3, 2);
     findText->setPlaceholderText("查找");
@@ -432,16 +406,8 @@ class Office : public QWidget {
     });
     search->hide();
   }
-public:
-  // Source mode formally supports searching: the file, insert,
-  // format, tools and table menus go away, but the edit menu and
-  // the standard toolbar stay usable with only Find, Replace and
-  // the undo-limit action enabled (per action, since those actions
-  // are shared between the menu and the toolbar). The status line
-  // and the search bar stay visible in both modes. Editor calls
-  // this from its mode switch, which also covers programmatic
-  // switches that never fire the mode button's toggled signal.
-  void updateSourceModeActions(bool on) {
+
+void Office::updateSourceModeActions(bool on) {
     for (auto *menu : {fileMenu, insertMenu, formatMenu, toolsMenu,
                        tableMenu})
       if (menu)
@@ -475,7 +441,8 @@ public:
       sourceActionsTaken = false;
     }
   }
-  void sync() {
+
+void Office::sync() {
     // In source mode the visible document is not the rich page:
     // only the status line (paragraph, column, character count,
     // selection) follows the source cursor; the font/size/style
@@ -563,29 +530,18 @@ public:
                                               : ""));
   }
 
-public:
-  std::function<void()> save, newEntry, resetLayout;
-  std::function<void(int)> setMarginPreset;
-  std::function<void()> editMarginPresets, openFontOptions, configureUndoLimit;
-  std::function<void(bool)> setFitLargeImages;
-  std::function<void()> copyRich, copyPlain, pasteRich, pastePlain;
-  std::function<bool(const QString &)> chooseDataLocation;
-  std::function<void(bool)> navigation, cursorBlink, blockCursor;
-  // Currently visible editor, wired up by Editor. When unset the
-  // search helpers above fall back to the rich-text page.
-  std::function<QTextDocument *()> activeDocument;
-  std::function<QTextCursor()> activeCursor;
-  std::function<void(const QTextCursor &)> setActiveCursor;
-  std::function<void()> focusActiveEditor;
-  QAction *navAction = nullptr;
-  QMenuBar *menuWidget() const { return menus; }
-  void matchMenuBarStyle() { matchMenuBarToToolbar(); }
-  QList<QToolBar *> toolbars() const {
+QMenuBar *Office::menuWidget() const { return menus; }
+
+void Office::matchMenuBarStyle() { matchMenuBarToToolbar(); }
+
+QList<QToolBar *> Office::toolbars() const {
     return {standard, extraBar, zoomBar, formatBar, tableBar, codeBar,
             inlineBar};
   }
-  QList<QToolBar *> contextToolbars() const { return {tableBar, codeBar, inlineBar}; }
-  void syncToolbarChecks() {
+
+QList<QToolBar *> Office::contextToolbars() const { return {tableBar, codeBar, inlineBar}; }
+
+void Office::syncToolbarChecks() {
     for (auto it = visibilityChecks.begin(); it != visibilityChecks.end(); ++it) {
       QSignalBlocker block(it.value());
       const bool shown = !it.key()->isHidden();
@@ -593,16 +549,24 @@ public:
       preferences().setValue("bar/" + it.key()->windowTitle(), shown);
     }
   }
-  void setSearchText(const QString &text) { findText->setText(text); }
-  QString searchText() const { return findText->text(); }
-  void setReplacementText(const QString &text) { replacement->setText(text); }
-  void setMatchCase(bool on) { matchCase->setChecked(on); }
-  QString statusText() const { return status->text(); }
-  // Transient status-line notice (replaced by the next sync).
-  void flashStatus(const QString &message) { status->setText(message); }
-  bool isSearchVisible() const { return search->isVisible(); }
-  bool isStatusVisible() const { return status->isVisible(); }
-  void runFind(bool backwards = false) {
+
+void Office::setSearchText(const QString &text) { findText->setText(text); }
+
+QString Office::searchText() const { return findText->text(); }
+
+void Office::setReplacementText(const QString &text) { replacement->setText(text); }
+
+void Office::setMatchCase(bool on) { matchCase->setChecked(on); }
+
+QString Office::statusText() const { return status->text(); }
+
+void Office::flashStatus(const QString &message) { status->setText(message); }
+
+bool Office::isSearchVisible() const { return search->isVisible(); }
+
+bool Office::isStatusVisible() const { return status->isVisible(); }
+
+void Office::runFind(bool backwards) {
     if (findText->text().isEmpty())
       return;
     auto *doc = searchDocument();
@@ -629,7 +593,8 @@ public:
     }
     setSearchCursor(found);
   }
-  void runReplace() {
+
+void Office::runReplace() {
     if (findText->text().isEmpty())
       return;
     auto *doc = searchDocument();
@@ -649,7 +614,8 @@ public:
     }
     runFind(false);
   }
-  void runReplaceAll() {
+
+void Office::runReplaceAll() {
     if (findText->text().isEmpty())
       return;
     auto *doc = searchDocument();
@@ -677,7 +643,8 @@ public:
       setSearchCursor(edit);
     status->setText(QStringLiteral("已替换 %1 处").arg(count));
   }
-  void showSearch() {
+
+void Office::showSearch() {
     search->show();
     const auto cursor = searchCursor();
     if (cursor.hasSelection()) {
@@ -694,11 +661,13 @@ public:
     findText->setFocus();
     findText->selectAll();
   }
-  explicit Office(QTextEdit *p, Formatting *f) : page(p), formatting(f) {
+
+Office::Office(QTextEdit *p, Formatting *f) : page(p), formatting(f) {
     family->setLineEdit(new ElidedLineEdit(family));
     page->viewport()->installEventFilter(this);
   }
-  bool eventFilter(QObject *watched, QEvent *event) override {
+
+bool Office::eventFilter(QObject *watched, QEvent *event) {
     if (watched == page->viewport() && event->type() == QEvent::MouseButtonRelease &&
         static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton &&
         painterActive && applyPainterSelection)
@@ -708,7 +677,8 @@ public:
       });
     return QWidget::eventFilter(watched, event);
   }
-  void build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
+
+void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
              QToolBar *tables, QToolBar *code, QToolBar *inlineTools,
              QToolButton *mode, QToolBar *zoom,
              std::function<void(int)> heading) {
@@ -1461,4 +1431,3 @@ public:
     });
     sync();
   }
-};
