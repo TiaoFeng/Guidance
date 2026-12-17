@@ -26,7 +26,12 @@ jobs:
 
       - name: Resolve Qt root
         shell: pwsh
-        run: echo "QT_ROOT=$env:RUNNER_TEMP\Qt" >> $env:GITHUB_ENV
+        run: |
+          echo "QT_ROOT=$env:RUNNER_TEMP\Qt" >> $env:GITHUB_ENV
+          # aqt extracts the arch argument win64_msvc2022_64 into
+          # <version>\msvc2022_64: its get_arch_dir_name() strips the
+          # "win64_" prefix. Keep the directory name in this single place.
+          echo "QT_INSTALL_DIR=$env:RUNNER_TEMP\Qt\$env:QT_VERSION\msvc2022_64" >> $env:GITHUB_ENV
 
       - name: Cache Qt ${{ env.QT_VERSION }} (aqtinstall)
         id: qt-cache
@@ -64,9 +69,8 @@ jobs:
       - name: Configure (Release, tests on)
         shell: pwsh
         run: |
-          $qt = "$env:QT_ROOT\$env:QT_VERSION\win64_msvc2022_64"
           $icu = "$env:VCPKG_ROOT\installed\x64-windows"
-          cmake -S . -B build -DGUIDANCE_BUILD_TESTS=ON "-DCMAKE_PREFIX_PATH=$qt;$icu"
+          cmake -S . -B build -DGUIDANCE_BUILD_TESTS=ON "-DCMAKE_PREFIX_PATH=$env:QT_INSTALL_DIR;$icu"
 
       - name: Build (Release)
         shell: pwsh
@@ -76,11 +80,12 @@ jobs:
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
-          QT_PLUGIN_PATH: ${{ runner.temp }}\Qt\${{ env.QT_VERSION }}\win64_msvc2022_64\plugins
         run: |
-          $qtBin = "$env:QT_ROOT\$env:QT_VERSION\win64_msvc2022_64\bin"
+          # Set here rather than in step-level env: values written to
+          # GITHUB_ENV are not visible to step-level `env:` expressions.
+          $env:QT_PLUGIN_PATH = "$env:QT_INSTALL_DIR\plugins"
           $icuBin = "$env:VCPKG_ROOT\installed\x64-windows\bin"
-          $env:PATH = "$qtBin;$icuBin;$env:PATH"
+          $env:PATH = "$env:QT_INSTALL_DIR\bin;$icuBin;$env:PATH"
           ctest --test-dir build -C Release --output-on-failure
 
   linux:
@@ -100,7 +105,12 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libicu-dev fonts-dejavu-core ninja-build libgl1 libegl1 libxkbcommon0 libdbus-1-3
+          # Qt6Gui's WrapOpenGL needs FindOpenGL's libs and headers; the
+          # runtime libgl1/libegl1 alone provide neither GL/*.h nor the
+          # unversioned .so symlinks (libGL.so, libGLX.so, libOpenGL.so).
+          sudo apt-get install -y libicu-dev fonts-dejavu-core ninja-build \
+            libgl1 libegl1 libgl-dev libglx-dev libopengl-dev libegl-dev \
+            libxkbcommon0 libdbus-1-3
 
       - name: Cache Qt ${{ env.QT_VERSION }} (aqtinstall)
         id: qt-cache

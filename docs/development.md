@@ -106,8 +106,12 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
   `ctest --output-on-failure`；运行时配置 Qt/ICU 的 `PATH`、
   `QT_PLUGIN_PATH` 与 `QT_QPA_PLATFORM=offscreen`。
 - Linux（必过）：`ubuntu-latest` + Qt 6.10.3（aqtinstall）+
-  `libicu-dev`、`fonts-dejavu-core`、`ninja-build` 等系统依赖，
-  Ninja 构建，offscreen 运行。
+  `libicu-dev`、`fonts-dejavu-core`、`ninja-build` 与 OpenGL/EGL
+  开发包（`libgl-dev`、`libglx-dev`、`libopengl-dev`、`libegl-dev`）
+  等系统依赖，Ninja 构建，offscreen 运行。Qt6Gui 的 `WrapOpenGL`
+  依赖 `find_package(OpenGL)`，仅运行时 `libgl1`/`libegl1` 不够：
+  缺 `GL/gl.h`、`GL/glx.h` 与 `libGL.so`/`libGLX.so`/`libOpenGL.so`
+  符号链接，configure 会报 `Qt6Gui` 找不到。
 
 配置要点：
 
@@ -120,15 +124,21 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
   的 `get_arch_dir_name`）；因此 `aqt install-qt` 传
   `linux_gcc_64`，而 `CMAKE_PREFIX_PATH` / `PATH` /
   `QT_PLUGIN_PATH` 使用 `gcc_64`。aqt 版本过低会报
-  `packages ['qt_base'] were not found`。Windows 架构
-  `win64_msvc2022_64` 不变。
+  `packages ['qt_base'] were not found`。Windows 架构参数
+  `win64_msvc2022_64` 不变，但 aqt 解压目录是
+  `<version>\msvc2022_64`（`get_arch_dir_name` 去掉 `win64_` 前缀，
+  Qt ≥ 6.8 的布局），所以 `CMAKE_PREFIX_PATH` / `PATH` /
+  `QT_PLUGIN_PATH` 必须用 `msvc2022_64`；workflow 在 Windows 的
+  `Resolve Qt root` 步骤把它一次性导出为 `QT_INSTALL_DIR`，其余
+  步骤只引用该变量，目录名只出现一处。
 - 两个作业的 `QT_ROOT` 都在 checkout 后的 `Resolve Qt root`
   步骤中由 `RUNNER_TEMP` 计算并经 `GITHUB_ENV` 导出：`runner`
   上下文在作业级 `env` 不可用，写在那里会导致整个 workflow
   被 GitHub 拒绝（`Unrecognized named-value: 'runner'`）。缓存
-  路径与 `QT_PLUGIN_PATH` 直接使用步骤级 `${{ runner.temp }}`
-  （与 `QT_ROOT` 指向同一目录；`GITHUB_ENV` 的写入对步骤级
-  `env:` 的表达式不可见）。
+  路径直接使用步骤级 `${{ runner.temp }}`（与 `QT_ROOT` 指向
+  同一目录）。因为 `GITHUB_ENV` 的写入对步骤级 `env:` 的表达式
+  不可见，Windows 的 `QT_PLUGIN_PATH` 在 `Test` 步骤的脚本内
+  基于 `QT_INSTALL_DIR` 设置，而不是写在步骤级 `env:` 里。
 - action 版本：`actions/checkout@v6`、`actions/cache@v5`
   （当前各主版本均运行于 node24；v4 系是 node20，会被强制升级
   运行并产生弃用警告）。
