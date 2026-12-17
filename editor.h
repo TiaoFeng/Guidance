@@ -1,5 +1,6 @@
 #pragma once
 #include "document.h"
+#include "monometrics.h"
 #include "office.h"
 #include "undohistory.h"
 #include <QSvgRenderer>
@@ -27,6 +28,14 @@ class WritingPage : public QTextEdit {
   bool marginDragging = false;
   int marginAnchorBlock = -1;
   bool marginCursorActive = false;
+  // Runtime CJK monospace spacing: while applying, document signals
+  // must not re-enter, and the Editor must not treat the derived
+  // format change as a user edit. Signatures remember which blocks
+  // were already brought up to date so a keystroke in one code block
+  // does not rescan the whole document.
+  bool applyingMonoSpacing = false;
+  bool monoApplyPending = false;
+  QHash<int, quint64> monoBlockSignatures;
 
   static QCursor mirroredArrowCursor() {
     QCursor base(Qt::ArrowCursor);
@@ -267,6 +276,258 @@ class WritingPage : public QTextEdit {
     viewport()->update();
   }
 
+  // Font a code fragment will actually be laid out with: its own
+  // families/point size when set, the document default size (zoom
+  // lives there) otherwise, and the system fixed font family when
+  // the fragment carries none (Markdown-loaded code blocks).
+  QFont resolveMonoFont(const QTextCharFormat &format) const {
+    QFont font = document()->defaultFont();
+    const QStringList families =
+        format.property(QTextFormat::FontFamilies).toStringList();
+    if (!families.isEmpty()) {
+      font.setFamilies(families);
+    } else {
+      const QFont fixed =
+          QFontDatabase::systemFont(QFontDatabase::FixedFont);
+      if (!fixed.families().isEmpty())
+        font.setFamilies(fixed.families());
+    }
+    font.setFixedPitch(true);
+    font.setStyleHint(QFont::Monospace);
+    if (format.fontPointSize() > 0) {
+      font.setPointSizeF(format.fontPointSize());
+    } else if (!(font.pointSizeF() > 0)) {
+      const double fixedSize = QFontInfo(QFontDatabase::systemFont(
+                                             QFontDatabase::FixedFont))
+                                   .pointSizeF();
+      font.setPointSizeF(fixedSize > 0 ? fixedSize
+                                       : QFontInfo(QApplication::font())
+                                             .pointSizeF());
+    }
+    if (format.hasProperty(QTextFormat::FontWeight))
+      font.setWeight(QFont::Weight(format.fontWeight()));
+    if (format.hasProperty(QTextFormat::FontItalic))
+      font.setItalic(format.fontItalic());
+    return font;
+  }
+  static QTextCharFormat clearedMonoFormat(QTextCharFormat format) {
+    format.clearProperty(QTextFormat::FontLetterSpacing);
+    format.clearProperty(QTextFormat::FontLetterSpacingType);
+    format.clearProperty(MonoMeta::CjkSpacing);
+    return format;
+  }
+  // Everything applyMonoSpacingBlocks reads for one block, hashed:
+  // text, code/inline status per fragment, and the formatting that
+  // influences measurement. The document default point size is part
+  // of the hash because zoom changes it without touching fragments.
+  quint64 monoBlockSignature(const QTextBlock &block) const {
+    quint64 hash = 1469598103934665603ULL;
+    auto mix = [&hash](quint64 value) {
+      hash ^= value;
+      hash *= 1099511628211ULL;
+    };
+    mix(quint64(qHash(block.text())));
+    mix(Markdown::code(block) ? 1 : 0);
+    mix(quint64(qHash(document()->defaultFont().pointSizeF())));
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      const auto cf = frag.charFormat();
+      mix(quint64(frag.length()));
+      mix(quint64(qHash(frag.text())));
+      mix(cf.fontFixedPitch() ? 1 : 0);
+      mix(cf.hasProperty(MonoMeta::CjkSpacing) ? 1 : 0);
+      mix(quint64(qHash(cf.fontPointSize())));
+      mix(quint64(qHash(cf.property(QTextFormat::FontFamilies)
+                            .toStringList()
+                            .join(QChar(0x1f)))));
+      mix(quint64(qHash(cf.fontLetterSpacing())));
+      mix(quint64(cf.fontLetterSpacingType()));
+      mix(quint64(cf.fontWeight()));
+      mix(cf.fontItalic() ? 1 : 0);
+    }
+    return hash;
+  }
+  struct MonoChange {
+    int from, to;
+    QTextCharFormat format;
+  };
+  // Desired derived formatting for one block, as format changes
+  // only. Wide clusters in code (block or inline) get absolute
+  // letter spacing when MonoMetrics can measure them; everything
+  // else keeps its format except that a stale derived spacing
+  // (MonoMeta::CjkSpacing) is cleared. Non-derived letter spacing
+  // from other sources is never touched.
+  QList<MonoChange> monoChangesForBlock(const QTextBlock &block) const {
+    QList<MonoChange> changes;
+    const bool blockCode = Markdown::code(block);
+    QHash<QString, MonoMetrics::Adjustment> adjustmentCache;
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      const auto cf = frag.charFormat();
+      if (cf.isImageFormat())
+        continue;
+      const bool hasDerived = cf.hasProperty(MonoMeta::CjkSpacing);
+      const bool codeFragment = blockCode || cf.fontFixedPitch();
+      if (!codeFragment) {
+        if (hasDerived)
+          changes.append({frag.position(),
+                          frag.position() + frag.length(),
+                          clearedMonoFormat(cf)});
+        continue;
+      }
+      const QFont font = resolveMonoFont(cf);
+      const QString fontKey =
+          font.families().join(QChar(0x1f)) +
+          QLatin1Char('|') + QString::number(font.pointSizeF()) +
+          QLatin1Char('|') + QString::number(int(font.weight())) +
+          QLatin1Char('|') + (font.italic() ? QLatin1Char('i')
+                                             : QLatin1Char('n'));
+      int runStart = -1;
+      int runLength = 0;
+      int runKind = 0; // 0 = clear derived, 1 = apply spacing
+      double runSpacing = 0.0;
+      const auto flushRun = [&]() {
+        if (runLength <= 0) {
+          runStart = -1;
+          return;
+        }
+        QTextCharFormat nf = cf;
+        if (runKind == 1) {
+          nf.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+          nf.setFontLetterSpacing(runSpacing);
+          nf.setProperty(MonoMeta::CjkSpacing, true);
+        } else {
+          nf = clearedMonoFormat(cf);
+        }
+        changes.append({frag.position() + runStart,
+                        frag.position() + runStart + runLength, nf});
+        runStart = -1;
+        runLength = 0;
+      };
+      for (const auto &cluster : MonoMetrics::clusters(frag.text())) {
+        int kind = 0;
+        double spacing = 0.0;
+        if (cluster.wide) {
+          const QString key =
+              fontKey + QLatin1Char('|') +
+              frag.text().mid(cluster.start, cluster.length);
+          auto cached = adjustmentCache.find(key);
+          if (cached == adjustmentCache.end()) {
+            cached = adjustmentCache.insert(
+                key, MonoMetrics::adjustmentForFont(
+                         font, frag.text().mid(cluster.start,
+                                                cluster.length)));
+          }
+          if (cached->valid && cached->needsAdjustment) {
+            kind = 1;
+            spacing = cached->letterSpacingPoints;
+          }
+        }
+        const bool already =
+            kind == 1 ? (hasDerived &&
+                         cf.fontLetterSpacingType() ==
+                             QFont::AbsoluteSpacing &&
+                         qFuzzyCompare(cf.fontLetterSpacing(), spacing))
+                      : !hasDerived;
+        if (already) {
+          flushRun();
+          continue;
+        }
+        if (runLength > 0 && runKind == kind &&
+            (kind == 0 || qFuzzyCompare(spacing, runSpacing))) {
+          runLength += cluster.length;
+        } else {
+          flushRun();
+          runStart = cluster.start;
+          runLength = cluster.length;
+          runKind = kind;
+          runSpacing = spacing;
+        }
+      }
+      flushRun();
+    }
+    return changes;
+  }
+  // Queue a cached pass for the next event-loop turn. Used where
+  // running now would nest inside Qt's own layout/edit handling
+  // (contentsChanged, resize).
+  void scheduleMonoApply() {
+    if (applyingMonoSpacing || monoApplyPending)
+      return;
+    monoApplyPending = true;
+    QTimer::singleShot(0, this, [this] {
+      monoApplyPending = false;
+      applyMonoSpacingBlocks(false);
+    });
+  }
+  // Recompute derived spacing for code ranges. The format changes
+  // are collected first; if there are none, nothing is touched.
+  // Otherwise the undo stack and modified state are snapshotted
+  // (the same QTextDocumentPrivate access undohistory.h uses),
+  // applied in one edit block, and then restored exactly: derived
+  // formatting must leave no undo step, no dirty mark, and no
+  // truncated redo tail, whether the trigger was load, zoom or a
+  // keystroke. setUndoRedoEnabled(false) would be the obvious
+  // public switch, but disabling undo clears both stacks in Qt.
+  // Text, cursor and selection never move (format-only edits on a
+  // side cursor). Re-entrant calls return immediately. With
+  // force=false, blocks whose signature is unchanged since the
+  // last pass are skipped.
+  void applyMonoSpacingBlocks(bool force) {
+    auto *doc = document();
+    if (applyingMonoSpacing || !doc)
+      return;
+    applyingMonoSpacing = true;
+    QList<int> processed;
+    QList<MonoChange> changes;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (!force) {
+        const quint64 signature = monoBlockSignature(b);
+        const auto known = monoBlockSignatures.find(b.blockNumber());
+        if (known != monoBlockSignatures.end() &&
+            known.value() == signature)
+          continue;
+      }
+      processed.append(b.blockNumber());
+      changes.append(monoChangesForBlock(b));
+    }
+    if (!changes.isEmpty()) {
+      auto *priv = QTextDocumentPrivate::get(doc);
+      const auto savedStack = priv->undoStack;
+      const int savedUndoState = priv->undoState;
+      const int savedModifiedState = priv->modifiedState;
+      const bool savedModified = priv->modified;
+      QTextCursor edit(doc);
+      edit.beginEditBlock();
+      for (const auto &change : changes) {
+        edit.setPosition(change.from);
+        edit.setPosition(change.to, QTextCursor::KeepAnchor);
+        edit.setCharFormat(change.format);
+      }
+      edit.endEditBlock();
+      priv->undoStack = savedStack;
+      priv->undoState = savedUndoState;
+      priv->modifiedState = savedModifiedState;
+      priv->modified = savedModified;
+      priv->emitUndoAvailable(priv->isUndoAvailable());
+      priv->emitRedoAvailable(priv->isRedoAvailable());
+    }
+    for (int number : processed) {
+      const auto block = doc->findBlockByNumber(number);
+      if (block.isValid())
+        monoBlockSignatures[number] = monoBlockSignature(block);
+    }
+    for (auto it = monoBlockSignatures.begin();
+         it != monoBlockSignatures.end();) {
+      if (it.key() >= doc->blockCount())
+        it = monoBlockSignatures.erase(it);
+      else
+        ++it;
+    }
+    applyingMonoSpacing = false;
+    viewport()->update();
+  }
+
 public:
   std::function<void(QImage)> insertPicture;
   WritingPage() {
@@ -300,7 +561,20 @@ public:
         viewport()->update();
       }
     });
+    // Typing, paste and format toggles all land here; the cached
+    // pass only reworks blocks whose signature changed (the edited
+    // code block, a block that gained/lost inline code, ...). The
+    // pass is queued, never run inside contentsChanged: that signal
+    // fires while Qt is still executing the originating edit
+    // command (its edit block open, its undo command not yet
+    // pushed), and nesting another edit there corrupts that command.
+    connect(document(), &QTextDocument::contentsChanged, this,
+            [this] { scheduleMonoApply(); });
   }
+  // Force a full recompute of the runtime CJK spacing (load, font,
+  // size, zoom and view switches call this from Editor).
+  void applyMonoSpacing() { applyMonoSpacingBlocks(true); }
+  bool isApplyingMonoSpacing() const { return applyingMonoSpacing; }
   void setSideLayout(int maxWidth, int minMargin) {
     maxContentWidth = qMax(0, maxWidth);
     minSideMargin = qMax(0, minMargin);
@@ -308,6 +582,7 @@ public:
     document()->setTextWidth(viewport()->width());
     fitLargeImages();
     fitTablesToWidth();
+    scheduleMonoApply();
     viewport()->update();
   }
   void setFitLargeImages(bool on) {
@@ -906,6 +1181,7 @@ public:
     document()->setTextWidth(viewport()->width());
     fitLargeImages();
     fitTablesToWidth();
+    scheduleMonoApply();
     updateScrollPastEnd();
   }
 };
@@ -1078,6 +1354,7 @@ class Editor : public QFrame {
     preferences().setValue("zoom", next);
     applyCursorOptions();
     refreshSourceHighlightFormats();
+    page->applyMonoSpacing();
     scale->setText(QString::number(qRound(100 * (baseSize + next) / baseSize)) +
                    "%");
   }
@@ -1297,6 +1574,7 @@ private:
       applyDefaultScriptFonts();
       page->fitLargeImages();
       page->fitTablesToWidth();
+      page->applyMonoSpacing();
       page->updateScrollPastEnd();
       updateContext();
       updateOutline();
@@ -1322,6 +1600,7 @@ private:
     applyDefaultScriptFonts();
     page->fitLargeImages();
     page->fitTablesToWidth();
+    page->applyMonoSpacing();
     page->updateScrollPastEnd();
     updateContext();
     updateOutline();
@@ -1475,6 +1754,7 @@ private:
       page->setTextCursor(c);
       if (c.block().text().isEmpty())
         page->setCurrentCharFormat(c.blockCharFormat());
+      page->applyMonoSpacing();
     }
     updateContext();
     page->setFocus();
@@ -1733,11 +2013,14 @@ private:
     if (Markdown::code(page->textCursor().block()))
       return;
     setInlineCode(!hasInlineCode());
+    page->applyMonoSpacing();
   }
   void extraTools(QToolBar *bar) {
     bar->addAction(icon("M3 20L10 4h2l7 16M6 14h10M16 5h6M19 5v5"),
-                   "字体和字号", this,
-                   [this] { formatting.fonts([this] { applyGlobal(); }); });
+                   "字体和字号", this, [this] {
+                     formatting.fonts([this] { applyGlobal(); });
+                     page->applyMonoSpacing();
+                   });
     bar->addAction(icon("M5 4v7a7 7 0 0 0 14 0V4M4 22h16"), "下划线",
                    QKeySequence::Underline, this,
                    [this] { page->setFontUnderline(!page->fontUnderline()); });
@@ -1882,8 +2165,10 @@ private:
         updateContext();
       });
     tableTools->addAction("尺寸", this, [this] { formatting.table(); });
-    inlineTools->addAction("退出行内代码", this,
-                           [this] { setInlineCode(false); });
+    inlineTools->addAction("退出行内代码", this, [this] {
+      setInlineCode(false);
+      page->applyMonoSpacing();
+    });
     codeActions();
     connect(page, &QTextEdit::cursorPositionChanged, this,
             &Editor::updateContext);
@@ -2231,7 +2516,8 @@ public:
             &Editor::syncTools);
     connect(page, &QTextEdit::cursorPositionChanged, this, &Editor::syncTools);
     connect(page, &QTextEdit::textChanged, this, [this] {
-      if (loading || pages->currentWidget() != page)
+      if (loading || page->isApplyingMonoSpacing() ||
+          pages->currentWidget() != page)
         return;
       markdown = Markdown::write(page->document());
       html = RichDocument::write(page->document());
@@ -2269,6 +2555,7 @@ public:
     office->navigation = [this](bool on) { navPane->setVisible(on); };
     office->openFontOptions = [this] {
       formatting.fonts([this] { applyGlobal(); });
+      page->applyMonoSpacing();
     };
     office->setMarginPreset = [this](int index) {
       preferences().setValue("editorMarginPreset", index);
