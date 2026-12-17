@@ -90,8 +90,9 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 - `test/alpha`：开发线。日常工作在它拉出的工作分支上进行，
   完成后合回 `test/alpha` 并删除工作分支。
 - `refactor/phase3-modular`：第三阶段（模块化、测试拆分、CI、
-  仓库卫生）工作分支，自 `test/alpha`（`37a6618`）拉出，
-  验收后合回 `test/alpha`，不合入 `main`、不重写历史。
+  仓库卫生）工作分支，自 `test/alpha`（`37a6618`）拉出，已合回
+  `test/alpha` 并删除（tip `177ce31` 在合并历史中）；不合入
+  `main`、不重写历史。
 - 提交规范：`type(scope): summary`（英文小写类型），单个提交
   保持可编译、测试通过；重构类提交保持行为不变。
 - 外部远程：`origin`（本仓库分叉）与 `upstream`
@@ -111,16 +112,23 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
   `continue-on-error`（best-effort），待首次成功运行记录后再
   改为必过；改动前请先查看最近的 Actions 运行结果。
 
-CI 尚未在 GitHub 上实际运行过（本分支未推送）；本地以同一
-组命令（Release + tests + ctest）复现。
+CI 尚未在 GitHub 上实际运行过：当前工作要求禁止推送，故
+Windows 作业的 vcpkg ICU 路径（runner 自带 `C:\vcpkg`，
+workflow 以字面路径缓存、pwsh 内用 `$env:VCPKG_ROOT`）与
+offscreen 平台插件（Qt 官方安装包包含 `qoffscreen`）均待
+首次运行验证；本地以同一组命令（Release + tests + ctest）
+复现。推送后请把首次结果记录在本节。
 
 ## vendored 代码规则
 
 `third_party/qmarkdowntextedit` 只允许保留
 `PATCHES.md` 记录的最小钩子（高亮器虚函数与创建工厂）。
 任何新的本地改动必须同时更新 `PATCHES.md`；升级 vendored
-版本时按其中步骤重放。应用侧的 CJK 间距等行为放在
-`src/ui/guidance_highlighter.*`，不要再写回 vendored 目录。
+版本时按其中步骤重放。应用侧行为放在
+`src/ui/guidance_highlighter.*`，不要再写回 vendored 目录：
+CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
+经 `GuidanceMarkdownHighlighter::refreshTextFormats()`
+在 vendored `initTextFormats()` 之后回填格式表。
 
 ## 旧本地分支审计（第三阶段 3.11）
 
@@ -150,8 +158,9 @@ tag `archive/2026-fix-security-clean`（指向 `7b57565`，未
 推送）；确认无遗留工作后可删除该 tag。
 
 保留：`test/alpha`、`main`、`origin/main`、
-`origin/test/alpha`、`upstream/main` 及工作分支
-`refactor/phase3-modular`；远程分支不删除。
+`origin/test/alpha`、`upstream/main`；远程分支不删除。
+工作分支 `refactor/phase3-modular` 已合入 `test/alpha`
+并删除。
 
 ## 第三阶段验收记录
 
@@ -175,7 +184,34 @@ tag `archive/2026-fix-security-clean`（指向 `7b57565`，未
   README 快速过一遍上述清单。
 - CI：`.github/workflows/ci.yml` 已提交；Windows 作业为
   必过门槛，Linux 作业为 best-effort，尚待首次在 GitHub
-  Actions 上实际运行后记录结果（本分支按要求未推送）。
+  Actions 上实际运行后记录结果（按当前要求不推送）。
+- 后续修正：`fix/security-clean` 存档 tag
+  `archive/2026-fix-security-clean` 已重建并验证可达；
+  `main.cpp` 已移入 `src/app/`（与文档目录树一致）；vendored
+  代码格式字号/等宽的 9 处设置已移出至
+  `GuidanceMarkdownHighlighter`，vendored 仅剩钩子（见
+  `PATCHES.md` 第 4 条）；测试 `alpha` 未用变量警告已清理，
+  其余警告基线见下节。
+
+## 构建警告基线
+
+全新 Release 构建（MSVC `/W4`）当前输出 9 条警告、0 错误，
+均为既有存量（第三阶段拆分前的头文件实现与 vendored 上游
+代码中同名存在，逻辑未改），非重构引入；`tests/` 的
+`C4189 'alpha'` 未用变量已清理。基线清单：
+
+- `src/ui/editor.cpp:328` C4458 `scale` 隐藏成员；
+- `src/ui/office.cpp:344` C4458 `data` 隐藏成员，
+  `:1254/:1261` C4189 `mergeCells`/`splitCells` 未使用局部
+  变量（表格合并/拆分 QAction 就地创建，指针未保存）；
+- `src/ui/writing_page.cpp:1013/:1018` C4458 `data` 隐藏成员；
+- `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
+  C4456 `i` 隐藏先前局部声明；
+- `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
+  C4456 `pos` 隐藏先前局部声明。
+
+新增代码不得增加该清单；清理存量警告时同步更新本节。CI
+与本地一致，不使用 `/WX`。
 
 ## 仓库卫生
 

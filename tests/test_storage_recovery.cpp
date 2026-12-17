@@ -413,8 +413,8 @@ private slots:
     DiaryStore store(dir.path());
     QTreeWidget tree;
     auto *root = tree.invisibleRootItem();
-    auto *alpha = DiaryStore::createEntry(root, QStringLiteral("Alpha"),
-                                          QStringLiteral("body-a"));
+    DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+                            QStringLiteral("body-a"));
     auto *beta = DiaryStore::createEntry(root, QStringLiteral("Beta"),
                                          QStringLiteral("body-b"));
     DiaryStore::createEntry(root, QStringLiteral("Gamma"),
