@@ -1,10 +1,12 @@
 #pragma once
 #include "markdown.h"
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QImageReader>
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <QSet>
+#include <functional>
 
 inline QSettings &preferences() {
   static QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "Guidance",
@@ -110,6 +112,9 @@ inline QString resolveAssetFile(const QString &name) {
 
 inline constexpr int kMaxImageBytes = 32 * 1024 * 1024;
 inline constexpr qint64 kMaxImagePixels = 50'000'000;
+// Upper bound on data: images decoded per HTML paste; excess images are
+// left for stripInvalidImages() to remove.
+inline constexpr int kMaxEmbeddedDataImagesPerPaste = 20;
 
 // Decode with pre-read size checks so crafted headers cannot force
 // unbounded allocations. The global QImageReader limit set in main()
@@ -287,6 +292,48 @@ inline QString allocateEntryRelPath(const QString &base,
                                     const QSet<QString> &used) {
   static const QSet<QString> none;
   return allocateEntryRelPath(base, used, none);
+}
+
+struct RecoveryAttempt {
+  bool recovered = false;
+  bool preserved = false;
+};
+
+// Recovery must succeed before the corrupt index is moved aside, so a failed
+// backup load or rebuild leaves the original diary.json in place.
+inline RecoveryAttempt recoverThenPreserve(
+    const std::function<bool()> &recover,
+    const std::function<bool()> &preserve) {
+  if (!recover())
+    return {};
+  return {true, preserve()};
+}
+
+// Move an unreadable index file to diary.corrupt-<timestamp>.json. A missing
+// index is treated as already preserved. Returns false with `error` when the
+// rename fails so callers can abort instead of overwriting the original.
+inline bool moveCorruptIndexAside(const QString &dir, const QString &indexPath,
+                                  QString *preservedPath = nullptr,
+                                  QString *error = nullptr) {
+  if (preservedPath)
+    preservedPath->clear();
+  if (!QFile::exists(indexPath))
+    return true;
+  const QString stamp =
+      QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
+  QString dest = QDir(dir).filePath("diary.corrupt-" + stamp + ".json");
+  for (int n = 1; QFile::exists(dest); ++n)
+    dest = QDir(dir).filePath(
+        QStringLiteral("diary.corrupt-%1-%2.json").arg(stamp).arg(n));
+  QFile file(indexPath);
+  if (!file.rename(dest)) {
+    if (error)
+      *error = file.errorString();
+    return false;
+  }
+  if (preservedPath)
+    *preservedPath = dest;
+  return true;
 }
 
 class Formatting {
@@ -1040,8 +1087,9 @@ inline QString saveEmbeddedImageSource(const QString &source) {
 
 // Rewrite acceptable data: <img> sources in clipboard HTML to
 // stored assets/ files. Other <img> tags are left untouched for
-// stripInvalidImages() after insertion. The attempt cap bounds
-// decoding work for oversized crafted HTML.
+// stripInvalidImages() after insertion. At most
+// kMaxEmbeddedDataImagesPerPaste data: images are decoded; any excess
+// images are stripped after insertion to bound decoding work.
 inline QString localizeEmbeddedImagesInHtml(const QString &html) {
   static const QRegularExpression tagRe(
       "<img\\b[^>]*>", QRegularExpression::CaseInsensitiveOption);
@@ -1052,7 +1100,7 @@ inline QString localizeEmbeddedImagesInHtml(const QString &html) {
   int last = 0;
   int attempts = 0;
   auto it = tagRe.globalMatch(html);
-  while (it.hasNext() && attempts < 20) {
+  while (it.hasNext() && attempts < kMaxEmbeddedDataImagesPerPaste) {
     const auto match = it.next();
     const QString tag = match.captured(0);
     const auto srcMatch = srcRe.match(tag);

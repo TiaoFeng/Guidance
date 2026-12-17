@@ -1228,8 +1228,9 @@ public:
       if (setFitLargeImages)
         setFitLargeImages(on);
     });
-    auto *copyPasted =
-        view->addAction("粘贴时保存内嵌图片到素材目录（不联网下载）");
+    auto *copyPasted = view->addAction(
+        QStringLiteral("粘贴时保存内嵌图片到素材目录（不联网，最多 %1 张）")
+            .arg(kMaxEmbeddedDataImagesPerPaste));
     copyPasted->setCheckable(true);
     copyPasted->setChecked(preferences().value("copyPastedImages", true).toBool());
     connect(copyPasted, &QAction::toggled, this, [](bool on) {

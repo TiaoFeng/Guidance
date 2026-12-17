@@ -651,22 +651,13 @@ public:
   // Returns false (and reports) when the rename fails, so callers
   // abort recovery instead of destroying the original file.
   bool preserveCorruptIndex(const QString &dir) {
-    if (!QFile::exists(path))
-      return true;
-    const QString stamp =
-        QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
-    QString dest =
-        QDir(dir).filePath("diary.corrupt-" + stamp + ".json");
-    for (int n = 1; QFile::exists(dest); ++n)
-      dest = QDir(dir).filePath(
-          QStringLiteral("diary.corrupt-%1-%2.json").arg(stamp).arg(n));
-    QFile file(path);
-    if (!file.rename(dest)) {
+    QString error;
+    if (!moveCorruptIndexAside(dir, path, nullptr, &error)) {
       QMessageBox::critical(
           this, "无法恢复",
           QStringLiteral("无法保留损坏的索引文件，已中止恢复，以免覆盖原文件：\n"
                          "%1\n%2")
-              .arg(path, file.errorString()));
+              .arg(path, error));
       return false;
     }
     return true;
@@ -771,9 +762,12 @@ public:
             // the user later cancels) diary.json stays in place so
             // the next start offers recovery again.
             QString backupFailure;
-            recovered = loadIndexFile(backup, &backupFailure);
-            if (recovered && !preserveCorruptIndex(dir))
+            const auto attempt = recoverThenPreserve(
+                [&] { return loadIndexFile(backup, &backupFailure); },
+                [&] { return preserveCorruptIndex(dir); });
+            if (attempt.recovered && !attempt.preserved)
               return false;
+            recovered = attempt.recovered;
             if (!recovered) {
               loadFailure = backupFailure;
               QMessageBox::warning(
@@ -792,9 +786,12 @@ public:
             // preserve the corrupt index only on success. A failed
             // rebuild leaves diary.json untouched for the next loop
             // iteration and the next start.
-            recovered = rebuildFromEntries(dir);
-            if (recovered && !preserveCorruptIndex(dir))
+            const auto attempt = recoverThenPreserve(
+                [&] { return rebuildFromEntries(dir); },
+                [&] { return preserveCorruptIndex(dir); });
+            if (attempt.recovered && !attempt.preserved)
               return false;
+            recovered = attempt.recovered;
             if (!recovered)
               QMessageBox::warning(this, "重建失败",
                                    "entries/ 中没有可用的词条文件。");
