@@ -1,0 +1,531 @@
+#include "test_support.h"
+#include <QtTest>
+
+class CoreTests : public QObject {
+  Q_OBJECT
+
+private slots:
+
+
+  void externalUrlPolicy() {
+    QVERIFY(isAllowedExternalUrl(QUrl("https://example.com/")));
+    QVERIFY(isAllowedExternalUrl(QUrl("http://example.com/")));
+    QVERIFY(isAllowedExternalUrl(QUrl("mailto:a@example.com")));
+    QVERIFY(!isAllowedExternalUrl(QUrl("file:///etc/passwd")));
+    QVERIFY(!isAllowedExternalUrl(QUrl("javascript:alert(1)")));
+    QVERIFY(!isAllowedExternalUrl(QUrl("ms-word:foo")));
+    QVERIFY(!isAllowedExternalUrl(QUrl("https://user:pw@example.com/")));
+  }
+
+
+
+  void externalHrefResolutionRejectsRelativeTargets() {
+    // Document hrefs are parsed with plain QUrl, never
+    // QUrl::fromUserInput(), so relative paths and bare domains
+    // must not be guessed into http:// requests.
+    const QStringList rejected = {
+        QStringLiteral("notes/book.md"), QStringLiteral("foo/bar"),
+        QStringLiteral("www.example.com"), QStringLiteral("/absolute/path"),
+        QStringLiteral("//example.com/path"),
+        QStringLiteral("file:///etc/passwd"), QStringLiteral("")};
+    for (const QString &href : rejected)
+      QVERIFY2(allowedExternalUrlFromHref(href).isEmpty(),
+               qPrintable(href));
+    QCOMPARE(allowedExternalUrlFromHref("https://example.com/x"),
+             QUrl("https://example.com/x"));
+    QCOMPARE(allowedExternalUrlFromHref("http://example.com/"),
+             QUrl("http://example.com/"));
+    QCOMPARE(allowedExternalUrlFromHref("mailto:a@example.com"),
+             QUrl("mailto:a@example.com"));
+  }
+
+
+
+  void embeddedImageSourceRejectsRemoteAndLocalPaths() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    // No source may trigger a network request or a local read
+    // outside an existing assets/ file.
+    for (const QString &src :
+         {QStringLiteral("https://example.com/a.png"),
+          QStringLiteral("http://example.com/a.png"),
+          QStringLiteral("//example.com/a.png"),
+          QStringLiteral("file:///tmp/a.png"),
+          QStringLiteral("file:///etc/passwd.png"),
+          QStringLiteral("../secret.png"),
+          QStringLiteral("/etc/passwd.png"),
+          QStringLiteral("data:image/png,not-base64-header")}) {
+      QVERIFY2(saveEmbeddedImageSource(src).isEmpty(), qPrintable(src));
+    }
+    QFile existing(QDir(dir.path()).filePath("assets/existing.png"));
+    QVERIFY(existing.open(QIODevice::WriteOnly));
+    QVERIFY(existing.write("not really a png") > 0);
+    existing.close();
+    QCOMPARE(saveEmbeddedImageSource("assets/existing.png"),
+             QStringLiteral("assets/existing.png"));
+    QVERIFY(saveEmbeddedImageSource("assets/missing.png").isEmpty());
+  }
+
+
+
+  void embeddedImageSourceAcceptsValidDataImage() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage source(16, 16, QImage::Format_ARGB32);
+    source.fill(Qt::red);
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    QVERIFY(source.save(&buffer, "PNG"));
+    const QString dataUrl = QStringLiteral("data:image/png;base64,") +
+                            QString::fromLatin1(bytes.toBase64());
+    const QString stored = saveEmbeddedImageSource(dataUrl);
+    QVERIFY(!stored.isEmpty());
+    QVERIFY(stored.startsWith(QStringLiteral("assets/")));
+    QVERIFY(!resolveAssetFile(stored).isEmpty());
+  }
+
+
+
+  void embeddedImageSourceRejectsSvgOversizedAndInvalidBase64() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    const QByteArray svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" "
+        "height=\"4\"><rect width=\"4\" height=\"4\"/></svg>";
+    QVERIFY(saveEmbeddedImageSource(
+                QStringLiteral("data:image/svg+xml;base64,") +
+                QString::fromLatin1(svg.toBase64()))
+                .isEmpty());
+    QVERIFY(saveEmbeddedImageSource(
+                QStringLiteral("data:image/png;base64,!!!not-base64!!!"))
+                .isEmpty());
+    // Forged PNG header declaring 10000x10000 pixels (> pixel cap).
+    QByteArray png("\x89PNG\r\n\x1a\n", 8);
+    auto put32 = [&png](quint32 v) {
+      png.append(char(v >> 24));
+      png.append(char(v >> 16));
+      png.append(char(v >> 8));
+      png.append(char(v));
+    };
+    put32(13);
+    png.append("IHDR");
+    put32(10000);
+    put32(10000);
+    png.append(char(8));
+    png.append(char(6));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(QByteArray(4, '\0'));
+    QVERIFY(saveEmbeddedImageSource(
+                QStringLiteral("data:image/png;base64,") +
+                QString::fromLatin1(png.toBase64()))
+                .isEmpty());
+  }
+
+
+
+  void localizeEmbeddedImagesOnlyRewritesDataImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    auto dataUrlFor = [](const QColor &color) {
+      QImage image(8, 8, QImage::Format_ARGB32);
+      image.fill(color);
+      QByteArray bytes;
+      QBuffer buffer(&bytes);
+      buffer.open(QIODevice::WriteOnly);
+      if (!image.save(&buffer, "PNG"))
+        return QString();
+      return QStringLiteral("data:image/png;base64,") +
+             QString::fromLatin1(bytes.toBase64());
+    };
+    const QString valid = dataUrlFor(QColor(Qt::blue));
+    QVERIFY(!valid.isEmpty());
+    const QString html =
+        QStringLiteral("<p>x</p><img src=\"https://example.com/a.png\">"
+                       "<img src=\"%1\">"
+                       "<img src=\"file:///tmp/a.png\">")
+            .arg(valid);
+    const QString localized = localizeEmbeddedImagesInHtml(html);
+    // The data: image is stored; remote/file images are untouched
+    // here and are removed later by stripInvalidImages().
+    QVERIFY(!localized.contains(valid));
+    QVERIFY(localized.contains(QStringLiteral("src=\"assets/")));
+    QVERIFY(localized.contains(QStringLiteral("https://example.com/a.png")));
+    QVERIFY(localized.contains(QStringLiteral("file:///tmp/a.png")));
+    // The per-paste cap bounds decoding work for oversized HTML.
+    QString many;
+    for (int i = 0; i < kMaxEmbeddedDataImagesPerPaste + 1; ++i)
+      many += QStringLiteral("<img src=\"%1\">")
+                  .arg(dataUrlFor(QColor(i, i * 3, i * 7)));
+    const QString capped = localizeEmbeddedImagesInHtml(many);
+    QCOMPARE(capped.count(QStringLiteral("data:image/png;base64,")), 1);
+  }
+
+
+
+  void guidanceDocumentOnlyLoadsAssetImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage assetImage(12, 12, QImage::Format_ARGB32);
+    assetImage.fill(Qt::green);
+    QVERIFY(assetImage.save(QDir(dir.path()).filePath("assets/ok.png"),
+                            "PNG"));
+    QImage secretImage(12, 12, QImage::Format_ARGB32);
+    secretImage.fill(Qt::red);
+    QVERIFY(
+        secretImage.save(QDir(dir.path()).filePath("secret.png"), "PNG"));
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    QVERIFY(assetImage.save(&buffer, "PNG"));
+    const QString dataUrl = QStringLiteral("data:image/png;base64,") +
+                            QString::fromLatin1(bytes.toBase64());
+
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    const QVariant loaded = doc.loadResource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("assets/ok.png")));
+    QVERIFY(loaded.isValid());
+    QVERIFY(!loaded.value<QImage>().isNull());
+    QCOMPARE(loaded.value<QImage>().size(), QSize(12, 12));
+    // Outside assets/, however it is spelled, must not load.
+    for (const QUrl &url :
+         {QUrl(QStringLiteral("secret.png")),
+          QUrl(QStringLiteral("assets/../secret.png")),
+          QUrl::fromLocalFile(QDir(dir.path()).filePath("secret.png")),
+          QUrl(QStringLiteral("file:///tmp/secret.png")),
+          QUrl(QStringLiteral("https://example.com/a.png")),
+          QUrl(QStringLiteral("//example.com/a.png")), QUrl(dataUrl)}) {
+      QVERIFY2(!doc.loadResource(QTextDocument::ImageResource, url)
+                   .isValid(),
+               qPrintable(url.toString()));
+    }
+    // Non-image resources never load through this path.
+    QVERIFY(!doc.loadResource(QTextDocument::HtmlResource,
+                               QUrl(QStringLiteral("assets/ok.png")))
+                 .isValid());
+    // The public resource() path must not fall back to Qt's data:/file loader.
+    QVERIFY(doc.resource(QTextDocument::ImageResource,
+                         QUrl(QStringLiteral("assets/ok.png")))
+                .isValid());
+    for (const QUrl &url :
+         {QUrl(QStringLiteral("secret.png")),
+          QUrl::fromLocalFile(QDir(dir.path()).filePath("secret.png")),
+          QUrl(dataUrl)}) {
+      QVERIFY2(!doc.resource(QTextDocument::ImageResource, url).isValid(),
+               qPrintable(url.toString()));
+    }
+  }
+
+
+
+  void htmlRemoteAndFileImagesAreStrippedFromDocument() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::blue);
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    QVERIFY(image.save(&buffer, "PNG"));
+    const QString dataUrl = QStringLiteral("data:image/png;base64,") +
+                            QString::fromLatin1(bytes.toBase64());
+    const QString html =
+        QStringLiteral("<p>hi</p>"
+                       "<img src=\"https://example.com/a.png\">"
+                       "<img src=\"http://example.com/b.png\">"
+                       "<img src=\"//example.com/c.png\">"
+                       "<img src=\"file:///tmp/secret.png\">"
+                       "<img src=\"%1\">")
+            .arg(dataUrl);
+    auto imageCount = [](QTextDocument *document) {
+      int count = 0;
+      for (auto b = document->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            ++count;
+      return count;
+    };
+    // Raw insertion (no localization): every image is invalid,
+    // including the data: one, and all are stripped.
+    GuidanceDocument raw;
+    raw.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QTextCursor rawCursor(&raw);
+    rawCursor.insertHtml(html);
+    Markdown::stripInvalidImages(&raw);
+    QCOMPARE(imageCount(&raw), 0);
+    QVERIFY(raw.toPlainText().contains(QStringLiteral("hi")));
+    // Unified paste pipeline: localize data: first, then insert
+    // and strip. Only the localized assets/ image survives.
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QTextCursor cursor(&doc);
+    cursor.insertHtml(localizeEmbeddedImagesInHtml(html));
+    Markdown::stripInvalidImages(&doc);
+    QCOMPARE(imageCount(&doc), 1);
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (format.isImageFormat())
+          QVERIFY(format.toImageFormat()
+                      .name()
+                      .startsWith(QStringLiteral("assets/")));
+      }
+  }
+
+
+
+  void pathContainment() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(pathInsideDirectory(dir.path(), dir.filePath("a/b.txt")));
+    QVERIFY(!pathInsideDirectory(dir.path(), dir.filePath("../outside.txt")));
+    QVERIFY(!pathInsideDirectory(dir.path(), QStringLiteral("/etc/passwd")));
+    QCOMPARE(safeAssetRelativePath("assets/../secret.png"), QString());
+    QCOMPARE(safeAssetRelativePath("assets/ok.png"),
+             QStringLiteral("assets/ok.png"));
+    QCOMPARE(safeAssetRelativePath("/tmp/ok.png"), QString());
+  }
+
+
+
+  void writeJsonRestrictsPermissionsOnUnix() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString filePath = QDir(dir.path()).filePath("diary.json");
+    const QJsonObject object{{"format", 2}, {"about", QJsonArray()}};
+    QString error;
+    QVERIFY2(writeJson(filePath, object, &error), qPrintable(error));
+    QFile file(filePath);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QJsonDocument parsed = QJsonDocument::fromJson(file.readAll());
+    QVERIFY(parsed.isObject());
+    QCOMPARE(parsed.object()["format"].toInt(), 2);
+    file.close();
+#if defined(Q_OS_UNIX)
+    const auto permissions = QFileInfo(filePath).permissions();
+    QVERIFY(permissions & QFileDevice::ReadOwner);
+    QVERIFY(permissions & QFileDevice::WriteOwner);
+    const int groupOther = int(permissions &
+                               (QFileDevice::ReadGroup |
+                                QFileDevice::WriteGroup |
+                                QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                QFileDevice::WriteOther |
+                                QFileDevice::ExeOther));
+    QCOMPARE(groupOther, 0);
+#else
+    QSKIP("POSIX permission bits are not available on this platform");
+#endif
+  }
+
+
+
+  void writeJsonReportsErrors() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QString error;
+    QVERIFY(!writeJson(QDir(dir.path()).filePath("missing/out.json"),
+                       QJsonObject{{"format", 2}}, &error));
+    QVERIFY(!error.isEmpty());
+  }
+
+
+
+  void boundedDecodeRejectsOversizedHeader() {
+    // Minimal PNG with a forged IHDR declaring 10000x10000 pixels.
+    QByteArray png("\x89PNG\r\n\x1a\n", 8);
+    auto put32 = [&png](quint32 v) {
+      png.append(char(v >> 24));
+      png.append(char(v >> 16));
+      png.append(char(v >> 8));
+      png.append(char(v));
+    };
+    put32(13);
+    png.append("IHDR");
+    put32(10000);
+    put32(10000);
+    png.append(char(8));
+    png.append(char(6));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(QByteArray(4, '\0')); // CRC not reached before size check.
+    QImage image;
+    QVERIFY(!decodeBoundedImageData(png, false, image));
+  }
+
+
+
+  void boundedDecodeAcceptsValidPng() {
+    QImage source(16, 16, QImage::Format_ARGB32);
+    source.fill(Qt::red);
+    QBuffer buffer;
+    buffer.open(QIODevice::WriteOnly);
+    QVERIFY(source.save(&buffer, "PNG"));
+    QImage decoded;
+    QVERIFY(decodeBoundedImageData(buffer.data(), false, decoded));
+    QCOMPARE(decoded.size(), QSize(16, 16));
+  }
+
+
+
+  void boundedDecodeRejectsCompressedSvg() {
+    // gzip-compressed SVG (an "svgz" payload) for a 4x4 rect.
+    const QByteArray svgz = QByteArray::fromBase64(
+        "H4sIAAAAAAACCrMpLktXqMjNySu2VcooKSmw0tcvLy/XKzfWyy9K1zcyMDD"
+        "QB6pQUijPTCnJsFUyUVLISM1MzygBMe1silKTS7BK6dvZgPTZAQAT6jFqXwAAAA==");
+    QVERIFY(svgz.size() > 2);
+    QCOMPARE(static_cast<uchar>(svgz.at(0)), 0x1f);
+    QCOMPARE(static_cast<uchar>(svgz.at(1)), 0x8b);
+    // Without an SVG-capable plugin this environment cannot
+    // exercise the distinction at all.
+    QImage probe;
+    if (!decodeBoundedImageData(svgz, true, probe))
+      QSKIP("SVG plugin unavailable in this environment");
+    QImage image;
+    QVERIFY(!decodeBoundedImageData(svgz, false, image));
+    // The file path applies the same rejection.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString disguised = QDir(dir.path()).filePath("disguised.png");
+    QFile file(disguised);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(svgz), qint64(svgz.size()));
+    file.close();
+    QVERIFY(!decodeBoundedImageFile(disguised, false, image));
+    // Plain (uncompressed) SVG is rejected on the same terms.
+    const QByteArray svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" "
+        "height=\"4\"><rect width=\"4\" height=\"4\"/></svg>";
+    QVERIFY(!decodeBoundedImageData(svg, false, image));
+  }
+
+
+
+  void resolveAssetFileMissingPathsReturnEmpty() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    // No assets/ directory at all.
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/missing.png")).isEmpty());
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/missing.png")))
+                 .isValid());
+    // assets/ present but the file is not; a broken symlink too.
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/missing.png")).isEmpty());
+    const QString brokenLink = QDir(dir.path()).filePath("assets/broken.png");
+    if (createSymlinkFile(QDir(dir.path()).filePath("assets/absent.png"),
+                          brokenLink))
+      QVERIFY(resolveAssetFile(QStringLiteral("assets/broken.png"))
+                  .isEmpty());
+    QFile::remove(brokenLink);
+    // assets is a regular file, not a directory.
+    QVERIFY(QDir(dir.path()).rmdir("assets"));
+    QFile notDir(QDir(dir.path()).filePath("assets"));
+    QVERIFY(notDir.open(QIODevice::WriteOnly));
+    QVERIFY(notDir.write("x") > 0);
+    notDir.close();
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
+  }
+
+
+
+  void assetSymlinkOutsideAssetsIsRejected() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(12, 12, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    QVERIFY(image.save(QDir(dir.path()).filePath("secret.png"), "PNG"));
+    const QString outsideLink =
+        QDir(dir.path()).filePath("assets/link.png");
+    const QString insideLink =
+        QDir(dir.path()).filePath("assets/alias.png");
+    if (!createSymlinkFile(QDir(dir.path()).filePath("secret.png"),
+                           outsideLink) ||
+        !createSymlinkFile(QDir(dir.path()).filePath("assets/ok.png"),
+                           insideLink))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(outsideLink).isSymLink());
+    QVERIFY(QFileInfo(insideLink).isSymLink());
+
+    // Export embeds images only through resolveAssetFile(); a link
+    // leaving assets/ must not resolve, however it is reached.
+    QVERIFY2(resolveAssetFile(QStringLiteral("assets/link.png")).isEmpty(),
+             "symlink to outside assets/ must not resolve");
+    QVERIFY(!resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
+    QVERIFY(!resolveAssetFile(QStringLiteral("assets/alias.png")).isEmpty());
+
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/link.png")))
+                 .isValid());
+    QVERIFY(!doc.resource(QTextDocument::ImageResource,
+                          QUrl(QStringLiteral("assets/link.png")))
+                 .isValid());
+    const QVariant loaded = doc.loadResource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("assets/ok.png")));
+    QVERIFY(loaded.isValid());
+    QVERIFY(!loaded.value<QImage>().isNull());
+    QVERIFY(doc.loadResource(QTextDocument::ImageResource,
+                             QUrl(QStringLiteral("assets/alias.png")))
+                .isValid());
+  }
+
+
+
+  void assetSymlinkedDirectoryIsRejected() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("realassets"));
+    QImage image(12, 12, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("realassets/ok.png"),
+                       "PNG"));
+    if (!createSymlinkFile(QDir(dir.path()).filePath("realassets"),
+                           QDir(dir.path()).filePath("assets"), true))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(QDir(dir.path()).filePath("assets")).isSymLink());
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/ok.png")))
+                 .isValid());
+  }
+
+};
+
+QObject *createCoreTests() { return new CoreTests; }
+
+#include "test_core.moc"

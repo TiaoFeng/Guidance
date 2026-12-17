@@ -1,0 +1,708 @@
+#include "test_support.h"
+#include <QtTest>
+
+class MarkdownDocumentTests : public QObject {
+  Q_OBJECT
+
+private slots:
+  void malformedRichMetadataDoesNotCrash() {
+    QTextDocument doc;
+    const QJsonArray blocks = {
+        QJsonObject{{"block", 0}, {"inline", QJsonArray{QJsonArray{0}}},
+                    {"images", QJsonArray{QJsonArray{0, "assets/x.png"}}},
+                    {"fontQueues", QJsonArray{QJsonArray{0, 1}}}},
+        QJsonObject{{"block", 0},
+                    {"inline", QJsonArray{QJsonArray{-5, 999999999}}},
+                    {"images", QJsonArray{QJsonArray{99999, "a", 0.0}}},
+                    {"fontQueues",
+                     QJsonArray{QJsonArray{0, 999999999, QJsonArray{"X"},
+                                           ""}}}}};
+    const QString html =
+        "<p>hello</p>\n<!--Guidance:" +
+        QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
+        "-->";
+    QVERIFY(RichDocument::read(&doc, html));
+    QCOMPARE(doc.toPlainText().trimmed(), QStringLiteral("hello"));
+  }
+
+
+
+  void malformedTableSizesDoNotCrash() {
+    QTextDocument doc;
+    Markdown::read(&doc, "# T\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                         "<!--guidance-tables:[[]]-->\n");
+    QCOMPARE(Markdown::tables(&doc).size(), 1);
+
+    QTextDocument empty;
+    Markdown::read(&empty, "| A |\n|---|\n| 1 |\n\n"
+                           "<!--guidance-tables:[]-->\n");
+    QCOMPARE(Markdown::tables(&empty).size(), 1);
+  }
+
+
+
+  void nonAssetImagesAreStripped() {
+    QTextDocument doc;
+    Markdown::read(&doc, "![x](/etc/passwd.png)\n\n![y](assets/ok.png)\n\n"
+                         "![z](assets/../secret.png)\n");
+    int images = 0;
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        if (it.fragment().charFormat().isImageFormat())
+          ++images;
+    QCOMPARE(images, 1);
+  }
+
+
+
+  void invalidImageNamesAreStrippedFromDocument() {
+    // Names containing '&', spaces, parent traversal or absolute
+    // paths must not survive as image fragments, whatever entry
+    // point produced them (Markdown, HTML or programmatic insert).
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    const QStringList invalid = {
+        QStringLiteral("assets/a&b-desktop/secret.png"),
+        QStringLiteral("/home/user/secret image.png"),
+        QStringLiteral("assets/../secret.png"),
+        QStringLiteral("C:\\secret.png"),
+        QStringLiteral("assets/a b/../../secret.png")};
+    for (const QString &name : invalid) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    }
+    QTextImageFormat valid;
+    valid.setName(QStringLiteral("assets/ok.png"));
+    cursor.insertImage(valid);
+    const auto removed = Markdown::stripInvalidImages(&doc);
+    QCOMPARE(removed.size(), invalid.size());
+    int images = 0;
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    QCOMPARE(images, 1);
+  }
+
+
+
+  void exportCloneDropsInvalidImagePaths() {
+    // The export path clones the document and strips invalid images
+    // before serializing; neither Markdown nor HTML output may then
+    // contain the original local paths.
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    for (const QString &name :
+         {QStringLiteral("/srv/private/a&b.png"),
+          QStringLiteral("/srv/private/has space.png")}) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    }
+    QTextImageFormat valid;
+    valid.setName(QStringLiteral("assets/ok.png"));
+    cursor.insertImage(valid);
+
+    std::unique_ptr<QTextDocument> cleaned(doc.clone());
+    Markdown::stripInvalidImages(cleaned.get());
+    const QString markdown = Markdown::write(cleaned.get());
+    QVERIFY(!markdown.contains(QStringLiteral("/srv/private")));
+    QVERIFY(markdown.contains(QStringLiteral("assets/ok.png")));
+    const QString html = cleaned->toHtml();
+    QVERIFY(!html.contains(QStringLiteral("/srv/private")));
+    QVERIFY(!html.contains(QStringLiteral("a&amp;b")));
+  }
+
+
+
+  void richMetadataRelocatesByHash() {
+    // Recorded block numbers are swapped relative to the parsed HTML
+    // (as happens when an HTML round trip renumbers blocks); the
+    // text hash must route each entry to its own block.
+    QTextDocument reference;
+    reference.setHtml(QStringLiteral("<p>alpha</p><p>beta</p>"));
+    const QString alphaHash = RichDocument::blockTextHash(
+        reference.findBlockByNumber(0));
+    const QString betaHash = RichDocument::blockTextHash(
+        reference.findBlockByNumber(1));
+    QJsonObject alphaMeta;
+    alphaMeta["block"] = 1;
+    alphaMeta["text"] = alphaHash;
+    alphaMeta["heading"] = 3;
+    QJsonObject betaMeta;
+    betaMeta["block"] = 0;
+    betaMeta["text"] = betaHash;
+    betaMeta["heading"] = 2;
+    QJsonArray blocks;
+    blocks << alphaMeta << betaMeta;
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 3);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+  }
+
+
+
+  void richMetadataHashPicksNearestUnusedBlock() {
+    // Three identical blocks share one hash. Entries all claim block
+    // 2; each must consume a distinct block, nearest first.
+    QTextDocument reference;
+    reference.setHtml(QStringLiteral("<p>same</p><p>same</p><p>same</p>"));
+    const QString hash = RichDocument::blockTextHash(
+        reference.findBlockByNumber(0));
+    QJsonArray blocks;
+    for (int heading = 2; heading <= 4; ++heading) {
+      QJsonObject meta;
+      meta["block"] = 2;
+      meta["text"] = hash;
+      meta["heading"] = heading;
+      blocks << meta;
+    }
+    const QString rich =
+        QStringLiteral("<p>same</p><p>same</p><p>same</p>"
+                       "\n<!--Guidance:") +
+        QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QCOMPARE(doc.findBlockByNumber(2).blockFormat().headingLevel(), 2);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 3);
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 4);
+  }
+
+
+
+  void richMetadataLegacyWithoutHashStillReadsByNumber() {
+    QJsonObject meta;
+    meta["block"] = 1;
+    meta["heading"] = 2;
+    QJsonObject outOfRange;
+    outOfRange["block"] = 99;
+    outOfRange["heading"] = 5;
+    QJsonArray blocks;
+    blocks << meta << outOfRange;
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+  }
+
+
+
+  void richMetadataHashMismatchAndMaliciousRunsAreSkipped() {
+    QJsonObject bogus;
+    bogus["block"] = 0;
+    bogus["text"] = QString(40, QChar('0'));
+    bogus["heading"] = 5;
+    QJsonArray inlineRuns;
+    {
+      QJsonArray run;
+      run << 1e20 << 2;
+      inlineRuns << run;
+      QJsonArray stringRun;
+      stringRun << QStringLiteral("0") << 2;
+      inlineRuns << stringRun;
+      QJsonArray negativeRun;
+      negativeRun << 0 << -4;
+      inlineRuns << negativeRun;
+      QJsonArray truncated;
+      truncated << 0;
+      inlineRuns << truncated;
+      QJsonArray hugeRun;
+      hugeRun << 2 << 999999999;
+      inlineRuns << hugeRun;
+      QJsonArray fractionStart;
+      fractionStart << 0.5 << 2;
+      inlineRuns << fractionStart;
+      QJsonArray fractionLength;
+      fractionLength << 0 << 1.9;
+      inlineRuns << fractionLength;
+    }
+    QJsonArray imageRuns;
+    {
+      QJsonArray run;
+      run << 1e20 << QStringLiteral("assets/x.png") << 0.0;
+      imageRuns << run;
+      QJsonArray negativeRun;
+      negativeRun << -1 << QStringLiteral("assets/x.png") << 0.0;
+      imageRuns << negativeRun;
+      QJsonArray truncated;
+      truncated << 0;
+      imageRuns << truncated;
+      QJsonArray fractionRun;
+      fractionRun << 0.5 << QStringLiteral("assets/x.png") << 0.0;
+      imageRuns << fractionRun;
+    }
+    QJsonArray fontRuns;
+    {
+      QJsonArray truncated;
+      truncated << 0 << 2;
+      fontRuns << truncated;
+      QJsonArray hugeRun;
+      hugeRun << 1e20 << 1 << QJsonArray{QStringLiteral("X")}
+              << QStringLiteral("");
+      fontRuns << hugeRun;
+      QJsonArray stringRun;
+      stringRun << QStringLiteral("0") << 1 << QJsonArray()
+                << QStringLiteral("");
+      fontRuns << stringRun;
+      QJsonArray fractionRun;
+      fractionRun << 0.5 << 1.5 << QJsonArray{QStringLiteral("X")}
+                  << QStringLiteral("");
+      fontRuns << fractionRun;
+    }
+    QJsonObject meta;
+    meta["block"] = 1;
+    meta["heading"] = 2;
+    meta["inline"] = inlineRuns;
+    meta["images"] = imageRuns;
+    meta["fontQueues"] = fontRuns;
+    QJsonArray blocks;
+    blocks << bogus << meta;
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta gamma</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("beta gamma")));
+    // Hash matching nothing: entry skipped, not applied to block 0.
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    // The valid entry applies; every malformed run inside it is
+    // skipped without marking any text as inline code.
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().fontFixedPitch());
+        QVERIFY(!it.fragment().charFormat().isImageFormat());
+        QVERIFY(!it.fragment().charFormat().hasProperty(FontMeta::Queue));
+      }
+  }
+
+
+
+  void richReadStripsInvalidImages() {
+    const QString rich =
+        QStringLiteral("<p>hi</p><p><img "
+                       "src=\"https://example.com/a.png\"></p>"
+                       "\n<!--Guidance:") +
+        QJsonDocument(QJsonArray{}).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    GuidanceDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("hi")));
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        QVERIFY(!it.fragment().charFormat().isImageFormat());
+  }
+
+
+
+  void richWriteReadRoundTripKeepsHashAndHeading() {
+    QTextDocument doc;
+    doc.setPlainText(QStringLiteral("alpha\nbeta\n"));
+    QTextCursor cursor(&doc);
+    cursor.setPosition(doc.findBlockByNumber(1).position());
+    QTextBlockFormat format;
+    format.setHeadingLevel(2);
+    cursor.setBlockFormat(format);
+
+    const QString rich = RichDocument::write(&doc);
+    QJsonArray blocks;
+    QVERIFY(RichDocument::decodeGuidanceMetadata(rich, &blocks));
+    QCOMPARE(blocks.size(), 1);
+    QVERIFY(blocks.at(0).toObject().contains("text"));
+    QCOMPARE(blocks.at(0).toObject()["block"].toInt(), 1);
+
+    QTextDocument restored;
+    QVERIFY(RichDocument::read(&restored, rich));
+    QCOMPARE(restored.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    QVERIFY(restored.toPlainText().contains(QStringLiteral("alpha")));
+    QVERIFY(restored.toPlainText().contains(QStringLiteral("beta")));
+  }
+
+
+
+  void richWhitespaceHeavyRoundTripPreservesTextAndMetadata() {
+    auto roundTrip = [](QTextDocument &doc, QTextDocument &out) {
+      const QString rich = RichDocument::write(&doc);
+      return RichDocument::read(&out, rich);
+    };
+    // Repeated spaces, tabs, leading/trailing spaces and
+    // whitespace-only lines in plain paragraphs.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("a   b\t\tc\n  leading\ntrailing   \n"
+                                      "   \n\ttab lead\n"));
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(restored.blockCount(), doc.blockCount());
+      for (int i = 0; i < doc.blockCount(); ++i)
+        QCOMPARE(restored.findBlockByNumber(i).text(),
+                 doc.findBlockByNumber(i).text());
+      // A second cycle is a fixed point as well.
+      QTextDocument again;
+      QVERIFY(roundTrip(restored, again));
+      QCOMPARE(again.toPlainText(), doc.toPlainText());
+    }
+    // Soft line breaks (U+2028) inside one block, with spaces and a
+    // tab around them.
+    {
+      QTextDocument doc;
+      QTextCursor cursor(&doc);
+      cursor.insertText(
+          QStringLiteral("x\u2028  ind\ty  \u2028\u2028z"));
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.blockCount(), 1);
+      QCOMPARE(restored.begin().text(), doc.begin().text());
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+    }
+    // Leading spaces, tabs and trailing spaces inside a code block.
+    {
+      QTextDocument doc;
+      Markdown::read(&doc, "```cpp\n  int   x\t= 1;  \n\tTabbed  \n```\n");
+      QVERIFY(!doc.begin().text().isEmpty());
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(restored.blockCount(), doc.blockCount());
+      for (auto b = restored.begin(); b.isValid(); b = b.next())
+        QVERIFY(Markdown::code(b));
+    }
+    // Metadata (heading and an inline-code run sitting on the
+    // spaces) must still land on the right characters after the
+    // round trip: block hashes and run offsets are computed over
+    // the whitespace-heavy text.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("head   ing  x\nbody  text\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      QTextBlockFormat heading;
+      heading.setHeadingLevel(2);
+      cursor.setBlockFormat(heading);
+      cursor.setPosition(4);
+      cursor.setPosition(11, QTextCursor::KeepAnchor);
+      QTextCharFormat code;
+      code.setFontFixedPitch(true);
+      code.setFontFamilies({QStringLiteral("Courier New")});
+      cursor.setCharFormat(code);
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(restored.findBlockByNumber(0).blockFormat().headingLevel(), 2);
+      const int base = restored.findBlockByNumber(0).position();
+      QVERIFY(charFormatAt(&restored, base + 4).fontFixedPitch());
+      QVERIFY(charFormatAt(&restored, base + 10).fontFixedPitch());
+      QVERIFY(!charFormatAt(&restored, base + 0).fontFixedPitch());
+      QVERIFY(!charFormatAt(&restored, base + 12).fontFixedPitch());
+      QVERIFY(!charFormatAt(&restored, base + 12).hasProperty(
+          InlineMeta::FamilySet));
+    }
+    // Whitespace inside table cells.
+    {
+      QTextDocument doc;
+      Markdown::read(&doc, "| A  B | C |\n|---|---|\n|  1\t2  | 3 |\n");
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(Markdown::tables(&restored).size(),
+               Markdown::tables(&doc).size());
+    }
+    // The stored body carries whitespace preservation itself.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("  spaced  \n"));
+      QVERIFY(RichDocument::write(&doc)
+                  .contains(QStringLiteral("<body style=\"white-space: "
+                                           "pre-wrap;\">")));
+    }
+  }
+
+
+
+  void richSkippedMetadataIsCountedAndReported() {
+    // A clean round trip skips nothing.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("alpha\nbeta\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(doc.findBlockByNumber(1).position());
+      QTextBlockFormat format;
+      format.setHeadingLevel(2);
+      cursor.setBlockFormat(format);
+      QTextDocument restored;
+      int skipped = -1;
+      QVERIFY(RichDocument::read(&restored, RichDocument::write(&doc),
+                                 &skipped));
+      QCOMPARE(skipped, 0);
+      QCOMPARE(restored.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    }
+    // One unmatched entry plus six malformed runs: every skip is
+    // counted, a warning names the total, and no skipped run is
+    // applied anywhere.
+    QJsonObject bogus;
+    bogus["block"] = 0;
+    bogus["text"] = QString(40, QChar('0'));
+    bogus["heading"] = 5;
+    QJsonObject meta;
+    meta["block"] = 1;
+    meta["heading"] = 2;
+    meta["inline"] = QJsonArray{QJsonArray{0}, QJsonArray{0.5, 2},
+                                QJsonArray{0, 9999}};
+    meta["images"] = QJsonArray{QJsonArray{0},
+                                QJsonArray{-1, QStringLiteral("assets/x.png"),
+                                           0.0}};
+    {
+      QJsonArray fontRuns;
+      fontRuns << QJsonArray{0, 1};
+      meta["fontQueues"] = fontRuns;
+    }
+    QJsonArray blocks{bogus, meta};
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta gamma</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    static QStringList captured;
+    captured.clear();
+    const auto previous = qInstallMessageHandler(
+        [](QtMsgType, const QMessageLogContext &, const QString &message) {
+          captured << message;
+        });
+    QTextDocument doc;
+    int skipped = -1;
+    const bool ok = RichDocument::read(&doc, rich, &skipped);
+    qInstallMessageHandler(previous);
+    QVERIFY(ok);
+    QCOMPARE(skipped, 7);
+    bool reported = false;
+    for (const QString &message : captured)
+      if (message.contains(QStringLiteral("skipped 7")))
+        reported = true;
+    QVERIFY(reported);
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().fontFixedPitch());
+        QVERIFY(!it.fragment().charFormat().isImageFormat());
+        QVERIFY(!it.fragment().charFormat().hasProperty(FontMeta::Queue));
+      }
+  }
+
+
+
+  void richMetadataTruncatedAndOversizedDoNotCrash() {
+    // Truncated JSON inside a valid Base64 tail: decodes to no
+    // blocks, HTML is applied, no metadata is.
+    const QString truncatedJson =
+        QStringLiteral("<p>alpha</p>\n<!--Guidance:") +
+        QByteArrayLiteral("[{\"block\":0,\"heading\":2").toBase64() +
+        QStringLiteral("-->");
+    QTextDocument truncated;
+    QVERIFY(RichDocument::read(&truncated, truncatedJson));
+    QVERIFY(truncated.toPlainText().contains(QStringLiteral("alpha")));
+    QCOMPARE(truncated.findBlockByNumber(0).blockFormat().headingLevel(),
+             0);
+    // Invalid Base64: read refuses and leaves the document untouched.
+    QTextDocument untouched;
+    untouched.setPlainText(QStringLiteral("keep"));
+    QVERIFY(!RichDocument::read(
+        &untouched,
+        QStringLiteral("<p>alpha</p>\n<!--Guidance:!!!abc-->"
+                       )));
+    QCOMPARE(untouched.toPlainText(), QStringLiteral("keep"));
+    // Oversized encoded tail: refused by the 32 MiB cap, untouched.
+    const QString oversized =
+        QStringLiteral("<p>alpha</p>\n<!--Guidance:") +
+        QString(32 * 1024 * 1024 + 1, QChar('A')) +
+        QStringLiteral("-->");
+    QVERIFY(!RichDocument::read(&untouched, oversized));
+    QCOMPARE(untouched.toPlainText(), QStringLiteral("keep"));
+  }
+
+
+
+  void richHtmlBaseHrefStaysConfined() {
+    // A <base href> in stored/clipboard HTML must not retarget image
+    // resolution outside assets/: whatever survives parsing is
+    // either the plain assets/ok.png fragment or nothing at all.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    const QString rich =
+        QStringLiteral("<base href=\"https://example.com/evil/\">"
+                       "<p>hi</p><p><img src=\"assets/ok.png\"></p>"
+                       "\n<!--Guidance:") +
+        QJsonDocument(QJsonArray{}).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(RichDocument::read(&doc, rich));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("hi")));
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("https://example.com/"
+                                                  "evil/assets/ok.png")))
+                 .isValid());
+  }
+
+
+
+  void malformedTableMetadataDoesNotCrash() {
+    // Two tables but a short, partly malformed sizes comment: fewer
+    // widths than columns, non-array entries and wild numbers. The
+    // tables parse with bounded/default layout and intact cells.
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                   "| C |\n|---|\n| 3 |\n\n"
+                   "<!--guidance-tables:[[5],[999999,\"wide\",null,-3],7]"
+                   "-->\n");
+    const auto tables = Markdown::tables(&doc);
+    QCOMPARE(tables.size(), 2);
+    QCOMPARE(tables.at(0)->rows(), 2);
+    QCOMPARE(tables.at(0)->columns(), 2);
+    QCOMPARE(tables.at(0)->format().headerRowCount(), 1);
+    QCOMPARE(tables.at(1)->rows(), 2);
+    QCOMPARE(tables.at(1)->columns(), 1);
+    for (int w : Markdown::widths(tables.at(0)))
+      QVERIFY(w >= 0 && w <= 4000);
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("1")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("3")));
+
+    // Header-only table with no sizes entry at all.
+    QTextDocument headerOnly;
+    Markdown::read(&headerOnly, "| A | B |\n|---|---|\n\n"
+                                "<!--guidance-tables:[]-->\n");
+    const auto headerTables = Markdown::tables(&headerOnly);
+    QCOMPARE(headerTables.size(), 1);
+    QCOMPARE(headerTables.at(0)->columns(), 2);
+    QCOMPARE(headerTables.at(0)->format().headerRowCount(), 1);
+  }
+
+
+
+  void markdownImageDestinationsRoundTrip() {
+    auto imageNames = [](QTextDocument *doc) {
+      QStringList names;
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const auto format = it.fragment().charFormat();
+          if (format.isImageFormat())
+            names << format.toImageFormat().name();
+        }
+      return names;
+    };
+    auto docWithImage = [](const QString &name) {
+      auto doc = std::unique_ptr<QTextDocument>(new QTextDocument);
+      QTextCursor cursor(doc.get());
+      QTextImageFormat format;
+      format.setName(name);
+      format.setProperty(QTextFormat::ImageAltText, QStringLiteral("x"));
+      format.setWidth(42);
+      cursor.insertImage(format);
+      return doc;
+    };
+
+    const QStringList names = {
+        QStringLiteral("assets/plain.png"),
+        QStringLiteral("assets/a b.png"),
+        QStringLiteral("assets/a(b).png"),
+        QStringLiteral("assets/a&b.png"),
+        QStringLiteral("assets/照片.png"),
+        QStringLiteral("assets/a b(c)&照片.png"),
+        QStringLiteral("assets/a<b>.png"),
+        QStringLiteral("assets/a%20b.png"),
+    };
+    for (const QString &name : names) {
+      const auto doc = docWithImage(name);
+      const QString written = Markdown::write(doc.get());
+      QTextDocument back;
+      Markdown::read(&back, written);
+      QCOMPARE(imageNames(&back), QStringList{name});
+      // The |42 size comment in the alt text still parses.
+      double width = 0;
+      for (auto b = back.begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            width = it.fragment().charFormat().toImageFormat().width();
+      QCOMPARE(width, 42.0);
+    }
+
+    // Simple names keep the historical plain form; spaces and
+    // parentheses use angle brackets; '&' and non-ASCII stay raw.
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/plain.png")).get())
+                .contains(QStringLiteral("![x|42](assets/plain.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a b.png")).get())
+                .contains(QStringLiteral("](<assets/a b.png>)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a(b).png")).get())
+                .contains(QStringLiteral("](<assets/a(b).png>)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a&b.png")).get())
+                .contains(QStringLiteral("](assets/a&b.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/照片.png")).get())
+                .contains(QStringLiteral("](assets/照片.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a<b>.png")).get())
+                .contains(QStringLiteral("](assets/a%3Cb%3E.png)")));
+
+    // Legacy forms still read: a literal %20 file name stays
+    // literal, angle destinations and percent fallbacks decode,
+    // and the size comment keeps working throughout.
+    auto readOne = [&imageNames](const QString &source) {
+      QTextDocument doc;
+      Markdown::read(&doc, source + QStringLiteral("\n"));
+      return imageNames(&doc);
+    };
+    QCOMPARE(readOne(QStringLiteral("![x|42](assets/a%20b.png)")),
+             QStringList{QStringLiteral("assets/a%20b.png")});
+    QCOMPARE(readOne(QStringLiteral("![x](<assets/a b.png>)")),
+             QStringList{QStringLiteral("assets/a b.png")});
+    QCOMPARE(readOne(QStringLiteral("![x](assets/a%3Cb%3E.png)")),
+             QStringList{QStringLiteral("assets/a<b>.png")});
+    QCOMPARE(readOne(QStringLiteral("![x|7](assets/plain.png)")),
+             QStringList{QStringLiteral("assets/plain.png")});
+  }
+
+};
+
+QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }
+
+#include "test_markdown_document.moc"

@@ -78,15 +78,24 @@ if(WIN32 AND TARGET Qt6::qmake)
     endif()
 endif()
 
-option(GUIDANCE_BUILD_TESTS "Build security regression tests" OFF)
+option(GUIDANCE_BUILD_TESTS "Build guidance regression tests" OFF)
 if(GUIDANCE_BUILD_TESTS)
     enable_testing()
     find_package(Qt6 6.10 REQUIRED COMPONENTS Test)
-    add_executable(security_tests tests/security_tests.cpp)
-    guidance_target_defaults(security_tests)
-    target_link_libraries(security_tests PRIVATE Qt6::Test guidance_core guidance_res)
-    add_custom_command(TARGET security_tests POST_BUILD
+    add_executable(guidance_tests
+        tests/test_main.cpp
+        tests/test_assets_export.cpp
+        tests/test_core.cpp
+        tests/test_editor.cpp
+        tests/test_markdown_document.cpp
+        tests/test_mono_undo.cpp
+        tests/test_naming.cpp
+        tests/test_search_tables.cpp
+        tests/test_storage_recovery.cpp)
+    guidance_target_defaults(guidance_tests)
+    target_link_libraries(guidance_tests PRIVATE Qt6::Test guidance_core guidance_res)
+    add_custom_command(TARGET guidance_tests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:Qt6::Test> $<TARGET_FILE_DIR:security_tests>)
-    add_test(NAME security_tests COMMAND security_tests)
+                $<TARGET_FILE:Qt6::Test> $<TARGET_FILE_DIR:guidance_tests>)
+    add_test(NAME guidance_tests COMMAND guidance_tests)
 endif()
