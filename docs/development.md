@@ -107,17 +107,33 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
   缓存 `installed`），Release 构建，`-DGUIDANCE_BUILD_TESTS=ON`，
   `ctest --output-on-failure`；运行时配置 Qt/ICU 的 `PATH`、
   `QT_PLUGIN_PATH` 与 `QT_QPA_PLATFORM=offscreen`。
-- Linux（可选）：`ubuntu-latest` + Qt 6.10.3（aqtinstall）+
-  `libicu-dev` + `fonts-dejavu-core`，offscreen 运行。当前设为
-  `continue-on-error`（best-effort），待首次成功运行记录后再
-  改为必过；改动前请先查看最近的 Actions 运行结果。
+- Linux（必过）：`ubuntu-latest` + Qt 6.10.3（aqtinstall）+
+  `libicu-dev` + `fonts-dejavu-core`，offscreen 运行。
 
-CI 尚未在 GitHub 上实际运行过：当前工作要求禁止推送，故
-Windows 作业的 vcpkg ICU 路径（runner 自带 `C:\vcpkg`，
-workflow 以字面路径缓存、pwsh 内用 `$env:VCPKG_ROOT`）与
-offscreen 平台插件（Qt 官方安装包包含 `qoffscreen`）均待
-首次运行验证；本地以同一组命令（Release + tests + ctest）
-复现。推送后请把首次结果记录在本节。
+两个作业的 `QT_ROOT` 都在 checkout 后的 `Resolve Qt root`
+步骤里由 `RUNNER_TEMP` 计算并经 `GITHUB_ENV` 导出：`runner`
+上下文在 job 级 `env` 不可用，写在那里会导致整个 workflow
+被 GitHub 拒绝（`Unrecognized named-value: 'runner'`），
+表现为 Actions 页只有一条 "Invalid workflow file"、不产生
+任何 check。缓存路径与 `QT_PLUGIN_PATH` 仍直接使用 step 级
+`${{ runner.temp }}`（与 `QT_ROOT` 指向同一目录；`GITHUB_ENV`
+的写入对 step 级 `env:` 的表达式不可见）。
+
+`.github/workflows/lint.yml`（必过）：`ubuntu-latest` 上运行
+`raven-actions/actionlint`（actionlint 固定 1.7.12，启用
+shellcheck、关闭 pyflakes）。独立成文件是因为无效的
+`ci.yml` 会被整份拒绝，写在其内部的 lint 作业同样不会运行。
+本地推送前可装 `actionlint`（`winget install --id
+rhysd.actionlint -e`，新开终端生效）后在仓库根目录直接执行
+`actionlint`；Windows 本地无 shellcheck 时会跳过 bash 片段
+检查。
+
+CI 首次运行状态：Windows 作业的 vcpkg ICU 路径（runner 自带
+`C:\vcpkg`，workflow 以字面路径缓存、pwsh 内用
+`$env:VCPKG_ROOT`）与 offscreen 平台插件（Qt 官方安装包包含
+`qoffscreen`）、Linux 作业的系统库组合均待首次运行验证；
+本地以同一组命令（Release + tests + ctest）复现。推送后请把
+首次结果记录在本节。
 
 ## vendored 代码规则
 
