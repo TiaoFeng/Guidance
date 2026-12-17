@@ -4321,6 +4321,68 @@ private slots:
              QList<int>({wideAvailable, wideAvailable}));
   }
 
+  void tableDragInFittedStateKeepsOriginalScale() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const int wideAvailable = qRound(doc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                               "<!--guidance-tables:[[5,%1,%1]]-->\n")
+                    .arg(wideAvailable),
+                QString());
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    auto *table = Markdown::tables(doc).at(0);
+    QVERIFY(table);
+    QCOMPARE(Markdown::storedWidths(table),
+             QList<int>({wideAvailable, wideAvailable}));
+    const int narrowAvailable = qRound(doc->textWidth());
+    QVERIFY(narrowAvailable < 2 * wideAvailable);
+
+    auto *page =
+        static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    const int pad = qRound(table->format().cellPadding());
+    const QPoint boundary(
+        page->cursorRect(table->cellAt(0, 1).firstCursorPosition()).left() -
+            pad,
+        page->cursorRect(table->cellAt(0, 0).firstCursorPosition())
+            .center()
+            .y());
+    QTest::mousePress(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      boundary);
+    QTest::mouseMove(page->viewport(), QPoint(boundary.x() + 24, boundary.y()));
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        QPoint(boundary.x() + 24, boundary.y()));
+    QCoreApplication::processEvents();
+
+    // The drag moved the boundary at original scale: the pair
+    // total is preserved and the left column grew well beyond the
+    // 24 display pixels dragged (scaled by original/display).
+    const QList<int> stored = Markdown::storedWidths(table);
+    QCOMPARE(stored.size(), 2);
+    QCOMPARE(stored.at(0) + stored.at(1), 2 * wideAvailable);
+    QVERIFY(stored.at(0) > wideAvailable + 24);
+    const QList<int> display = Markdown::widths(table);
+    QVERIFY(display.at(0) + display.at(1) <= narrowAvailable + 2);
+  }
+
   void tableOriginalWidthsSurviveSerializationPaths() {
     // Unit level: tokens round-trip, storedWidths prefers the
     // originals, and applyConstraints only touches width data.

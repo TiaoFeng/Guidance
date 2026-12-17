@@ -18,7 +18,11 @@ class WritingPage : public QTextEdit {
   QRect dragStartRect;
   QTextTable *dragTable = nullptr;
   int dragColumn = 0;
+  // Original-scale column widths at drag start, plus the
+  // original/display total ratio used to map the mouse delta
+  // (display pixels) onto original pixels while fitted.
   QList<int> dragStartWidths;
+  double dragWidthScale = 1.0;
   int maxContentWidth = 0;
   int minSideMargin = 16;
   bool fittingImages = false;
@@ -252,7 +256,11 @@ class WritingPage : public QTextEdit {
       return;
     const int total =
         dragStartWidths[dragColumn - 1] + dragStartWidths[dragColumn];
-    const int delta = pos.x() - dragStartPos.x();
+    // dragStartWidths are original-scale widths; map the display
+    // pixel delta onto that scale so dragging while fitted does
+    // not shrink the stored originals to display size.
+    const int delta =
+        qRound((pos.x() - dragStartPos.x()) * dragWidthScale);
     const int left = qBound(30, dragStartWidths[dragColumn - 1] + delta,
                             qMax(30, total - 30));
     QList<int> widths = dragStartWidths;
@@ -1061,7 +1069,24 @@ public:
         dragTable = table;
         dragColumn = column;
         dragStartPos = pos;
-        dragStartWidths = tableColumnWidths(table);
+        // Drag from the stored original widths, not the fitted
+        // display widths: scale converts display-pixel deltas to
+        // original pixels (1.0 when the table is not fitted).
+        const QList<int> displayWidths = tableColumnWidths(table);
+        const QList<QTextLength> original =
+            Markdown::originalConstraints(table);
+        dragStartWidths =
+            original.size() == table->columns()
+                ? resolvedWidths(table, original)
+                : displayWidths;
+        int displayTotal = 0, originalTotal = 0;
+        for (int w : displayWidths)
+          displayTotal += w;
+        for (int w : dragStartWidths)
+          originalTotal += w;
+        dragWidthScale = displayTotal > 0 && originalTotal > 0
+                             ? double(originalTotal) / displayTotal
+                             : 1.0;
         viewport()->setCursor(Qt::SplitHCursor);
         event->accept();
         return;
