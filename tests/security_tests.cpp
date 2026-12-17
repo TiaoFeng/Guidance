@@ -786,6 +786,37 @@ private slots:
     QCOMPARE(decoded.size(), QSize(16, 16));
   }
 
+  void boundedDecodeRejectsCompressedSvg() {
+    // gzip-compressed SVG (an "svgz" payload) for a 4x4 rect.
+    const QByteArray svgz = QByteArray::fromBase64(
+        "H4sIAAAAAAACCrMpLktXqMjNySu2VcooKSmw0tcvLy/XKzfWyy9K1zcyMDD"
+        "QB6pQUijPTCnJsFUyUVLISM1MzygBMe1silKTS7BK6dvZgPTZAQAT6jFqXwAAAA==");
+    QVERIFY(svgz.size() > 2);
+    QCOMPARE(static_cast<uchar>(svgz.at(0)), 0x1f);
+    QCOMPARE(static_cast<uchar>(svgz.at(1)), 0x8b);
+    // Without an SVG-capable plugin this environment cannot
+    // exercise the distinction at all.
+    QImage probe;
+    if (!decodeBoundedImageData(svgz, true, probe))
+      QSKIP("SVG plugin unavailable in this environment");
+    QImage image;
+    QVERIFY(!decodeBoundedImageData(svgz, false, image));
+    // The file path applies the same rejection.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString disguised = QDir(dir.path()).filePath("disguised.png");
+    QFile file(disguised);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(svgz), qint64(svgz.size()));
+    file.close();
+    QVERIFY(!decodeBoundedImageFile(disguised, false, image));
+    // Plain (uncompressed) SVG is rejected on the same terms.
+    const QByteArray svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" "
+        "height=\"4\"><rect width=\"4\" height=\"4\"/></svg>";
+    QVERIFY(!decodeBoundedImageData(svg, false, image));
+  }
+
   void undoTrimKeepsMultiCommandBlockIntact() {
     // The middle edit block holds three commands (insertions at
     // disjoint positions, so Qt cannot merge them into one). Trimming

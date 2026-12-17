@@ -138,7 +138,10 @@ inline constexpr int kMaxEmbeddedDataImagesPerPaste = 20;
 inline bool decodeBoundedImage(QImageReader &reader, bool allowSvg,
                                QImage &image) {
   reader.setAutoTransform(true);
-  if (reader.format() == "svg" && !allowSvg)
+  // Compressed SVG variants report as "svgz", not "svg"; both are
+  // SVG to the plugin and must obey the same allowlist.
+  const QByteArray format = reader.format().toLower();
+  if (!allowSvg && (format == "svg" || format == "svgz"))
     return false;
   const QSize size = reader.size();
   if (size.isValid()) {
@@ -155,6 +158,13 @@ inline bool decodeBoundedImageData(const QByteArray &bytes, bool allowSvg,
                                    QImage &image) {
   if (bytes.isEmpty() || bytes.size() > kMaxImageBytes)
     return false;
+  // Belt and braces alongside the format check in
+  // decodeBoundedImage(): a gzip header is how a compressed SVG
+  // payload starts, whatever name or format a plugin reports.
+  if (!allowSvg && bytes.size() >= 2 &&
+      static_cast<uchar>(bytes.at(0)) == 0x1f &&
+      static_cast<uchar>(bytes.at(1)) == 0x8b)
+    return false;
   QBuffer buffer;
   buffer.setData(bytes);
   buffer.open(QIODevice::ReadOnly);
@@ -166,6 +176,15 @@ inline bool decodeBoundedImageFile(const QString &path, bool allowSvg,
                                    QImage &image) {
   if (QFileInfo(path).size() > kMaxImageBytes)
     return false;
+  if (!allowSvg) {
+    QFile file(path);
+    if (file.open(QIODevice::ReadOnly)) {
+      const QByteArray magic = file.read(2);
+      if (magic.size() == 2 && static_cast<uchar>(magic.at(0)) == 0x1f &&
+          static_cast<uchar>(magic.at(1)) == 0x8b)
+        return false;
+    }
+  }
   QImageReader reader(path);
   return decodeBoundedImage(reader, allowSvg, image);
 }
