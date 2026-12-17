@@ -1,5 +1,6 @@
 #include "assetrefs.h"
 #include "editor.h"
+#include "storage.h"
 #include "tree.h"
 #include <QSet>
 
@@ -16,127 +17,10 @@ class Diary : public QMainWindow {
   Branch *branch = new Branch(tree);
   Item *active = nullptr;
   Editor *text = new Editor;
-  const QString path;
+  DiaryStore store;
   QLockFile lock;
   QTimer timer, layoutTimer;
   bool dirty = false;
-  // Entry files this session has loaded or written (original case).
-  // save() only ever deletes tracked files that are no longer used,
-  // so untracked files (e.g. created after a restored backup) survive.
-  QSet<QString> trackedEntryFiles;
-
-  static Item *create(Item *parent, const QString &title,
-                      const QString &body = {}) {
-    auto *item = new Entry(parent, title);
-    item->setData(0, Body, body);
-    return item;
-  }
-  // entryBaseNameForTitle/allocateEntryRelPath/writeJson live in
-  // formatting.h; `used` there holds case-folded paths
-  // (case-insensitive filesystems), and writeJson is shared by the
-  // index and entry files so both get owner-only permissions.
-  QJsonObject saveEntry(Item *item, const QString &dir, QSet<QString> &used,
-                        const QSet<QString> &existingOnDisk, bool &ok,
-                        int depth = 0, QSet<QString> *written = nullptr) {
-    if (!ok)
-      return {};
-    if (depth > 64) {
-      QMessageBox::critical(this, "保存失败", "词条嵌套层级过深。");
-      ok = false;
-      return {};
-    }
-    const QString title = item->text(0);
-    const QString storedFile = item->data(0, EntryFile).toString();
-    const QString storedTitle = item->data(0, EntryTitle).toString();
-    QString rel;
-    // storedFile reuse deliberately ignores existingOnDisk: it is
-    // this entry's own already-tracked file. Only fresh allocations
-    // must avoid overwriting untracked files left on disk (e.g.
-    // after restoring an older backup).
-    if (!storedFile.isEmpty() && storedTitle == title &&
-        storedFile.startsWith(QStringLiteral("entries/")) &&
-        !used.contains(storedFile.toCaseFolded()))
-      rel = storedFile;
-    else
-      rel = allocateEntryRelPath(entryBaseNameForTitle(title), used,
-                                 existingOnDisk);
-    used.insert(rel.toCaseFolded());
-    if (written)
-      written->insert(rel);
-    const QString absolute = QDir(dir).filePath(rel);
-    if (!QDir().mkpath(QFileInfo(absolute).absolutePath())) {
-      QMessageBox::critical(this, "保存失败", "无法创建目录：\n" + absolute);
-      ok = false;
-      return {};
-    }
-    const QJsonObject entry{{"title", title},
-                            {"body", item->data(0, Body).toString()},
-                            {"rich", item->data(0, Rich).toString()}};
-    QString error;
-    if (!writeJson(absolute, entry, &error)) {
-      QMessageBox::critical(this, "保存失败", absolute + "\n" + error);
-      ok = false;
-      return {};
-    }
-    item->setData(0, EntryFile, rel);
-    item->setData(0, EntryTitle, title);
-    QJsonArray children;
-    for (int i = 0; i < item->childCount(); ++i) {
-      const auto child = saveEntry(item->child(i), dir, used,
-                                   existingOnDisk, ok, depth + 1, written);
-      if (!ok)
-        return {};
-      children.append(child);
-    }
-    return QJsonObject{{"title", title}, {"file", rel}, {"children", children}};
-  }
-  static bool decodeFiles(Item *parent, const QJsonArray &array,
-                          const QString &dir, int depth = 0,
-                          QSet<QString> *tracked = nullptr,
-                          QString *failure = nullptr) {
-    auto fail = [failure](const QString &reason) {
-      if (failure)
-        *failure = reason;
-      return false;
-    };
-    if (depth > 64)
-      return fail(QStringLiteral("词条嵌套层级过深"));
-    for (const auto &value : array) {
-      const auto obj = value.toObject();
-      if (!obj["title"].isString() || !obj["file"].isString() ||
-          !obj["children"].isArray())
-        return fail(QStringLiteral("索引中的词条记录格式非法"));
-      const QString rel = QDir::cleanPath(obj["file"].toString());
-      if (rel.isEmpty() || QDir::isAbsolutePath(rel) || rel == ".." ||
-          rel.startsWith("../") ||
-          !rel.startsWith(QStringLiteral("entries/")))
-        return fail(QStringLiteral("索引引用了词条目录外的文件：%1").arg(rel));
-      const QString absolute = QDir(dir).filePath(rel);
-      if (!pathInsideDirectory(dir, absolute))
-        return fail(QStringLiteral("词条文件路径越界：%1").arg(rel));
-      QFile file(absolute);
-      if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
-        return fail(QStringLiteral("词条文件缺失或无法读取：%1").arg(rel));
-      const auto doc = QJsonDocument::fromJson(file.readAll());
-      if (!doc.isObject())
-        return fail(QStringLiteral("词条文件 JSON 非法：%1").arg(rel));
-      const auto entry = doc.object();
-      if (!entry["body"].isString() ||
-          (entry.contains("rich") && !entry["rich"].isString()))
-        return fail(QStringLiteral("词条文件内容格式非法：%1").arg(rel));
-      auto *item =
-          create(parent, obj["title"].toString(), entry["body"].toString());
-      item->setData(0, Rich, entry["rich"].toString());
-      item->setData(0, EntryFile, rel);
-      item->setData(0, EntryTitle, obj["title"].toString());
-      if (tracked)
-        tracked->insert(rel);
-      if (!decodeFiles(item, obj["children"].toArray(), dir, depth + 1,
-                       tracked, failure))
-        return false;
-    }
-    return true;
-  }
   void changed() {
     dirty = true;
     timer.start(350);
@@ -146,52 +30,11 @@ class Diary : public QMainWindow {
     if (!dirty)
       return true;
     QSignalBlocker block(tree);
-    const QString dir = QFileInfo(path).absolutePath();
-    if (!QDir().mkpath(QDir(dir).filePath("entries"))) {
-      QMessageBox::critical(this, "保存失败",
-                            "无法创建目录：\n" +
-                                QDir(dir).filePath("entries"));
-      return false;
-    }
-    if (!backupIndex(dir)) {
-      QMessageBox::critical(this, "保存失败",
-                            "无法备份现有索引，已停止保存：\n" + path);
-      return false;
-    }
-    // Snapshot entry files already on disk (case-folded) before any
-    // allocation writes. Fresh names must avoid these so an
-    // untracked file (e.g. created after a restored backup) is
-    // never overwritten; storedFile reuse is unaffected (see
-    // saveEntry) and the snapshot is not merged into `used`.
-    QSet<QString> existingOnDisk;
-    const QStringList diskEntries =
-        QDir(QDir(dir).filePath("entries"))
-            .entryList({"*.json"}, QDir::Files);
-    for (const QString &name : diskEntries)
-      existingOnDisk.insert(
-          (QStringLiteral("entries/") + name).toCaseFolded());
-    QSet<QString> used, written;
-    bool ok = true;
-    QJsonArray about;
-    auto *root = tree->invisibleRootItem();
-    for (int i = 0; i < root->childCount() && ok; ++i)
-      about.append(saveEntry(root->child(i), dir, used, existingOnDisk, ok,
-                             0, &written));
-    if (!ok)
-      return false;
-    const QJsonObject index{{"format", 2}, {"about", about}};
     QString error;
-    if (!writeJson(path, index, &error)) {
-      QMessageBox::critical(this, "保存失败", path + "\n" + error);
+    if (!store.save(tree->invisibleRootItem(), nullptr, &error)) {
+      QMessageBox::critical(this, "保存失败", error);
       return false;
     }
-    // Only delete files this session loaded/wrote that are no longer
-    // referenced. Untracked files under entries/ (e.g. entries created
-    // after a restored backup) are left for a later rebuild/manual
-    // recovery instead of being silently removed.
-    for (const QString &rel : staleTrackedEntryFiles(trackedEntryFiles, used))
-      QFile::remove(QDir(dir).filePath(rel));
-    trackedEntryFiles = written;
     dirty = false;
     return true;
   }
@@ -204,7 +47,8 @@ class Diary : public QMainWindow {
                item ? item->data(0, Rich).toString() : QString());
   }
   void add(Item *parent) {
-    auto *item = create(parent ? parent : tree->invisibleRootItem(), "");
+    auto *item =
+        DiaryStore::createEntry(parent ? parent : tree->invisibleRootItem(), "");
     if (parent) {
       tree->expandItem(parent);
       tree->scrollToItem(item);
@@ -356,7 +200,7 @@ class Diary : public QMainWindow {
                  complete;
     // Skipped entirely when any entry that should be scanned could
     // not be (assetrefs.h), so untracked entries' assets survive.
-    removeUnreferencedAssets(QFileInfo(path).absolutePath(), referenced,
+    removeUnreferencedAssets(store.directory(), referenced,
                              complete, sources);
   }
   void closeEvent(QCloseEvent *event) override {
@@ -371,7 +215,7 @@ class Diary : public QMainWindow {
     // the restored entry on the next start is one that reached disk.
     persistLastSelectedEntryFile(
         true, active ? active->data(0, EntryFile).toString() : QString(),
-        QFileInfo(path).absolutePath());
+        store.directory());
     // Images whose reference count has dropped to zero are kept for the
     // session so Ctrl+Z still works; finally release them on close.
     cleanupUnusedAssets();
@@ -379,7 +223,7 @@ class Diary : public QMainWindow {
 
 public:
   explicit Diary(const QString &dir)
-      : path(dir + "/diary.json"), lock(dir + "/diary.lock") {
+      : store(dir), lock(dir + "/diary.lock") {
     setWindowTitle("Guidance");
     resize(1150, 680);
     setMenuBar(text->takeMenuBar());
@@ -567,120 +411,19 @@ public:
               });
     }
   }
-  void clearTreeItems() {
-    auto *root = tree->invisibleRootItem();
-    while (root->childCount()) {
-      auto *item = root->takeChild(0);
-      delete item;
-    }
-  }
-  bool loadIndexFile(const QString &indexPath, QString *failure = nullptr) {
-    clearTreeItems();
-    QFile file(indexPath);
-    if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly)) {
-      if (failure)
-        *failure = QStringLiteral("无法读取索引文件（不存在、过大或不可读）");
-      return false;
-    }
-    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
-    const auto obj = doc.object();
-    if (!doc.isObject() || obj["format"].toInt() != 2 ||
-        !obj["about"].isArray()) {
-      if (failure)
-        *failure = QStringLiteral("索引 JSON 非法或格式不支持");
-      return false;
-    }
-    QSet<QString> loaded;
-    QString decodeFailure;
-    QSignalBlocker block(tree);
-    if (!decodeFiles(tree->invisibleRootItem(), obj["about"].toArray(),
-                     QFileInfo(path).absolutePath(), 0, &loaded,
-                     &decodeFailure)) {
-      clearTreeItems();
-      if (failure)
-        *failure = decodeFailure;
-      qWarning("Failed to load index %s: %s", qPrintable(indexPath),
-               qPrintable(decodeFailure));
-      return false;
-    }
-    trackedEntryFiles = loaded;
-    return true;
-  }
-  // Copy the current index aside before it is overwritten; keep the
-  // newest five backups (ordered by timestamp, then collision suffix).
-  bool backupIndex(const QString &dir) {
-    if (!QFile::exists(path))
-      return true;
-    const QString stamp =
-        QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
-    // Two saves in the same millisecond must not collide on (or
-    // fail because of) an existing backup name.
-    const QString dest = uniqueStampedPath(dir, QStringLiteral("diary.before-"),
-                                           stamp, QStringLiteral(".json"));
-    if (!QFile::copy(path, dest))
-      return false;
-    // Prune oldest-first by (timestamp, collision suffix): plain
-    // name order would misrank same-millisecond "-1" backups.
-    const QStringList backups = sortedBackupFiles(dir);
-    for (int i = 0; i + 5 < backups.size(); ++i)
-      QFile::remove(backups.at(i));
-    return true;
-  }
-  QString latestBackup(const QString &dir, const QSet<QString> &tried) {
-    return latestBackupFile(dir, tried);
-  }
-  // Move the unreadable index aside before any auto-save can overwrite
-  // it. Callers invoke this only after a recovery path has fully
-  // succeeded and always before changed() starts the auto-save timer,
-  // so backupIndex() can never treat the corrupt file as a new backup.
-  // Returns false (and reports) when the rename fails, so callers
-  // abort recovery instead of destroying the original file.
-  bool preserveCorruptIndex(const QString &dir) {
+  // The dialog stays in Diary; DiaryStore performs the rename and
+  // reports failure so recovery can abort before overwriting data.
+  bool preserveCorruptIndex() {
     QString error;
-    if (!moveCorruptIndexAside(dir, path, nullptr, &error)) {
+    if (!store.preserveCorruptIndex(&error)) {
       QMessageBox::critical(
           this, "无法恢复",
           QStringLiteral("无法保留损坏的索引文件，已中止恢复，以免覆盖原文件：\n"
                          "%1\n%2")
-              .arg(path, error));
+              .arg(store.indexPath(), error));
       return false;
     }
     return true;
-  }
-  bool rebuildFromEntries(const QString &dir) {
-    clearTreeItems();
-    QSignalBlocker block(tree);
-    QDir entries(QDir(dir).filePath("entries"));
-    const QStringList names =
-        entries.entryList({"*.json"}, QDir::Files, QDir::Name);
-    int created = 0;
-    QSet<QString> loaded;
-    for (const QString &name : names) {
-      QFile file(entries.filePath(name));
-      if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
-        continue;
-      const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
-      if (!doc.isObject())
-        continue;
-      const auto entry = doc.object();
-      if (!entry["body"].isString() ||
-          (entry.contains("rich") && !entry["rich"].isString()))
-        continue;
-      QString title = entry["title"].toString();
-      if (title.isEmpty())
-        title = name.left(name.size() - 5);
-      auto *item = create(tree->invisibleRootItem(), title,
-                          entry["body"].toString());
-      item->setData(0, Rich, entry["rich"].toString());
-      item->setData(0, EntryFile, "entries/" + name);
-      item->setData(0, EntryTitle, title);
-      loaded.insert(QStringLiteral("entries/") + name);
-      ++created;
-    }
-    if (!created)
-      clearTreeItems();
-    trackedEntryFiles = loaded;
-    return created > 0;
   }
   bool start() {
     lock.setStaleLockTime(30000);
@@ -688,7 +431,7 @@ public:
       if (lock.error() == QLockFile::PermissionError) {
         QMessageBox::critical(
             this, "无法打开",
-            "数据目录不可写：\n" + QFileInfo(path).absolutePath());
+            "数据目录不可写：\n" + store.directory());
         return false;
       }
       qint64 pid = 0;
@@ -713,18 +456,19 @@ public:
         return false;
       }
     }
-    if (QFile::exists(path)) {
+    if (QFile::exists(store.indexPath())) {
       QString loadFailure;
-      if (!loadIndexFile(path, &loadFailure)) {
-        const QString dir = QFileInfo(path).absolutePath();
+      if (!store.loadIndexFile(tree->invisibleRootItem(),
+                                 store.indexPath(), &loadFailure)) {
+        const QString dir = store.directory();
         QSet<QString> triedBackups;
         bool recovered = false;
         while (!recovered) {
-          const QString backup = latestBackup(dir, triedBackups);
+          const QString backup = store.latestBackup(triedBackups);
           QMessageBox box(this);
           box.setIcon(QMessageBox::Critical);
           box.setWindowTitle("读取失败");
-          box.setText("日记索引损坏或无法读取：\n" + path);
+          box.setText("日记索引损坏或无法读取：\n" + store.indexPath());
           box.setInformativeText(
               QStringLiteral(
                   "原文件不会被删除。可以恢复最近备份，或仅根据 entries/ "
@@ -753,8 +497,11 @@ public:
             // the next start offers recovery again.
             QString backupFailure;
             const auto attempt = recoverThenPreserve(
-                [&] { return loadIndexFile(backup, &backupFailure); },
-                [&] { return preserveCorruptIndex(dir); });
+                [&] {
+                  return store.loadIndexFile(tree->invisibleRootItem(),
+                                               backup, &backupFailure);
+                },
+                [&] { return preserveCorruptIndex(); });
             if (attempt.recovered && !attempt.preserved)
               return false;
             recovered = attempt.recovered;
@@ -774,8 +521,7 @@ public:
               // Entries created after this backup are not in its
               // index: surface how many there are (they are kept,
               // never deleted) instead of silently ignoring them.
-              const int untracked =
-                  countUntrackedEntryFiles(dir, trackedEntryFiles);
+              const int untracked = store.countUntrackedEntryFiles();
               if (untracked > 0)
                 QMessageBox::information(
                     this, "恢复备份",
@@ -791,8 +537,11 @@ public:
             // rebuild leaves diary.json untouched for the next loop
             // iteration and the next start.
             const auto attempt = recoverThenPreserve(
-                [&] { return rebuildFromEntries(dir); },
-                [&] { return preserveCorruptIndex(dir); });
+                [&] {
+                  return store.rebuildFromEntries(
+                      tree->invisibleRootItem());
+                },
+                [&] { return preserveCorruptIndex(); });
             if (attempt.recovered && !attempt.preserved)
               return false;
             recovered = attempt.recovered;
@@ -806,12 +555,12 @@ public:
         changed();
       }
     } else {
-      create(tree->invisibleRootItem(), "今天");
+      DiaryStore::createEntry(tree->invisibleRootItem(), "今天");
     }
     tree->sortAbout();
     tree->expandAll();
     if (Item *restored = restoredLastSelectedEntry(
-            tree->invisibleRootItem(), QFileInfo(path).absolutePath()))
+            tree->invisibleRootItem(), store.directory()))
       selectRestoredEntry(tree, branch, restored);
     else if (tree->topLevelItemCount())
       tree->setCurrentItem(tree->topLevelItem(0));

@@ -4,6 +4,7 @@
 #include "tree.h"
 #include "assetrefs.h"
 #include "formatting.h"
+#include "storage.h"
 #include "monometrics.h"
 #include "undohistory.h"
 #include <QApplication>
@@ -4682,6 +4683,174 @@ private slots:
     QVERIFY(!persistLastSelectedEntryFile(
         true, QStringLiteral("../evil.json"), dirB.path()));
     QVERIFY(preferences().value(keyB).isNull());
+  }
+
+  void diaryStoreRoundTripStaleAndUntracked() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // An entry file this session never loaded (e.g. created after a
+    // restored backup): saves must leave it alone and count it.
+    QVERIFY(writeEntryFile(dir.path(), "untracked.json",
+                           QStringLiteral("keep me")));
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    auto *alpha =
+        DiaryStore::createEntry(root, QStringLiteral("关于 Alpha"),
+                                QStringLiteral("body-a"));
+    alpha->setData(0, Rich, QStringLiteral("<p>a</p>"));
+    auto *child = DiaryStore::createEntry(alpha, QStringLiteral("Child"),
+                                          QStringLiteral("body-child"));
+    child->setData(0, Rich, QStringLiteral("<p>child</p>"));
+    auto *beta = DiaryStore::createEntry(root, QStringLiteral("Beta"),
+                                         QStringLiteral("body-b"));
+    DiaryStore::SaveStats stats;
+    QString error;
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 3);
+    QVERIFY(stats.bytesWritten > 0);
+    QCOMPARE(store.countUntrackedEntryFiles(), 1);
+    QCOMPARE(store.trackedEntryFiles().size(), 3);
+    {
+      QFile index(store.indexPath());
+      QVERIFY(index.open(QIODevice::ReadOnly));
+      const auto parsed = QJsonDocument::fromJson(index.readAll()).object();
+      QCOMPARE(parsed["format"].toInt(), 2);
+      const auto about = parsed["about"].toArray();
+      QCOMPARE(about.size(), 2);
+      QCOMPARE(about.at(0).toObject()["children"].toArray().size(), 1);
+    }
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Alpha.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Child.json")));
+
+    // Round trip through a fresh store and tree.
+    DiaryStore store2(dir.path());
+    QTreeWidget tree2;
+    QVERIFY2(store2.loadIndexFile(tree2.invisibleRootItem(), &error),
+             qPrintable(error));
+    auto *root2 = tree2.invisibleRootItem();
+    QCOMPARE(root2->childCount(), 2);
+    QCOMPARE(root2->child(0)->text(0), QStringLiteral("关于 Alpha"));
+    QCOMPARE(root2->child(0)->data(0, Body).toString(),
+             QStringLiteral("body-a"));
+    QCOMPARE(root2->child(0)->data(0, Rich).toString(),
+             QStringLiteral("<p>a</p>"));
+    QCOMPARE(root2->child(0)->childCount(), 1);
+    QCOMPARE(root2->child(0)->child(0)->data(0, Body).toString(),
+             QStringLiteral("body-child"));
+
+    // Renaming writes the new file and deletes the stale tracked
+    // one; deleting the child does the same; the untracked file and
+    // the untouched entry survive.
+    beta->setText(0, QStringLiteral("Gamma"));
+    auto *taken = alpha->takeChild(0);
+    delete taken;
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Beta.json")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Child.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Gamma.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Alpha.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/untracked.json")));
+    QCOMPARE(store.countUntrackedEntryFiles(), 1);
+
+    DiaryStore store3(dir.path());
+    QTreeWidget tree3;
+    QVERIFY2(store3.loadIndexFile(tree3.invisibleRootItem(), &error),
+             qPrintable(error));
+    QCOMPARE(tree3.invisibleRootItem()->childCount(), 2);
+    QCOMPARE(tree3.invisibleRootItem()->child(0)->childCount(), 0);
+  }
+
+  void diaryStoreBackupRotationAndRecovery() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+                            QStringLiteral("body-a"));
+    DiaryStore::createEntry(root, QStringLiteral("Beta"),
+                            QStringLiteral("body-b"));
+    QString error;
+    QVERIFY2(store.save(root, nullptr, &error), qPrintable(error));
+
+    // Five ancient backups with the same stamp: the plain name is
+    // the oldest (not the -1 sibling), so rotation removes it first
+    // and keeps the newest five.
+    const QString stamp = QStringLiteral("20200101-000000-000");
+    auto touch = [](const QString &path) {
+      QFile file(path);
+      return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+    };
+    QVERIFY(touch(QDir(dir.path()).filePath("diary.before-" + stamp +
+                                            ".json")));
+    for (int n = 1; n <= 4; ++n)
+      QVERIFY(touch(QDir(dir.path()).filePath(
+          QStringLiteral("diary.before-%1-%2.json").arg(stamp).arg(n))));
+    QVERIFY(store.backupIndex());
+    QCOMPARE(sortedBackupFiles(dir.path()).size(), 5);
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("diary.before-" +
+                                                     stamp + ".json")));
+    QVERIFY(QFile::exists(
+        QDir(dir.path()).filePath("diary.before-" + stamp + "-4.json")));
+    const QString newest = store.latestBackup({});
+    QVERIFY(!newest.isEmpty());
+    QVERIFY(!newest.contains(stamp));
+
+    // Corrupt the index: loading fails and leaves it byte-for-byte
+    // intact; a failed backup load must not touch it either.
+    {
+      QFile index(store.indexPath());
+      QVERIFY(index.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      QVERIFY(index.write("not json{") > 0);
+    }
+    DiaryStore store2(dir.path());
+    QTreeWidget tree2;
+    QString failure;
+    QVERIFY(!store2.loadIndexFile(tree2.invisibleRootItem(), &failure));
+    QVERIFY(!failure.isEmpty());
+    {
+      QFile index(store.indexPath());
+      QVERIFY(index.open(QIODevice::ReadOnly));
+      QCOMPARE(index.readAll(), QByteArrayLiteral("not json{"));
+    }
+    const QString badBackup =
+        QDir(dir.path()).filePath("diary.before-19990101-000000-000.json");
+    QVERIFY(touch(badBackup));
+    {
+      QFile bad(badBackup);
+      QVERIFY(bad.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      QVERIFY(bad.write("broken[") > 0);
+    }
+    QVERIFY(!store2.loadIndexFile(tree2.invisibleRootItem(), badBackup,
+                                  &failure));
+    QVERIFY(QFile::exists(store.indexPath()));
+
+    // The newest good backup loads; only then may the corrupt index
+    // be moved aside, contents intact.
+    QTreeWidget tree3;
+    QVERIFY2(store2.loadIndexFile(tree3.invisibleRootItem(), newest,
+                                  &failure),
+             qPrintable(failure));
+    QCOMPARE(tree3.invisibleRootItem()->childCount(), 2);
+    QVERIFY2(store2.preserveCorruptIndex(&error), qPrintable(error));
+    QVERIFY(!QFile::exists(store.indexPath()));
+    const QStringList corrupt =
+        QDir(dir.path()).entryList({"diary.corrupt-*.json"});
+    QCOMPARE(corrupt.size(), 1);
+    {
+      QFile preserved(QDir(dir.path()).filePath(corrupt.first()));
+      QVERIFY(preserved.open(QIODevice::ReadOnly));
+      QCOMPARE(preserved.readAll(), QByteArrayLiteral("not json{"));
+    }
+
+    // Rebuild flattens the entries that remain on disk.
+    DiaryStore store3(dir.path());
+    QTreeWidget tree4;
+    QVERIFY(store3.rebuildFromEntries(tree4.invisibleRootItem()));
+    QCOMPARE(tree4.invisibleRootItem()->childCount(), 2);
+    QCOMPARE(store3.countUntrackedEntryFiles(), 0);
+    QVERIFY(!store3.rebuildFromEntries(nullptr));
   }
 };
 
