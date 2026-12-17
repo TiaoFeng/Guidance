@@ -4852,6 +4852,92 @@ private slots:
     QCOMPARE(store3.countUntrackedEntryFiles(), 0);
     QVERIFY(!store3.rebuildFromEntries(nullptr));
   }
+
+  void diaryStoreWritesOnlyChangedEntries() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    auto *alpha = DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+                                          QStringLiteral("body-a"));
+    auto *beta = DiaryStore::createEntry(root, QStringLiteral("Beta"),
+                                         QStringLiteral("body-b"));
+    DiaryStore::createEntry(root, QStringLiteral("Gamma"),
+                            QStringLiteral("body-c"));
+    DiaryStore::SaveStats stats;
+    QString error;
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 3);
+    QCOMPARE(stats.entriesSkipped, 0);
+    QVERIFY(stats.bytesWritten > 0);
+    QCOMPARE(store.cachedEntryCount(), 3);
+
+    // Unchanged: nothing rewritten, index still written.
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 0);
+    QCOMPARE(stats.entriesSkipped, 3);
+    QCOMPARE(stats.bytesWritten, qint64(0));
+
+    // One changed entry: only it is written.
+    beta->setData(0, Body, QStringLiteral("body-b2"));
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 1);
+    QCOMPARE(stats.entriesSkipped, 2);
+
+    // Rename: new file written, old tracked file and its cache entry gone.
+    beta->setText(0, QStringLiteral("Beta2"));
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 1);
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Beta.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Beta2.json")));
+    QCOMPARE(store.cachedEntryCount(), 3);
+
+    // Delete Gamma: no writes, stale file and cache entry removed.
+    auto *gamma = root->child(2);
+    root->takeChild(2);
+    delete gamma;
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 0);
+    QCOMPARE(stats.entriesSkipped, 2);
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Gamma.json")));
+    QCOMPARE(store.cachedEntryCount(), 2);
+
+    // A fresh store prefills the cache from canonical on-disk
+    // bytes, so its first save rewrites nothing; an externally
+    // deleted entry file is rewritten despite the cache hit.
+    DiaryStore store2(dir.path());
+    QTreeWidget tree2;
+    QVERIFY2(store2.loadIndexFile(tree2.invisibleRootItem(), &error),
+             qPrintable(error));
+    QCOMPARE(store2.cachedEntryCount(), 2);
+    QVERIFY2(store2.save(tree2.invisibleRootItem(), &stats, &error),
+             qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 0);
+    QCOMPARE(stats.entriesSkipped, 2);
+    QVERIFY(QFile::remove(QDir(dir.path()).filePath("entries/Alpha.json")));
+    QVERIFY2(store2.save(tree2.invisibleRootItem(), &stats, &error),
+             qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 1);
+    QCOMPARE(stats.entriesSkipped, 1);
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Alpha.json")));
+
+    // A failed entry write must not pollute the cache: after the
+    // blocker (a directory squatting on the target path) is
+    // removed, the entry is written, not skipped.
+    auto *delta = DiaryStore::createEntry(tree2.invisibleRootItem(),
+                                          QStringLiteral("Delta"),
+                                          QStringLiteral("body-d"));
+    Q_UNUSED(delta);
+    QVERIFY(QDir(dir.path()).mkpath("entries/Delta.json"));
+    QVERIFY(!store2.save(tree2.invisibleRootItem(), &stats, &error));
+    QCOMPARE(store2.cachedEntryCount(), 2);
+    QVERIFY(QDir(dir.path()).rmdir(QStringLiteral("entries/Delta.json")));
+    QVERIFY2(store2.save(tree2.invisibleRootItem(), &stats, &error),
+             qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 1);
+    QCOMPARE(store2.cachedEntryCount(), 3);
+  }
 };
 
 int main(int argc, char **argv) {

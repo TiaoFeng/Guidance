@@ -1,7 +1,9 @@
 #pragma once
 #include "assetrefs.h"
 #include "tree.h"
+#include <QCryptographicHash>
 #include <QDir>
+#include <QHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -11,11 +13,12 @@
 
 // On-disk diary storage, extracted from the Diary window so save,
 // backup, recovery and rebuild can be tested end to end without
-// dialogs. DiaryStore owns the data directory, the index path, and
-// the set of entry files this session has loaded or written; the
-// Diary window keeps only dialogs and UI dispatch. Failures are
-// reported through return values and error strings (for Diary to
-// show), never through message boxes here.
+// dialogs. DiaryStore owns the data directory, the index path, the
+// set of entry files this session has loaded or written, and the
+// cache of normalized entry hashes known to match disk; the Diary
+// window keeps only dialogs and UI dispatch. Failures are reported
+// through return values and error strings (for Diary to show),
+// never through message boxes here.
 // The storage format is unchanged by this extraction.
 class DiaryStore {
 public:
@@ -32,6 +35,7 @@ public:
   const QString &directory() const { return dataDir_; }
   const QString &indexPath() const { return indexPath_; }
   const QSet<QString> &trackedEntryFiles() const { return tracked_; }
+  int cachedEntryCount() const { return entryHashCache_.size(); }
 
   static Item *createEntry(Item *parent, const QString &title,
                            const QString &body = {}) {
@@ -63,15 +67,17 @@ public:
         !obj["about"].isArray())
       return fail(QStringLiteral("索引 JSON 非法或格式不支持"));
     QSet<QString> loaded;
+    QHash<QString, QByteArray> cache;
     QString decodeFailure;
     if (!decodeFiles(parent, obj["about"].toArray(), dataDir_, 0, &loaded,
-                     &decodeFailure)) {
+                     &decodeFailure, &cache)) {
       clearItems(parent);
       qWarning("Failed to load index %s: %s", qPrintable(indexPath),
                qPrintable(decodeFailure));
       return fail(decodeFailure);
     }
     tracked_ = loaded;
+    entryHashCache_ = cache;
     return true;
   }
 
@@ -123,8 +129,10 @@ public:
     // referenced. Untracked files under entries/ (e.g. entries created
     // after a restored backup) are left for a later rebuild/manual
     // recovery instead of being silently removed.
-    for (const QString &rel : staleTrackedEntryFiles(tracked_, used))
+    for (const QString &rel : staleTrackedEntryFiles(tracked_, used)) {
       QFile::remove(QDir(dataDir_).filePath(rel));
+      entryHashCache_.remove(rel);
+    }
     tracked_ = written;
     return true;
   }
@@ -170,11 +178,13 @@ public:
         entries.entryList({"*.json"}, QDir::Files, QDir::Name);
     int created = 0;
     QSet<QString> loaded;
+    QHash<QString, QByteArray> cache;
     for (const QString &name : names) {
       QFile file(entries.filePath(name));
       if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
         continue;
-      const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+      const QByteArray diskBytes = file.readAll();
+      const QJsonDocument doc = QJsonDocument::fromJson(diskBytes);
       if (!doc.isObject())
         continue;
       const auto entry = doc.object();
@@ -189,9 +199,17 @@ public:
       item->setData(0, EntryFile, "entries/" + name);
       item->setData(0, EntryTitle, title);
       loaded.insert(QStringLiteral("entries/") + name);
+      const QJsonObject canonical{{"title", title},
+                                  {"body", entry["body"].toString()},
+                                  {"rich", entry["rich"].toString()}};
+      const QByteArray normalized = normalizedEntryBytes(canonical);
+      if (diskBytes == normalized)
+        cache.insert(QStringLiteral("entries/") + name,
+                     entryHash(normalized));
       ++created;
     }
     tracked_ = loaded;
+    entryHashCache_ = cache;
     return created > 0;
   }
 
@@ -204,6 +222,12 @@ private:
   QString indexPath_;
   // Entry files this session has loaded or written (original case).
   QSet<QString> tracked_;
+  // Normalized-content hashes of entry files known to match disk
+  // (rel path -> SHA-256 of the canonical JSON bytes). An entry
+  // enters the cache only once its write succeeded, and leaves it
+  // when its file is deleted as stale, renamed away, or replaced by
+  // a fresh load/rebuild.
+  QHash<QString, QByteArray> entryHashCache_;
 
   static void clearItems(Item *parent) {
     if (!parent)
@@ -212,6 +236,14 @@ private:
       auto *item = parent->takeChild(0);
       delete item;
     }
+  }
+
+  static QByteArray normalizedEntryBytes(const QJsonObject &entry) {
+    return QJsonDocument(entry).toJson();
+  }
+
+  static QByteArray entryHash(const QByteArray &normalized) {
+    return QCryptographicHash::hash(normalized, QCryptographicHash::Sha256);
   }
 
   void pruneBackups() const {
@@ -258,12 +290,29 @@ private:
     const QJsonObject entry{{"title", title},
                             {"body", item->data(0, Body).toString()},
                             {"rich", item->data(0, Rich).toString()}};
-    QString writeError;
-    if (!writeJson(absolute, entry, &writeError))
-      return fail(absolute + QStringLiteral("\n") + writeError);
-    if (stats) {
-      ++stats->entriesWritten;
-      stats->bytesWritten += QJsonDocument(entry).toJson().size();
+    // Incremental write: skip entries whose normalized bytes still
+    // match the cache (and whose file is still there at that size).
+    // The cache is updated only after a successful write, so a
+    // failed save never marks unwritten content as saved; entries
+    // written before a later failure (or a failed index write)
+    // stay cached and are skipped by the retry.
+    const QByteArray normalized = normalizedEntryBytes(entry);
+    const QByteArray hash = entryHash(normalized);
+    const auto cached = entryHashCache_.find(rel);
+    const QFileInfo onDisk(absolute);
+    if (cached != entryHashCache_.end() && cached.value() == hash &&
+        onDisk.isFile() && onDisk.size() == normalized.size()) {
+      if (stats)
+        ++stats->entriesSkipped;
+    } else {
+      QString writeError;
+      if (!writeJson(absolute, entry, &writeError))
+        return fail(absolute + QStringLiteral("\n") + writeError);
+      entryHashCache_.insert(rel, hash);
+      if (stats) {
+        ++stats->entriesWritten;
+        stats->bytesWritten += normalized.size();
+      }
     }
     item->setData(0, EntryFile, rel);
     item->setData(0, EntryTitle, title);
@@ -281,7 +330,8 @@ private:
   static bool decodeFiles(Item *parent, const QJsonArray &array,
                           const QString &dir, int depth = 0,
                           QSet<QString> *tracked = nullptr,
-                          QString *failure = nullptr) {
+                          QString *failure = nullptr,
+                          QHash<QString, QByteArray> *cache = nullptr) {
     auto fail = [failure](const QString &reason) {
       if (failure)
         *failure = reason;
@@ -304,7 +354,8 @@ private:
       QFile file(absolute);
       if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
         return fail(QStringLiteral("词条文件缺失或无法读取：%1").arg(rel));
-      const auto doc = QJsonDocument::fromJson(file.readAll());
+      const QByteArray diskBytes = file.readAll();
+      const auto doc = QJsonDocument::fromJson(diskBytes);
       if (!doc.isObject())
         return fail(QStringLiteral("词条文件 JSON 非法：%1").arg(rel));
       const auto entry = doc.object();
@@ -318,8 +369,20 @@ private:
       item->setData(0, EntryTitle, obj["title"].toString());
       if (tracked)
         tracked->insert(rel);
+      if (cache) {
+        // Prefill only when the bytes on disk are already the
+        // canonical form a save would write, so the first save
+        // after an upgrade does not rewrite every entry. The cache
+        // is provisional until the whole load succeeds.
+        const QJsonObject canonical{{"title", obj["title"].toString()},
+                                    {"body", entry["body"].toString()},
+                                    {"rich", entry["rich"].toString()}};
+        const QByteArray normalized = normalizedEntryBytes(canonical);
+        if (diskBytes == normalized)
+          cache->insert(rel, entryHash(normalized));
+      }
       if (!decodeFiles(item, obj["children"].toArray(), dir, depth + 1,
-                       tracked, failure))
+                       tracked, failure, cache))
         return false;
     }
     return true;
