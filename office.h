@@ -325,6 +325,9 @@ class Office : public QWidget {
     // and ODT writing alike). Prompt on the actual fragment count.
     std::unique_ptr<QTextDocument> cleaned(doc->clone());
     const auto removed = Markdown::stripInvalidImages(cleaned.get());
+    // Runtime CJK spacing is display-only derived state; exports
+    // (HTML/Markdown/PDF/ODT alike) carry the clean document.
+    Markdown::stripMonoSpacing(cleaned.get());
     if (!removed.isEmpty() &&
         QMessageBox::question(
             this, "导出图片",

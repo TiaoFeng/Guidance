@@ -1893,6 +1893,434 @@ private slots:
         charFormatAt(doc, codePosAgain).fontLetterSpacing(), spacingAtLoad));
   }
 
+  void monoExportsStripDerivedSpacingAndRoundTripStable() {
+    const char32_t emojiCp[] = {0x1F600};
+    const QString emoji = QString::fromUcs4(emojiCp, 1);
+    const QString codeLine = QStringLiteral("MM") +
+                             QStringLiteral("中") + emoji +
+                             QStringLiteral("MM");
+    const QString markdownText =
+        QStringLiteral("普通中\n\n```cpp\n") + codeLine +
+        QStringLiteral("\n```\n\n行内 `x") + QStringLiteral("中") +
+        QStringLiteral("y` 尾\n");
+    WritingPage page;
+    page.resize(900, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    auto *doc = page.document();
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+    Markdown::read(doc, markdownText);
+    std::unique_ptr<QTextDocument> twin(doc->clone());
+    page.applyMonoSpacing();
+    QVERIFY(Markdown::hasMonoSpacing(doc));
+    QVERIFY(!Markdown::hasMonoSpacing(twin.get()));
+
+    auto codeWideWidth = [&page, doc](const QString &glyph) {
+      for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+        if (!Markdown::code(b))
+          continue;
+        const int at = b.text().indexOf(glyph);
+        if (at < 0)
+          continue;
+        QTextCursor from(doc), to(doc);
+        from.setPosition(b.position() + at);
+        to.setPosition(b.position() + at + glyph.length());
+        return page.cursorRect(to).x() - page.cursorRect(from).x();
+      }
+      return -1;
+    };
+    QCoreApplication::processEvents();
+    const int zhongWidth = codeWideWidth(QStringLiteral("中"));
+    const int emojiWidth = codeWideWidth(emoji);
+    QVERIFY(zhongWidth > 0 && emojiWidth > 0);
+
+    // Exports from the spaced document are identical to exports
+    // from its never-spaced twin: no derived state leaks.
+    const QString markdownExport = Markdown::write(doc);
+    QCOMPARE(markdownExport, Markdown::write(twin.get()));
+    QString richExport = RichDocument::write(doc);
+    const QString richTwin = RichDocument::write(twin.get());
+    auto firstDifference = [](const QString &a, const QString &b) {
+      const int n = qMin(a.size(), b.size());
+      int at = 0;
+      while (at < n && a.at(at) == b.at(at))
+        ++at;
+      return QStringLiteral("at %1: %2 !~= %3")
+          .arg(at)
+          .arg(a.mid(qMax(0, at - 20), 60))
+          .arg(b.mid(qMax(0, at - 20), 60));
+    };
+    QVERIFY2(richExport == richTwin,
+             qPrintable(firstDifference(richExport, richTwin)));
+    QVERIFY(!richExport.contains(QStringLiteral("letter-spacing"),
+                                  Qt::CaseInsensitive));
+
+    // Repeated rich and Markdown round trips: loading drops the
+    // derived spacing, applying recomputes it, and both the layout
+    // width and the exported bytes are stable.
+    for (int i = 0; i < 3; ++i) {
+      QVERIFY(RichDocument::read(doc, richExport));
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        if (Markdown::code(b))
+          for (auto it = b.begin(); !it.atEnd(); ++it)
+            QVERIFY(!it.fragment().charFormat().hasProperty(
+                MonoMeta::CjkSpacing));
+      page.applyMonoSpacing();
+      QCoreApplication::processEvents();
+      QCOMPARE(codeWideWidth(QStringLiteral("中")), zhongWidth);
+      QCOMPARE(codeWideWidth(emoji), emojiWidth);
+      const QString richAgain = RichDocument::write(doc);
+      // Qt's HTML writer normalises its own output on the first
+      // reload (e.g. table attributes); from then on the round
+      // trip is a byte fixed point, and the widths above stay put.
+      if (i == 0)
+        richExport = richAgain;
+      else
+        QVERIFY2(richAgain == richExport,
+                 qPrintable(firstDifference(richAgain, richExport)));
+
+      Markdown::read(doc, markdownExport);
+      page.applyMonoSpacing();
+      QCoreApplication::processEvents();
+      QCOMPARE(codeWideWidth(QStringLiteral("中")), zhongWidth);
+      QCOMPARE(codeWideWidth(emoji), emojiWidth);
+      QCOMPARE(Markdown::write(doc), markdownExport);
+    }
+  }
+
+  void monoClipboardRichStripsDerivedSpacing() {
+    WritingPage page;
+    auto *doc = page.document();
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+    doc->setPlainText(QStringLiteral("中a中"));
+    {
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      all.setCharFormat(codeFormat);
+      QTextCursor block(doc->begin());
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      block.setBlockFormat(bf);
+    }
+    page.applyMonoSpacing();
+    QVERIFY(charFormatAt(doc, 0).hasProperty(MonoMeta::CjkSpacing));
+    {
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      page.setTextCursor(all);
+    }
+    page.copyRich();
+    QCoreApplication::processEvents();
+    const auto *mime = QApplication::clipboard()->mimeData();
+    if (!mime ||
+        !mime->hasFormat(QStringLiteral("application/x-guidance-rich")))
+      QSKIP("native clipboard unavailable in this environment");
+    QVERIFY(!mime->html().contains(QStringLiteral("letter-spacing"),
+                                   Qt::CaseInsensitive));
+    QTextDocument restored;
+    QVERIFY(RichDocument::read(
+        &restored,
+        QString::fromUtf8(mime->data(
+            QStringLiteral("application/x-guidance-rich")))));
+    QVERIFY(restored.toPlainText().contains(QStringLiteral("中a中")));
+    for (auto b = restored.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            MonoMeta::CjkSpacing));
+  }
+
+  void monoMaliciousDerivedAttributesAreBounded() {
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    // Absurd point sizes are unmeasurable, never amplified.
+    QFont absurd = fixed;
+    absurd.setPointSizeF(100000.0);
+    QVERIFY(!MonoMetrics::adjustmentForFont(absurd, QStringLiteral("中"))
+                 .valid);
+
+    WritingPage page;
+    auto *doc = page.document();
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+    doc->setPlainText(QStringLiteral("中a"));
+    {
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      codeFormat.setFontPointSize(100000.0);
+      all.setCharFormat(codeFormat);
+      QTextCursor block(doc->begin());
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      block.setBlockFormat(bf);
+    }
+    page.applyMonoSpacing();
+    QVERIFY(!charFormatAt(doc, 0).hasProperty(MonoMeta::CjkSpacing));
+
+    // Invented mono metadata keys are ignored by the strict rich
+    // reader, and an absurd stored inline point size stays inert.
+    QJsonArray inlineRuns;
+    {
+      QJsonArray run;
+      run << 0 << 1 << true << QStringLiteral("Courier New") << 1e20;
+      inlineRuns << run;
+    }
+    QJsonObject meta;
+    meta["block"] = 0;
+    meta["monoSpacing"] = QJsonArray{0, 999999};
+    meta["mono"] = QJsonArray{1e20};
+    meta["inline"] = inlineRuns;
+    QJsonArray blocks{meta};
+    const QString rich = QStringLiteral("<p>") + QStringLiteral("中") +
+                         QStringLiteral("x</p>\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument plain;
+    QVERIFY(RichDocument::read(&plain, rich));
+    QCOMPARE(plain.toPlainText(), QStringLiteral("中x"));
+    for (auto b = plain.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            MonoMeta::CjkSpacing));
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            QTextFormat::FontLetterSpacing));
+      }
+
+    // A huge letter-spacing coming from HTML on a code glyph is
+    // replaced by the bounded derived spacing when the editor
+    // recomputes it (it carries no derived marker of ours).
+    const QString hostile =
+        QStringLiteral("<p><span style=\"letter-spacing:9999pt\">") +
+        QStringLiteral("中") + QStringLiteral("</span></p>\n<!--Guidance:") +
+        QJsonDocument(QJsonArray{}).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    doc->setDefaultFont(fixed);
+    QVERIFY(RichDocument::read(doc, hostile));
+    {
+      QTextCursor block(doc->begin());
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      block.setBlockFormat(bf);
+      QTextCursor all(doc);
+      all.setPosition(block.position());
+      all.setPosition(block.position() + 1, QTextCursor::KeepAnchor);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      all.mergeCharFormat(codeFormat);
+    }
+    page.applyMonoSpacing();
+    const auto applied = charFormatAt(doc, doc->begin().position());
+    QVERIFY(applied.hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(qAbs(applied.fontLetterSpacing()) <= 12.0);
+  }
+
+  void monoSourceModeSyncSpacingAndUndoRedo() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+    QString body = QStringLiteral("普通中\n\n```\nMM中MM\n```\n\n行内 `x") +
+                   QStringLiteral("中") +
+                   QStringLiteral("y` 尾\n\n```\n");
+    for (int i = 0; i < 120; ++i)
+      body += QStringLiteral("中\n");
+    body += QStringLiteral("```\n");
+    editor.load(body, QString());
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    QCoreApplication::processEvents();
+    auto *sourceEdit = editor.findChild<QMarkdownTextEdit *>();
+    QVERIFY(sourceEdit && sourceEdit->highlighter());
+    sourceEdit->highlighter()->rehighlight();
+    QCoreApplication::processEvents();
+    auto *srcDoc = sourceDocumentOf(editor);
+    QVERIFY(srcDoc);
+
+    // Widget font, document default and rich default size agree.
+    const double richPoint =
+        richDocumentOf(editor)->defaultFont().pointSizeF();
+    QVERIFY(richPoint > 0);
+    QVERIFY(qFuzzyCompare(sourceEdit->font().pointSizeF(), richPoint));
+    QVERIFY(qFuzzyCompare(srcDoc->defaultFont().pointSizeF(), richPoint));
+    QVERIFY(sourceEdit->font().families().value(0) ==
+            QFontDatabase::systemFont(QFontDatabase::FixedFont).family());
+
+    auto forceSourceLayout = [&](int pos) {
+      // The syntax highlighter formats a block when it is laid out;
+      // cursorRect (and an explicit block layout for off-screen
+      // lines) forces that like a paint would.
+      QTextCursor cursor(srcDoc);
+      cursor.setPosition(pos);
+      sourceEdit->setTextCursor(cursor);
+      sourceEdit->centerCursor();
+      sourceEdit->cursorRect(cursor);
+      const auto block = srcDoc->findBlock(pos);
+      if (block.isValid() && block.layout())
+        (void)block.layout()->boundingRect();
+    };
+    // Syntax-highlighter formats live in the block layout's
+    // additional formats, not in document fragments.
+    auto sourceFormatAt = [&](int pos) {
+      forceSourceLayout(pos);
+      const auto block = srcDoc->findBlock(pos);
+      if (block.isValid() && block.layout()) {
+        for (const auto &extra : block.layout()->formats()) {
+          if (pos >= block.position() + extra.start &&
+              pos < block.position() + extra.start + extra.length)
+            return extra.format;
+        }
+      }
+      return QTextCharFormat();
+    };
+    auto sourceSpacingMatches = [&](int pos, const QString &glyph) {
+      const auto f = sourceFormatAt(pos);
+      if (!f.hasProperty(MonoMeta::CjkSpacing))
+        return false;
+      const auto adj = MonoMetrics::adjustmentForFont(
+          monoFontFor(f, srcDoc), glyph);
+      return adj.valid &&
+             qAbs(f.fontLetterSpacing() - adj.letterSpacingPoints) < 1e-6;
+    };
+    int codeLinePos = -1;
+    int plainPos = -1;
+    int inlinePos = -1;
+    int longLinePos = -1;
+    int longLinesSeen = 0;
+    for (auto b = srcDoc->begin(); b.isValid(); b = b.next()) {
+      if (b.text() == QStringLiteral("MM中MM"))
+        codeLinePos = b.position() + 2;
+      else if (b.text().startsWith(QStringLiteral("普通")))
+        plainPos = b.position() + 2;
+      else if (b.text().contains(QStringLiteral("`x")))
+        inlinePos = b.position() + b.text().indexOf(QStringLiteral("中"));
+      else if (b.text() == QStringLiteral("中")) {
+        ++longLinesSeen;
+        if (longLinesSeen == 60)
+          longLinePos = b.position();
+      }
+    }
+    QVERIFY(codeLinePos > 0 && plainPos > 0 && inlinePos > 0 &&
+            longLinePos > 0);
+    QVERIFY(sourceSpacingMatches(codeLinePos, QStringLiteral("中")));
+    QVERIFY(!sourceFormatAt(plainPos).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(sourceSpacingMatches(inlinePos, QStringLiteral("中")));
+    QVERIFY(sourceSpacingMatches(longLinePos, QStringLiteral("中")));
+
+    // Zoom in source mode resyncs font size and spacing together.
+    bool zoomed = false;
+    for (auto *action : editor.findChildren<QAction *>())
+      if (action->text() == QStringLiteral("放大")) {
+        action->trigger();
+        zoomed = true;
+        break;
+      }
+    QVERIFY(zoomed);
+    QCoreApplication::processEvents();
+    sourceEdit->highlighter()->rehighlight();
+    QCoreApplication::processEvents();
+    QVERIFY(qFuzzyCompare(sourceEdit->font().pointSizeF(),
+                          richDocumentOf(editor)->defaultFont().pointSizeF()));
+    QVERIFY(sourceSpacingMatches(codeLinePos, QStringLiteral("中")));
+
+    // Typing a wide glyph in source code: one undo step, spacing
+    // reapplied by the highlighter (also after a forced rehighlight).
+    const int stepsBefore = srcDoc->availableUndoSteps();
+    int codeLineEnd = -1;
+    for (auto b = srcDoc->begin(); b.isValid(); b = b.next())
+      if (b.text() == QStringLiteral("MM中MM"))
+        codeLineEnd = b.position() + b.length() - 1;
+    QVERIFY(codeLineEnd > 0);
+    {
+      QTextCursor cursor(srcDoc);
+      cursor.setPosition(codeLineEnd);
+      cursor.insertText(QStringLiteral("中"));
+    }
+    QCOMPARE(srcDoc->availableUndoSteps(), stepsBefore + 1);
+    QCoreApplication::processEvents();
+    sourceEdit->highlighter()->rehighlight();
+    QCoreApplication::processEvents();
+    QVERIFY(sourceSpacingMatches(codeLineEnd, QStringLiteral("中")));
+
+    srcDoc->undo();
+    QCoreApplication::processEvents();
+    bool lineRestored = false;
+    for (auto b = srcDoc->begin(); b.isValid(); b = b.next())
+      if (b.text() == QStringLiteral("MM中MM"))
+        lineRestored = true;
+    QVERIFY(lineRestored);
+    QVERIFY(srcDoc->isRedoAvailable());
+    srcDoc->redo();
+    QCoreApplication::processEvents();
+    sourceEdit->highlighter()->rehighlight();
+    QCoreApplication::processEvents();
+    QVERIFY(sourceSpacingMatches(codeLineEnd, QStringLiteral("中")));
+
+    // Back to rich: rendering recomputes the same spacing.
+    editor.setSourceMode(false);
+    QVERIFY(!editor.isSourceMode());
+    auto *richDoc = richDocumentOf(editor);
+    int richCodePos = -1;
+    for (auto b = richDoc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b) && b.text().startsWith(QStringLiteral("MM")))
+        richCodePos = b.position() + b.text().indexOf(QStringLiteral("中"));
+    QVERIFY(richCodePos > 0);
+    const auto richFormat = charFormatAt(richDoc, richCodePos);
+    QVERIFY(richFormat.hasProperty(MonoMeta::CjkSpacing));
+    const auto richAdj = MonoMetrics::adjustmentForFont(
+        monoFontFor(richFormat, richDoc), QStringLiteral("中"));
+    QVERIFY(richAdj.valid);
+    QVERIFY(qAbs(richFormat.fontLetterSpacing() -
+                 richAdj.letterSpacingPoints) < 1e-6);
+    // Undo/redo still operate on the rich document after the switch.
+    richDoc->undo();
+    richDoc->redo();
+    QCoreApplication::processEvents();
+  }
+
   void assetSymlinkOutsideAssetsIsRejected() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

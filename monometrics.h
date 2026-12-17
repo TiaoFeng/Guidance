@@ -30,6 +30,11 @@ inline constexpr double kMaxLetterSpacingEm = 1.0;
 inline constexpr double kMinFontScale = 0.5;
 inline constexpr double kMaxFontScale = 2.0;
 inline constexpr double kSpacingEpsilonPx = 0.01;
+// Font sizes above this are treated as unmeasurable: the app's own
+// size settings stay well below it (dialogs cap at 200pt, headings
+// scale to at most twice that), while a crafted document could
+// otherwise make the derived spacing astronomically large.
+inline constexpr double kMaxMeasurablePointSize = 400.0;
 
 // One grapheme-ish cluster: a base code point plus its combining
 // marks / variation selectors / modifiers, a regional-indicator
@@ -244,7 +249,9 @@ inline double advancePx(const QFont &font, const QString &text) {
 }
 
 inline Adjustment adjustmentForFont(const QFont &font, const QString &text) {
-  if (text.isEmpty())
+  if (text.isEmpty() ||
+      !sane(font.pointSizeF()) ||
+      font.pointSizeF() > kMaxMeasurablePointSize)
     return {};
   return adjustmentFromAdvances(asciiAdvancePx(font), advancePx(font, text),
                                 font.pointSizeF(),

@@ -753,7 +753,6 @@ public:
       return;
     auto *mime = new QMimeData;
     mime->setText(c.selectedText().replace(QChar::ParagraphSeparator, '\n'));
-    mime->setHtml(QTextDocumentFragment(c).toHtml());
     std::unique_ptr<QTextDocument> copy(document()->clone());
     QTextCursor trim(copy.get());
     const int start = c.selectionStart(), end = c.selectionEnd(),
@@ -768,6 +767,17 @@ public:
       trim.setPosition(len);
       trim.setPosition(total, QTextCursor::KeepAnchor);
       trim.removeSelectedText();
+    }
+    // Both clipboard flavors come from the trimmed clone without
+    // runtime CJK spacing: the Guidance payload is recomputed on
+    // load, and the plain HTML flavor must not leak our derived
+    // letter-spacing either.
+    Markdown::stripMonoSpacing(copy.get());
+    {
+      QTextCursor whole(copy.get());
+      whole.setPosition(0);
+      whole.setPosition(len, QTextCursor::KeepAnchor);
+      mime->setHtml(QTextDocumentFragment(whole).toHtml());
     }
     mime->setData("application/x-guidance-rich",
                   RichDocument::write(copy.get()).toUtf8());
@@ -1220,11 +1230,23 @@ class Editor : public QFrame {
   void refreshSourceHighlightFormats() {
     if (!source || !source->highlighter())
       return;
-    double size = source->font().pointSizeF();
+    // Source view uses the same code font at the same size as the
+    // rich view: the system fixed font at the document default
+    // size (zoom lives there). Syncing the widget font also keeps
+    // the line-number area (which measures this font) in step.
+    double size = page->document()->defaultFont().pointSizeF();
+    if (size <= 0)
+      size = source->font().pointSizeF();
     if (size <= 0)
       size = source->document()->defaultFont().pointSizeF();
     if (size <= 0)
       return;
+    QFont codeFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    codeFont.setFixedPitch(true);
+    codeFont.setStyleHint(QFont::Monospace);
+    codeFont.setPointSizeF(size);
+    source->setFont(codeFont);
+    source->document()->setDefaultFont(codeFont);
     MarkdownHighlighter::refreshTextFormats(qMax(1, qRound(size)));
     source->highlighter()->rehighlight();
   }

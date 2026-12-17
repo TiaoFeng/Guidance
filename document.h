@@ -44,6 +44,26 @@ inline bool metadataInt(const QJsonValue &value, qint64 &out) {
   return true;
 }
 inline QString write(QTextDocument *doc) {
+  // Adjacent fragments with identical run payloads coalesce into one
+  // metadata run. Runtime formatting (e.g. CJK letter spacing) can
+  // split a fragment without changing any stored property, and the
+  // stored metadata must not depend on that fragmentation.
+  auto mergeRun = [](QJsonArray &runs, const QJsonArray &run) {
+    if (!runs.isEmpty()) {
+      auto last = runs.last().toArray();
+      bool merge = last.size() == run.size() && last.size() >= 2 &&
+                   last.at(0).toInt() + last.at(1).toInt() ==
+                       run.at(0).toInt();
+      for (int i = 2; merge && i < last.size(); ++i)
+        merge = last.at(i) == run.at(i);
+      if (merge) {
+        last[1] = last.at(1).toInt() + run.at(1).toInt();
+        runs.replace(runs.size() - 1, last);
+        return;
+      }
+    }
+    runs.append(run);
+  };
   QJsonArray blocks;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
     auto f = b.blockFormat();
@@ -67,7 +87,7 @@ inline QString write(QTextDocument *doc) {
           run.append(cf.property(InlineMeta::Family).toString());
           run.append(cf.property(InlineMeta::PointSize).toDouble());
         }
-        inlineCode.append(run);
+        mergeRun(inlineCode, run);
       }
     }
     if (!inlineCode.isEmpty())
@@ -103,7 +123,7 @@ inline QString write(QTextDocument *doc) {
       run.append(QJsonArray::fromStringList(
           cf.property(FontMeta::Queue).toStringList()));
       run.append(cf.property(FontMeta::English).toString());
-      fontQueues.append(run);
+      mergeRun(fontQueues, run);
     }
     if (!fontQueues.isEmpty())
       meta["fontQueues"] = fontQueues;
@@ -122,10 +142,21 @@ inline QString write(QTextDocument *doc) {
     for (auto it = b.begin(); !it.atEnd(); ++it) {
       auto frag = it.fragment();
       auto cf = frag.charFormat();
-      if (!cf.property(FontMeta::AutoFamily).toBool())
+      const bool autoFamily = cf.property(FontMeta::AutoFamily).toBool();
+      // Runtime CJK spacing is derived state (recomputed on load)
+      // and must not reach the stored HTML either.
+      const bool monoSpacing = cf.hasProperty(MonoMeta::CjkSpacing);
+      if (!autoFamily && !monoSpacing)
         continue;
-      cf.clearProperty(QTextFormat::FontFamilies);
-      cf.clearProperty(FontMeta::AutoFamily);
+      if (autoFamily) {
+        cf.clearProperty(QTextFormat::FontFamilies);
+        cf.clearProperty(FontMeta::AutoFamily);
+      }
+      if (monoSpacing) {
+        cf.clearProperty(QTextFormat::FontLetterSpacing);
+        cf.clearProperty(QTextFormat::FontLetterSpacingType);
+        cf.clearProperty(MonoMeta::CjkSpacing);
+      }
       cleanups.append({frag.position(), frag.position() + frag.length(), cf});
     }
   }

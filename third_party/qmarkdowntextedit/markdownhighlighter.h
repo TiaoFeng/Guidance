@@ -309,6 +309,12 @@ class MarkdownHighlighter : public QSyntaxHighlighter {
 
     void highlightMarkdown(const QString &text);
     void highlightWhitespaceMarkers(const QString &text);
+    // Guidance addition: after this block's syntax formats are set,
+    // give wide (CJK/fullwidth/emoji) clusters in code ranges the
+    // runtime letter spacing that puts them on two monospace cells
+    // (see monometrics.h). Runs per highlighted block, so editing
+    // one line never rescans the document.
+    void applyMonoSpacing(const QString &text);
 
     void formatAndMaskRemaining(int formatBegin, int formatLength,
                                 int beginningText, int endText,
