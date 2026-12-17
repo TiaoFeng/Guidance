@@ -1,0 +1,162 @@
+# 开发说明（Guidance）
+
+## 目录结构
+
+源码按模块分层，依赖方向单向：`app → ui → storage ↔ core`，
+`core` 不反向包含 UI；`monometrics.h` 保持纯度量，不依赖
+QtWidgets。
+
+```
+src/
+  app/
+    main.cpp                  # 参数解析、资源初始化、启动
+    diary_window.{h,cpp}      # Diary 主窗口（对话框与 UI 调度）
+  core/
+    preferences.{h,cpp}       # preferences()/dataDirectory()/样式初始化、
+                              #   MonoMetrics::codeFontFor()
+    path_utils.{h,cpp}        # 路径规范化、目录包含检查、外部 URL 策略
+    monometrics.h             # 纯 CJK 度量（仅头文件，无应用依赖）
+    undohistory.{h,cpp}       # 撤销栈裁剪、applyWithoutUndo
+                              #   （Qt 私有头隔离在 undohistory.cpp）
+    markdown.{h,cpp}          # Markdown 读写、表格约束、图片名编解码
+    document.{h,cpp}          # RichDocument 元数据与 HTML 往返
+    image_utils.{h,cpp}       # 图片解码上限、GuidanceDocument、导出校验
+                              #   与嵌入、剪贴板 data: 图片、MIME
+    entry_files.h             # 词条命名、分配、备份排序与恢复辅助
+  storage/
+    diary_store.{h,cpp}       # DiaryStore：索引/词条读写、备份与恢复
+    assetrefs.{h,cpp}         # 素材引用收集与清理
+  ui/
+    writing_page.{h,cpp}      # WritingPage（拖拽、表格/图片、CJK 派生状态）
+    editor.{h,cpp}            # Editor（模式切换、序列化去抖、操作接线）
+    office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步
+    formatting.{h,cpp}        # Formatting 对话框与格式操作
+    tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、恢复选择
+    guidance_highlighter.{h,cpp}
+                              # 应用侧源码高亮子类（承接 vendored 钩子）
+tests/
+  test_main.cpp               # 临时 QSettings、资源校验、依次运行各套件
+  test_support.h              # 共享 fixture（临时目录、RestoreDir 等）
+  test_core.cpp               # URL/路径/图片解码/JSON 权限等核心边界
+  test_markdown_document.cpp  # Markdown 与富文本元数据往返
+  test_mono_undo.cpp          # CJK 等宽度量与撤销栈
+  test_assets_export.cpp      # 素材清理与导出校验
+  test_editor.cpp             # 编辑器粘贴/孤行选择/序列化去抖
+  test_search_tables.cpp      # 查找替换与表格宽度
+  test_storage_recovery.cpp   # DiaryStore、备份与损坏恢复
+  test_naming.cpp             # 词条命名与分配
+third_party/qmarkdowntextedit/
+  PATCHES.md                  # vendored 本地补丁清单与升级重放步骤
+```
+
+`guidance_core` 静态库编译 `core`/`storage`/`ui` 与 vendored
+qmarkdowntextedit 源码（只编译一次），主程序与测试共用同一库；
+Qt 资源经 `guidance_res` OBJECT 库链接，避免静态库吞掉 `.qrc`
+初始化。`windeployqt` 只挂在 `Guidance` 可执行目标上。
+
+## 构建与测试
+
+需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、ICU
+与 CMake。
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DGUIDANCE_BUILD_TESTS=ON \
+      -DCMAKE_PREFIX_PATH="<Qt prefix>;<ICU prefix>"
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Windows 本地参考（MSVC 2022 + Ninja，已验证）：
+
+```powershell
+cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUIDANCE_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="C:/Qt/6.10.3/msvc2022_64;<conda ICU prefix>" && cmake --build build'
+```
+
+测试入口为 `guidance_tests`，`ctest` 名称同为 `guidance_tests`。
+`-functions` 会枚举全部套件的测试槽（全部 101 个，与拆分前
+ `security_tests` 的集合一致）；`-o file,txt` 为每个套件写单独
+ 日志（`file.<SuiteName>.txt`）。`test_main.cpp` 统一设置临时
+ QSettings 路径，并断言 `:/icons` 与 `:/media` 资源存在。
+
+已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
+相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
+非 Unix 平台跳过。本地基线为 101 个槽中 94 通过、7 跳过
+（另含每套件 `initTestCase`/`cleanupTestCase`）。
+
+## 分支模型
+
+- `main`：上游镜像，不直接开发、不合入（保持原样）。
+- `test/alpha`：开发线。日常工作在它拉出的工作分支上进行，
+  完成后合回 `test/alpha` 并删除工作分支。
+- `refactor/phase3-modular`：第三阶段（模块化、测试拆分、CI、
+  仓库卫生）工作分支，自 `test/alpha`（`37a6618`）拉出，
+  验收后合回 `test/alpha`，不合入 `main`、不重写历史。
+- 提交规范：`type(scope): summary`（英文小写类型），单个提交
+  保持可编译、测试通过；重构类提交保持行为不变。
+- 外部远程：`origin`（本仓库分叉）与 `upstream`
+  （serial2007/Guidance），策略见 `docs/upstream.md`。
+
+## CI
+
+`.github/workflows/ci.yml`：
+
+- Windows（必过）：`windows-latest` + MSVC + Qt 6.10.3
+  （aqtinstall，缓存安装目录）+ ICU（vcpkg `icu:x64-windows`，
+  缓存 `installed`），Release 构建，`-DGUIDANCE_BUILD_TESTS=ON`，
+  `ctest --output-on-failure`；运行时配置 Qt/ICU 的 `PATH`、
+  `QT_PLUGIN_PATH` 与 `QT_QPA_PLATFORM=offscreen`。
+- Linux（可选）：`ubuntu-latest` + Qt 6.10.3（aqtinstall）+
+  `libicu-dev` + `fonts-dejavu-core`，offscreen 运行。当前设为
+  `continue-on-error`（best-effort），待首次成功运行记录后再
+  改为必过；改动前请先查看最近的 Actions 运行结果。
+
+CI 尚未在 GitHub 上实际运行过（本分支未推送）；本地以同一
+组命令（Release + tests + ctest）复现。
+
+## vendored 代码规则
+
+`third_party/qmarkdowntextedit` 只允许保留
+`PATCHES.md` 记录的最小钩子（高亮器虚函数与创建工厂）。
+任何新的本地改动必须同时更新 `PATCHES.md`；升级 vendored
+版本时按其中步骤重放。应用侧的 CJK 间距等行为放在
+`src/ui/guidance_highlighter.*`，不要再写回 vendored 目录。
+
+## 旧本地分支审计（第三阶段 3.11）
+
+审计基点 `test/alpha`（`37a6618`）。方法：`git branch
+--merged/--no-merged`、`git rev-list` 祖先关系、
+`git log --cherry-pick --right-only` patch 等价检查，及逐
+提交主题与 `test/alpha` 后续重写提交的对照。
+
+| 分支 | tip | merge-base | 独有提交 | cherry-pick 后仍独有 | 结论 |
+| --- | --- | --- | --- | --- | --- |
+| feat/cjk-monospace | b28e191 | df38c5b | 3 | 0 | 已覆盖，删除 |
+| feat/upstream-medium-picks | 9516c02 | 6f55c9c | 3 | 0 | 已覆盖，删除 |
+| fix/SEC-fixes | 3f99021 | 4da0176 | 4 | 0 | 已覆盖，删除 |
+| fix/alpha-followups | 57949c6 | 57949c6 | 0 | 0 | 已合并（祖先），删除 |
+| fix/phase2-followups | c1c8cc4 | 57949c6 | 9 | 0 | 已覆盖，删除 |
+| fix/security-clean | 7b57565 | 4da0176 | 12 | 8 | 见下，存档后删除分支 |
+| fix/upstream-small-picks | f23a68a | 8443b31 | 9 | 0 | 已覆盖，删除 |
+
+`fix/security-clean` 的 12 个提交中 4 个与 `test/alpha` patch
+等价；其余 8 个是同一批安全修复的早期版本，已被
+`test/alpha` 的后续提交以重写形式覆盖（对照：`b3ee958`
+元数据校验与图片解码上限、`de90203` 下载/外部 URL/文档路径
+限制、`81d9b83` 备份恢复与构建/设置加固、`50250fe` 粘贴远程
+图片拦截、`02b501c` JSON 权限与词条覆盖防护，以及持续增长
+的回归测试）。为保险，删除分支前已为其 tip 建立本地存档
+tag `archive/2026-fix-security-clean`（指向 `7b57565`，未
+推送）；确认无遗留工作后可删除该 tag。
+
+保留：`test/alpha`、`main`、`origin/main`、
+`origin/test/alpha`、`upstream/main` 及工作分支
+`refactor/phase3-modular`；远程分支不删除。
+
+## 仓库卫生
+
+- `.gitignore` 覆盖 `build/`、`.vs/`、`CMakeUserPresets.json`、
+  `diary.corrupt-*.json`、`*.before-*.json`、本地数据目录与
+  MSVC 构建产物；`.gitattributes` 标记二进制资源。
+- 已确认无构建产物、备份或临时文件被跟踪
+  （`git ls-files` 检查）。用户数据（如 `~/.Guidance`）不进仓库。
