@@ -27,6 +27,11 @@ class Diary : public QMainWindow {
   }
   bool save() {
     timer.stop();
+    // Flush debounced editor serialization first (auto-save,
+    // Ctrl+S, close and data-location switch all land here); the
+    // edited callback marks the diary dirty, so the flushed edit
+    // is included below instead of being lost.
+    text->flushPendingEdits();
     if (!dirty)
       return true;
     QSignalBlocker block(tree);
@@ -41,6 +46,9 @@ class Diary : public QMainWindow {
   void select(Item *item) {
     if (active && active == item)
       return;
+    // Deliver the outgoing entry's pending edits to it before
+    // active (and thus the edited callback's target) changes.
+    text->flushPendingEdits();
     active = item;
     text->setEnabled(item != nullptr);
     text->load(item ? item->data(0, Body).toString() : QString(),
@@ -313,6 +321,11 @@ public:
       if (active) {
         active->setData(0, Body, body);
         active->setData(0, Rich, rich);
+        // Explicit, not just via the tree's itemChanged: a flush
+        // from save() runs before the tree blocker, and from
+        // select() while active is about to change -- both must
+        // leave the diary marked dirty for the flushed content.
+        changed();
       }
     };
     auto *root = addAction("词条", QKeySequence::New, this,

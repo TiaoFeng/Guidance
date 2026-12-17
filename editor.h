@@ -1253,6 +1253,16 @@ class Editor : public QFrame {
   QToolButton *modeButton = nullptr;
   QAction *language = nullptr;
   QTimer outlineTimer;
+  // Rich/source serialization is debounced: textChanged only marks
+  // the visible document dirty, and a single 120ms timer coalesces
+  // a burst of keystrokes into one Markdown+rich serialization.
+  // flushPendingEdits() forces the pending serialization out at
+  // every point where the content is about to be consumed
+  // elsewhere (save, entry switch, mode switch, load); without it
+  // the last keystrokes would be lost when the pending timer is
+  // stopped by a page switch or the window closes.
+  QTimer serializeTimer;
+  bool serializePending = false;
   QAction *bold, *italic, *strike;
   bool loading = false;
   QString markdown, html;
@@ -1677,6 +1687,11 @@ private:
     updateOutline();
   }
   void showSource(bool raw) {
+    // Serialize the outgoing view first: rich -> markdown/html for
+    // the source widget, or source text -> markdown (rich cleared)
+    // for rendering. Flushing here also stops the debounce timer,
+    // so it can never fire against the newly shown page.
+    flushPendingEdits();
     QScopedValueRollback<bool> guard(loading, true);
     office->updateSourceModeActions(raw);
     tools->setEnabled(!raw);
@@ -2613,20 +2628,22 @@ public:
     connect(page, &QTextEdit::currentCharFormatChanged, this,
             &Editor::syncTools);
     connect(page, &QTextEdit::cursorPositionChanged, this, &Editor::syncTools);
+    serializeTimer.setSingleShot(true);
+    serializeTimer.setInterval(120);
+    connect(&serializeTimer, &QTimer::timeout, this,
+            [this] { flushPendingEdits(); });
     connect(page, &QTextEdit::textChanged, this, [this] {
       if (loading || page->isApplyingDerivedState() ||
           pages->currentWidget() != page)
         return;
-      markdown = Markdown::write(page->document());
-      html = RichDocument::write(page->document());
-      edited(markdown, html);
+      serializePending = true;
+      serializeTimer.start();
     });
     connect(source, &QMarkdownTextEdit::textChanged, this, [this] {
       if (loading || pages->currentWidget() != source)
         return;
-      markdown = source->toPlainText();
-      html.clear();
-      edited(markdown, html);
+      serializePending = true;
+      serializeTimer.start();
     });
     // Route source-mode link clicks through the same scheme allowlist;
     // having a receiver also suppresses the vendored openUrl fallback.
@@ -2728,7 +2745,30 @@ public:
       widget->setFocus();
   }
   Office *officeWidget() const { return office; }
+  // Serialize pending edits now and deliver them through edited().
+  // Returns true when a pending serialization was flushed. No-op
+  // while loading (load-time text changes never mark pending, and
+  // every flush point flushes before loading is set).
+  bool flushPendingEdits() {
+    if (!serializePending || loading)
+      return false;
+    serializePending = false;
+    serializeTimer.stop();
+    if (pages->currentWidget() == source) {
+      markdown = source->toPlainText();
+      html.clear();
+    } else {
+      markdown = Markdown::write(page->document());
+      html = RichDocument::write(page->document());
+    }
+    if (edited)
+      edited(markdown, html);
+    return true;
+  }
   void load(const QString &body, const QString &rich) {
+    // The outgoing entry's last keystrokes must reach its edited()
+    // consumer before its documents are overwritten.
+    flushPendingEdits();
     page->clearImageSelection();
     loading = true;
     markdown = body;

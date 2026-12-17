@@ -3679,6 +3679,7 @@ private slots:
     QVERIFY(editor.activeDocument()
                 ->toPlainText()
                 .startsWith(QStringLiteral("One beta Alpha")));
+    editor.flushPendingEdits();
     QVERIFY(!edited.isEmpty());
     QVERIFY(edited.last().contains(QStringLiteral("One beta Alpha")));
     QVERIFY(sourceDocumentOf(editor)->toPlainText().isEmpty());
@@ -3701,6 +3702,7 @@ private slots:
     QVERIFY(editor.activeDocument()
                 ->toPlainText()
                 .contains(QStringLiteral("One beta X")));
+    editor.flushPendingEdits();
     QVERIFY(!edited.isEmpty());
     QVERIFY(!edited.last().contains(QStringLiteral("alpha"),
                                      Qt::CaseInsensitive));
@@ -3813,6 +3815,7 @@ private slots:
     QVERIFY(editor.activeDocument()
                 ->toPlainText()
                 .startsWith(QStringLiteral("One beta Alpha")));
+    editor.flushPendingEdits();
     QVERIFY(!edited.isEmpty());
     QCOMPARE(edited.last(), editor.activeDocument()->toPlainText());
     QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
@@ -3833,6 +3836,7 @@ private slots:
     QCOMPARE(office->statusText(), QStringLiteral("已替换 2 处"));
     QCOMPARE(editor.activeDocument()->toPlainText(),
              QStringLiteral("One beta X\nBeta X BETA\n"));
+    editor.flushPendingEdits();
     QVERIFY(!edited.isEmpty());
     QCOMPARE(edited.last(), editor.activeDocument()->toPlainText());
     QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
@@ -5042,6 +5046,73 @@ private slots:
                qPrintable(error));
       QCOMPARE(countBackups(dir.path()), 1);
     }
+  }
+
+  void editorSerializationIsDebouncedAndFlushed() {
+    Editor editor;
+    editor.resize(900, 600);
+    QStringList bodies, riches;
+    editor.edited = [&bodies, &riches](const QString &body,
+                                       const QString &rich) {
+      bodies << body;
+      riches << rich;
+    };
+    editor.load(QStringLiteral("hello"), QString());
+    QVERIFY(bodies.isEmpty());
+
+    auto appendActive = [&editor](const QString &text) {
+      QTextCursor cursor(editor.activeDocument());
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(text);
+      editor.setActiveCursor(cursor);
+    };
+
+    // Typing does not serialize immediately; an explicit flush
+    // delivers exactly one edited() with the current content.
+    appendActive(QStringLiteral(" world"));
+    QVERIFY(bodies.isEmpty());
+    QVERIFY(editor.flushPendingEdits());
+    QCOMPARE(bodies.size(), 1);
+    QVERIFY(bodies.last().contains(QStringLiteral("hello world")));
+    QVERIFY(riches.last().contains(QStringLiteral("hello world")));
+    QVERIFY(!editor.flushPendingEdits());
+    QCOMPARE(bodies.size(), 1);
+
+    // The debounce timer delivers on its own after the interval.
+    appendActive(QStringLiteral("!"));
+    QVERIFY(bodies.size() == 1);
+    QTest::qWait(250);
+    QCOMPARE(bodies.size(), 2);
+    QVERIFY(bodies.last().contains(QStringLiteral("hello world!")));
+
+    // Switching to source flushes the rich edit first, so the
+    // source view already contains it.
+    appendActive(QStringLiteral("?"));
+    QCOMPARE(bodies.size(), 2);
+    editor.setSourceMode(true);
+    QCOMPARE(bodies.size(), 3);
+    QVERIFY(bodies.last().contains(QStringLiteral("hello world!?")));
+    QVERIFY(editor.activeDocument()->toPlainText().contains(
+        QStringLiteral("hello world!?")));
+
+    // A source edit is flushed by switching back, and renders.
+    appendActive(QStringLiteral(" src"));
+    QCOMPARE(bodies.size(), 3);
+    editor.setSourceMode(false);
+    QCOMPARE(bodies.size(), 4);
+    QVERIFY(bodies.last().contains(QStringLiteral("src")));
+    QVERIFY(editor.activeDocument()->toPlainText().contains(
+        QStringLiteral("src")));
+
+    // Loading another entry flushes the outgoing edit first, then
+    // replaces the document.
+    appendActive(QStringLiteral(" last"));
+    QCOMPARE(bodies.size(), 4);
+    editor.load(QStringLiteral("fresh"), QString());
+    QCOMPARE(bodies.size(), 5);
+    QVERIFY(bodies.last().contains(QStringLiteral("last")));
+    QCOMPARE(editor.activeDocument()->toPlainText().trimmed(),
+             QStringLiteral("fresh"));
   }
 };
 
