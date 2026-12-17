@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: CI
 
 on:
@@ -14,10 +15,15 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      QT_ROOT: ${{ runner.temp }}\Qt
+      # QT_ROOT is resolved in a step below: the runner context is not
+      # available in job-level env.
       QT_VERSION: "6.10.3"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve Qt root
+        shell: pwsh
+        run: echo "QT_ROOT=$env:RUNNER_TEMP\Qt" >> $env:GITHUB_ENV
 
       - name: Cache Qt ${{ env.QT_VERSION }} (aqtinstall)
         id: qt-cache
@@ -74,17 +80,18 @@ jobs:
           ctest --test-dir build -C Release --output-on-failure
 
   linux:
-    name: Linux (best-effort)
+    name: Linux (GCC, Release)
     runs-on: ubuntu-latest
-    # Optional job: kept non-blocking until a first successful run
-    # is recorded. See docs/development.md.
-    continue-on-error: true
     timeout-minutes: 30
     env:
-      QT_ROOT: ${{ runner.temp }}/Qt
+      # QT_ROOT is resolved in a step below: the runner context is not
+      # available in job-level env.
       QT_VERSION: "6.10.3"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve Qt root
+        run: echo "QT_ROOT=$RUNNER_TEMP/Qt" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
         run: |
