@@ -1,5 +1,6 @@
 #pragma once
 #include <QtWidgets>
+#include <functional>
 
 // QTextDocument does not expose its undo limit publicly. Trim the oldest
 // edit blocks from its internal undo stack so Ctrl+Z keeps only the
@@ -91,4 +92,53 @@ inline void trimUndoHistory(QTextDocument *doc, int undoLimit,
       priv->emitRedoAvailable(priv->isRedoAvailable());
     }
   }
+}
+
+// Run derived (recomputed) formatting edits without touching the
+// undo stack, the redo tail, or the modified state. Disabling
+// undo/redo for the duration is not an option: enableUndoRedo(false)
+// clears both stacks and destroys any custom undo items in them.
+// Snapshotting the whole stack and restoring it afterwards is not
+// either: applying an edit while a redo tail exists makes Qt
+// truncate that tail and delete its custom items, leaving the
+// restored stack holding dangling pointers. Instead the redo tail
+// is detached first (plain command copies; the custom items stay
+// alive, owned by the detached commands), the derived edits append
+// their commands after the applied prefix, those derived commands
+// are dropped again, and the tail is reattached untouched. The
+// saved-state marker and modified flag are restored exactly, undo/
+// redo availability is re-emitted for the restored state, and a
+// final modificationChanged reports the restored value so listeners
+// never end on the derived edit's intermediate dirty mark. `apply`
+// must not be re-entrant and must run its own begin/endEditBlock if
+// it groups commands.
+inline void applyWithoutUndo(QTextDocument *doc,
+                             const std::function<void()> &apply) {
+  if (!doc || !apply)
+    return;
+  auto *priv = QTextDocumentPrivate::get(doc);
+  const int savedState =
+      qBound(0, priv->undoState, priv->undoStack.size());
+  QList<QTextUndoCommand> tail;
+  if (savedState < priv->undoStack.size()) {
+    tail = priv->undoStack.mid(savedState);
+    priv->undoStack.resize(savedState);
+  }
+  const int savedModifiedState = priv->modifiedState;
+  const bool savedModified = priv->modified;
+  apply();
+  for (int i = priv->undoStack.size() - 1; i >= savedState; --i) {
+    const auto &command = priv->undoStack.at(i);
+    if (command.command == QTextUndoCommand::Custom && command.custom)
+      delete command.custom;
+  }
+  priv->undoStack.resize(savedState);
+  priv->undoStack += tail;
+  priv->undoState = savedState;
+  priv->modifiedState = savedModifiedState;
+  priv->modified = savedModified;
+  priv->emitUndoAvailable(priv->isUndoAvailable());
+  priv->emitRedoAvailable(priv->isRedoAvailable());
+  QMetaObject::invokeMethod(doc, "modificationChanged", Qt::DirectConnection,
+                            Q_ARG(bool, savedModified));
 }

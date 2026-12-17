@@ -2952,6 +2952,145 @@ private slots:
     }
   }
 
+  void applyWithoutUndoPreservesRedoTailAndModifiedSignal() {
+    struct CustomItem : QAbstractUndoItem {
+      static int &undoCount() { static int n = 0; return n; }
+      static int &redoCount() { static int n = 0; return n; }
+      static int &destroyCount() { static int n = 0; return n; }
+      ~CustomItem() override { ++destroyCount(); }
+      void undo() override { ++undoCount(); }
+      void redo() override { ++redoCount(); }
+    };
+    // Direct helper use: a custom undo item sitting in the redo
+    // tail must survive a derived format edit, and the final
+    // modificationChanged must report the restored (unmodified)
+    // state rather than the derived edit's intermediate dirty mark.
+    {
+      CustomItem::undoCount() = CustomItem::redoCount() =
+          CustomItem::destroyCount() = 0;
+      QTextDocument doc;
+      QTextCursor cursor(&doc);
+      cursor.insertText(QStringLiteral("A"));
+      QTextDocumentPrivate::get(&doc)->appendUndoItem(new CustomItem);
+      cursor.setPosition(1);
+      cursor.insertText(QStringLiteral("B"));
+      doc.setModified(false);
+      doc.undo();
+      doc.undo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("A"));
+      QVERIFY(doc.isRedoAvailable());
+      QVERIFY(doc.isModified());
+      const int steps = doc.availableUndoSteps();
+      QList<bool> seen;
+      connect(&doc, &QTextDocument::modificationChanged, &doc,
+              [&seen](bool m) { seen << m; });
+      applyWithoutUndo(&doc, [&] {
+        QTextCursor edit(&doc);
+        edit.beginEditBlock();
+        edit.setPosition(0);
+        edit.setPosition(1, QTextCursor::KeepAnchor);
+        QTextCharFormat format;
+        format.setFontWeight(QFont::Bold);
+        edit.setCharFormat(format);
+        edit.endEditBlock();
+      });
+      QCOMPARE(CustomItem::destroyCount(), 0);
+      QCOMPARE(doc.availableUndoSteps(), steps);
+      QVERIFY(doc.isRedoAvailable());
+      QVERIFY(doc.isModified());
+      QVERIFY(!seen.isEmpty());
+      QCOMPARE(seen.last(), doc.isModified());
+      doc.redo();
+      QCOMPARE(CustomItem::redoCount(), 1);
+      doc.redo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("AB"));
+      QVERIFY(!doc.isRedoAvailable());
+      QCOMPARE(CustomItem::destroyCount(), 0);
+    }
+    // Unmodified document: the terminal signal is false again.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("hi"));
+      doc.clearUndoRedoStacks();
+      doc.setModified(false);
+      QList<bool> seen;
+      connect(&doc, &QTextDocument::modificationChanged, &doc,
+              [&seen](bool m) { seen << m; });
+      applyWithoutUndo(&doc, [&] {
+        QTextCursor edit(&doc);
+        edit.setPosition(0);
+        edit.setPosition(2, QTextCursor::KeepAnchor);
+        QTextCharFormat format;
+        format.setFontWeight(QFont::Bold);
+        edit.setCharFormat(format);
+      });
+      QVERIFY(!doc.isModified());
+      QCOMPARE(doc.availableUndoSteps(), 0);
+      QVERIFY(!seen.isEmpty());
+      QCOMPARE(seen.last(), false);
+    }
+    // The monospace derived-spacing pass goes through the same
+    // helper: with a custom item in the redo tail, applying the
+    // spacing must neither destroy it nor truncate the tail.
+    {
+      CustomItem::undoCount() = CustomItem::redoCount() =
+          CustomItem::destroyCount() = 0;
+      WritingPage page;
+      auto *doc = page.document();
+      QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+      if (fixed.families().isEmpty())
+        QSKIP("no fixed-pitch system font on this machine");
+      fixed.setFixedPitch(true);
+      fixed.setPointSizeF(12.0);
+      doc->setDefaultFont(fixed);
+      if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+        QSKIP("fixed-pitch font cannot be measured on this machine");
+      doc->setPlainText(QStringLiteral("中a"));
+      {
+        QTextCursor all(doc);
+        all.select(QTextCursor::Document);
+        QTextCharFormat codeFormat;
+        codeFormat.setFontFamilies(fixed.families());
+        codeFormat.setFontFixedPitch(true);
+        all.setCharFormat(codeFormat);
+        QTextCursor block(doc->begin());
+        auto bf = block.blockFormat();
+        bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+        bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+        block.setBlockFormat(bf);
+      }
+      doc->clearUndoRedoStacks();
+      doc->setModified(false);
+      {
+        QTextCursor cursor(doc);
+        cursor.setPosition(2);
+        cursor.insertText(QStringLiteral("B"));
+      }
+      QTextDocumentPrivate::get(doc)->appendUndoItem(new CustomItem);
+      {
+        QTextCursor cursor(doc);
+        cursor.setPosition(3);
+        cursor.insertText(QStringLiteral("C"));
+      }
+      doc->undo();
+      doc->undo();
+      QVERIFY(doc->isRedoAvailable());
+      QList<bool> seen;
+      connect(doc, &QTextDocument::modificationChanged, doc,
+              [&seen](bool m) { seen << m; });
+      page.applyMonoSpacing();
+      QVERIFY(charFormatAt(doc, 0).hasProperty(MonoMeta::CjkSpacing));
+      QCOMPARE(CustomItem::destroyCount(), 0);
+      QVERIFY(doc->isRedoAvailable());
+      QVERIFY(!seen.isEmpty());
+      QCOMPARE(seen.last(), doc->isModified());
+      doc->redo();
+      QCOMPARE(CustomItem::redoCount(), 1);
+      doc->redo();
+      QCOMPARE(doc->toPlainText(), QStringLiteral("中aBC"));
+    }
+  }
+
   void assetCleanupMatchesNamesCaseInsensitively() {
     // Entries may spell a reference with different casing than the
     // file on disk (assets/foo.png vs Foo.png); on case-insensitive

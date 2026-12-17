@@ -28,12 +28,13 @@ class WritingPage : public QTextEdit {
   bool marginDragging = false;
   int marginAnchorBlock = -1;
   bool marginCursorActive = false;
-  // Runtime CJK monospace spacing: while applying, document signals
-  // must not re-enter, and the Editor must not treat the derived
-  // format change as a user edit. Signatures remember which blocks
-  // were already brought up to date so a keystroke in one code block
-  // does not rescan the whole document.
-  bool applyingMonoSpacing = false;
+  // Derived formatting (runtime CJK monospace spacing, display-only
+  // table fitting): while applying, document signals must not
+  // re-enter, and the Editor must not treat the derived change as a
+  // user edit. Signatures remember which blocks were already brought
+  // up to date so a keystroke in one code block does not rescan the
+  // whole document.
+  bool applyingDerivedState = false;
   bool monoApplyPending = false;
   QHash<int, quint64> monoBlockSignatures;
 
@@ -452,7 +453,7 @@ class WritingPage : public QTextEdit {
   // running now would nest inside Qt's own layout/edit handling
   // (contentsChanged, resize).
   void scheduleMonoApply() {
-    if (applyingMonoSpacing || monoApplyPending)
+    if (applyingDerivedState || monoApplyPending)
       return;
     monoApplyPending = true;
     QTimer::singleShot(0, this, [this] {
@@ -462,22 +463,19 @@ class WritingPage : public QTextEdit {
   }
   // Recompute derived spacing for code ranges. The format changes
   // are collected first; if there are none, nothing is touched.
-  // Otherwise the undo stack and modified state are snapshotted
-  // (the same QTextDocumentPrivate access undohistory.h uses),
-  // applied in one edit block, and then restored exactly: derived
-  // formatting must leave no undo step, no dirty mark, and no
-  // truncated redo tail, whether the trigger was load, zoom or a
-  // keystroke. setUndoRedoEnabled(false) would be the obvious
-  // public switch, but disabling undo clears both stacks in Qt.
-  // Text, cursor and selection never move (format-only edits on a
-  // side cursor). Re-entrant calls return immediately. With
-  // force=false, blocks whose signature is unchanged since the
+  // Otherwise they are applied in one edit block through
+  // applyWithoutUndo(): derived formatting leaves no undo step, no
+  // dirty mark, and no truncated redo tail (a custom undo item in
+  // the tail included), whether the trigger was load, zoom or a
+  // keystroke. Text, cursor and selection never move (format-only
+  // edits on a side cursor). Re-entrant calls return immediately.
+  // With force=false, blocks whose signature is unchanged since the
   // last pass are skipped.
   void applyMonoSpacingBlocks(bool force) {
     auto *doc = document();
-    if (applyingMonoSpacing || !doc)
+    if (applyingDerivedState || !doc)
       return;
-    applyingMonoSpacing = true;
+    applyingDerivedState = true;
     QList<int> processed;
     QList<MonoChange> changes;
     for (auto b = doc->begin(); b.isValid(); b = b.next()) {
@@ -492,25 +490,16 @@ class WritingPage : public QTextEdit {
       changes.append(monoChangesForBlock(b));
     }
     if (!changes.isEmpty()) {
-      auto *priv = QTextDocumentPrivate::get(doc);
-      const auto savedStack = priv->undoStack;
-      const int savedUndoState = priv->undoState;
-      const int savedModifiedState = priv->modifiedState;
-      const bool savedModified = priv->modified;
-      QTextCursor edit(doc);
-      edit.beginEditBlock();
-      for (const auto &change : changes) {
-        edit.setPosition(change.from);
-        edit.setPosition(change.to, QTextCursor::KeepAnchor);
-        edit.setCharFormat(change.format);
-      }
-      edit.endEditBlock();
-      priv->undoStack = savedStack;
-      priv->undoState = savedUndoState;
-      priv->modifiedState = savedModifiedState;
-      priv->modified = savedModified;
-      priv->emitUndoAvailable(priv->isUndoAvailable());
-      priv->emitRedoAvailable(priv->isRedoAvailable());
+      applyWithoutUndo(doc, [&] {
+        QTextCursor edit(doc);
+        edit.beginEditBlock();
+        for (const auto &change : changes) {
+          edit.setPosition(change.from);
+          edit.setPosition(change.to, QTextCursor::KeepAnchor);
+          edit.setCharFormat(change.format);
+        }
+        edit.endEditBlock();
+      });
     }
     for (int number : processed) {
       const auto block = doc->findBlockByNumber(number);
@@ -524,7 +513,7 @@ class WritingPage : public QTextEdit {
       else
         ++it;
     }
-    applyingMonoSpacing = false;
+    applyingDerivedState = false;
     viewport()->update();
   }
 
@@ -574,7 +563,7 @@ public:
   // Force a full recompute of the runtime CJK spacing (load, font,
   // size, zoom and view switches call this from Editor).
   void applyMonoSpacing() { applyMonoSpacingBlocks(true); }
-  bool isApplyingMonoSpacing() const { return applyingMonoSpacing; }
+  bool isApplyingDerivedState() const { return applyingDerivedState; }
   void setSideLayout(int maxWidth, int minMargin) {
     maxContentWidth = qMax(0, maxWidth);
     minSideMargin = qMax(0, minMargin);
@@ -2538,7 +2527,7 @@ public:
             &Editor::syncTools);
     connect(page, &QTextEdit::cursorPositionChanged, this, &Editor::syncTools);
     connect(page, &QTextEdit::textChanged, this, [this] {
-      if (loading || page->isApplyingMonoSpacing() ||
+      if (loading || page->isApplyingDerivedState() ||
           pages->currentWidget() != page)
         return;
       markdown = Markdown::write(page->document());
