@@ -29,15 +29,16 @@ inline QString blockTextHash(const QTextBlock &block) {
   return QString::fromLatin1(
       QCryptographicHash::hash(data, QCryptographicHash::Sha1).toHex());
 }
-// Metadata numbers must be JSON numbers within int range. Anything
-// else (strings, booleans, 1e20, ...) is malformed and rejected
-// instead of being coerced through QJsonValue::toInt().
+// Metadata numbers must be whole JSON numbers within int range.
+// Anything else (strings, booleans, fractions like 1.9, 1e20, ...)
+// is malformed and rejected instead of being coerced or truncated
+// through QJsonValue::toInt().
 inline bool metadataInt(const QJsonValue &value, qint64 &out) {
   if (!value.isDouble())
     return false;
   const double number = value.toDouble();
-  if (!std::isfinite(number) || number < double(INT_MIN) ||
-      number > double(INT_MAX))
+  if (!std::isfinite(number) || number != std::trunc(number) ||
+      number < double(INT_MIN) || number > double(INT_MAX))
     return false;
   out = qint64(number);
   return true;

@@ -1116,6 +1116,12 @@ private slots:
       QJsonArray hugeRun;
       hugeRun << 2 << 999999999;
       inlineRuns << hugeRun;
+      QJsonArray fractionStart;
+      fractionStart << 0.5 << 2;
+      inlineRuns << fractionStart;
+      QJsonArray fractionLength;
+      fractionLength << 0 << 1.9;
+      inlineRuns << fractionLength;
     }
     QJsonArray imageRuns;
     {
@@ -1128,6 +1134,9 @@ private slots:
       QJsonArray truncated;
       truncated << 0;
       imageRuns << truncated;
+      QJsonArray fractionRun;
+      fractionRun << 0.5 << QStringLiteral("assets/x.png") << 0.0;
+      imageRuns << fractionRun;
     }
     QJsonArray fontRuns;
     {
@@ -1142,6 +1151,10 @@ private slots:
       stringRun << QStringLiteral("0") << 1 << QJsonArray()
                 << QStringLiteral("");
       fontRuns << stringRun;
+      QJsonArray fractionRun;
+      fractionRun << 0.5 << 1.5 << QJsonArray{QStringLiteral("X")}
+                  << QStringLiteral("");
+      fontRuns << fractionRun;
     }
     QJsonObject meta;
     meta["block"] = 1;
@@ -1169,6 +1182,7 @@ private slots:
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         QVERIFY(!it.fragment().charFormat().fontFixedPitch());
         QVERIFY(!it.fragment().charFormat().isImageFormat());
+        QVERIFY(!it.fragment().charFormat().hasProperty(FontMeta::Queue));
       }
   }
 
