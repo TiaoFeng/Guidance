@@ -9,11 +9,19 @@ class QTextDocument;
 // MarkdownHighlighter::applyMonoSpacing hook is a no-op.
 class GuidanceMarkdownHighlighter : public MarkdownHighlighter {
 public:
-  explicit GuidanceMarkdownHighlighter(QTextDocument *parent = nullptr)
-      : MarkdownHighlighter(parent) {}
+  explicit GuidanceMarkdownHighlighter(QTextDocument *parent = nullptr);
+
+  // Hides MarkdownHighlighter::refreshTextFormats: refreshes the
+  // vendored formats, then re-applies Guidance code-format sizes
+  // (synced default size + fixed pitch) so source view matches the
+  // rich view's code size at every zoom level.
+  static void refreshTextFormats(int defaultFontSize);
 
 protected:
   void applyMonoSpacing(const QString &text) override;
+
+private:
+  static void applyGuidanceCodeFormats(int defaultFontSize);
 };
 
 // Source-mode edit widget that creates the Guidance highlighter
