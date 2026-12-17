@@ -436,8 +436,16 @@ inline QString entryBaseNameForTitle(const QString &title) {
   name = name.trimmed();
   while (name.startsWith('.'))
     name.remove(0, 1);
-  if (name.size() > 80)
-    name.truncate(80);
+  if (name.size() > 80) {
+    int cut = 80;
+    // Do not split a surrogate pair at the boundary (e.g. 79 ASCII
+    // units followed by an emoji): backing off one unit keeps the
+    // file name free of a lone high surrogate.
+    if (name.at(cut - 1).isHighSurrogate() &&
+        name.at(cut).isLowSurrogate())
+      --cut;
+    name.truncate(cut);
+  }
   name = name.trimmed();
   static const QSet<QString> reserved = [] {
     QSet<QString> names = {"con", "prn", "aux", "nul"};

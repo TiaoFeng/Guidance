@@ -5191,6 +5191,51 @@ private slots:
     QVERIFY(!removeUnreferencedAssets(dir.path(), {}, true, {}, skip));
     QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
   }
+
+  void entryNamesDoNotSplitSurrogatePairs() {
+    const QString emoji =
+        QString(QChar(0xD83D)) + QChar(0xDE00); // U+1F600
+    auto hasLoneSurrogate = [](const QString &text) {
+      for (int i = 0; i < text.size(); ++i) {
+        const QChar ch = text.at(i);
+        if (ch.isHighSurrogate() &&
+            (i + 1 >= text.size() || !text.at(i + 1).isLowSurrogate()))
+          return true;
+        if (ch.isLowSurrogate() &&
+            (i == 0 || !text.at(i - 1).isHighSurrogate()))
+          return true;
+      }
+      return false;
+    };
+    // 79 ASCII + emoji: cutting at 80 would keep only the high
+    // surrogate, so the name backs off to 79.
+    const QString split = entryBaseNameForTitle(
+        QStringLiteral("关于 ") + QString(79, QChar('a')) + emoji +
+        QStringLiteral("tail"));
+    QCOMPARE(split, QString(79, QChar('a')));
+    QVERIFY(!hasLoneSurrogate(split));
+
+    // 78 ASCII + emoji is exactly 80 units: the pair stays intact.
+    const QString intact = entryBaseNameForTitle(
+        QStringLiteral("关于 ") + QString(78, QChar('a')) + emoji +
+        QStringLiteral("tail"));
+    QCOMPARE(intact.size(), 80);
+    QVERIFY(intact.endsWith(emoji));
+
+    // Multiple emoji at the boundary: 77 ASCII + emoji + emoji
+    // cuts after the first pair, at 79 units.
+    const QString multi = entryBaseNameForTitle(
+        QStringLiteral("关于 ") + QString(77, QChar('a')) + emoji + emoji +
+        emoji);
+    QCOMPARE(multi.size(), 79);
+    QVERIFY(multi.endsWith(emoji));
+    QVERIFY(!hasLoneSurrogate(multi));
+    QCOMPARE(multi.count(emoji), 1);
+
+    // A title of exactly 80 units ending in a pair is untouched.
+    const QString exact = QString(78, QChar('a')) + emoji;
+    QCOMPARE(entryBaseNameForTitle(exact), exact);
+  }
 };
 
 int main(int argc, char **argv) {
