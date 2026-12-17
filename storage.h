@@ -137,13 +137,26 @@ public:
     return true;
   }
 
-  // Copy the current index aside before it is overwritten; keep the
-  // newest five backups (ordered by timestamp, then collision suffix).
-  bool backupIndex() {
+  // Copy the current index aside before it is overwritten, at most
+  // once per ten minutes: with no backup yet the first save creates
+  // one immediately, afterwards a new backup is made only when the
+  // newest backup's filename timestamp is at least ten minutes old
+  // (by file mtime when a name carries no parseable stamp). The
+  // decision reads only the directory, so it holds across restarts.
+  // Keeps the newest five backups (ordered by timestamp, then
+  // collision suffix).
+  bool backupIndex(const QDateTime &now = QDateTime::currentDateTime()) {
     if (!QFile::exists(indexPath_))
       return true;
-    const QString stamp =
-        QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
+    const QStringList backups = sortedBackupFiles(dataDir_);
+    if (!backups.isEmpty()) {
+      QDateTime latest = backupDateTime(backups.last());
+      if (!latest.isValid())
+        latest = QFileInfo(backups.last()).lastModified();
+      if (latest.isValid() && now < latest.addSecs(600))
+        return true;
+    }
+    const QString stamp = now.toString("yyyyMMdd-HHmmss-zzz");
     // Two saves in the same millisecond must not collide on (or
     // fail because of) an existing backup name.
     const QString dest =

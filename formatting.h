@@ -558,10 +558,11 @@ inline QString latestBackupFile(const QString &dir,
   return {};
 }
 
-// Human-readable timestamp of a diary.before-<stamp>[-n].json
-// backup file, for showing in the recovery dialog. Empty when the
-// name does not carry a parseable stamp.
-inline QString backupTimestampText(const QString &backupPath) {
+// Timestamp parsed from a diary.before-<stamp>[-n].json backup
+// file name; invalid when the name carries no parseable stamp.
+// Backup throttling compares these stamps, so it survives process
+// restarts and stays consistent across platforms.
+inline QDateTime backupDateTime(const QString &backupPath) {
   static const QRegularExpression pattern(
       QStringLiteral(R"(^diary\.before-(\d{8})-(\d{6})-(\d{3})(?:-\d+)?\.json$)"));
   const QRegularExpressionMatch match =
@@ -573,6 +574,13 @@ inline QString backupTimestampText(const QString &backupPath) {
       QDate(date.left(4).toInt(), date.mid(4, 2).toInt(), date.right(2).toInt()),
       QTime(time.left(2).toInt(), time.mid(2, 2).toInt(), time.right(2).toInt(),
             match.captured(3).toInt()));
+  return stamp.isValid() ? stamp : QDateTime{};
+}
+
+// Human-readable timestamp of a backup file, for showing in the
+// recovery dialog. Empty when the name has no parseable stamp.
+inline QString backupTimestampText(const QString &backupPath) {
+  const QDateTime stamp = backupDateTime(backupPath);
   if (!stamp.isValid())
     return {};
   return stamp.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));

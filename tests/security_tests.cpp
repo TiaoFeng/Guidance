@@ -4938,6 +4938,111 @@ private slots:
     QCOMPARE(stats.entriesWritten, 1);
     QCOMPARE(store2.cachedEntryCount(), 3);
   }
+
+  void diaryStoreBackupThrottledToTenMinutes() {
+    const QDateTime now(QDate(2026, 1, 2), QTime(12, 34, 56));
+    const auto stampOf = [](const QDateTime &dt) {
+      return dt.toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+    };
+    auto countBackups = [](const QString &dir) {
+      return QDir(dir).entryList({"diary.before-*.json"}).size();
+    };
+    auto writeIndex = [](const QString &dir) {
+      QFile index(QDir(dir).filePath("diary.json"));
+      return index.open(QIODevice::WriteOnly) && index.write("{}") > 0;
+    };
+    auto touchBackup = [&](const QString &dir, const QDateTime &dt) {
+      QFile file(QDir(dir).filePath("diary.before-" + stampOf(dt) + ".json"));
+      return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+    };
+
+    // No backup yet: created immediately, even back to back.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      QVERIFY(writeIndex(dir.path()));
+      DiaryStore store(dir.path());
+      QVERIFY(store.backupIndex(now));
+      QCOMPARE(countBackups(dir.path()), 1);
+      QVERIFY(QFile::exists(QDir(dir.path()).filePath(
+          "diary.before-" + stampOf(now) + ".json")));
+      // Within ten minutes a second call creates nothing.
+      QVERIFY(store.backupIndex(now.addSecs(60)));
+      QCOMPARE(countBackups(dir.path()), 1);
+      QVERIFY(store.backupIndex(now.addSecs(9 * 60)));
+      QCOMPARE(countBackups(dir.path()), 1);
+      // At the ten-minute boundary a new backup is made.
+      QVERIFY(store.backupIndex(now.addSecs(600)));
+      QCOMPARE(countBackups(dir.path()), 2);
+    }
+    // A recent planted backup (e.g. from a previous run) throttles.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      QVERIFY(writeIndex(dir.path()));
+      QVERIFY(touchBackup(dir.path(), now.addSecs(-5 * 60)));
+      DiaryStore store(dir.path());
+      QVERIFY(store.backupIndex(now));
+      QCOMPARE(countBackups(dir.path()), 1);
+    }
+    // An eleven-minute-old latest backup no longer throttles.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      QVERIFY(writeIndex(dir.path()));
+      QVERIFY(touchBackup(dir.path(), now.addSecs(-11 * 60)));
+      DiaryStore store(dir.path());
+      QVERIFY(store.backupIndex(now));
+      QCOMPARE(countBackups(dir.path()), 2);
+    }
+    // Rotation still prunes oldest-first by (timestamp, suffix):
+    // five ancient backups keep the suffix-newest, lose the plain.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      QVERIFY(writeIndex(dir.path()));
+      const QString old = QStringLiteral("20200101-000000-000");
+      auto touchName = [](const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+      };
+      QVERIFY(touchName(QDir(dir.path()).filePath("diary.before-" + old +
+                                                  ".json")));
+      for (int n = 1; n <= 4; ++n)
+        QVERIFY(touchName(QDir(dir.path()).filePath(
+            QStringLiteral("diary.before-%1-%2.json").arg(old).arg(n))));
+      DiaryStore store(dir.path());
+      QVERIFY(store.backupIndex(now));
+      QCOMPARE(countBackups(dir.path()), 5);
+      QVERIFY(!QFile::exists(QDir(dir.path()).filePath("diary.before-" +
+                                                       old + ".json")));
+      QVERIFY(QFile::exists(QDir(dir.path()).filePath(
+          "diary.before-" + old + "-4.json")));
+      QVERIFY(QFile::exists(QDir(dir.path()).filePath(
+          "diary.before-" + stampOf(now) + ".json")));
+    }
+    // Through save(): the first save that finds an index backs it
+    // up, immediate repeats do not pile up backups.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      DiaryStore store(dir.path());
+      QTreeWidget tree;
+      DiaryStore::createEntry(tree.invisibleRootItem(),
+                              QStringLiteral("Alpha"),
+                              QStringLiteral("body"));
+      QString error;
+      QVERIFY2(store.save(tree.invisibleRootItem(), nullptr, &error),
+               qPrintable(error));
+      QCOMPARE(countBackups(dir.path()), 0);
+      QVERIFY2(store.save(tree.invisibleRootItem(), nullptr, &error),
+               qPrintable(error));
+      QCOMPARE(countBackups(dir.path()), 1);
+      QVERIFY2(store.save(tree.invisibleRootItem(), nullptr, &error),
+               qPrintable(error));
+      QCOMPARE(countBackups(dir.path()), 1);
+    }
+  }
 };
 
 int main(int argc, char **argv) {
