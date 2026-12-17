@@ -3098,6 +3098,65 @@ private slots:
       QSKIP("cannot create symlinks on this platform");
   }
 
+  void exportPreResolvesAndEmbedsWithActualMime() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage green(8, 8, QImage::Format_ARGB32);
+    green.fill(Qt::green);
+    QVERIFY(green.save(QDir(dir.path()).filePath("assets/a&b.png"), "PNG"));
+    QImage blue(8, 8, QImage::Format_ARGB32);
+    blue.fill(Qt::blue);
+    QVERIFY(blue.save(QDir(dir.path()).filePath("assets/photo.jpg"), "JPG"));
+    QCOMPARE(mimeTypeForImageFile(QDir(dir.path()).filePath("assets/a&b.png")),
+             QStringLiteral("image/png"));
+    QCOMPARE(mimeTypeForImageFile(QDir(dir.path()).filePath("assets/photo.jpg")),
+             QStringLiteral("image/jpeg"));
+
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    for (const QString &name :
+         {QStringLiteral("assets/a&b.png"), QStringLiteral("assets/photo.jpg")}) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    }
+    std::unique_ptr<QTextDocument> cleaned(doc.clone());
+    QCOMPARE(stripImagesFailingExportValidation(cleaned.get()), 0);
+
+    // The validated image is pre-resolved into the clone: even
+    // overwriting the asset file afterwards cannot change what a
+    // writer picks up from the document resources.
+    const QVariant resolved = cleaned->resource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("assets/a&b.png")));
+    QVERIFY(resolved.isValid());
+    QCOMPARE(resolved.value<QImage>().pixelColor(0, 0), QColor(Qt::green));
+    QImage red(8, 8, QImage::Format_ARGB32);
+    red.fill(Qt::red);
+    QVERIFY(red.save(QDir(dir.path()).filePath("assets/a&b.png"), "PNG"));
+    const QVariant resolvedAfter = cleaned->resource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("assets/a&b.png")));
+    QCOMPARE(resolvedAfter.value<QImage>().pixelColor(0, 0), QColor(Qt::green));
+
+    // HTML embedding: the '&' name is matched in escaped form and
+    // the JPEG asset gets its actual MIME type, not image/png.
+    const QString embedded =
+        embedAssetImagesInHtml(cleaned->toHtml(), cleaned.get());
+    QVERIFY(embedded.contains(QStringLiteral("data:image/png;base64,")));
+    QVERIFY(embedded.contains(QStringLiteral("data:image/jpeg;base64,")));
+    QVERIFY(!embedded.contains(
+        QStringLiteral("src=\"assets/a&amp;b.png\"")));
+    QVERIFY(!embedded.contains(QStringLiteral("src=\"assets/photo.jpg\"")));
+  }
+
   void malformedTableMetadataDoesNotCrash() {
     // Two tables but a short, partly malformed sizes comment: fewer
     // widths than columns, non-array entries and wild numbers. The

@@ -379,23 +379,8 @@ class Office : public QWidget {
       QString result = type == "md"    ? Markdown::write(exportDoc)
                        : type == "txt" ? exportDoc->toPlainText()
                                        : exportDoc->toHtml();
-      if (type == "html") {
-        for (auto b = exportDoc->begin(); b.isValid(); b = b.next())
-          for (auto i = b.begin(); !i.atEnd(); ++i) {
-            auto format = i.fragment().charFormat();
-            if (!format.isImageFormat())
-              continue;
-            auto src = format.toImageFormat().name();
-            const QString file = resolveAssetFile(src);
-            if (file.isEmpty())
-              continue;
-            QFile imageFile(file);
-            if (imageFile.open(QIODevice::ReadOnly))
-              result.replace("src=\"" + src + "\"",
-                             "src=\"data:image/png;base64," +
-                                 imageFile.readAll().toBase64() + "\"");
-          }
-      }
+      if (type == "html")
+        result = embedAssetImagesInHtml(result, exportDoc);
       auto bytes = result.toUtf8();
       ok = file.write(bytes) == bytes.size();
     }

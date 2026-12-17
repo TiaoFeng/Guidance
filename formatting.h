@@ -209,11 +209,24 @@ inline int stripImagesFailingExportValidation(QTextDocument *doc) {
       const auto format = frag.charFormat();
       if (!format.isImageFormat())
         continue;
-      const QString file = resolveAssetFile(format.toImageFormat().name());
+      const QString name = format.toImageFormat().name();
+      const QString file = resolveAssetFile(name);
       bool ok = !file.isEmpty();
       if (ok) {
         QImage image;
         ok = decodeBoundedImageFile(file, false, image);
+        if (ok) {
+          // Pre-resolve into the clone's resource cache (under
+          // both the fragment name and its base-url resolution):
+          // PDF/ODT writers then use exactly the image validated
+          // here instead of re-reading the file from disk, which
+          // also closes the validate-then-load TOCTOU window.
+          const QUrl url(name);
+          doc->addResource(QTextDocument::ImageResource, url, image);
+          const QUrl resolved = doc->baseUrl().resolved(url);
+          if (resolved != url)
+            doc->addResource(QTextDocument::ImageResource, resolved, image);
+        }
       }
       if (!ok)
         invalid << frag.position();
@@ -226,6 +239,85 @@ inline int stripImagesFailingExportValidation(QTextDocument *doc) {
     cursor.removeSelectedText();
   }
   return invalid.size();
+}
+
+// MIME type of a validated asset file, from the image plugin's
+// format name with a magic-byte fallback. Never assumed PNG:
+// assets written by older versions may be JPEG/GIF/etc.
+inline QString mimeTypeForImageFile(const QString &path) {
+  const QByteArray format = QImageReader(path).format().toLower();
+  if (format == "png")
+    return QStringLiteral("image/png");
+  if (format == "jpeg" || format == "jpg")
+    return QStringLiteral("image/jpeg");
+  if (format == "gif")
+    return QStringLiteral("image/gif");
+  if (format == "bmp")
+    return QStringLiteral("image/bmp");
+  if (format == "webp")
+    return QStringLiteral("image/webp");
+  if (format == "tif" || format == "tiff")
+    return QStringLiteral("image/tiff");
+  if (format == "svg" || format == "svgz")
+    return QStringLiteral("image/svg+xml");
+  QFile file(path);
+  if (file.open(QIODevice::ReadOnly)) {
+    const QByteArray magic = file.read(12);
+    if (magic.startsWith(QByteArray("\x89PNG\r\n\x1a\n", 8)))
+      return QStringLiteral("image/png");
+    if (magic.size() >= 2 && static_cast<uchar>(magic.at(0)) == 0xff &&
+        static_cast<uchar>(magic.at(1)) == 0xd8)
+      return QStringLiteral("image/jpeg");
+    if (magic.startsWith("GIF8"))
+      return QStringLiteral("image/gif");
+    if (magic.startsWith("BM"))
+      return QStringLiteral("image/bmp");
+    if (magic.startsWith("RIFF") && magic.size() >= 12 &&
+        magic.mid(8, 4) == "WEBP")
+      return QStringLiteral("image/webp");
+  }
+  return QStringLiteral("image/png");
+}
+
+// Embed every resolvable asset image of `doc` into serialized
+// HTML as a data: URI with the file's actual MIME type. The src
+// needle is matched in its HTML-escaped form first (Qt escapes
+// e.g. '&' in asset names to "&amp;" in attributes, which a raw
+// string replace would miss and leave a dangling relative path),
+// then in raw form. Unresolvable names are left alone (export
+// validation has already stripped those fragments).
+inline QString embedAssetImagesInHtml(const QString &html,
+                                        QTextDocument *doc) {
+  QString result = html;
+  QSet<QString> done;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto format = it.fragment().charFormat();
+      if (!format.isImageFormat())
+        continue;
+      const QString src = format.toImageFormat().name();
+      if (done.contains(src))
+        continue;
+      done.insert(src);
+      const QString file = resolveAssetFile(src);
+      if (file.isEmpty())
+        continue;
+      QFile imageFile(file);
+      if (!imageFile.open(QIODevice::ReadOnly))
+        continue;
+      const QString embedded =
+          QStringLiteral("src=\"data:%1;base64,%2\"")
+              .arg(mimeTypeForImageFile(file),
+                   QString::fromLatin1(imageFile.readAll().toBase64()));
+      const QString escapedNeedle =
+          QStringLiteral("src=\"%1\"").arg(src.toHtmlEscaped());
+      if (result.contains(escapedNeedle))
+        result.replace(escapedNeedle, embedded);
+      else
+        result.replace(QStringLiteral("src=\"%1\"").arg(src), embedded);
+    }
+  }
+  return result;
 }
 
 // Document resource backstop: only plain files under
