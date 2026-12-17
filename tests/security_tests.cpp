@@ -1685,6 +1685,45 @@ private slots:
       QVERIFY(!doc.isModified());
     }
   }
+
+  void assetCleanupMatchesNamesCaseInsensitively() {
+    // Entries may spell a reference with different casing than the
+    // file on disk (assets/foo.png vs Foo.png); on case-insensitive
+    // filesystems that is the same file and must not be deleted.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(
+        dir.path(), "a.json",
+        QStringLiteral("![x](assets/foo.png) ![y](assets/BAR.PNG) "
+                       "![z](assets/A B.png) ![w](assets/keep.png)")));
+    QJsonArray imageRun;
+    imageRun << 0 << QStringLiteral("assets/Meta.PNG") << 0.0;
+    QJsonArray images;
+    images << imageRun;
+    QJsonObject blockObject;
+    blockObject["block"] = 0;
+    blockObject["images"] = images;
+    QJsonArray blocks;
+    blocks << blockObject;
+    const QString rich = QStringLiteral("<p>x</p>\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QVERIFY(writeEntryFile(dir.path(), "m.json", QString(), rich));
+    for (const QString &name :
+         {QStringLiteral("Foo.png"), QStringLiteral("bar.png"),
+          QStringLiteral("a b.png"), QStringLiteral("keep.png"),
+          QStringLiteral("meta.png"), QStringLiteral("stale.png")})
+      QVERIFY(writeAssetFile(dir.path(), name));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/Foo.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/bar.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/a b.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/keep.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/meta.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+  }
 };
 
 int main(int argc, char **argv) {

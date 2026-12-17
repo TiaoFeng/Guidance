@@ -126,11 +126,17 @@ inline bool collectAssetRefsFromEntryFiles(const QString &dataDir,
 // Delete regular files directly under <dataDir>/assets/ that no
 // scanned entry references. A file counts as referenced when its
 // full "assets/<name>" path is in the collected reference set OR
-// appears verbatim in any scanned source text (`sources` extends
-// the in-memory texts with the on-disk entry scan): filenames with
+// appears in any scanned source text (`sources` extends the
+// in-memory texts with the on-disk entry scan): filenames with
 // spaces or non-ASCII characters must survive even where the
 // extracting regex cannot represent them, so deletion requires the
-// conservative absence of the complete name everywhere.
+// conservative absence of the complete name everywhere. Both
+// comparisons are case-insensitive -- assets/foo.png in an entry
+// must protect Foo.png on a case-insensitive filesystem -- which
+// on a case-sensitive filesystem can only retain a file whose name
+// differs by case from a referenced one, never delete a live one.
+// Sources are checked one by one instead of being joined into one
+// large string, to keep the close-time memory peak down.
 // `sources` may be omitted when the caller has none beyond what
 // the on-disk entry scan collects. Symlinked files and directories
 // are left alone and never followed. Returns false -- deleting
@@ -146,7 +152,18 @@ inline bool removeUnreferencedAssets(const QString &dataDir,
   QStringList allSources = sources;
   if (!collectAssetRefsFromEntryFiles(dataDir, refs, &allSources))
     return false;
-  const QString joinedSources = allSources.join(QChar('\0'));
+  QSet<QString> foldedRefs;
+  foldedRefs.reserve(refs.size());
+  for (const QString &ref : refs)
+    foldedRefs.insert(ref.toCaseFolded());
+  auto isReferenced = [&](const QString &rel) {
+    if (foldedRefs.contains(rel.toCaseFolded()))
+      return true;
+    for (const QString &source : allSources)
+      if (source.contains(rel, Qt::CaseInsensitive))
+        return true;
+    return false;
+  };
   const QString assetsPath = QDir(dataDir).filePath("assets");
   const QFileInfo assetsInfo(assetsPath);
   if (assetsInfo.isSymLink())
@@ -161,7 +178,7 @@ inline bool removeUnreferencedAssets(const QString &dataDir,
     if (info.isSymLink() || !info.isFile())
       continue;
     const QString rel = QStringLiteral("assets/") + info.fileName();
-    if (!refs.contains(rel) && !joinedSources.contains(rel))
+    if (!isReferenced(rel))
       QFile::remove(info.absoluteFilePath());
   }
   return true;
