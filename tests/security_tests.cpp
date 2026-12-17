@@ -763,6 +763,55 @@ private slots:
              QSet<QString>());
   }
 
+  void backupNamesAreUniqueAndUntrackedEntriesCounted() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString stamp = QStringLiteral("20260102-030405-006");
+    QCOMPARE(uniqueStampedPath(dir.path(), QStringLiteral("diary.before-"),
+                               stamp, QStringLiteral(".json")),
+             QDir(dir.path()).filePath("diary.before-" + stamp + ".json"));
+    auto touch = [](const QString &path) {
+      QFile file(path);
+      return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+    };
+    QVERIFY(touch(QDir(dir.path()).filePath("diary.before-" + stamp +
+                                            ".json")));
+    QCOMPARE(uniqueStampedPath(dir.path(), QStringLiteral("diary.before-"),
+                               stamp, QStringLiteral(".json")),
+             QDir(dir.path()).filePath("diary.before-" + stamp + "-1.json"));
+    QVERIFY(touch(QDir(dir.path()).filePath("diary.before-" + stamp +
+                                            "-1.json")));
+    QCOMPARE(uniqueStampedPath(dir.path(), QStringLiteral("diary.before-"),
+                               stamp, QStringLiteral(".json")),
+             QDir(dir.path()).filePath("diary.before-" + stamp + "-2.json"));
+
+    QCOMPARE(backupTimestampText("diary.before-20260102-030405-006.json"),
+             QStringLiteral("2026-01-02 03:04:05.006"));
+    QCOMPARE(backupTimestampText("/some/dir/diary.before-20260102-030405-006-2.json"),
+             QStringLiteral("2026-01-02 03:04:05.006"));
+    QVERIFY(backupTimestampText("diary.before-x.json").isEmpty());
+    QVERIFY(backupTimestampText("diary.before-20261340-030405-006.json")
+                .isEmpty());
+    QVERIFY(backupTimestampText(QString()).isEmpty());
+
+    QVERIFY(writeEntryFile(dir.path(), "A.json", QStringLiteral("a")));
+    QVERIFY(writeEntryFile(dir.path(), "B.json", QStringLiteral("b")));
+    QVERIFY(writeEntryFile(dir.path(), "E.json", QStringLiteral("e")));
+    // Case differs from disk; B and E were created after the backup.
+    QCOMPARE(countUntrackedEntryFiles(
+                 dir.path(), QSet<QString>{QStringLiteral("entries/a.json")}),
+             2);
+    QCOMPARE(countUntrackedEntryFiles(
+                 dir.path(),
+                 QSet<QString>{QStringLiteral("entries/A.json"),
+                               QStringLiteral("entries/b.json"),
+                               QStringLiteral("entries/E.json")}),
+             0);
+    QCOMPARE(countUntrackedEntryFiles(QDir(dir.path()).filePath("missing"),
+                                      {}),
+             0);
+  }
+
   void entryFilenames() {
     QCOMPARE(entryBaseNameForTitle("关于 Foto"), QStringLiteral("Foto"));
     QCOMPARE(entryBaseNameForTitle("关于 CON"), QStringLiteral("CON_"));

@@ -340,6 +340,60 @@ inline QSet<QString> staleTrackedEntryFiles(const QSet<QString> &tracked,
   return stale;
 }
 
+// Entry files on disk that the tracked (loaded) set does not
+// reference, e.g. entries created after the backup a restored
+// index came from. Counted case-insensitively so recovery can
+// tell the user about them instead of silently ignoring them;
+// they are never deleted by tracked-only cleanup.
+inline int countUntrackedEntryFiles(const QString &dir,
+                                    const QSet<QString> &tracked) {
+  QSet<QString> folded;
+  for (const QString &rel : tracked)
+    folded.insert(QDir::cleanPath(rel).toCaseFolded());
+  int count = 0;
+  const QStringList names =
+      QDir(QDir(dir).filePath("entries")).entryList({"*.json"}, QDir::Files);
+  for (const QString &name : names)
+    if (!folded.contains(
+            (QStringLiteral("entries/") + name).toCaseFolded()))
+      ++count;
+  return count;
+}
+
+// First free <prefix><stamp>[-n]<suffix> path in dir: timestamped
+// backup/corrupt-index names stay unique even when two operations
+// land in the same millisecond (a plain QFile::copy/rename to an
+// existing destination would fail or overwrite instead).
+inline QString uniqueStampedPath(const QString &dir, const QString &prefix,
+                                 const QString &stamp,
+                                 const QString &suffix) {
+  QString dest = QDir(dir).filePath(prefix + stamp + suffix);
+  for (int n = 1; QFile::exists(dest); ++n)
+    dest = QDir(dir).filePath(
+        QStringLiteral("%1%2-%3%4").arg(prefix, stamp).arg(n).arg(suffix));
+  return dest;
+}
+
+// Human-readable timestamp of a diary.before-<stamp>[-n].json
+// backup file, for showing in the recovery dialog. Empty when the
+// name does not carry a parseable stamp.
+inline QString backupTimestampText(const QString &backupPath) {
+  static const QRegularExpression pattern(
+      QStringLiteral(R"(^diary\.before-(\d{8})-(\d{6})-(\d{3})(?:-\d+)?\.json$)"));
+  const QRegularExpressionMatch match =
+      pattern.match(QFileInfo(backupPath).fileName());
+  if (!match.hasMatch())
+    return {};
+  const QString date = match.captured(1), time = match.captured(2);
+  const QDateTime stamp(
+      QDate(date.left(4).toInt(), date.mid(4, 2).toInt(), date.right(2).toInt()),
+      QTime(time.left(2).toInt(), time.mid(2, 2).toInt(), time.right(2).toInt(),
+            match.captured(3).toInt()));
+  if (!stamp.isValid())
+    return {};
+  return stamp.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
+}
+
 // `used` holds case-folded relative paths so allocation stays unique
 // on case-insensitive filesystems. `unavailable` is the set of files
 // already present on disk (also case-folded by the caller, though
@@ -395,10 +449,8 @@ inline bool moveCorruptIndexAside(const QString &dir, const QString &indexPath,
     return true;
   const QString stamp =
       QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
-  QString dest = QDir(dir).filePath("diary.corrupt-" + stamp + ".json");
-  for (int n = 1; QFile::exists(dest); ++n)
-    dest = QDir(dir).filePath(
-        QStringLiteral("diary.corrupt-%1-%2.json").arg(stamp).arg(n));
+  const QString dest = uniqueStampedPath(dir, QStringLiteral("diary.corrupt-"),
+                                         stamp, QStringLiteral(".json"));
   QFile file(indexPath);
   if (!file.rename(dest)) {
     if (error)

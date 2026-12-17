@@ -613,8 +613,10 @@ public:
       return true;
     const QString stamp =
         QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
-    const QString dest =
-        QDir(dir).filePath("diary.before-" + stamp + ".json");
+    // Two saves in the same millisecond must not collide on (or
+    // fail because of) an existing backup name.
+    const QString dest = uniqueStampedPath(dir, QStringLiteral("diary.before-"),
+                                           stamp, QStringLiteral(".json"));
     if (!QFile::copy(path, dest))
       return false;
     const QStringList backups =
@@ -737,9 +739,14 @@ public:
                            ? QString()
                            : QStringLiteral("\n具体原因：") + loadFailure));
           QPushButton *restoreButton = nullptr;
-          if (!backup.isEmpty())
-            restoreButton =
-                box.addButton("恢复最近备份", QMessageBox::AcceptRole);
+          if (!backup.isEmpty()) {
+            const QString when = backupTimestampText(backup);
+            restoreButton = box.addButton(
+                when.isEmpty()
+                    ? QStringLiteral("恢复最近备份")
+                    : QStringLiteral("恢复最近备份（%1）").arg(when),
+                QMessageBox::AcceptRole);
+          }
           auto *rebuildButton =
               box.addButton("从词条文件重建", QMessageBox::AcceptRole);
           box.addButton("取消", QMessageBox::RejectRole);
@@ -769,6 +776,20 @@ public:
                                ? QString()
                                : QStringLiteral("原因：") + backupFailure +
                                      QStringLiteral("\n")));
+            } else {
+              // Entries created after this backup are not in its
+              // index: surface how many there are (they are kept,
+              // never deleted) instead of silently ignoring them.
+              const int untracked =
+                  countUntrackedEntryFiles(dir, trackedEntryFiles);
+              if (untracked > 0)
+                QMessageBox::information(
+                    this, "恢复备份",
+                    QStringLiteral("已从备份恢复索引。\n备份之后新建的 %1 "
+                                   "个词条文件未被该备份索引引用，它们不会"
+                                   "被删除；如需恢复它们，可在下次启动时"
+                                   "选择“从词条文件重建”。")
+                        .arg(untracked));
             }
           } else if (box.clickedButton() == rebuildButton) {
             // Same ordering as backup restore: rebuild fully first,
