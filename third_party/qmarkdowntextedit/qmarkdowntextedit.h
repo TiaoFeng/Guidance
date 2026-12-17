@@ -113,6 +113,10 @@ class QMarkdownTextEdit : public QPlainTextEdit {
     void setLineNumberEnabled(bool enabled);
 
    protected:
+    // Guidance hook (see PATCHES.md): factory for the syntax
+    // highlighter created in the constructor. Subclasses may return
+    // a MarkdownHighlighter subclass instead of the default.
+    virtual MarkdownHighlighter *createHighlighter(QTextDocument *doc);
     QTextCursor _textCursor;
     MarkdownHighlighter *_highlighter = nullptr;
     bool _highlightingEnabled;

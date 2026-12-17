@@ -40,11 +40,6 @@
 
 #include <QHash>
 
-// Guidance: runtime CJK monospace spacing for source-mode code
-// ranges (see applyMonoSpacing below). MonoMetrics::codeFontFor
-// lives in src/core/preferences.h.
-#include "monometrics.h"
-#include "preferences.h"
 
 // We enable QStringView with Qt 5.15.14
 // Note: QStringView::mid wasn't working correctly at least with 5.15.2
@@ -512,63 +507,10 @@ void MarkdownHighlighter::highlightBlock(const QString &text) {
     _highlightingFinished = true;
 }
 
-// Guidance addition: wide clusters inside this block's code ranges
-// (fenced/indented code blocks and inline code spans) receive the
-// absolute letter spacing MonoMetrics computes for the block's
-// effective code font, putting each wide glyph on exactly two
-// monospace cells. Runs inside highlightBlock, so only the block
-// being (re)highlighted is ever measured.
-void MarkdownHighlighter::applyMonoSpacing(const QString &text) {
-    if (text.isEmpty() || isCodeBlockEnd(currentBlockState()) ||
-        text.startsWith(QLatin1String("```")) ||
-        text.startsWith(QLatin1String("~~~")))
-        return;
-    const bool blockCode = isCodeBlock(currentBlockState()) ||
-                           currentBlockState() == CodeBlockIndented;
-    if (!blockCode && !text.contains(QLatin1Char('`')))
-        return;
-    bool anyNonAscii = false;
-    for (const QChar ch : text) {
-        if (ch.unicode() > 0x7F) {
-            anyNonAscii = true;
-            break;
-        }
-    }
-    if (!anyNonAscii)
-        return;
-
-    const auto fontForFormat = [this](const QTextCharFormat &f) {
-        return MonoMetrics::codeFontFor(
-            f, document() ? document()->defaultFont() : QFont());
-    };
-
-    QHash<QString, MonoMetrics::Adjustment> cache;
-    for (const auto &cluster : MonoMetrics::clusters(text)) {
-        if (!cluster.wide)
-            continue;
-        QTextCharFormat f = format(cluster.start);
-        if (!blockCode && !f.fontFixedPitch())
-            continue;
-        const QFont font = fontForFormat(f);
-        const QString key =
-            font.families().join(QChar(0x1f)) +
-            QLatin1Char('|') + QString::number(font.pointSizeF()) +
-            QLatin1Char('|') + text.mid(cluster.start, cluster.length);
-        auto cached = cache.find(key);
-        if (cached == cache.end()) {
-            cached = cache.insert(
-                key, MonoMetrics::adjustmentForFont(
-                         font, text.mid(cluster.start, cluster.length)));
-        }
-        if (!cached->valid || !cached->needsAdjustment)
-            continue;
-        f.setFontLetterSpacingType(QFont::AbsoluteSpacing);
-        f.setFontLetterSpacing(cached->letterSpacingPoints);
-        f.setProperty(MonoMeta::CjkSpacing, true);
-        setFormat(cluster.start, cluster.length, f);
-    }
-}
-
+// Guidance hook (see PATCHES.md): intentionally empty in the vendored
+// class. GuidanceMarkdownHighlighter in the application overrides
+// applyMonoSpacing to add runtime CJK monospace spacing.
+void MarkdownHighlighter::applyMonoSpacing(const QString &) {}
 void MarkdownHighlighter::setMarkdownHighlightingEnabled(bool enabled) {
     if (_markdownHighlightingEnabled == enabled) {
         return;

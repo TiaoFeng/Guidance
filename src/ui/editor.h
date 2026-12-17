@@ -1,5 +1,6 @@
 #pragma once
 #include "formatting.h"
+#include "guidance_highlighter.h"
 #include "office.h"
 #include "writing_page.h"
 #include <QFrame>
@@ -21,7 +22,7 @@ class Editor : public QFrame {
   WritingPage *page = new WritingPage;
   Formatting formatting{page};
   Office *office = new Office(page, &formatting);
-  QMarkdownTextEdit *source = new QMarkdownTextEdit;
+  QMarkdownTextEdit *source = new GuidanceSourceEdit;
   QStackedWidget *pages = new QStackedWidget;
   QToolBar *tools = new QToolBar;
   QToolBar *tableTools = new QToolBar;

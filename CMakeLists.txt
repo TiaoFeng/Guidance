@@ -32,6 +32,7 @@ add_library(guidance_core STATIC
     src/storage/diary_store.cpp
     src/ui/editor.cpp
     src/ui/formatting.cpp
+    src/ui/guidance_highlighter.cpp
     src/ui/office.cpp
     src/ui/tree.cpp
     src/ui/writing_page.cpp
