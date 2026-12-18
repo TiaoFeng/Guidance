@@ -19,7 +19,7 @@
   ```
 - 运行 `guidance_tests` 需要 Qt 与 ICU 的 `bin` 在 `PATH`；无头环境设置 `QT_QPA_PLATFORM=offscreen`。
 - `./build/guidance_tests -functions` 列出全部测试槽；`-o file,txt` 为每个套件写独立日志。
-- 测试基线：110 个槽中 98 通过、12 环境性跳过（Windows 符号链接权限、非 Unix 权限位、原生剪贴板不可用）；MSVC `/W4` 基线为 9 条既有警告。新增代码不得引入新警告。
+- 测试基线：113 个槽中 103 通过、10 环境性跳过（Windows 符号链接权限、非 Unix 权限位、原生剪贴板不可用）；MSVC `/W4` 基线为 9 条既有警告。新增代码不得引入新警告。
 - CI（`.github/workflows/ci.yml`、`lint.yml`）要求 Windows 与 Linux 作业通过，并用 actionlint 检查 workflow；workflow 环境细节见 `docs/development.md`。
 
 ## 代码与安全约束
