@@ -177,9 +177,17 @@ jobs:
           # unversioned .so symlinks (libGL.so, libGLX.so, libOpenGL.so).
           # Qt6GuiPrivate's FindXKB needs xkbcommon/xkbcommon.h and
           # libxkbcommon.so from libxkbcommon-dev.
+          # The offscreen tests never load Qt's xcb platform plugin, but
+          # release packaging makes linuxdeploy-plugin-qt deploy libqxcb.so
+          # and resolve its NEEDED libraries; without these runtime packages
+          # deployment fails (e.g. missing libxkbcommon-x11.so.0).
           sudo apt-get install -y libicu-dev fonts-dejavu-core ninja-build \
             libgl1 libegl1 libgl-dev libglx-dev libopengl-dev libegl-dev \
-            libxkbcommon0 libxkbcommon-dev libdbus-1-3
+            libxkbcommon0 libxkbcommon-dev libdbus-1-3 \
+            libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
+            libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 \
+            libxcb-xinput0 libxcb-xkb1
 
       # Restore and save are split for the same reason as in the Windows
       # job: actions/cache's post step only uploads when the whole job
