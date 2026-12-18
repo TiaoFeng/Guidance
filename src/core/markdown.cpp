@@ -41,11 +41,21 @@ QList<QTextTable *> tables(QTextDocument *doc) {
   return result;
 }
 
+// A raw fixed width from a QTextLength (HTML import or crafted
+// metadata) clamped to the accepted column range before it can
+// reach an int sum anywhere downstream.
+static int boundedColumnWidthValue(double raw) {
+  if (!std::isfinite(raw))
+    return 0;
+  return qBound(0, qRound(qBound(0.0, raw, double(kMaxTableColumnWidth))),
+                kMaxTableColumnWidth);
+}
+
 QList<QTextLength> constraintsFromWidths(const QList<int> &widths,
                                                 int columns) {
   QList<QTextLength> sizes;
   for (int i = 0; i < columns; ++i) {
-    const int w = widths.value(i);
+    const int w = qBound(0, widths.value(i), kMaxTableColumnWidth);
     sizes << (w > 0 ? QTextLength(QTextLength::FixedLength, w)
                     : QTextLength(QTextLength::PercentageLength,
                                   columns > 0 ? 100.0 / columns : 100.0));
@@ -76,10 +86,20 @@ QStringList encodeConstraints(const QList<QTextLength> &constraints) {
 QList<QTextLength> decodeConstraints(const QStringList &tokens) {
   QList<QTextLength> constraints;
   for (const QString &token : tokens) {
+    // Strict token grammar: exactly "F:<fixed>" or "P:<percent>"
+    // (the forms encodeConstraints produces), finite, non-negative,
+    // and within the range the matching width kind can mean --
+    // a fixed column at most kMaxTableColumnWidth, a percentage
+    // at most 100. Anything else discards the whole list.
+    if (token.size() < 3 || token.at(1) != QChar(':') ||
+        (token.at(0) != QChar('F') && token.at(0) != QChar('P')))
+      return {};
     bool ok = false;
     const double raw = token.mid(2).toDouble(&ok);
-    if (token.size() < 3 || token.at(1) != QChar(':') || !ok ||
-        !std::isfinite(raw) || raw < 0)
+    const double limit = token.at(0) == QChar('F')
+                             ? double(kMaxTableColumnWidth)
+                             : 100.0;
+    if (!ok || !std::isfinite(raw) || raw < 0 || raw > limit)
       return {};
     constraints << QTextLength(
         token.at(0) == QChar('F') ? QTextLength::FixedLength
@@ -204,7 +224,9 @@ void layoutTable(QTextTable *table, const QList<int> &widths,
 QList<int> widths(QTextTable *table) {
   QList<int> result;
   for (auto w : table->format().columnWidthConstraints())
-    result << (w.type() == QTextLength::FixedLength ? qRound(w.rawValue()) : 0);
+    result << (w.type() == QTextLength::FixedLength
+                   ? boundedColumnWidthValue(w.rawValue())
+                   : 0);
   return result;
 }
 
@@ -214,7 +236,7 @@ QList<int> storedWidths(QTextTable *table) {
     QList<int> result;
     for (const auto &length : original)
       result << (length.type() == QTextLength::FixedLength
-                     ? qRound(length.rawValue())
+                     ? boundedColumnWidthValue(length.rawValue())
                      : 0);
     return result;
   }
@@ -224,6 +246,11 @@ QList<int> storedWidths(QTextTable *table) {
 QList<int> fitTableWidths(QList<int> widths, int availableWidth) {
   if (availableWidth <= 0 || widths.isEmpty())
     return widths;
+  // Accepted widths only: clamping here keeps every downstream
+  // sum, average and excess computation far from int overflow,
+  // whatever a caller scraped together.
+  for (int &w : widths)
+    w = qBound(0, w, kMaxTableColumnWidth);
   qint64 positiveSum = 0;
   int positiveCount = 0;
   for (int w : widths)
@@ -435,8 +462,11 @@ void read(QTextDocument *doc, QString source) {
       const auto values = sizes.at(n).toArray();
       if (!values.isEmpty()) {
         padding = qBound(0, values.at(0).toInt(5), 60);
-        for (int i = 1; i < values.size(); ++i)
-          w << qBound(0, values.at(i).toInt(), 4000);
+        // Only the table's actual columns are read: a crafted
+        // sizes row with thousands of surplus entries must not
+        // allocate a width list to match.
+        for (int i = 1; i < values.size() && i <= table->columns(); ++i)
+          w << qBound(0, values.at(i).toInt(), kMaxTableColumnWidth);
       }
     }
     ++n;

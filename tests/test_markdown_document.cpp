@@ -1068,6 +1068,88 @@ private slots:
     }
   }
 
+
+  void tableConstraintDecodingIsStrictAndWidthsAreBounded() {
+    const auto valid = Markdown::decodeConstraints(
+        {QStringLiteral("F:100"), QStringLiteral("P:33.5")});
+    QCOMPARE(valid.size(), 2);
+    QCOMPARE(valid.at(0).type(), QTextLength::FixedLength);
+    QCOMPARE(valid.at(0).rawValue(), 100.0);
+    QCOMPARE(valid.at(1).type(), QTextLength::PercentageLength);
+    QCOMPARE(valid.at(1).rawValue(), 33.5);
+    QVERIFY(Markdown::decodeConstraints({}).isEmpty());
+    const QStringList malformed = {
+        QStringLiteral("X:50"),   QStringLiteral("f:50"),
+        QStringLiteral("F:-1"),   QStringLiteral("P:-0.5"),
+        QStringLiteral("F:4001"), QStringLiteral("P:101"),
+        QStringLiteral("F:1e999"), QStringLiteral("F:"),
+        QStringLiteral("F"),      QStringLiteral(":100"),
+        QStringLiteral("F:abc"),  QStringLiteral("F100"),
+        QStringLiteral("P:1000000000")};
+    for (const QString &token : malformed)
+      QVERIFY2(Markdown::decodeConstraints({token}).isEmpty(),
+               qPrintable(token));
+    // One bad token discards the whole list, never a partial one.
+    QVERIFY(Markdown::decodeConstraints({QStringLiteral("F:100"),
+                                         QStringLiteral("X:1")})
+                .isEmpty());
+    // Boundary values are accepted.
+    QCOMPARE(Markdown::decodeConstraints({QStringLiteral("F:4000"),
+                                          QStringLiteral("P:100")})
+                 .size(),
+             2);
+
+    // Widths built from the accepted range stay in it.
+    QCOMPARE(Markdown::encodeConstraints(
+                 Markdown::constraintsFromWidths({9999, -3}, 2)),
+             QStringList({QStringLiteral("F:4000"),
+                          QStringLiteral("P:50")}));
+
+    // Raw fixed lengths far outside the range (as HTML import
+    // can produce) clamp to the accepted column range instead of
+    // overflowing downstream int sums.
+    QTextDocument doc;
+    Markdown::read(&doc, "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n");
+    auto *table = Markdown::tables(&doc).at(0);
+    const QList<QTextLength> huge{
+        QTextLength(QTextLength::FixedLength, 2e9),
+        QTextLength(QTextLength::FixedLength, -5.0),
+        QTextLength(QTextLength::PercentageLength, 1e9)};
+    Markdown::applyConstraints(table, huge);
+    QCOMPARE(Markdown::widths(table), QList<int>({4000, 0, 0}));
+    Markdown::setOriginalConstraints(table, huge);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({4000, 0, 0}));
+
+    // The fitter itself clamps its inputs the same way.
+    const QList<int> fitted =
+        Markdown::fitTableWidths({2000000000, 2000000000}, 300);
+    QCOMPARE(fitted.size(), 2);
+    qint64 fittedSum = 0;
+    for (int w : fitted) {
+      QVERIFY(w >= 30 && w <= 4000);
+      fittedSum += w;
+    }
+    QCOMPARE(fittedSum, qint64(300));
+  }
+
+
+  void markdownTableSizesAreLimitedToColumnCount() {
+    // Thousands of surplus size entries must not change the
+    // layout (and, in the reader, are not even iterated over).
+    QString extras;
+    for (int i = 0; i < 5000; ++i)
+      extras += QStringLiteral(",777");
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                   "<!--guidance-tables:[[5,111,222" +
+                       extras + QStringLiteral("]]-->\n"));
+    const auto tables = Markdown::tables(&doc);
+    QCOMPARE(tables.size(), 1);
+    QCOMPARE(Markdown::widths(tables.at(0)), QList<int>({111, 222}));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("1")));
+  }
+
 };
 
 QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }

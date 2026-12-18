@@ -113,6 +113,12 @@ QList<int> storedWidths(QTextTable *table);
 // Smallest width a column is shrunk to when a table must fit a
 // narrower area; the drag-to-resize boundary uses the same floor.
 inline constexpr int kMinimumTableColumnWidth = 30;
+// Largest fixed column width any entry point accepts. This is
+// the table dialog's spinbox maximum and the clamp the
+// guidance-tables metadata already applied on read; widths
+// arriving via HTML/QTextLength raw values beyond it are clamped
+// here so width sums downstream can never overflow an int.
+inline constexpr int kMaxTableColumnWidth = 4000;
 // Compress widths proportionally only when their total exceeds the
 // available width. Widths that already fit -- including automatic
 // (zero) columns and positive totals at or below the available
