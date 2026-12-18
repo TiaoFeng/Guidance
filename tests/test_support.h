@@ -11,6 +11,7 @@
 #include "monometrics.h"
 #include "path_utils.h"
 #include "preferences.h"
+#include "stale_lock.h"
 #include "tree.h"
 #include "undohistory.h"
 #include <QDir>

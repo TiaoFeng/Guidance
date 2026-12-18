@@ -1020,6 +1020,28 @@ private slots:
     QVERIFY(!QFile::exists(store.indexPath()));
   }
 
+
+  void staleLockFileDecision() {
+    // Known-live owner: never stale, however old the file looks.
+    QVERIFY(!lockFileIsStale(true, true, true, 999999, 30000));
+    // Known-dead owner (the Linux /proc fast path): stale at once.
+    QVERIFY(lockFileIsStale(true, true, false, 0, 30000));
+    QVERIFY(lockFileIsStale(true, true, false, 999999, 30000));
+    // Lock info present but no liveness knowledge (non-Linux):
+    // the owner is presumed alive.
+    QVERIFY(!lockFileIsStale(true, false, false, 999999, 30000));
+    // No lock info: a fresh lock file belongs to a process that
+    // is starting up (it has not written its pid yet) and must
+    // not be removed from under it.
+    QVERIFY(!lockFileIsStale(false, false, false, 0, 30000));
+    QVERIFY(!lockFileIsStale(false, false, false, 1000, 30000));
+    QVERIFY(!lockFileIsStale(false, false, false, 30000, 30000));
+    QVERIFY(lockFileIsStale(false, false, false, 30001, 30000));
+    // Missing/unreadable lock file (negative age): nothing left
+    // to protect, the retry after removal decides.
+    QVERIFY(lockFileIsStale(false, false, false, -1, 30000));
+  }
+
 };
 
 QObject *createStorageRecoveryTests() { return new StorageRecoveryTests; }
