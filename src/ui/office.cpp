@@ -8,11 +8,25 @@
 #include "monometrics.h"
 #include "path_utils.h"
 #include "preferences.h"
-#include "undohistory.h"
-#include "writing_page.h"
 #include <QSvgRenderer>
 #include <QtWidgets>
 #include <memory>
+
+void applyInterfaceStyle(const QString &key) {
+    preferences().setValue("style", key);
+    preferences().sync();
+    const QString target = key.isEmpty() ? systemStyleName() : key;
+    if (target.isEmpty())
+      return;
+    QString match;
+    for (const QString &candidate : QStyleFactory::keys())
+      if (candidate.compare(target, Qt::CaseInsensitive) == 0) {
+        match = candidate;
+        break;
+      }
+    if (auto *style = QStyleFactory::create(match.isEmpty() ? target : match))
+      QApplication::setStyle(style);
+  }
 
 void ElidedLineEdit::paintEvent(QPaintEvent *event) {
     if (hasFocus()) {
@@ -1275,21 +1289,22 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
     table->addAction(commands["表格"]);
     table->addSeparator();
     table->addActions(tables->actions());
-    auto *mergeCells = table->addAction(
-        image("edit-table-cell-merge"), "合并选中单元格", this, [this] {
-          auto c = page->textCursor();
-          if (auto *t = c.currentTable(); t && c.hasComplexSelection())
-            t->mergeCells(c);
-        });
+    table->addAction(image("edit-table-cell-merge"), "合并选中单元格",
+                     this, [this] {
+                       auto c = page->textCursor();
+                       if (auto *t = c.currentTable();
+                           t && c.hasComplexSelection())
+                         t->mergeCells(c);
+                     });
 
-    auto *splitCells = table->addAction(image("edit-table-cell-split"),
-                                        "拆分合并的单元格", this, [this] {
-                                          auto c = page->textCursor();
-                                          if (auto *t = c.currentTable()) {
-                                            auto cell = t->cellAt(c);
-                                            t->splitCell(cell.row(), cell.column(), 1, 1);
-                                          }
-                                        });
+    table->addAction(image("edit-table-cell-split"), "拆分合并的单元格",
+                     this, [this] {
+                       auto c = page->textCursor();
+                       if (auto *t = c.currentTable()) {
+                         auto cell = t->cellAt(c);
+                         t->splitCell(cell.row(), cell.column(), 1, 1);
+                       }
+                     });
 
     table->addAction("单元格底色…", this, [this] {
       auto c = page->textCursor();

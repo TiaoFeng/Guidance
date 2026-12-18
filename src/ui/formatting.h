@@ -21,7 +21,6 @@ class Formatting {
   static QSpinBox *number(int low, int high, int value, QString suffix = {});
   static QDialogButtonBox *buttons(QDialog &dialog, QFormLayout *form);
 public:
-  static QString saveAsset(const QImage &image);
   explicit Formatting(QTextEdit *view);
 
   void changeSelection(std::function<void(QTextCharFormat &)> update);

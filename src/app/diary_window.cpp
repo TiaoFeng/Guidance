@@ -9,7 +9,7 @@
 
 void Diary::changed() {
     dirty = true;
-    timer.start(350);
+    timer.start(kAutosaveDelayMs);
   }
 
 bool Diary::save() {
@@ -45,7 +45,7 @@ void Diary::select(Item *item) {
 
 void Diary::add(Item *parent) {
     auto *item =
-        DiaryStore::createEntry(parent ? parent : tree->invisibleRootItem(), "");
+        store.createEntry(parent ? parent : tree->invisibleRootItem(), "");
     if (parent) {
       tree->expandItem(parent);
       tree->scrollToItem(item);
@@ -159,7 +159,7 @@ bool Diary::eventFilter(QObject *watched, QEvent *event) {
         for (QWidget *p = widget; p && p != this; p = p->parentWidget()) {
           if (qobject_cast<QToolBar *>(p)) {
             if (isVisible())
-              layoutTimer.start(150);
+              layoutTimer.start(kLayoutSaveDelayAfterReleaseMs);
             break;
           }
         }
@@ -237,6 +237,11 @@ void Diary::closeEvent(QCloseEvent *event) {
 
 Diary::Diary(const QString &dir)
       : store(dir), lock(dir + "/diary.lock") {
+    // Entry nodes belong to the UI layer; storage creates them
+    // only through this factory (app -> ui -> storage).
+    store.setEntryFactory([](Item *parent, const QString &title) {
+      return new Entry(parent, title);
+    });
     setWindowTitle("Guidance");
     resize(1150, 680);
     setMenuBar(text->takeMenuBar());
@@ -289,15 +294,15 @@ Diary::Diary(const QString &dir)
     for (auto *bar : text->toolbars()) {
       connect(bar, &QToolBar::topLevelChanged, this, [this] {
         if (isVisible())
-          layoutTimer.start(120);
+          layoutTimer.start(kLayoutSaveDelayMs);
       });
       connect(bar, &QToolBar::orientationChanged, this, [this] {
         if (isVisible())
-          layoutTimer.start(120);
+          layoutTimer.start(kLayoutSaveDelayMs);
       });
       connect(bar, &QToolBar::visibilityChanged, this, [this] {
         if (isVisible())
-          layoutTimer.start(120);
+          layoutTimer.start(kLayoutSaveDelayMs);
       });
     }
     qApp->installEventFilter(this);
@@ -585,7 +590,7 @@ bool Diary::start() {
         changed();
       }
     } else {
-      DiaryStore::createEntry(tree->invisibleRootItem(), "今天");
+      store.createEntry(tree->invisibleRootItem(), "今天");
     }
     tree->sortAbout();
     tree->expandAll();

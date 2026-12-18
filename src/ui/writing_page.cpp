@@ -297,7 +297,8 @@ void WritingPage::resizeTableTo(const QPoint &pos) {
       widths = Markdown::fitTableWidths(
           widths, qRound(document()->textWidth()));
     Markdown::layoutTable(dragTable, widths,
-                          qRound(dragTable->format().cellPadding()));
+                          qRound(dragTable->format().cellPadding()),
+                          palette().mid());
     edit.endEditBlock();
     viewport()->update();
   }

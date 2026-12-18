@@ -1,8 +1,6 @@
 #include "markdown.h"
-#include <QApplication>
 #include <QDir>
 #include <QJsonArray>
-#include <QPalette>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -194,13 +192,13 @@ void restoreImageSizes(QTextDocument *doc) {
 }
 
 void layoutTable(QTextTable *table, const QList<int> &widths,
-                        int padding) {
+                        int padding, const QBrush &borderBrush) {
   auto f = table->format();
   f.setHeaderRowCount(1);
   f.setBorderCollapse(false);
   f.setBorder(1);
   f.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
-  f.setBorderBrush(QApplication::palette().mid());
+  f.setBorderBrush(borderBrush);
   f.setCellPadding(padding);
   f.setCellSpacing(0);
   const QList<QTextLength> sizes =
@@ -213,7 +211,7 @@ void layoutTable(QTextTable *table, const QList<int> &widths,
       auto cell = table->cellAt(r, col);
       auto fmt = cell.format().toTableCellFormat();
       fmt.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
-      fmt.setBorderBrush(QApplication::palette().mid());
+      fmt.setBorderBrush(borderBrush);
       fmt.setBorder(0);
       fmt.setRightBorder(1);
       fmt.setBottomBorder(1);

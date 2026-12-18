@@ -31,6 +31,10 @@ class Editor : public QFrame {
   QToolBar *sourceExtraTools = nullptr;
   QToolButton *modeButton = nullptr;
   QAction *language = nullptr;
+  // Debounce intervals for the outline rebuild and for
+  // rich/source serialization (see flushPendingEdits).
+  static constexpr int kOutlineDebounceMs = 120;
+  static constexpr int kSerializeDebounceMs = 120;
   QTimer outlineTimer;
   // Rich/source serialization is debounced: textChanged only marks
   // the visible document dirty, and a single 120ms timer coalesces

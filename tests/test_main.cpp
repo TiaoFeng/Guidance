@@ -2,9 +2,15 @@
 #include <QApplication>
 #include <QFile>
 #include <QMetaMethod>
+#include <QStandardPaths>
 #include <QTest>
 
 int main(int argc, char **argv) {
+  // Test-mode standard locations from the start (this must be
+  // set before the application object exists to take effect):
+  // nothing in the suites may resolve paths into the real
+  // user's AppData/home locations.
+  QStandardPaths::setTestModeEnabled(true);
   // Keep preferences() inside a throwaway profile: widget
   // constructors read and write settings, and tests must never
   // depend on, or mutate, the real user's configuration.
@@ -65,6 +71,18 @@ int main(int argc, char **argv) {
   int status = 0;
   for (const Suite &suite : suites) {
     QObject *object = suite.create();
+    // Default data directory inside a throwaway temp dir for
+    // this suite, restored afterwards: fixtures that point
+    // dataDirectory() at their own temp dir (RestoreDir) layer
+    // on top of this, and suites that do not opt in still never
+    // touch the real ~/.Guidance or AppData directory.
+    QTemporaryDir suiteDataDir;
+    if (!suiteDataDir.isValid()) {
+      delete object;
+      return 1;
+    }
+    const QString savedDataDir = dataDirectory();
+    dataDirectory() = suiteDataDir.path();
     // Give each suite its own -o log file; sharing one would leave
     // only the last suite's results on disk.
     QVector<QByteArray> storage;
@@ -92,6 +110,7 @@ int main(int argc, char **argv) {
       args.append(storage.last().data());
     }
     status |= QTest::qExec(object, args.size(), args.data()) != 0;
+    dataDirectory() = savedDataDir;
     delete object;
   }
   return status;

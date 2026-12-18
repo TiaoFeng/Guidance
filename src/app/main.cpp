@@ -1,4 +1,5 @@
 #include "diary_window.h"
+#include "office.h"
 #include "preferences.h"
 #include <QApplication>
 #include <QDir>

@@ -23,8 +23,10 @@ src/
     image_utils.{h,cpp}       # 图片解码上限、GuidanceDocument、导出校验
                               #   与嵌入、剪贴板 data: 图片、MIME
     entry_files.h             # 词条命名、分配、备份排序与恢复辅助
+    size_limits.h             # 共享大小上限（JSON/粘贴/Rich 元数据/备份）
+    stale_lock.h              # 锁文件过期判定（纯函数）
   storage/
-    diary_store.{h,cpp}       # DiaryStore：索引/词条读写、备份与恢复
+    diary_store.{h,cpp}       # DiaryStore：索引/词条读写、备份与恢复（Entry 节点经工厂回调创建）
     assetrefs.{h,cpp}         # 素材引用收集与清理
   ui/
     writing_page.{h,cpp}      # WritingPage（拖拽、表格/图片、CJK 派生状态）
@@ -79,9 +81,11 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 ```
 
 测试入口为 `guidance_tests`，`ctest` 名称同为 `guidance_tests`；
-`test_main.cpp` 统一设置临时 `QSettings` 路径，并断言 `:/icons`
-与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
-枚举全部测试槽（当前 115 个），`-o file,txt` 为每个套件写单独
+`test_main.cpp` 统一设置临时 `QSettings` 路径、启用
+`QStandardPaths` 测试模式，并为每个套件把默认
+`dataDirectory()` 指向新的临时目录（套件结束恢复），再断言
+`:/icons` 与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
+枚举全部测试槽（当前 128 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。运行 `guidance_tests` 需要 Qt 与
 ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
@@ -89,22 +93,23 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 115 个槽中 105 通过、10 跳过
+当前基线为 128 个槽中 118 通过、10 跳过
 （另含每套件 `initTestCase`/`cleanupTestCase`）。
 
-符号链接用例默认在无权限环境中跳过。CI 设置
-`GUIDANCE_REQUIRE_SYMLINK_TESTS=1`，此时创建失败会直接 `QFAIL`，
-不再静默跳过。Windows 本地需要完整覆盖符号链接用例时，先用普通
-权限编译，再以管理员身份打开终端并只运行测试：
+符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
+测试步骤都设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1`，此时创建
+失败会直接 `QFAIL`，不再静默跳过。Windows 测试 helper 建链时
+先带 `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE`，所以开启
+开发者模式后可先以普通权限跑严格模式验证：
 
 ```powershell
 $env:GUIDANCE_REQUIRE_SYMLINK_TESTS = "1"
 ctest --test-dir build --output-on-failure
 ```
 
-不要以管理员身份运行 CMake 构建、编辑器或长期开发终端。若终端
-没有管理员权限，严格模式会在创建符号链接处明确失败并提示所需
-权限。
+普通权限下仍建不了链（未开开发者模式）时，再用管理员身份
+打开终端并只运行上面的测试，不要以管理员身份运行 CMake
+构建、编辑器或长期开发终端。
 
 ## 分支模型
 
@@ -254,15 +259,13 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 
 ## 构建警告基线
 
-全新 Release 构建（MSVC `/W4`）当前输出 9 条警告、0 错误，
+全新 Release 构建（MSVC `/W4`）当前输出 7 条警告、0 错误，
 均为既有存量（头文件实现与 vendored 上游代码中同名变量），
 不属于新增代码。基线清单：
 
 - `src/ui/editor.cpp:328` C4458 `scale` 隐藏成员；
-- `src/ui/office.cpp:355` C4458 `data` 隐藏成员，
-  `:1277/:1284` C4189 `mergeCells`/`splitCells` 未使用局部
-  变量（表格合并/拆分 QAction 就地创建，指针未保存）；
-- `src/ui/writing_page.cpp:1040/:1045` C4458 `data` 隐藏成员；
+- `src/ui/office.cpp:370` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1087/:1092` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
