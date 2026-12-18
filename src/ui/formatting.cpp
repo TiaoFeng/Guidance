@@ -727,7 +727,16 @@ void Formatting::picture(QImage image, QTextCursor target) {
     format.setHeight(h->value());
     format.clearProperty(ImageMeta::WantedWidth);
     format.clearProperty(ImageMeta::WantedHeight);
+    target.beginEditBlock();
     target.insertImage(format);
+    // A newly inserted image at the end of a block (standalone/empty
+    // paragraph, or appended to trailing text) gets a paragraph after
+    // it so the caret is already in a writable line below the image.
+    // Inline insertion before existing text stays inline; editing an
+    // existing image keeps the block structure untouched.
+    if (!editing && target.atBlockEnd())
+      target.insertBlock();
+    target.endEditBlock();
     page->setTextCursor(target);
   }
 

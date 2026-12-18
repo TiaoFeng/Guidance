@@ -1,5 +1,123 @@
 #include "test_support.h"
 #include <QtTest>
+#include <QApplication>
+#include <QDialog>
+#include <QMenu>
+#include <QTimer>
+#include <memory>
+
+namespace {
+int imageCount(QTextDocument *doc) {
+  int count = 0;
+  for (auto b = doc->begin(); b.isValid(); b = b.next())
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto format = it.fragment().charFormat();
+      if (!format.isImageFormat())
+        continue;
+      count += it.fragment().text().count(QChar::ObjectReplacementCharacter);
+    }
+  return count;
+}
+
+int imagePositionIn(QTextDocument *doc) {
+  for (auto b = doc->begin(); b.isValid(); b = b.next())
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      if (it.fragment().charFormat().isImageFormat())
+        return it.fragment().position();
+    }
+  return -1;
+}
+
+QRect imageDisplayRect(QTextEdit *page, int pos) {
+  QTextCursor a(page->document()), b(page->document());
+  a.setPosition(pos);
+  b.setPosition(pos + 1);
+  const QRect r1 = page->cursorRect(a);
+  const QRect r2 = page->cursorRect(b);
+  const int width = qMax(1, r2.left() - r1.left());
+  const int height = qMax(1, qMax(r1.height(), r2.height()));
+  return QRect(r1.left(), r1.top(), width, height);
+}
+
+void dragMouse(QWidget *viewport, const QPoint &from, const QPoint &to,
+               int steps = 1) {
+  QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, from);
+  for (int i = 1; i <= steps; ++i) {
+    const QPoint p(
+        qRound(from.x() + (to.x() - from.x()) * double(i) / steps),
+        qRound(from.y() + (to.y() - from.y()) * double(i) / steps));
+    QTest::mouseMove(viewport, p);
+    QCoreApplication::processEvents();
+  }
+  QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, to);
+  QCoreApplication::processEvents();
+}
+
+void scheduleAcceptNextDialog() {
+  auto *timer = new QTimer;
+  timer->setInterval(5);
+  QObject::connect(timer, &QTimer::timeout, timer, [timer] {
+    auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+    if (!dialog)
+      return;
+    timer->stop();
+    timer->deleteLater();
+    dialog->accept();
+  });
+  timer->start();
+  QTimer::singleShot(2000, timer, [timer] {
+    if (timer->isActive()) {
+      timer->stop();
+      timer->deleteLater();
+    }
+  });
+}
+
+bool triggerContextMenuAction(QWidget *target, const QPoint &pos,
+                              const QString &text) {
+  auto fired = std::make_shared<bool>(false);
+  auto *timer = new QTimer;
+  timer->setInterval(5);
+  QObject::connect(timer, &QTimer::timeout, timer,
+                   [timer, text, fired] {
+                     auto *menu = qobject_cast<QMenu *>(
+                         QApplication::activePopupWidget());
+                     if (!menu) {
+                       for (QWidget *widget : QApplication::allWidgets()) {
+                         auto *candidate = qobject_cast<QMenu *>(widget);
+                         if (candidate && candidate->isVisible()) {
+                           menu = candidate;
+                           break;
+                         }
+                       }
+                     }
+                     if (!menu)
+                       return;
+                     for (QAction *action : menu->actions()) {
+                       if (action->text() != text)
+                         continue;
+                       *fired = true;
+                       timer->stop();
+                       timer->deleteLater();
+                       action->trigger();
+                       menu->close();
+                       return;
+                     }
+                     timer->stop();
+                     timer->deleteLater();
+                     menu->close();
+                   });
+  timer->start();
+  const QPoint globalPos = target->mapToGlobal(pos);
+  QContextMenuEvent event(QContextMenuEvent::Mouse, pos, globalPos);
+  QApplication::sendEvent(target, &event);
+  if (!*fired) {
+    timer->stop();
+    timer->deleteLater();
+  }
+  return *fired;
+}
+} // namespace
 
 namespace {
 struct ColorPrefsGuard {
@@ -890,6 +1008,668 @@ private slots:
       QVERIFY(htmlFlavor.contains(QStringLiteral("ExplicitSerif")));
       QVERIFY(guidance.contains(QStringLiteral("ExplicitSerif")));
     }
+  }
+
+  void imageMoveDragPreservesFormatAndUndo() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(120, 80, QImage::Format_ARGB32);
+    pixels.fill(QColor("#336699"));
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/move.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    doc->setPlainText(QStringLiteral("Alpha\nBeta\nGamma"));
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/move.png"));
+    format.setWidth(120);
+    format.setHeight(80);
+    format.setProperty(QTextFormat::ImageAltText, QStringLiteral("alt text"));
+    format.setProperty(ImageMeta::Original, QStringLiteral("assets/move.png"));
+    format.setProperty(ImageMeta::Rotation, 90.0);
+    format.setProperty(ImageMeta::WantedWidth, 120.0);
+    format.setProperty(ImageMeta::WantedHeight, 80.0);
+    QTextCursor insert(doc->findBlockByNumber(0));
+    insert.movePosition(QTextCursor::EndOfBlock);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(imagePositionIn(doc), 5);
+    auto checkImage = [&]() {
+      const int pos = imagePositionIn(doc);
+      QVERIFY(pos >= 0);
+      const auto img = charFormatAt(doc, pos).toImageFormat();
+      QCOMPARE(img.name(), QStringLiteral("assets/move.png"));
+      QCOMPARE(img.width(), 120.0);
+      QCOMPARE(img.height(), 80.0);
+      QCOMPARE(img.stringProperty(QTextFormat::ImageAltText),
+               QStringLiteral("alt text"));
+      QCOMPARE(img.property(ImageMeta::Original).toString(),
+               QStringLiteral("assets/move.png"));
+      QCOMPARE(img.property(ImageMeta::Rotation).toDouble(), 90.0);
+      QCOMPARE(img.property(ImageMeta::WantedWidth).toDouble(), 120.0);
+      QCOMPARE(img.property(ImageMeta::WantedHeight).toDouble(), 80.0);
+      const QImage resource =
+          doc->resource(QTextDocument::ImageResource,
+                        QUrl(QStringLiteral("assets/move.png")))
+              .value<QImage>();
+      QCOMPARE(resource.size(), QSize(120, 80));
+    };
+    checkImage();
+    const int stepsBefore = doc->availableUndoSteps();
+
+    // A simple click without dragging selects the image only.
+    const QPoint imageCenter = imageDisplayRect(&page, 5).center();
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      imageCenter);
+    QCoreApplication::processEvents();
+    QVERIFY(page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().selectionStart(), 5);
+    QCOMPARE(page.textCursor().selectionEnd(), 6);
+    QCOMPARE(imagePositionIn(doc), 5);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+
+    // Move to the end of the Beta block.
+    QTextCursor betaEnd(doc->findBlockByNumber(1));
+    betaEnd.movePosition(QTextCursor::EndOfBlock);
+    const QPoint betaEndPoint =
+        page.cursorRect(betaEnd).center() + QPoint(3, 0);
+    dragMouse(page.viewport(), imageCenter, betaEndPoint, 3);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("Alpha"));
+    QCOMPARE(doc->findBlockByNumber(1).text(),
+             QStringLiteral("Beta") + QChar(QChar::ObjectReplacementCharacter));
+    checkImage();
+    QCOMPARE(page.textCursor().selectionStart(), imagePositionIn(doc));
+    QCOMPARE(page.textCursor().selectionEnd(), imagePositionIn(doc) + 1);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->findBlockByNumber(0).text(),
+             QStringLiteral("Alpha") + QChar(QChar::ObjectReplacementCharacter));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("Beta"));
+    QCOMPARE(imagePositionIn(doc), 5);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    checkImage();
+
+    // Move before the Gamma paragraph.
+    const QPoint centerNow = imageDisplayRect(&page, 5).center();
+    QTextCursor gammaStart(doc->findBlockByNumber(2));
+    const QRect gammaRect = page.cursorRect(gammaStart);
+    const QPoint gammaPoint(gammaRect.left() + 1, gammaRect.center().y());
+    dragMouse(page.viewport(), centerNow, gammaPoint, 2);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->findBlockByNumber(2).text(),
+             QString(QChar(QChar::ObjectReplacementCharacter)) +
+                 QStringLiteral("Gamma"));
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("Alpha"));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("Beta"));
+    checkImage();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imagePositionIn(doc), 5);
+    checkImage();
+
+    // Move to the end of the document (end of the last paragraph).
+    QTextCursor docEnd(doc->lastBlock());
+    docEnd.movePosition(QTextCursor::EndOfBlock);
+    const QRect endRect = page.cursorRect(docEnd);
+    const QPoint endPoint(endRect.left() + 3, endRect.center().y());
+    dragMouse(page.viewport(), imageDisplayRect(&page, 5).center(), endPoint,
+              3);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->lastBlock().text(),
+             QStringLiteral("Gamma") +
+                 QChar(QChar::ObjectReplacementCharacter));
+    checkImage();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imagePositionIn(doc), 5);
+    checkImage();
+
+    // Dragging into the blank area below the last block lands at the
+    // end of the document.
+    QTextCursor lastEnd(doc->lastBlock());
+    lastEnd.movePosition(QTextCursor::EndOfBlock);
+    const QRect lastEndRect = page.cursorRect(lastEnd);
+    const QPoint belowPoint(lastEndRect.left() + 3,
+                            lastEndRect.bottom() + 30);
+    QVERIFY(belowPoint.y() < page.viewport()->height());
+    dragMouse(page.viewport(), imageDisplayRect(&page, 5).center(),
+              belowPoint, 2);
+    QCOMPARE(doc->lastBlock().text(),
+             QStringLiteral("Gamma") +
+                 QChar(QChar::ObjectReplacementCharacter));
+    checkImage();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imagePositionIn(doc), 5);
+    checkImage();
+
+    // Escape cancels an in-progress move drag without editing.
+    const QPoint escapeStart = imageDisplayRect(&page, 5).center();
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      escapeStart);
+    QTest::mouseMove(page.viewport(), escapeStart + QPoint(40, 40));
+    QCoreApplication::processEvents();
+    QTest::keyClick(&page, Qt::Key_Escape);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        escapeStart + QPoint(40, 40));
+    QCoreApplication::processEvents();
+    QCOMPARE(imagePositionIn(doc), 5);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    checkImage();
+  }
+
+  void imageMoveRejectsCodeAndTableTargets() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(80, 60, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkCyan);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/move.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    doc->setPlainText(QStringLiteral("One\n\nTarget\n\n"));
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/move.png"));
+    format.setWidth(80);
+    format.setHeight(60);
+    QTextCursor insert(doc->findBlockByNumber(0));
+    insert.movePosition(QTextCursor::EndOfBlock);
+    insert.insertImage(format);
+    QTextBlockFormat codeFormat =
+        doc->findBlockByNumber(2).blockFormat();
+    codeFormat.setProperty(QTextFormat::BlockCodeLanguage,
+                           QStringLiteral("cpp"));
+    QTextCursor codeCursor(doc->findBlockByNumber(2));
+    codeCursor.setBlockFormat(codeFormat);
+    QCoreApplication::processEvents();
+    const int stepsBefore = doc->availableUndoSteps();
+    const QString textBefore = doc->toPlainText();
+    const int imageBefore = imagePositionIn(doc);
+    const QPoint imageCenter = imageDisplayRect(&page, imageBefore).center();
+
+    // Dropping into a code block is rejected without an edit.
+    QTextCursor codeTarget(doc->findBlockByNumber(2));
+    codeTarget.setPosition(codeTarget.position() + 2);
+    const QPoint codePoint = page.cursorRect(codeTarget).center();
+    dragMouse(page.viewport(), imageCenter, codePoint, 2);
+    QCOMPARE(imagePositionIn(doc), imageBefore);
+    QCOMPARE(doc->toPlainText(), textBefore);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+
+    // Dropping into a table cell is rejected without an edit.
+    QTextCursor endCursor(doc);
+    endCursor.movePosition(QTextCursor::End);
+    QTextTable *table = endCursor.insertTable(1, 1);
+    QTextCursor cell = table->cellAt(0, 0).firstCursorPosition();
+    cell.insertText(QStringLiteral("cell text"));
+    QCoreApplication::processEvents();
+    const int stepsWithTable = doc->availableUndoSteps();
+    const QString textWithTable = doc->toPlainText();
+    const QPoint cellPoint =
+        page.cursorRect(table->cellAt(0, 0).firstCursorPosition()).center() +
+        QPoint(20, 0);
+    dragMouse(page.viewport(), imageDisplayRect(&page, imageBefore).center(),
+              cellPoint, 2);
+    QCOMPARE(imagePositionIn(doc), imageBefore);
+    QCOMPARE(doc->toPlainText(), textWithTable);
+    QCOMPARE(doc->availableUndoSteps(), stepsWithTable);
+  }
+
+  void imageResizeHandlesAnchorTopLeftAndUndoSingleStep() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(400, 200, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkGreen);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(800, 600);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/pic.png"));
+    format.setWidth(200);
+    format.setHeight(100);
+    format.setProperty(QTextFormat::ImageAltText, QStringLiteral("pic"));
+    format.setProperty(ImageMeta::Original, QStringLiteral("assets/pic.png"));
+    format.setProperty(ImageMeta::Rotation, 45.0);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+    const int baseSteps = doc->availableUndoSteps();
+    const QPoint originalTopLeft = imageDisplayRect(&page, 0).topLeft();
+    auto imageFormat = [&]() {
+      return charFormatAt(doc, 0).toImageFormat();
+    };
+    auto checkMeta = [&](const QTextImageFormat &img) {
+      QCOMPARE(img.name(), QStringLiteral("assets/pic.png"));
+      QCOMPARE(img.stringProperty(QTextFormat::ImageAltText),
+               QStringLiteral("pic"));
+      QCOMPARE(img.property(ImageMeta::Original).toString(),
+               QStringLiteral("assets/pic.png"));
+      QCOMPARE(img.property(ImageMeta::Rotation).toDouble(), 45.0);
+    };
+    QCOMPARE(imageDisplayRect(&page, 0).width(), 200);
+    QCOMPARE(imageDisplayRect(&page, 0).height(), 100);
+
+    // Right edge: width changes, height and top-left stay put.
+    QRect rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() + 50, rect.center().y()), 2);
+    auto resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 250.0);
+    QCOMPARE(resized.height(), 100.0);
+    QVERIFY(!resized.hasProperty(ImageMeta::WantedWidth));
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), originalTopLeft);
+    doc->undo();
+    QCoreApplication::processEvents();
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 200.0);
+    QCOMPARE(resized.height(), 100.0);
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+
+    // Bottom edge: height changes, width and top-left stay put.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.center().x(), rect.bottom()),
+              QPoint(rect.center().x(), rect.bottom() + 40), 2);
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 200.0);
+    QCOMPARE(resized.height(), 140.0);
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), originalTopLeft);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(charFormatAt(doc, 0).toImageFormat().height(), 100.0);
+
+    // Bottom-right corner keeps the aspect ratio; multiple moves are
+    // coalesced into one undo step.
+    rect = imageDisplayRect(&page, 0);
+    const QPoint corner = rect.bottomRight();
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      corner);
+    for (const QPoint &delta : {QPoint(10, 0), QPoint(25, 0),
+                                QPoint(60, 0)}) {
+      QTest::mouseMove(page.viewport(), corner + delta);
+      QCoreApplication::processEvents();
+    }
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        corner + QPoint(60, 0));
+    QCoreApplication::processEvents();
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 260.0);
+    QCOMPARE(resized.height(), 130.0);
+    QVERIFY(qAbs(resized.width() / resized.height() - 2.0) < 0.001);
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), originalTopLeft);
+    doc->undo();
+    QCoreApplication::processEvents();
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 200.0);
+    QCOMPARE(resized.height(), 100.0);
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+
+    // Minimum size stays 16.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() - 250, rect.center().y()));
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 16.0);
+    QCOMPARE(resized.height(), 100.0);
+    doc->undo();
+    QCoreApplication::processEvents();
+
+    // Only right/bottom/bottom-right produce resize cursors; left and
+    // top areas are not resize handles.
+    rect = imageDisplayRect(&page, 0);
+    auto hoverShape = [&](const QPoint &p) {
+      QTest::mouseMove(page.viewport(), p);
+      QCoreApplication::processEvents();
+      return page.viewport()->cursor().shape();
+    };
+    QCOMPARE(hoverShape(QPoint(rect.right(), rect.center().y())),
+             Qt::SizeHorCursor);
+    QCOMPARE(hoverShape(QPoint(rect.center().x(), rect.bottom())),
+             Qt::SizeVerCursor);
+    QCOMPARE(hoverShape(rect.bottomRight()), Qt::SizeFDiagCursor);
+    const auto notResize = [](Qt::CursorShape shape) {
+      return shape != Qt::SizeHorCursor && shape != Qt::SizeVerCursor &&
+             shape != Qt::SizeFDiagCursor && shape != Qt::SizeBDiagCursor;
+    };
+    QVERIFY(notResize(hoverShape(QPoint(rect.left(), rect.center().y()))));
+    QVERIFY(notResize(hoverShape(QPoint(rect.center().x(), rect.top()))));
+    QVERIFY(notResize(hoverShape(rect.topLeft())));
+    QVERIFY(notResize(hoverShape(rect.bottomLeft())));
+    const int stepsBeforeNoResize = doc->availableUndoSteps();
+    const QPoint leftMid(rect.left(), rect.center().y());
+    dragMouse(page.viewport(), leftMid, leftMid + QPoint(2, 0));
+    const QPoint topMid(rect.center().x(), rect.top());
+    dragMouse(page.viewport(), topMid, topMid + QPoint(0, 2));
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 200.0);
+    QCOMPARE(resized.height(), 100.0);
+    QCOMPARE(doc->availableUndoSteps(), stepsBeforeNoResize);
+  }
+
+  void imageResizeKeepsLogicalTargetWithFitOnAndOff() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(400, 200, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkBlue);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+    const QVariant savedFit = preferences().value("fitLargeImages", true);
+    struct FitRestore {
+      QVariant value;
+      ~FitRestore() {
+        preferences().setValue("fitLargeImages", value);
+        preferences().sync();
+      }
+    } fitGuard{savedFit};
+
+    WritingPage page;
+    page.resize(800, 600);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextCursor setup(doc);
+    QTextBlockFormat blockFormat;
+    blockFormat.setRightMargin(250);
+    setup.setBlockFormat(blockFormat);
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/pic.png"));
+    format.setWidth(300);
+    format.setHeight(100);
+    format.setProperty(QTextFormat::ImageAltText, QStringLiteral("pic"));
+    setup.insertImage(format);
+    page.setFitLargeImages(true);
+    QCoreApplication::processEvents();
+    const int available = qMax(
+        40, qRound(doc->textWidth() - 250));
+    QVERIFY(available < 600);
+    QCOMPARE(imageDisplayRect(&page, 0).width(), 300);
+
+    QRect rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() + 300, rect.center().y()), 2);
+    auto fitted = charFormatAt(doc, 0).toImageFormat();
+    QCOMPARE(fitted.property(ImageMeta::WantedWidth).toDouble(), 600.0);
+    QCOMPARE(fitted.property(ImageMeta::WantedHeight).toDouble(), 100.0);
+    QCOMPARE(qRound(fitted.width()), available);
+    QCOMPARE(qRound(fitted.height()),
+             qRound(100.0 * available / 600.0));
+    QVERIFY(Markdown::write(doc).contains(QStringLiteral("|600x100]")));
+    doc->undo();
+    QCoreApplication::processEvents();
+    auto restored = charFormatAt(doc, 0).toImageFormat();
+    QCOMPARE(restored.width(), 300.0);
+    QCOMPARE(restored.height(), 100.0);
+    QVERIFY(!restored.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!restored.hasProperty(ImageMeta::WantedHeight));
+
+    // Fit disabled: the exact chosen size remains even beyond the
+    // available width.
+    page.setFitLargeImages(false);
+    QCoreApplication::processEvents();
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() + 300, rect.center().y()), 2);
+    auto exact = charFormatAt(doc, 0).toImageFormat();
+    QCOMPARE(exact.width(), 600.0);
+    QCOMPARE(exact.height(), 100.0);
+    QVERIFY(!exact.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!exact.hasProperty(ImageMeta::WantedHeight));
+    QVERIFY(Markdown::write(doc).contains(QStringLiteral("|600x100]")));
+
+    // A fitted image resizes from its stored logical size, not from
+    // the capped display width.
+    doc->clear();
+    page.setFitLargeImages(true);
+    QTextCursor wideSetup(doc);
+    wideSetup.setBlockFormat(blockFormat);
+    QTextImageFormat wideFormat;
+    wideFormat.setName(QStringLiteral("assets/pic.png"));
+    wideFormat.setWidth(800);
+    wideFormat.setHeight(400);
+    wideFormat.setProperty(QTextFormat::ImageAltText, QStringLiteral("wide"));
+    wideSetup.insertImage(wideFormat);
+    page.setFitLargeImages(true);
+    QCoreApplication::processEvents();
+    auto fittedWide = charFormatAt(doc, 0).toImageFormat();
+    QCOMPARE(fittedWide.property(ImageMeta::WantedWidth).toDouble(), 800.0);
+    QCOMPARE(fittedWide.property(ImageMeta::WantedHeight).toDouble(), 400.0);
+    QCOMPARE(qRound(fittedWide.width()), available);
+    rect = imageDisplayRect(&page, 0);
+    QCOMPARE(rect.width(), available);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() + 50, rect.center().y()), 2);
+    auto resizedWide = charFormatAt(doc, 0).toImageFormat();
+    QCOMPARE(resizedWide.property(ImageMeta::WantedWidth).toDouble(), 850.0);
+    QCOMPARE(resizedWide.property(ImageMeta::WantedHeight).toDouble(), 400.0);
+    QCOMPARE(qRound(resizedWide.width()), available);
+    doc->undo();
+    QCoreApplication::processEvents();
+    auto undoneWide = charFormatAt(doc, 0).toImageFormat();
+    QCOMPARE(undoneWide.property(ImageMeta::WantedWidth).toDouble(), 800.0);
+    QCOMPARE(undoneWide.property(ImageMeta::WantedHeight).toDouble(), 400.0);
+  }
+
+  void pictureInsertionAddsParagraphBelowAtEnd() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(80, 40, QImage::Format_ARGB32);
+    image.fill(Qt::magenta);
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextCursor start(doc);
+    start.setPosition(0);
+    page.setTextCursor(start);
+    scheduleAcceptNextDialog();
+    Formatting formatting(&page);
+    formatting.picture(image);
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 1);
+    QVERIFY(doc->blockCount() >= 2);
+    QCOMPARE(imagePositionIn(doc), 0);
+    QCOMPARE(page.textCursor().blockNumber(), 1);
+    QVERIFY(!page.textCursor().hasSelection());
+    page.setFocus();
+    QCoreApplication::processEvents();
+    QTest::keyClicks(&page, QStringLiteral("below"));
+    QCOMPARE(doc->findBlockByNumber(0).text(),
+             QString(QChar(QChar::ObjectReplacementCharacter)));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("below"));
+    QCOMPARE(imageCount(doc), 1);
+
+    // Inline insertion in the middle of text does not force a break.
+    WritingPage inlinePage;
+    inlinePage.resize(700, 500);
+    inlinePage.show();
+    QCoreApplication::processEvents();
+    QTextDocument *inlineDoc = inlinePage.document();
+    inlineDoc->setPlainText(QStringLiteral("hello world"));
+    QTextCursor mid(inlineDoc);
+    mid.setPosition(5);
+    inlinePage.setTextCursor(mid);
+    scheduleAcceptNextDialog();
+    Formatting inlineFormatting(&inlinePage);
+    inlineFormatting.picture(image);
+    QCoreApplication::processEvents();
+    QCOMPARE(inlineDoc->blockCount(), 1);
+    QCOMPARE(imageCount(inlineDoc), 1);
+    QCOMPARE(inlineDoc->findBlockByNumber(0).text(),
+             QStringLiteral("hello") +
+                 QChar(QChar::ObjectReplacementCharacter) +
+                 QStringLiteral(" world"));
+    QVERIFY(inlinePage.textCursor().position() > 5);
+  }
+
+  void imageCaretBelowWideImageAndShiftClick() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(120, 100, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkYellow);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/wide.png"), "PNG"));
+    const QVariant savedFit = preferences().value("fitLargeImages", true);
+    struct FitRestore {
+      QVariant value;
+      ~FitRestore() {
+        preferences().setValue("fitLargeImages", value);
+        preferences().sync();
+      }
+    } fitGuard{savedFit};
+
+    WritingPage page;
+    page.resize(500, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    page.setFitLargeImages(false);
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/wide.png"));
+    format.setWidth(1200);
+    format.setHeight(100);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 1);
+    QRect imgRect = imageDisplayRect(&page, 0);
+    QVERIFY(imgRect.width() > 500);
+    const QPoint blankBelow(30, imgRect.bottom() + 25);
+    QVERIFY(blankBelow.y() < page.viewport()->height());
+    const int stepsBefore = doc->availableUndoSteps();
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      blankBelow);
+    QCoreApplication::processEvents();
+    QCOMPARE(page.textCursor().position(), doc->characterCount() - 1);
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    QCOMPARE(imageCount(doc), 1);
+
+    // Far bottom blank area behaves the same.
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(30, page.viewport()->height() - 20));
+    QCoreApplication::processEvents();
+    QCOMPARE(page.textCursor().position(), doc->characterCount() - 1);
+    QVERIFY(!page.textCursor().hasSelection());
+
+    // Normal click selects the image; Shift+click bypasses the image
+    // selection overlay and places a plain caret.
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(60, imgRect.center().y()));
+    QCoreApplication::processEvents();
+    QVERIFY(page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().selectionStart(), 0);
+    QCOMPARE(page.textCursor().selectionEnd(), 1);
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::ShiftModifier,
+                      blankBelow);
+    QCoreApplication::processEvents();
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(imageCount(doc), 1);
+  }
+
+  void imageEnterAndContextActionInsertParagraphBelow() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(100, 60, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkRed);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(600, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    auto resetDoc = [&]() {
+      doc->clear();
+      QTextImageFormat format;
+      format.setName(QStringLiteral("assets/pic.png"));
+      format.setWidth(100);
+      format.setHeight(60);
+      QTextCursor insert(doc);
+      insert.insertImage(format);
+      QCoreApplication::processEvents();
+    };
+
+    // Enter with the image character selected preserves the image and
+    // moves the caret into a new paragraph below.
+    resetDoc();
+    QRect rect = imageDisplayRect(&page, 0);
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      rect.center());
+    QCoreApplication::processEvents();
+    QVERIFY(page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().selectionStart(), 0);
+    QCOMPARE(page.textCursor().selectionEnd(), 1);
+    page.setFocus();
+    QTest::keyClick(&page, Qt::Key_Return);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 2);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->findBlockByNumber(0).text(),
+             QString(QChar(QChar::ObjectReplacementCharacter)));
+    QVERIFY(doc->findBlockByNumber(1).text().isEmpty());
+    QCOMPARE(page.textCursor().blockNumber(), 1);
+    QVERIFY(!page.textCursor().hasSelection());
+    QTest::keyClicks(&page, QStringLiteral("below"));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("below"));
+    QCOMPARE(imageCount(doc), 1);
+
+    // Context-menu action inserts a paragraph after the image block.
+    resetDoc();
+    doc = page.document();
+    rect = imageDisplayRect(&page, 0);
+    const QPoint contextPos = rect.center();
+    QVERIFY(triggerContextMenuAction(page.viewport(), contextPos,
+                                     QStringLiteral("在图片后插入段落")));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 2);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(imagePositionIn(doc), 0);
+    QCOMPARE(page.textCursor().blockNumber(), 1);
+    QVERIFY(!page.textCursor().hasSelection());
+    page.setFocus();
+    QCoreApplication::processEvents();
+    QTest::keyClicks(&page, QStringLiteral("after"));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("after"));
+    QCOMPARE(imageCount(doc), 1);
   }
 
 };

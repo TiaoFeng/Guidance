@@ -3,19 +3,38 @@
 #include <QHash>
 #include <QList>
 #include <QPoint>
+#include <QPointF>
 #include <QRect>
 #include <QSet>
+#include <QSizeF>
 #include <QTextBlock>
 #include <QTextEdit>
+#include <QTextImageFormat>
 
 class WritingPage : public QTextEdit {
-  enum DragMode { None, ImageResize, TableResize };
+  enum DragMode { None, ImageResize, ImageMove, TableResize };
   DragMode dragMode = None;
   int selectedImage = -1;
   int dragImagePos = -1;
   int dragHandle = 0;
   QPoint dragStartPos;
   QRect dragStartRect;
+  // Image drag state:
+  // - imageMoveCandidate is armed by a left press on an image body and
+  //   only becomes ImageMove after the drag threshold is crossed, so a
+  //   plain click still just selects the image.
+  // - imageDropPos is the insertion position after the source image is
+  //   removed; imageDropIndicator is the viewport-space caret line drawn
+  //   while dragging.
+  // - resize works from the stored/logical size and keeps the whole
+  //   gesture in one undo block (imageResizeEditOpen).
+  bool imageMoveCandidate = false;
+  int imageDropPos = -1;
+  QRect imageDropIndicator;
+  QTextImageFormat dragStartImageFormat;
+  QSizeF dragStartLogicalSize;
+  QSizeF dragLastLogicalSize;
+  bool imageResizeEditOpen = false;
   QTextTable *dragTable = nullptr;
   int dragColumn = 0;
   // Original-scale column widths at drag start, plus the
@@ -79,6 +98,15 @@ class WritingPage : public QTextEdit {
   bool imageRectFor(int imagePos, QRect *rect) const;
   bool imageAt(const QPoint &pos, int *imagePos, QRect *rect) const;
   static bool nearImageHandle(const QRect &r, const QPoint &p, int &handle);
+  int imageAvailableWidth(const QTextBlock &block) const;
+  QSizeF resolvedImageLogicalSize(const QTextImageFormat &format,
+                                  const QRect &displayRect) const;
+  bool selectedImageCursor(QTextCursor *cursor = nullptr) const;
+  void updateImageMoveTarget(const QPoint &pos);
+  void moveImageTo(int fromPos, int toPos);
+  bool placeCaretBelowTrailingImage(const QPoint &pos);
+  void finishImageResize();
+  void cancelImageDrag();
   bool tableBoundaryAt(const QPoint &pos, QTextTable **tableOut,
                        int *columnOut) const;
   QList<int> tableColumnWidths(QTextTable *table) const;
@@ -151,6 +179,28 @@ public:
   void setSideLayout(int maxWidth, int minMargin);
   void setFitLargeImages(bool on);
   void fitLargeImages();
+  // Image sizing helpers shared by resize and fitting.
+  //
+  // A format carries two sizes:
+  // - logical (stored) size: ImageMeta::WantedWidth/WantedHeight when
+  //   display fitting is active, otherwise its width/height. This is
+  //   what resize edits and what serializers write back.
+  // - display size: format.width()/height(), the pixels Qt lays out
+  //   (already capped by fitLargeImages, and with a future document
+  //   zoom multiplied by the zoom factor).
+  //
+  // imageZoomFactor() is the display-per-logical zoom hook (1.0 here).
+  // Zoom integration: return the document zoom factor from it; compare
+  // logical*zoom against display width, and divide mouse/display deltas
+  // and display space by the factor. imageFormatForLogicalSize() takes
+  // the factor explicitly so both fit and resize can share it.
+  static QSizeF imageLogicalSize(const QTextImageFormat &format);
+  static QPointF imageLogicalDelta(const QPointF &displayDelta,
+                                   qreal zoomFactor = 1.0);
+  static QTextImageFormat imageFormatForLogicalSize(
+      const QTextImageFormat &base, const QSizeF &logicalSize,
+      int availableDisplayWidth, bool fitEnabled, qreal zoomFactor = 1.0);
+  qreal imageZoomFactor() const;
   // Display-only fitting against the stored original widths: a
   // table whose original widths fit is shown at its original
   // widths (restoring them after a narrower stay), a table that
@@ -165,6 +215,9 @@ public:
   // originals first.
   void fitTablesToWidth();
   void clearImageSelection();
+  // Inserts a new empty paragraph after the block containing the image
+  // at imagePos and puts the caret at its start (one undo step).
+  bool insertParagraphAfterImage(int imagePos);
   void copyPlain();
   void copyRich();
   // Unified HTML insertion entry point for paste, drag-and-drop

@@ -29,6 +29,29 @@ double boundedPercentage(double value) {
     return 0.0;
   return qBound(0.0, value, 100.0);
 }
+
+// Resize floor/ceiling shared with the picture dialog's spinboxes and
+// the stored-image bounds. Keeps a dragged size representable and
+// serializable.
+constexpr double kMinResizeImageSize = 16.0;
+constexpr double kMaxResizeImageSize = 8192.0;
+
+QSizeF boundedResizeImageSize(QSizeF size) {
+  if (!std::isfinite(size.width()) || !std::isfinite(size.height()))
+    return {};
+  size.setWidth(qBound(kMinResizeImageSize, size.width(),
+                       kMaxResizeImageSize));
+  size.setHeight(qBound(kMinResizeImageSize, size.height(),
+                        kMaxResizeImageSize));
+  const double pixels = size.width() * size.height();
+  const double maxPixels = Markdown::kMaxStoredImagePixels;
+  if (pixels > maxPixels) {
+    const double scale = std::sqrt(maxPixels / pixels);
+    size.setWidth(qMax(kMinResizeImageSize, size.width() * scale));
+    size.setHeight(qMax(kMinResizeImageSize, size.height() * scale));
+  }
+  return size;
+}
 } // namespace
 
 QCursor WritingPage::mirroredArrowCursor() {
@@ -142,33 +165,26 @@ bool WritingPage::nearImageHandle(const QRect &r, const QPoint &p, int &handle) 
     const int t = 8;
     if (!r.adjusted(-t, -t, t, t).contains(p))
       return false;
-    const bool left = qAbs(p.x() - r.left()) <= t;
-    const bool right = qAbs(p.x() - r.right()) <= t;
-    const bool top = qAbs(p.y() - r.top()) <= t;
-    const bool bottom = qAbs(p.y() - r.bottom()) <= t;
-    handle = 0;
-    if (left && (top || bottom))
-      handle |= 1;
-    if (right && (top || bottom))
-      handle |= 2;
-    if ((left || right) && top)
-      handle |= 4;
-    if ((left || right) && bottom)
-      handle |= 8;
-    if (handle)
+    // Inline images are anchored at their top-left. Only the right
+    // edge, bottom edge and bottom-right corner can resize: exposing
+    // left/top handles would move the opposite edge and contradict
+    // the drag direction.
+    const int midX = r.left() + r.width() / 2;
+    const int midY = r.top() + r.height() / 2;
+    const bool rightNear = p.x() >= midX && qAbs(p.x() - r.right()) <= t;
+    const bool bottomNear = p.y() >= midY && qAbs(p.y() - r.bottom()) <= t;
+    const int bottomLeftCut = r.left() + qMin(t, r.width() / 4);
+    if (rightNear && bottomNear && p.x() >= r.left() && p.y() >= r.top()) {
+      handle = 2 | 8;
       return true;
-    // Edge handles (not corners) resize one dimension.
-    if (right || left) {
-      if (p.y() >= r.top() && p.y() <= r.bottom()) {
-        handle = left ? 1 : 2;
-        return true;
-      }
     }
-    if (top || bottom) {
-      if (p.x() >= r.left() && p.x() <= r.right()) {
-        handle = top ? 4 : 8;
-        return true;
-      }
+    if (rightNear && p.y() >= r.top() && p.y() <= r.bottom()) {
+      handle = 2;
+      return true;
+    }
+    if (bottomNear && p.x() >= bottomLeftCut && p.x() <= r.right()) {
+      handle = 8;
+      return true;
     }
     return false;
   }
@@ -303,40 +319,212 @@ void WritingPage::resizeTableTo(const QPoint &pos) {
     viewport()->update();
   }
 
-void WritingPage::resizeImageTo(const QPoint &pos) {
-    if (dragImagePos < 0 || dragStartRect.width() < 1)
-      return;
-    QTextCursor selected(document());
-    selected.setPosition(dragImagePos);
-    selected.setPosition(dragImagePos + 1, QTextCursor::KeepAnchor);
-    if (!selected.charFormat().isImageFormat())
-      return;
-    const int dx = pos.x() - dragStartPos.x();
-    const int dy = pos.y() - dragStartPos.y();
-    const double baseW = qMax(16, dragStartRect.width());
-    const double baseH = qMax(16, dragStartRect.height());
-    double newW = baseW, newH = baseH;
-    const bool left = dragHandle & 1, right = dragHandle & 2;
-    const bool top = dragHandle & 4, bottom = dragHandle & 8;
-    if ((left || right) && (top || bottom)) {
-      newW = qMax(16.0, baseW + (right ? dx : -dx));
-      newH = qMax(16.0, newW * baseH / baseW);
-    } else if (left || right) {
-      newW = qMax(16.0, baseW + (right ? dx : -dx));
-    } else if (top || bottom) {
-      newH = qMax(16.0, baseH + (bottom ? dy : -dy));
-    } else {
-      return;
-    }
-    auto format = selected.charFormat().toImageFormat();
-    format.setWidth(newW);
-    format.setHeight(newH);
+QSizeF WritingPage::imageLogicalSize(const QTextImageFormat &format) {
+  if (format.hasProperty(ImageMeta::WantedWidth) &&
+      format.hasProperty(ImageMeta::WantedHeight)) {
+    const double wantedW =
+        format.property(ImageMeta::WantedWidth).toDouble();
+    const double wantedH =
+        format.property(ImageMeta::WantedHeight).toDouble();
+    if (Markdown::storedImageSizeWithinBounds(wantedW, wantedH))
+      return QSizeF(wantedW, wantedH);
+  }
+  return QSizeF(qMax(0.0, format.width()), qMax(0.0, format.height()));
+}
+
+QPointF WritingPage::imageLogicalDelta(const QPointF &displayDelta,
+                                       qreal zoomFactor) {
+  if (!std::isfinite(zoomFactor) || zoomFactor <= 0)
+    zoomFactor = 1.0;
+  return displayDelta / zoomFactor;
+}
+
+qreal WritingPage::imageZoomFactor() const { return 1.0; }
+
+QTextImageFormat WritingPage::imageFormatForLogicalSize(
+    const QTextImageFormat &base, const QSizeF &logicalSize,
+    int availableDisplayWidth, bool fitEnabled, qreal zoomFactor) {
+  if (!std::isfinite(zoomFactor) || zoomFactor <= 0)
+    zoomFactor = 1.0;
+  QSizeF logical = boundedResizeImageSize(logicalSize);
+  if (logical.isEmpty())
+    return base;
+  QTextImageFormat format = base;
+  const double displayW = logical.width() * zoomFactor;
+  const double displayH = logical.height() * zoomFactor;
+  const bool needStore = fitEnabled && availableDisplayWidth > 0 &&
+                         displayW > double(availableDisplayWidth) + 0.01;
+  if (needStore) {
+    const double scale = double(availableDisplayWidth) / displayW;
+    format.setWidth(double(availableDisplayWidth));
+    format.setHeight(qMax(1.0, std::round(displayH * scale)));
+    format.setProperty(ImageMeta::WantedWidth, logical.width());
+    format.setProperty(ImageMeta::WantedHeight, logical.height());
+  } else {
+    format.setWidth(displayW);
+    format.setHeight(displayH);
     format.clearProperty(ImageMeta::WantedWidth);
     format.clearProperty(ImageMeta::WantedHeight);
-    selected.setCharFormat(format);
-    selectedImage = dragImagePos;
-    viewport()->update();
   }
+  return format;
+}
+
+int WritingPage::imageAvailableWidth(const QTextBlock &block) const {
+  auto *doc = document();
+  if (!doc || doc->textWidth() <= 1)
+    return 0;
+  const auto format = block.blockFormat();
+  return qMax(40, qRound(doc->textWidth() - format.leftMargin() -
+                         format.rightMargin() -
+                         qMax(0.0, format.textIndent())));
+}
+
+QSizeF WritingPage::resolvedImageLogicalSize(
+    const QTextImageFormat &format, const QRect &displayRect) const {
+  QSizeF size = imageLogicalSize(format);
+  if (!std::isfinite(size.width()) || !std::isfinite(size.height()))
+    return {};
+  if (size.width() <= 0 || size.height() <= 0) {
+    const QString file = resolveAssetFile(format.name());
+    if (!file.isEmpty()) {
+      const QSize header = QImageReader(file).size();
+      // Same pre-decode bounds the fitter trusts; a bogus header cannot
+      // seed a resize base.
+      if (header.isValid() &&
+          Markdown::storedImageSizeWithinBounds(header.width(),
+                                                header.height())) {
+        if (size.width() <= 0)
+          size.setWidth(header.width());
+        if (size.height() <= 0)
+          size.setHeight(header.height());
+      }
+    }
+  }
+  if ((size.width() <= 0 || size.height() <= 0) &&
+      !displayRect.isEmpty()) {
+    const qreal zoom = imageZoomFactor();
+    const double scale = std::isfinite(zoom) && zoom > 0 ? zoom : 1.0;
+    if (size.width() <= 0)
+      size.setWidth(qMax(1.0, displayRect.width() / scale));
+    if (size.height() <= 0)
+      size.setHeight(qMax(1.0, displayRect.height() / scale));
+  }
+  return size;
+}
+
+void WritingPage::resizeImageTo(const QPoint &pos) {
+  if (dragMode != ImageResize || dragImagePos < 0 ||
+      dragStartRect.width() < 1)
+    return;
+  if (dragHandle == 0)
+    return;
+  QTextCursor selected(document());
+  selected.setPosition(dragImagePos);
+  selected.setPosition(dragImagePos + 1, QTextCursor::KeepAnchor);
+  if (!selected.charFormat().isImageFormat())
+    return;
+  const qreal zoom = imageZoomFactor();
+  const QPointF logicalDelta = imageLogicalDelta(
+      QPointF(pos.x() - dragStartPos.x(), pos.y() - dragStartPos.y()),
+      zoom);
+  const QSizeF base = dragStartLogicalSize;
+  if (base.width() <= 0 || base.height() <= 0)
+    return;
+  double newW = base.width(), newH = base.height();
+  // Top-left anchored handles only: right (2), bottom (8), corner (2|8).
+  const bool right = dragHandle & 2;
+  const bool bottom = dragHandle & 8;
+  const double minSize = kMinResizeImageSize;
+  const double maxDim = kMaxResizeImageSize;
+  const double maxPixels = Markdown::kMaxStoredImagePixels;
+  if (right && bottom) {
+    const double aspect = base.height() / base.width();
+    const double minW = qMax(minSize, minSize / aspect);
+    const double maxW = qMin(
+        maxDim, qMin(maxDim / aspect, std::sqrt(maxPixels / aspect)));
+    newW = qBound(minW, base.width() + logicalDelta.x(),
+                  qMax(minW, maxW));
+    newH = newW * aspect;
+  } else if (right) {
+    const double maxW =
+        qMin(maxDim, maxPixels / qMax(minSize, base.height()));
+    newW = qBound(minSize, base.width() + logicalDelta.x(),
+                  qMax(minSize, maxW));
+    newH = base.height();
+  } else if (bottom) {
+    const double maxH =
+        qMin(maxDim, maxPixels / qMax(minSize, base.width()));
+    newH = qBound(minSize, base.height() + logicalDelta.y(),
+                  qMax(minSize, maxH));
+    newW = base.width();
+  } else {
+    return;
+  }
+  const bool fitEnabled =
+      preferences().value("fitLargeImages", true).toBool();
+  const int available = imageAvailableWidth(selected.block());
+  QTextImageFormat format = imageFormatForLogicalSize(
+      dragStartImageFormat, QSizeF(newW, newH), available, fitEnabled, zoom);
+  if (format == selected.charFormat()) {
+    dragLastLogicalSize = QSizeF(newW, newH);
+    return;
+  }
+  if (!imageResizeEditOpen) {
+    QTextCursor(document()).beginEditBlock();
+    imageResizeEditOpen = true;
+  }
+  selected.setCharFormat(format);
+  dragLastLogicalSize = QSizeF(newW, newH);
+  selectedImage = dragImagePos;
+  viewport()->update();
+}
+
+void WritingPage::finishImageResize() {
+  if (imageResizeEditOpen) {
+    QTextCursor(document()).endEditBlock();
+    imageResizeEditOpen = false;
+  }
+  dragMode = None;
+  dragImagePos = -1;
+  dragHandle = 0;
+  dragStartImageFormat = QTextImageFormat();
+  dragStartLogicalSize = QSizeF();
+  dragLastLogicalSize = QSizeF();
+  viewport()->setCursor(Qt::IBeamCursor);
+  // Recompute derived display state after the gesture; WantedWidth/
+  // WantedHeight already hold the user's logical target when fitting
+  // is active, so this cannot clobber the chosen stored size.
+  fitLargeImages();
+  viewport()->update();
+}
+
+void WritingPage::cancelImageDrag() {
+  if (dragMode == ImageResize) {
+    if (imageResizeEditOpen && dragImagePos >= 0) {
+      QTextCursor selected(document());
+      selected.setPosition(dragImagePos);
+      selected.setPosition(dragImagePos + 1, QTextCursor::KeepAnchor);
+      if (selected.charFormat().isImageFormat())
+        selected.setCharFormat(dragStartImageFormat);
+    }
+    if (imageResizeEditOpen) {
+      QTextCursor(document()).endEditBlock();
+      imageResizeEditOpen = false;
+    }
+    fitLargeImages();
+  }
+  dragMode = None;
+  imageMoveCandidate = false;
+  dragImagePos = -1;
+  dragHandle = 0;
+  dragStartImageFormat = QTextImageFormat();
+  dragStartLogicalSize = QSizeF();
+  dragLastLogicalSize = QSizeF();
+  imageDropPos = -1;
+  imageDropIndicator = QRect();
+  viewport()->setCursor(Qt::IBeamCursor);
+  viewport()->update();
+}
 
 QTextCharFormat WritingPage::clearedMonoFormat(QTextCharFormat format) {
     format.clearProperty(QTextFormat::FontLetterSpacing);
@@ -688,16 +876,14 @@ void WritingPage::fitLargeImages() {
     if (!doc || doc->textWidth() <= 1)
       return;
     const bool fit = preferences().value("fitLargeImages", true).toBool();
+    const qreal zoom = imageZoomFactor();
     struct Change {
       int from, to;
       QTextCharFormat format;
     };
     QList<Change> changes;
     for (auto b = doc->begin(); b.isValid(); b = b.next()) {
-      const int available = qMax(
-          40, qRound(doc->textWidth() - b.blockFormat().leftMargin() -
-                     b.blockFormat().rightMargin() -
-                     qMax(0.0, b.blockFormat().textIndent())));
+      const int available = imageAvailableWidth(b);
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         auto frag = it.fragment();
         auto cf = frag.charFormat();
@@ -724,29 +910,18 @@ void WritingPage::fitLargeImages() {
                                          .toDouble()
                                    : 0;
         const bool hasWanted = hasWantedProps && boundedPair(storedW, storedH);
-        double wantedW = hasWanted ? storedW : img.width();
-        double wantedH = hasWanted ? storedH : img.height();
-        if (wantedW <= 0 || wantedH <= 0) {
-          const QString file = resolveAssetFile(img.name());
-          if (!file.isEmpty()) {
-            const QSize size = QImageReader(file).size();
-            // Same pre-decode bounds as decodeBoundedImage(): the
-            // header alone must not be able to claim a size that
-            // fitting would then trust.
-            if (size.isValid() &&
-                Markdown::storedImageSizeWithinBounds(size.width(),
-                                                      size.height())) {
-              if (wantedW <= 0)
-                wantedW = size.width();
-              if (wantedH <= 0)
-                wantedH = size.height();
-            }
-          }
-        }
+        const QSizeF logical = resolvedImageLogicalSize(img, QRect());
+        const double wantedW = logical.width();
+        const double wantedH = logical.height();
         if (!boundedPair(wantedW, wantedH))
           continue;
-        double targetW = wantedW, targetH = wantedH;
-        const bool needStore = fit && wantedW > available;
+        // Logical size stays zoom-independent; display layout and the
+        // available width are in display pixels.
+        const double displayW = wantedW * zoom;
+        const double displayH = wantedH * zoom;
+        double targetW = displayW, targetH = displayH;
+        const bool needStore =
+            fit && available > 0 && displayW > double(available) + 0.01;
         if (!needStore) {
           if (!hasWantedProps)
             continue;
@@ -756,9 +931,9 @@ void WritingPage::fitLargeImages() {
           img.clearProperty(ImageMeta::WantedWidth);
           img.clearProperty(ImageMeta::WantedHeight);
         } else {
-          const double scale = double(available) / wantedW;
+          const double scale = double(available) / displayW;
           targetW = available;
-          targetH = qMax(1.0, std::round(wantedH * scale));
+          targetH = qMax(1.0, std::round(displayH * scale));
           img.setProperty(ImageMeta::WantedWidth, wantedW);
           img.setProperty(ImageMeta::WantedHeight, wantedH);
         }
@@ -834,6 +1009,141 @@ void WritingPage::fitTablesToWidth() {
     });
     viewport()->update();
   }
+
+bool WritingPage::selectedImageCursor(QTextCursor *cursor) const {
+  if (selectedImage < 0 || selectedImage + 1 >= document()->characterCount())
+    return false;
+  const QTextCursor current = textCursor();
+  if (!current.hasSelection() || current.selectionStart() != selectedImage ||
+      current.selectionEnd() != selectedImage + 1)
+    return false;
+  QTextCursor image(document());
+  image.setPosition(selectedImage);
+  image.setPosition(selectedImage + 1, QTextCursor::KeepAnchor);
+  if (!image.charFormat().isImageFormat())
+    return false;
+  if (cursor)
+    *cursor = image;
+  return true;
+}
+
+void WritingPage::updateImageMoveTarget(const QPoint &pos) {
+  imageDropPos = -1;
+  imageDropIndicator = QRect();
+  if (dragMode != ImageMove || dragImagePos < 0)
+    return;
+  if (dragImagePos + 1 >= document()->characterCount() ||
+      document()->characterAt(dragImagePos) !=
+          QChar::ObjectReplacementCharacter)
+    return;
+  QTextCursor targetCursor;
+  const QTextBlock last = document()->lastBlock();
+  QTextCursor lastEnd(last);
+  lastEnd.movePosition(QTextCursor::EndOfBlock);
+  const QRect lastEndRect = cursorRect(lastEnd);
+  if (last.isValid() && pos.y() > lastEndRect.bottom()) {
+    // Below the last line (including the scroll-past-end area) means
+    // document end, even when a wide image moves the line end far to
+    // the right.
+    targetCursor = lastEnd;
+  } else {
+    targetCursor = cursorForPosition(pos);
+  }
+  // Code blocks and tables do not accept dropped images.
+  if (Markdown::code(targetCursor.block()) ||
+      targetCursor.currentTable() != nullptr)
+    return;
+  const int targetPos = targetCursor.position();
+  int finalPos = targetPos;
+  if (targetPos > dragImagePos)
+    --finalPos;
+  if (finalPos == dragImagePos)
+    return;
+  if (finalPos < 0 ||
+      finalPos > qMax(0, document()->characterCount() - 2))
+    return;
+  QRect indicator = cursorRect(targetCursor);
+  if (indicator.height() < 16)
+    indicator.setHeight(16);
+  imageDropIndicator =
+      QRect(indicator.left(), indicator.top(), 2, indicator.height());
+  imageDropPos = finalPos;
+}
+
+void WritingPage::moveImageTo(int fromPos, int toPos) {
+  if (fromPos < 0 || toPos < 0 || fromPos == toPos ||
+      fromPos + 1 >= document()->characterCount() ||
+      toPos > document()->characterCount() - 2)
+    return;
+  QTextCursor source(document());
+  source.setPosition(fromPos);
+  source.setPosition(fromPos + 1, QTextCursor::KeepAnchor);
+  if (!source.charFormat().isImageFormat())
+    return;
+  const QTextImageFormat format = source.charFormat().toImageFormat();
+  selectedImage = -1;
+  // One undoable edit: remove the old image character and re-insert the
+  // full format at the adjusted target position. Document image
+  // resources are keyed by name and stay untouched.
+  QTextCursor edit(document());
+  edit.beginEditBlock();
+  source.removeSelectedText();
+  QTextCursor dest(document());
+  dest.setPosition(toPos);
+  dest.insertImage(format);
+  edit.endEditBlock();
+  QTextCursor selected(document());
+  selected.setPosition(toPos);
+  selected.setPosition(toPos + 1, QTextCursor::KeepAnchor);
+  if (!selected.charFormat().isImageFormat()) {
+    viewport()->update();
+    return;
+  }
+  setTextCursor(selected);
+  selectedImage = toPos;
+  viewport()->update();
+}
+
+bool WritingPage::insertParagraphAfterImage(int imagePos) {
+  if (imagePos < 0 || imagePos + 1 >= document()->characterCount())
+    return false;
+  const QTextBlock block = document()->findBlock(imagePos);
+  if (!block.isValid())
+    return false;
+  QTextCursor check(document());
+  check.setPosition(imagePos);
+  check.setPosition(imagePos + 1, QTextCursor::KeepAnchor);
+  if (!check.charFormat().isImageFormat())
+    return false;
+  QTextCursor c(block);
+  c.movePosition(QTextCursor::EndOfBlock);
+  c.beginEditBlock();
+  c.insertBlock();
+  c.endEditBlock();
+  setTextCursor(c);
+  selectedImage = -1;
+  viewport()->update();
+  return true;
+}
+
+bool WritingPage::placeCaretBelowTrailingImage(const QPoint &pos) {
+  // A trailing image block has its end-of-block caret off-screen to the
+  // right when the image is wide. Clicking blank space below it means
+  // "after the image", not before it.
+  const QTextBlock last = document()->lastBlock();
+  if (!last.isValid() || last.length() < 2)
+    return false;
+  const int lastCharPos = last.position() + last.length() - 2;
+  QRect imageBox;
+  if (!imageRectFor(lastCharPos, &imageBox) ||
+      pos.y() <= imageBox.bottom())
+    return false;
+  QTextCursor c(document());
+  c.setPosition(last.position() + last.length() - 1);
+  setTextCursor(c);
+  ensureCursorVisible();
+  return true;
+}
 
 void WritingPage::clearImageSelection() {
     if (selectedImage >= 0) {
@@ -1001,6 +1311,22 @@ QString WritingPage::normalizeClipboardHtml(QString html) const {
   }
 
 void WritingPage::keyPressEvent(QKeyEvent *event) {
+    if (event->key() == Qt::Key_Escape &&
+        (dragMode != None || imageMoveCandidate)) {
+      cancelImageDrag();
+      event->accept();
+      return;
+    }
+    if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
+        selectedImage >= 0 && selectedImageCursor(nullptr)) {
+      // Enter with an image character selected used to replace the
+      // image with a paragraph break. Keep the image and put the caret
+      // in a fresh paragraph after its block instead.
+      if (insertParagraphAfterImage(selectedImage)) {
+        event->accept();
+        return;
+      }
+    }
     const bool ctrlOnly =
         (event->modifiers() & ~Qt::KeypadModifier) == Qt::ControlModifier;
     if (ctrlOnly && event->key() == Qt::Key_C) {
@@ -1076,6 +1402,11 @@ void WritingPage::contextMenuEvent(QContextMenuEvent *event) {
                 QUrl::fromLocalFile(QFileInfo(filePath).absolutePath()));
           });
         }
+        menu.addSeparator();
+        menu.addAction("在图片后插入段落", this, [this, imagePos] {
+          if (insertParagraphAfterImage(imagePos))
+            setFocus();
+        });
       }
     }
     menu.addSeparator();
@@ -1129,26 +1460,65 @@ void WritingPage::insertFromMimeData(const QMimeData *data) {
 
 void WritingPage::paintEvent(QPaintEvent *event) {
     QTextEdit::paintEvent(event);
+    const bool showDrop =
+        dragMode == ImageMove && imageDropPos >= 0 &&
+        !imageDropIndicator.isNull();
+    if (selectedImage < 0 && !showDrop)
+      return;
+    QPainter painter(viewport());
+    const QColor color = palette().highlight().color();
+    if (showDrop) {
+      painter.setPen(QPen(color, 2));
+      painter.drawLine(imageDropIndicator.topLeft(),
+                       imageDropIndicator.bottomLeft());
+    }
     if (selectedImage < 0)
       return;
     QRect rect;
     if (!imageRectFor(selectedImage, &rect))
       return;
-    QPainter painter(viewport());
-    const QColor color = palette().highlight().color();
     painter.setPen(QPen(color, 1));
     painter.setBrush(Qt::NoBrush);
     painter.drawRect(rect.adjusted(0, 0, -1, -1));
     painter.setBrush(color);
-    for (const QPoint &corner :
-         {rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()}) {
+    // Only the right edge, bottom edge and bottom-right corner are
+    // draggable handles; left/top stay fixed.
+    for (const QPoint &point :
+         {QPoint(rect.right(), rect.center().y()),
+          QPoint(rect.center().x(), rect.bottom()), rect.bottomRight()}) {
       QRect handle(0, 0, 7, 7);
-      handle.moveCenter(corner);
+      handle.moveCenter(point);
       painter.drawRect(handle);
     }
   }
 
 void WritingPage::mousePressEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton &&
+        event->modifiers().testFlag(Qt::ShiftModifier)) {
+      // Shift+click bypasses image selection/move/resize so the base
+      // text edit can place the caret next to or after an image.
+      imageMoveCandidate = false;
+      clearImageSelection();
+      if (placeCaretBelowTrailingImage(event->position().toPoint())) {
+        event->accept();
+        return;
+      }
+      QTextCursor c = textCursor();
+      if (c.hasSelection()) {
+        c.clearSelection();
+        setTextCursor(c);
+      }
+      // Let the base edit place a plain caret at the clicked position
+      // instead of extending the previous (image) selection.
+      QMouseEvent plain(event->type(), event->position(),
+                        event->globalPosition(), event->button(),
+                        event->buttons(),
+                        event->modifiers() & ~Qt::ShiftModifier,
+                        event->pointingDevice());
+      QTextEdit::mousePressEvent(&plain);
+      event->accept();
+      return;
+    }
     if (event->button() == Qt::LeftButton) {
       const QPoint pos = event->position().toPoint();
       int imagePos = -1;
@@ -1156,22 +1526,46 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
       if (imageAt(pos, &imagePos, &rect)) {
         int handle = 0;
         selectedImage = imagePos;
+        QTextCursor c(document());
+        c.setPosition(imagePos);
+        c.setPosition(imagePos + 1, QTextCursor::KeepAnchor);
+        setTextCursor(c);
         if (nearImageHandle(rect, pos, handle)) {
+          const QTextImageFormat imageFormat =
+              c.charFormat().toImageFormat();
+          QSizeF logical = boundedResizeImageSize(
+              resolvedImageLogicalSize(imageFormat, rect));
+          if (logical.isEmpty())
+            logical = QSizeF(qMax(16, rect.width()),
+                             qMax(16, rect.height()));
           dragMode = ImageResize;
           dragImagePos = imagePos;
           dragHandle = handle;
           dragStartPos = pos;
           dragStartRect = rect;
+          dragStartImageFormat = imageFormat;
+          dragStartLogicalSize = logical;
+          dragLastLogicalSize = logical;
+          imageResizeEditOpen = false;
+          imageMoveCandidate = false;
+          imageDropPos = -1;
+          imageDropIndicator = QRect();
         } else {
-          QTextCursor c(document());
-          c.setPosition(imagePos);
-          c.setPosition(imagePos + 1, QTextCursor::KeepAnchor);
-          setTextCursor(c);
+          // Arm a move drag; it only starts after the drag threshold
+          // so a plain click still just selects the image.
+          dragMode = None;
+          dragImagePos = imagePos;
+          dragStartPos = pos;
+          dragStartRect = rect;
+          imageMoveCandidate = true;
+          imageDropPos = -1;
+          imageDropIndicator = QRect();
         }
         viewport()->update();
         event->accept();
         return;
       }
+      imageMoveCandidate = false;
       QTextTable *table = nullptr;
       int column = 0;
       if (tableBoundaryAt(pos, &table, &column)) {
@@ -1205,6 +1599,10 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
         selectedImage = -1;
         viewport()->update();
       }
+      if (placeCaretBelowTrailingImage(pos)) {
+        event->accept();
+        return;
+      }
     }
     QTextEdit::mousePressEvent(event);
   }
@@ -1213,6 +1611,32 @@ void WritingPage::mouseMoveEvent(QMouseEvent *event) {
     const QPoint pos = event->position().toPoint();
     if (dragMode == ImageResize) {
       resizeImageTo(pos);
+      event->accept();
+      return;
+    }
+    if (dragMode == ImageMove) {
+      updateImageMoveTarget(pos);
+      viewport()->update();
+      event->accept();
+      return;
+    }
+    if (imageMoveCandidate) {
+      if ((pos - dragStartPos).manhattanLength() >=
+          QApplication::startDragDistance()) {
+        int imagePos = -1;
+        QRect rect;
+        if (imageAt(dragStartPos, &imagePos, &rect) &&
+            imagePos == dragImagePos) {
+          dragMode = ImageMove;
+          imageMoveCandidate = false;
+          selectedImage = dragImagePos;
+          viewport()->setCursor(Qt::ClosedHandCursor);
+          updateImageMoveTarget(pos);
+          viewport()->update();
+        } else {
+          imageMoveCandidate = false;
+        }
+      }
       event->accept();
       return;
     }
@@ -1225,12 +1649,11 @@ void WritingPage::mouseMoveEvent(QMouseEvent *event) {
     QRect imageBox;
     if (imageAt(pos, &imagePos, &imageBox) &&
         nearImageHandle(imageBox, pos, handle)) {
-      const bool horizontal = handle & (1 | 2);
-      const bool vertical = handle & (4 | 8);
+      const bool horizontal = handle & 2;
+      const bool vertical = handle & 8;
       Qt::CursorShape shape = Qt::SizeHorCursor;
       if (horizontal && vertical)
-        shape = (handle == (1 | 4) || handle == (2 | 8)) ? Qt::SizeFDiagCursor
-                                                         : Qt::SizeBDiagCursor;
+        shape = Qt::SizeFDiagCursor;
       else if (vertical)
         shape = Qt::SizeVerCursor;
       viewport()->setCursor(shape);
@@ -1302,14 +1725,43 @@ bool WritingPage::eventFilter(QObject *watched, QEvent *event) {
   }
 
 void WritingPage::mouseReleaseEvent(QMouseEvent *event) {
-    if (dragMode != None) {
-      const bool wasImageResize = dragMode == ImageResize;
+    if (dragMode == ImageMove) {
+      const QPoint pos = event->position().toPoint();
+      updateImageMoveTarget(pos);
+      const int fromPos = dragImagePos;
+      const int toPos = imageDropPos;
+      dragMode = None;
+      dragImagePos = -1;
+      imageDropPos = -1;
+      imageDropIndicator = QRect();
+      imageMoveCandidate = false;
+      viewport()->setCursor(Qt::IBeamCursor);
+      if (toPos >= 0 && fromPos >= 0 && toPos != fromPos) {
+        moveImageTo(fromPos, toPos);
+      } else if (fromPos >= 0) {
+        selectedImage = fromPos;
+      }
+      viewport()->update();
+      event->accept();
+      return;
+    }
+    if (dragMode == ImageResize) {
+      finishImageResize();
+      event->accept();
+      return;
+    }
+    if (dragMode == TableResize) {
       dragMode = None;
       dragTable = nullptr;
-      dragImagePos = -1;
+      dragColumn = 0;
+      dragStartWidths.clear();
+      dragWidthScale = 1.0;
       viewport()->setCursor(Qt::IBeamCursor);
-      if (wasImageResize)
-        fitLargeImages();
+      event->accept();
+      return;
+    }
+    if (imageMoveCandidate) {
+      imageMoveCandidate = false;
       event->accept();
       return;
     }
