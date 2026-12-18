@@ -61,7 +61,8 @@ int stripImagesFailingExportValidation(QTextDocument *doc);
 // (all exports, printing, print preview): clone the document,
 // strip images failing export validation (pre-resolving the
 // valid ones into the clone's resource cache), strip the runtime
-// CJK spacing, and restore the stored table widths and image
+// CJK spacing and AutoFamily-derived fonts, and restore the
+// stored table widths and image
 // sizes over their display-fitted values. The clone therefore
 // carries no derived display state and cannot pull an image from
 // outside the validated assets through a printer or writer.

@@ -828,12 +828,13 @@ void WritingPage::copyRich() {
       trim.removeSelectedText();
     }
     // Both clipboard flavors come from the trimmed clone without
-    // runtime CJK spacing: the Guidance payload is recomputed on
+    // runtime derived state: the Guidance payload is recomputed on
     // load, and the plain HTML flavor must not leak our derived
-    // letter-spacing either. Table widths are restored to the
-    // stored originals for the same reason (RichDocument::write
-    // does it again for its own clone).
+    // letter-spacing or AutoFamily fonts either. Table widths are
+    // restored to the stored originals for the same reason
+    // (RichDocument::write does it again for its own clone).
     Markdown::stripMonoSpacing(copy.get());
+    Markdown::stripDerivedFontFamilies(copy.get());
     Markdown::restoreTableWidths(copy.get());
     Markdown::restoreImageSizes(copy.get());
     {

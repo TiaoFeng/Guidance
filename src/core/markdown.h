@@ -133,6 +133,16 @@ QList<int> stripInvalidImages(QTextDocument *doc);
 // without our marker is not ours and is left alone.
 bool hasMonoSpacing(const QTextDocument *doc);
 void stripMonoSpacing(QTextDocument *doc);
+// The AutoFamily marker means the fragment's FontFamilies were
+// derived at load time from the configured font queue / English
+// override (see Editor::applyDefaultScriptFonts): recomputed on
+// every load and never serialized, exactly like the runtime mono
+// spacing above. Exporters and serializers call these on their
+// working clone so saved/exported Markdown, HTML and clipboard
+// flavors stay clean, while fragments carrying a user's explicit
+// family (no AutoFamily marker) are left alone.
+bool hasDerivedFontFamilies(const QTextDocument *doc);
+void stripDerivedFontFamilies(QTextDocument *doc);
 // Markdown image destination for an asset name. Plain names keep
 // the historical form. Names with spaces or parentheses go into
 // an angle-bracket destination (<assets/a b.png>), which Qt's

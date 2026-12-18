@@ -1011,6 +1011,63 @@ private slots:
              QStringList{QStringLiteral("assets/plain.png")});
   }
 
+
+  void markdownWriteDoesNotLeakAutoFamilyFonts() {
+    // Derived-only document: span() drops the family, so there are
+    // no replacements at all and write() must still take the
+    // cleaned-clone path instead of serializing the live document.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("Alpha 中文 tail\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      cursor.setPosition(5, QTextCursor::KeepAnchor);
+      QTextCharFormat derived;
+      derived.setFontFamilies({QStringLiteral("DerivedOnlyFont")});
+      derived.setProperty(FontMeta::AutoFamily, true);
+      cursor.setCharFormat(derived);
+      QVERIFY(Markdown::hasDerivedFontFamilies(&doc));
+      const QString written = Markdown::write(&doc);
+      QVERIFY(written.contains(QStringLiteral("Alpha")));
+      QVERIFY(written.contains(QStringLiteral("中文")));
+      QVERIFY(!written.contains(QStringLiteral("DerivedOnlyFont")));
+      QVERIFY(!written.contains(QStringLiteral("font-family")));
+      // Writing never mutates the live document's derived state.
+      QVERIFY(Markdown::hasDerivedFontFamilies(&doc));
+    }
+    // Mixed document: the derived fragment keeps its explicit
+    // color span without the family, and an explicit user family
+    // on a neighbouring fragment survives serialization.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("derived explicit\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      cursor.setPosition(7, QTextCursor::KeepAnchor);
+      QTextCharFormat derived;
+      derived.setFontFamilies({QStringLiteral("DerivedMixedFont")});
+      derived.setProperty(FontMeta::AutoFamily, true);
+      derived.setForeground(QColor(Qt::red));
+      cursor.setCharFormat(derived);
+      cursor.setPosition(8);
+      cursor.setPosition(16, QTextCursor::KeepAnchor);
+      QTextCharFormat explicitFormat;
+      explicitFormat.setFontFamilies({QStringLiteral("ExplicitSerif")});
+      explicitFormat.setForeground(QColor(Qt::blue));
+      cursor.setCharFormat(explicitFormat);
+      const QString written = Markdown::write(&doc);
+      QVERIFY(written.contains(QStringLiteral("derived")));
+      QVERIFY(written.contains(QStringLiteral("explicit")));
+      QVERIFY(!written.contains(QStringLiteral("DerivedMixedFont")));
+      QVERIFY(written.contains(QStringLiteral("color:")));
+      QVERIFY(written.contains(QStringLiteral("font-family:ExplicitSerif")));
+      QTextDocument restored;
+      Markdown::read(&restored, written);
+      QVERIFY(restored.toPlainText().contains(QStringLiteral("derived")));
+      QVERIFY(restored.toPlainText().contains(QStringLiteral("explicit")));
+    }
+  }
+
 };
 
 QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }

@@ -333,6 +333,47 @@ void stripMonoSpacing(QTextDocument *doc) {
   cursor.endEditBlock();
 }
 
+bool hasDerivedFontFamilies(const QTextDocument *doc) {
+  if (!doc)
+    return false;
+  for (auto b = doc->begin(); b.isValid(); b = b.next())
+    for (auto it = b.begin(); !it.atEnd(); ++it)
+      if (it.fragment().charFormat().property(FontMeta::AutoFamily).toBool())
+        return true;
+  return false;
+}
+
+void stripDerivedFontFamilies(QTextDocument *doc) {
+  if (!doc)
+    return;
+  struct Range {
+    int from, to;
+    QTextCharFormat format;
+  };
+  QList<Range> ranges;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      auto cf = frag.charFormat();
+      if (!cf.property(FontMeta::AutoFamily).toBool())
+        continue;
+      cf.clearProperty(QTextFormat::FontFamilies);
+      cf.clearProperty(FontMeta::AutoFamily);
+      ranges.append({frag.position(), frag.position() + frag.length(), cf});
+    }
+  }
+  if (ranges.isEmpty())
+    return;
+  QTextCursor cursor(doc);
+  cursor.beginEditBlock();
+  for (const auto &range : ranges) {
+    cursor.setPosition(range.from);
+    cursor.setPosition(range.to, QTextCursor::KeepAnchor);
+    cursor.setCharFormat(range.format);
+  }
+  cursor.endEditBlock();
+}
+
 QString encodeMarkdownImageDestination(const QString &name) {
   const auto needsPercent = [&name] {
     for (const QChar ch : name)
@@ -453,7 +494,11 @@ QString span(const QTextFragment &frag) {
   if (special(f))
     return {};
   QStringList css;
-  if (f.hasProperty(QTextFormat::FontFamilies)) {
+  // An AutoFamily-derived family is load-time state, not user
+  // formatting: it never reaches serialized Markdown. Other
+  // explicit styling on the same fragment still produces a span.
+  if (f.hasProperty(QTextFormat::FontFamilies) &&
+      !f.property(FontMeta::AutoFamily).toBool()) {
     auto family = f.fontFamilies().toStringList().value(0);
     if (!family.isEmpty())
       css << "font-family:" + family.toHtmlEscaped();
@@ -542,19 +587,22 @@ QString write(QTextDocument *doc) {
     sizes.append(row);
   }
   QString result;
-  if (replacements.isEmpty() && !hasMonoSpacing(doc))
+  if (replacements.isEmpty() && !hasMonoSpacing(doc) &&
+      !hasDerivedFontFamilies(doc))
     result = doc->toMarkdown();
   else if (replacements.isEmpty()) {
     // Markdown has no letter-spacing syntax, but serialize the
-    // cleaned clone anyway so no derived state can leak through a
-    // future Qt writer change.
+    // cleaned clone anyway so no derived state (mono spacing or
+    // AutoFamily fonts) can leak through a future Qt writer change.
     std::unique_ptr<QTextDocument> copy(doc->clone());
     stripMonoSpacing(copy.get());
+    stripDerivedFontFamilies(copy.get());
     restoreImageSizes(copy.get());
     result = copy->toMarkdown();
   } else {
     std::unique_ptr<QTextDocument> copy(doc->clone());
     stripMonoSpacing(copy.get());
+    stripDerivedFontFamilies(copy.get());
     restoreImageSizes(copy.get());
     QTextCursor c(copy.get());
     QString prefix = QChar(0xe000);

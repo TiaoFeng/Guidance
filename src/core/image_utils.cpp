@@ -192,6 +192,7 @@ std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
   // are derived view state: output carries the clean document at
   // the stored sizes, exactly like a saved entry.
   Markdown::stripMonoSpacing(cleaned.get());
+  Markdown::stripDerivedFontFamilies(cleaned.get());
   Markdown::restoreTableWidths(cleaned.get());
   Markdown::restoreImageSizes(cleaned.get());
   if (removed)
