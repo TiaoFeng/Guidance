@@ -784,6 +784,10 @@ void WritingPage::applyMonoSpacingBlocks(bool force) {
     monoTrackingValid = true;
     monoKnownBlockCount = doc->blockCount();
     monoSawContentsChange = false;
+    // List indentation is derived from marker fonts and numbering; keep it
+    // in the same derived pass so edits, load, zoom and font changes all
+    // refresh the gutter without separate hooks.
+    applyListLayout();
     viewport()->update();
   }
 
@@ -842,6 +846,44 @@ WritingPage::WritingPage() {
   }
 
 void WritingPage::applyMonoSpacing() { applyMonoSpacingBlocks(true); }
+
+void WritingPage::applyListLayout() {
+  auto *doc = document();
+  if (!doc)
+    return;
+  const qreal needed = Markdown::listIndentWidth(doc);
+  if (qAbs(doc->indentWidth() - needed) <= 0.01)
+    return;
+  DerivedStateGuard guard(this);
+  applyWithoutUndo(doc, [&] { doc->setIndentWidth(needed); });
+  viewport()->update();
+}
+
+void WritingPage::refreshListFormatting(const QTextBlock &onlyBlock) {
+  if (enforceListMarkerFonts)
+    enforceListMarkerFonts(onlyBlock);
+  applyListLayout();
+}
+
+void WritingPage::applyDerivedBlockCharFormats(
+    const QList<QPair<int, QTextCharFormat>> &changes) {
+  if (changes.isEmpty())
+    return;
+  auto *doc = document();
+  if (!doc)
+    return;
+  DerivedStateGuard guard(this);
+  applyWithoutUndo(doc, [&] {
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (const auto &change : changes) {
+      edit.setPosition(change.first);
+      edit.setBlockCharFormat(change.second);
+    }
+    edit.endEditBlock();
+  });
+  viewport()->update();
+}
 
 bool WritingPage::isApplyingDerivedState() const { return applyingDerivedState; }
 
@@ -1358,7 +1400,20 @@ void WritingPage::keyPressEvent(QKeyEvent *event) {
       setTextCursor(c);
       return;
     }
+    const bool lineBreak = event->key() == Qt::Key_Return ||
+                           event->key() == Qt::Key_Enter;
+    const bool plainLineBreak =
+        lineBreak &&
+        !(event->modifiers() &
+          (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier));
     QTextEdit::keyPressEvent(event);
+    if (plainLineBreak) {
+      const QTextBlock block = textCursor().block();
+      if (block.isValid() && !Markdown::code(block) &&
+          (block.textList() ||
+           (block.previous().isValid() && block.previous().textList())))
+        refreshListFormatting(block);
+    }
   }
 
 void WritingPage::contextMenuEvent(QContextMenuEvent *event) {

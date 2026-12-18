@@ -5,7 +5,128 @@
 #include "monometrics.h"
 #include "path_utils.h"
 #include "preferences.h"
+#include "writing_page.h"
 #include <QtWidgets>
+
+namespace {
+QVariant formatProperty(const QTextCharFormat &f, int key) {
+  return f.hasProperty(key) ? f.property(key) : QVariant();
+}
+
+// Mirror font family / point size changes applied to list item text onto the
+// block char format, because Qt draws the list marker from it. Explicit user
+// families are recorded with FontMeta::Queue so a later default-font refresh
+// keeps the marker font instead of treating it as auto-derived.
+void syncMarkerFontFromCharFormat(QTextCharFormat &marker,
+                                  const QTextCharFormat &before,
+                                  const QTextCharFormat &after, bool *changed) {
+  const QStringList beforeFamilies = before.fontFamilies().toStringList();
+  const QStringList afterFamilies = after.fontFamilies().toStringList();
+  const bool familyChanged =
+      beforeFamilies != afterFamilies ||
+      formatProperty(before, FontMeta::AutoFamily) !=
+          formatProperty(after, FontMeta::AutoFamily) ||
+      formatProperty(before, FontMeta::Queue) !=
+          formatProperty(after, FontMeta::Queue) ||
+      formatProperty(before, FontMeta::English) !=
+          formatProperty(after, FontMeta::English);
+  if (familyChanged) {
+    if (afterFamilies.isEmpty()) {
+      marker.clearProperty(QTextFormat::FontFamilies);
+      marker.clearProperty(FontMeta::Queue);
+      marker.clearProperty(FontMeta::English);
+      marker.clearProperty(FontMeta::AutoFamily);
+    } else {
+      marker.setFontFamilies(afterFamilies);
+      if (after.property(FontMeta::AutoFamily).toBool()) {
+        marker.setProperty(FontMeta::AutoFamily, true);
+        marker.clearProperty(FontMeta::Queue);
+        marker.clearProperty(FontMeta::English);
+      } else if (after.hasProperty(FontMeta::Queue) ||
+                 after.hasProperty(FontMeta::English)) {
+        if (after.hasProperty(FontMeta::Queue))
+          marker.setProperty(FontMeta::Queue, after.property(FontMeta::Queue));
+        else
+          marker.clearProperty(FontMeta::Queue);
+        if (after.hasProperty(FontMeta::English))
+          marker.setProperty(FontMeta::English,
+                             after.property(FontMeta::English));
+        else
+          marker.clearProperty(FontMeta::English);
+        marker.clearProperty(FontMeta::AutoFamily);
+      } else {
+        marker.setProperty(FontMeta::Queue, afterFamilies);
+        marker.clearProperty(FontMeta::English);
+        marker.clearProperty(FontMeta::AutoFamily);
+      }
+    }
+    *changed = true;
+  }
+  const bool sizeChanged =
+      qAbs(before.fontPointSize() - after.fontPointSize()) > 0.01 ||
+      formatProperty(before, QTextFormat::FontSizeAdjustment) !=
+          formatProperty(after, QTextFormat::FontSizeAdjustment);
+  if (sizeChanged) {
+    if (after.fontPointSize() > 0)
+      marker.setFontPointSize(after.fontPointSize());
+    else
+      marker.clearProperty(QTextFormat::FontPointSize);
+    if (after.hasProperty(QTextFormat::FontSizeAdjustment))
+      marker.setProperty(QTextFormat::FontSizeAdjustment,
+                         after.property(QTextFormat::FontSizeAdjustment));
+    else
+      marker.clearProperty(QTextFormat::FontSizeAdjustment);
+    *changed = true;
+  }
+}
+
+bool listMarkerASCII(const QTextBlock &b) {
+  if (!b.isValid() || !b.textList())
+    return false;
+  int style = b.textList()->format().style();
+  if (b.blockFormat().hasProperty(QTextFormat::ListStyle))
+    style = b.blockFormat().intProperty(QTextFormat::ListStyle);
+  return style != QTextListFormat::ListDisc &&
+         style != QTextListFormat::ListCircle &&
+         style != QTextListFormat::ListSquare &&
+         style != QTextListFormat::ListStyleUndefined;
+}
+
+void setMarkerFromFontConfig(QTextCharFormat &marker, const QTextBlock &b,
+                             const QStringList &primary,
+                             const QString &english, double points) {
+  if (!primary.isEmpty() || !english.isEmpty()) {
+    marker.setProperty(FontMeta::Queue, primary);
+    marker.setProperty(FontMeta::English, english);
+    marker.clearProperty(FontMeta::AutoFamily);
+    QStringList wanted =
+        listMarkerASCII(b) && !english.isEmpty() ? QStringList{english}
+                                                 : primary;
+    if (wanted.isEmpty() && !english.isEmpty())
+      wanted = QStringList{english};
+    if (!wanted.isEmpty())
+      marker.setFontFamilies(wanted);
+    else
+      marker.clearProperty(QTextFormat::FontFamilies);
+  } else {
+    marker.clearProperty(QTextFormat::FontFamilies);
+    marker.clearProperty(FontMeta::Queue);
+    marker.clearProperty(FontMeta::English);
+    marker.clearProperty(FontMeta::AutoFamily);
+  }
+  if (points > 0) {
+    marker.setFontPointSize(points);
+    marker.clearProperty(QTextFormat::FontSizeAdjustment);
+  } else {
+    marker.clearProperty(QTextFormat::FontPointSize);
+    marker.clearProperty(QTextFormat::FontSizeAdjustment);
+  }
+}
+
+WritingPage *writingPageOf(QTextEdit *page) {
+  return dynamic_cast<WritingPage *>(page);
+}
+} // namespace
 
 QSpinBox *Formatting::number(int low, int high, int value, QString suffix) {
     auto *box = new QSpinBox;
@@ -47,10 +168,15 @@ void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) 
       QTextCharFormat format;
     };
     QList<Run> runs;
+    QList<QPair<int, QTextCharFormat>> markerChanges;
     for (auto b = page->document()->findBlock(start);
          b.isValid() && b.position() < end; b = b.next()) {
       if (Markdown::code(b))
         continue;
+      const bool listBlock = b.textList() != nullptr;
+      QTextCharFormat marker =
+          listBlock ? QTextCursor(b).blockCharFormat() : QTextCharFormat();
+      bool markerChanged = false;
       for (auto i = b.begin(); !i.atEnd(); ++i) {
         auto frag = i.fragment();
         auto f = frag.charFormat();
@@ -69,8 +195,12 @@ void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) 
         }
         if (f == before)
           continue;
+        if (listBlock)
+          syncMarkerFontFromCharFormat(marker, before, f, &markerChanged);
         runs.append({from, to, f});
       }
+      if (markerChanged)
+        markerChanges.append({b.position(), marker});
     }
     if (runs.isEmpty())
       return;
@@ -80,7 +210,15 @@ void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) 
       c.setPosition(run.b, QTextCursor::KeepAnchor);
       c.setCharFormat(run.format);
     }
+    for (const auto &marker : markerChanges) {
+      c.setPosition(marker.first);
+      c.setBlockCharFormat(marker.second);
+    }
     c.endEditBlock();
+    if (!markerChanges.isEmpty()) {
+      if (auto *wp = writingPageOf(page))
+        wp->refreshListFormatting();
+    }
     page->viewport()->update();
   }
 
@@ -186,12 +324,14 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
       QTextCharFormat format;
     };
     QList<Change> changes;
+    QList<QPair<int, QTextCharFormat>> markerChanges;
     auto *doc = page->document();
     const int start = original.selectionStart(), end = original.selectionEnd();
     for (auto b = doc->findBlock(start); b.isValid() && b.position() < end;
          b = b.next()) {
       if (Markdown::code(b))
         continue;
+      bool blockTouched = false;
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         auto frag = it.fragment();
         const bool inlineCode = frag.charFormat().fontFixedPitch();
@@ -232,8 +372,14 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
             f.clearProperty(FontMeta::English);
           }
           changes.append({base + i, base + j, f});
+          blockTouched = true;
           i = j;
         }
+      }
+      if (blockTouched && b.textList()) {
+        auto marker = QTextCursor(b).blockCharFormat();
+        setMarkerFromFontConfig(marker, b, primary, english, points);
+        markerChanges.append({b.position(), marker});
       }
     }
     QTextCursor edit(doc);
@@ -243,7 +389,15 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
       edit.setPosition(change.to, QTextCursor::KeepAnchor);
       edit.setCharFormat(change.format);
     }
+    for (const auto &marker : markerChanges) {
+      edit.setPosition(marker.first);
+      edit.setBlockCharFormat(marker.second);
+    }
     edit.endEditBlock();
+    if (!markerChanges.isEmpty()) {
+      if (auto *wp = writingPageOf(page))
+        wp->refreshListFormatting();
+    }
     QTextCursor restored = page->textCursor();
     restored.setPosition(original.anchor());
     restored.setPosition(original.position(), QTextCursor::KeepAnchor);

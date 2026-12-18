@@ -8,6 +8,7 @@
 #include "monometrics.h"
 #include "path_utils.h"
 #include "preferences.h"
+#include "writing_page.h"
 #include <QSvgRenderer>
 #include <QtWidgets>
 #include <memory>
@@ -362,6 +363,23 @@ void Office::changeFont(bool changeSize) {
       QTextCharFormat f;
       update(f);
       page->mergeCurrentCharFormat(f);
+      const QTextBlock block = c.block();
+      if (block.isValid() && block.textList() && !Markdown::code(block)) {
+        QTextCursor markerCursor(block);
+        auto marker = markerCursor.blockCharFormat();
+        if (changeSize) {
+          marker.setFontPointSize(points);
+          marker.clearProperty(QTextFormat::FontSizeAdjustment);
+        } else {
+          marker.setFontFamilies({name});
+          marker.setProperty(FontMeta::Queue, QStringList{name});
+          marker.clearProperty(FontMeta::English);
+          marker.clearProperty(FontMeta::AutoFamily);
+        }
+        markerCursor.setBlockCharFormat(marker);
+        if (auto *wp = dynamic_cast<WritingPage *>(page))
+          wp->refreshListFormatting(block);
+      }
     }
     page->setFocus();
   }
@@ -1372,9 +1390,20 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
       } else if (!Markdown::code(c.block())) {
         QTextCharFormat f = c.charFormat();
         const double current = f.fontPointSize() > 0 ? f.fontPointSize() : fallback;
-        f.setFontPointSize(nextFor(current, up));
+        const double next = nextFor(current, up);
+        f.setFontPointSize(next);
         f.clearProperty(QTextFormat::FontSizeAdjustment);
         page->mergeCurrentCharFormat(f);
+        const QTextBlock block = c.block();
+        if (block.isValid() && block.textList()) {
+          QTextCursor markerCursor(block);
+          auto marker = markerCursor.blockCharFormat();
+          marker.setFontPointSize(next);
+          marker.clearProperty(QTextFormat::FontSizeAdjustment);
+          markerCursor.setBlockCharFormat(marker);
+          if (auto *wp = dynamic_cast<WritingPage *>(page))
+            wp->refreshListFormatting(block);
+        }
       }
     };
     auto *grow = fmt->addAction("增大字号", this, [bumpSize] { bumpSize(true); });

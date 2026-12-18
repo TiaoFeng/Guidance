@@ -68,7 +68,9 @@ class Editor : public QFrame {
   void applyMarginPreset();
   void customizeMarginPresets();
   void zoom(int steps);
+  std::pair<QStringList, QString> defaultScriptFonts() const;
   void applyDefaultScriptFonts();
+  void applyListMarkerFonts(const QTextBlock &onlyBlock = QTextBlock());
   void applyGlobal();
 
 public:
@@ -82,7 +84,9 @@ private:
   void goToHeading(QListWidgetItem *item);
   void render();
   void showSource(bool raw);
-  void codeAppearance(QTextBlockFormat &format);
+  void codeAppearance(QTextBlockFormat &format) const;
+  QList<QPair<int, QTextBlockFormat>> normalizedCodeBlockChanges() const;
+  void normalizeCodeBlocks();
   bool hasInlineCode() const;
   void updateContext();
   QTextCursor codeRange();

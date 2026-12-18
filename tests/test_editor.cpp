@@ -1,4 +1,10 @@
 #include "test_support.h"
+#include <QAbstractTextDocumentLayout>
+#include <QFontMetricsF>
+#include <QImage>
+#include <QPainter>
+#include <QTextList>
+#include <QTextTable>
 #include <QtTest>
 #include <QApplication>
 #include <QDialog>
@@ -152,6 +158,96 @@ QAction *toolbarAction(QToolBar *bar, const QString &text) {
     if (action && action->text() == text)
       return action;
   return nullptr;
+}
+} // namespace
+
+namespace {
+struct ListMarkerProbe {
+  qreal space = 0;
+  qreal width = 0;
+  QFontMetricsF metrics;
+  explicit ListMarkerProbe(const QTextBlock &b)
+      : metrics(b.charFormat().font()) {
+    space = metrics.horizontalAdvance(QLatin1Char(' '));
+    const QTextList *list = b.textList();
+    int style = list->format().style();
+    if (b.blockFormat().hasProperty(QTextFormat::ListStyle))
+      style = b.blockFormat().intProperty(QTextFormat::ListStyle);
+    const bool bullet = style == QTextListFormat::ListDisc ||
+                        style == QTextListFormat::ListCircle ||
+                        style == QTextListFormat::ListSquare;
+    if (bullet) {
+      width = metrics.lineSpacing() / 3.0;
+      if (b.blockFormat().marker() !=
+          QTextBlockFormat::MarkerType::NoMarker)
+        width += 2.0 * (metrics.lineSpacing() / 6.0);
+    } else {
+      width = metrics.horizontalAdvance(
+          const_cast<QTextList *>(list)->itemText(b));
+    }
+  }
+  // Qt draws a marker one space left of the item's first line.
+  qreal left(qreal textLeft) const { return textLeft - space - width; }
+};
+
+QStringList markerFontGuardKeys() {
+  return {QStringLiteral("fontQueue"),
+          QStringLiteral("englishFontOverride"),
+          QStringLiteral("font"),
+          QStringLiteral("fontSize"),
+          QStringLiteral("zoom")};
+}
+
+struct MarkerPrefsGuard {
+  QVariantMap saved;
+  MarkerPrefsGuard() {
+    for (const QString &key : markerFontGuardKeys())
+      if (preferences().contains(key))
+        saved.insert(key, preferences().value(key));
+  }
+  ~MarkerPrefsGuard() {
+    for (const QString &key : markerFontGuardKeys()) {
+      if (saved.contains(key))
+        preferences().setValue(key, saved.value(key));
+      else
+        preferences().remove(key);
+    }
+    preferences().sync();
+  }
+};
+
+QList<QTextBlock> blocksWithList(QTextDocument *doc) {
+  QList<QTextBlock> result;
+  for (auto b = doc->begin(); b.isValid(); b = b.next())
+    if (b.textList())
+      result << b;
+  return result;
+}
+
+QImage renderDocument(QTextDocument *doc, const QColor &text = Qt::black) {
+  const int width =
+      qCeil(qMax(doc->textWidth(), doc->size().width()) +
+            2.0 * doc->documentMargin()) +
+      8;
+  const int height = qCeil(doc->size().height()) + 8;
+  QImage image(qMax(1, width), qMax(1, height),
+               QImage::Format_ARGB32_Premultiplied);
+  image.fill(Qt::white);
+  QPainter painter(&image);
+  QAbstractTextDocumentLayout::PaintContext context;
+  context.palette = QPalette();
+  context.palette.setColor(QPalette::Text, text);
+  context.palette.setColor(QPalette::Base, Qt::white);
+  context.clip = QRectF(0, 0, image.width(), image.height());
+  doc->documentLayout()->draw(&painter, context);
+  painter.end();
+  return image;
+}
+
+bool nearColor(const QColor &a, const QColor &b, int tolerance = 3) {
+  return qAbs(a.red() - b.red()) <= tolerance &&
+         qAbs(a.green() - b.green()) <= tolerance &&
+         qAbs(a.blue() - b.blue()) <= tolerance;
 }
 } // namespace
 
@@ -1670,6 +1766,641 @@ private slots:
     QTest::keyClicks(&page, QStringLiteral("after"));
     QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("after"));
     QCOMPARE(imageCount(doc), 1);
+  }
+
+  void listMarkerFontsFollowConfiguredAndFormatting() {
+    MarkerPrefsGuard prefsGuard;
+    const QString derivedPrimary = QStringLiteral("DerivedMarkerPrimary");
+    const QString derivedEnglish = QStringLiteral("DerivedMarkerEnglish");
+    preferences().setValue("fontQueue", QStringList{derivedPrimary});
+    preferences().setValue("englishFontOverride", derivedEnglish);
+    preferences().setValue("fontSize", 11.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QStringList bodies, riches;
+    editor.edited = [&bodies, &riches](const QString &body,
+                                       const QString &rich) {
+      bodies << body;
+      riches << rich;
+    };
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("1. alpha\n2. beta\n\n- gamma\n\nplain\n"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    auto findText = [doc](const QString &text) {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        if (b.text() == text)
+          return b;
+      return QTextBlock();
+    };
+    auto markerFormat = [](const QTextBlock &b) {
+      return QTextCursor(b).blockCharFormat();
+    };
+
+    QTextBlock firstOrdered = findText(QStringLiteral("alpha"));
+    QTextBlock secondOrdered = findText(QStringLiteral("beta"));
+    QTextBlock bullet = findText(QStringLiteral("gamma"));
+    QVERIFY(firstOrdered.isValid() && secondOrdered.isValid() &&
+            bullet.isValid());
+    QVERIFY(firstOrdered.textList()->format().style() ==
+            QTextListFormat::ListDecimal);
+    QCOMPARE(markerFormat(firstOrdered).fontFamilies().toStringList(),
+             QStringList{derivedEnglish});
+    QVERIFY(markerFormat(firstOrdered).property(FontMeta::AutoFamily).toBool());
+    QCOMPARE(markerFormat(bullet).fontFamilies().toStringList(),
+             QStringList{derivedPrimary});
+    QVERIFY(markerFormat(bullet).property(FontMeta::AutoFamily).toBool());
+    QVERIFY(qAbs(firstOrdered.charFormat().font().pointSizeF() - 11.0) < 0.01);
+
+    // Enter creates a new list item whose marker inherits the configured font.
+    QTextCursor endOfFirst(firstOrdered);
+    endOfFirst.movePosition(QTextCursor::EndOfBlock);
+    page->setTextCursor(endOfFirst);
+    page->setFocus();
+    QCoreApplication::processEvents();
+    QTest::keyClick(page, Qt::Key_Return);
+    QCoreApplication::processEvents();
+    QTextBlock newItem = page->textCursor().block();
+    QVERIFY(newItem.textList());
+    QCOMPARE(newItem.textList()->format().style(),
+             QTextListFormat::ListDecimal);
+    QCOMPARE(markerFormat(newItem).fontFamilies().toStringList(),
+             QStringList{derivedEnglish});
+    QVERIFY(markerFormat(newItem).property(FontMeta::AutoFamily).toBool());
+
+    // Font dialog "Save" on a selection updates the existing marker font/size.
+    Formatting formatting(page);
+    QTextBlock betaBlock = findText(QStringLiteral("beta"));
+    QVERIFY(betaBlock.isValid());
+    QTextCursor betaSelection(betaBlock);
+    betaSelection.movePosition(QTextCursor::EndOfBlock,
+                               QTextCursor::KeepAnchor);
+    page->setTextCursor(betaSelection);
+    formatting.applyFontConfig({QStringLiteral("ExplicitQueueFont")},
+                               QStringLiteral("ExplicitMarkerEnglish"), 18.0);
+    QTextBlock betaAfter = findText(QStringLiteral("beta"));
+    QCOMPARE(markerFormat(betaAfter).fontFamilies().toStringList(),
+             QStringList{QStringLiteral("ExplicitMarkerEnglish")});
+    QVERIFY(!markerFormat(betaAfter).property(FontMeta::AutoFamily).toBool());
+    QVERIFY(qAbs(markerFormat(betaAfter).fontPointSize() - 18.0) < 0.01);
+    // A default refresh must not overwrite this explicit marker font.
+    page->refreshListFormatting();
+    QCOMPARE(markerFormat(betaAfter).fontFamilies().toStringList(),
+             QStringList{QStringLiteral("ExplicitMarkerEnglish")});
+    QVERIFY(!markerFormat(betaAfter).property(FontMeta::AutoFamily).toBool());
+    // Enter after an explicitly formatted item keeps its marker font too.
+    {
+      QTextCursor betaEnd(betaAfter);
+      betaEnd.movePosition(QTextCursor::EndOfBlock);
+      page->setTextCursor(betaEnd);
+      QTest::keyClick(page, Qt::Key_Return);
+      QCoreApplication::processEvents();
+      QTextBlock inherited = page->textCursor().block();
+      QVERIFY(inherited.textList());
+      QCOMPARE(markerFormat(inherited).fontFamilies().toStringList(),
+               QStringList{QStringLiteral("ExplicitMarkerEnglish")});
+    }
+
+    // Toolbar-style selection formatting (Formatting::changeSelection).
+    QTextBlock gammaBlock = findText(QStringLiteral("gamma"));
+    QVERIFY(gammaBlock.isValid());
+    QTextCursor gammaSelection(gammaBlock);
+    gammaSelection.movePosition(QTextCursor::EndOfBlock,
+                                QTextCursor::KeepAnchor);
+    page->setTextCursor(gammaSelection);
+    formatting.changeSelection([](QTextCharFormat &f) {
+      f.setFontFamilies({QStringLiteral("ExplicitToolbarFont")});
+      f.clearProperty(FontMeta::Queue);
+      f.clearProperty(FontMeta::English);
+      f.clearProperty(FontMeta::AutoFamily);
+      f.setFontPointSize(22.0);
+    });
+    QTextBlock gammaAfter = findText(QStringLiteral("gamma"));
+    QCOMPARE(markerFormat(gammaAfter).fontFamilies().toStringList(),
+             QStringList{QStringLiteral("ExplicitToolbarFont")});
+    QVERIFY(!markerFormat(gammaAfter).property(FontMeta::AutoFamily).toBool());
+    QVERIFY(qAbs(markerFormat(gammaAfter).fontPointSize() - 22.0) < 0.01);
+    page->refreshListFormatting();
+    QCOMPARE(markerFormat(gammaAfter).fontFamilies().toStringList(),
+             QStringList{QStringLiteral("ExplicitToolbarFont")});
+
+    // A document default size/zoom-like change moves auto marker point sizes
+    // (which were never explicitly set) without fighting explicit sizes.
+    QFont larger = doc->defaultFont();
+    larger.setPointSizeF(31.0);
+    doc->setDefaultFont(larger);
+    page->applyMonoSpacing();
+    page->refreshListFormatting();
+    QCoreApplication::processEvents();
+    QTextBlock alphaAfter = findText(QStringLiteral("alpha"));
+    QVERIFY(alphaAfter.isValid());
+    QVERIFY(qAbs(alphaAfter.charFormat().font().pointSizeF() - 31.0) < 0.01);
+    QVERIFY(qAbs(markerFormat(betaAfter).fontPointSize() - 18.0) < 0.01);
+    QVERIFY(qAbs(markerFormat(gammaAfter).fontPointSize() - 22.0) < 0.01);
+
+    // Derived marker families must not leak into Markdown/rich/copy clones.
+    {
+      std::unique_ptr<QTextDocument> cleaned(doc->clone());
+      Markdown::stripDerivedFontFamilies(cleaned.get());
+      QVERIFY(!Markdown::hasDerivedFontFamilies(cleaned.get()));
+      for (auto b = cleaned->begin(); b.isValid(); b = b.next()) {
+        QVERIFY(!QTextCursor(b)
+                     .blockCharFormat()
+                     .property(FontMeta::AutoFamily)
+                     .toBool());
+        QVERIFY(!b.charFormat().property(FontMeta::AutoFamily).toBool());
+      }
+    }
+    QTextCursor tail(doc);
+    tail.movePosition(QTextCursor::End);
+    tail.insertText(QStringLiteral("!"));
+    editor.setActiveCursor(tail);
+    QVERIFY(editor.flushPendingEdits());
+    QVERIFY(!bodies.isEmpty());
+    const QString markdown = bodies.last();
+    const QString rich = riches.last();
+    for (const QString &derived : {derivedPrimary, derivedEnglish}) {
+      QVERIFY2(!markdown.contains(derived), qPrintable(derived));
+      QVERIFY2(!rich.contains(derived), qPrintable(derived));
+    }
+  }
+
+  void listGutterReservesSpaceForLargeMarkers() {
+    MarkerPrefsGuard prefsGuard;
+    const QStringList families = QFontDatabase::families();
+    QVERIFY2(!families.isEmpty(), "installed font required");
+    const QString primary = families.value(0);
+    const QString english =
+        families.size() > 1 ? families.value(1) : primary;
+    preferences().setValue("fontQueue", QStringList{primary});
+    preferences().setValue("englishFontOverride", english);
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    QStringList lines;
+    for (int i = 1; i <= 12; ++i)
+      lines << QStringLiteral("%1. item %2").arg(i).arg(i);
+    editor.load(lines.join(QLatin1Char('\n')) +
+                    QStringLiteral("\n\n- bullet\n\nplain\n"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    auto findText = [doc](const QString &text) {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        if (b.text() == text)
+          return b;
+      return QTextBlock();
+    };
+    // Add a level-2 nested list block manually.
+    {
+      QTextCursor c(doc);
+      c.movePosition(QTextCursor::End);
+      c.insertBlock();
+      c.insertText(QStringLiteral("nested item"));
+      QTextListFormat nested;
+      nested.setStyle(QTextListFormat::ListDisc);
+      nested.setIndent(2);
+      c.createList(nested);
+    }
+    // Turn the bullet into a task marker (wider painted box).
+    QTextBlock bullet = findText(QStringLiteral("bullet"));
+    QVERIFY(bullet.isValid() && bullet.textList());
+    {
+      QTextCursor bc(bullet);
+      auto bf = bullet.blockFormat();
+      bf.setMarker(QTextBlockFormat::MarkerType::Unchecked);
+      bc.setBlockFormat(bf);
+    }
+    QTextBlock nested = findText(QStringLiteral("nested item"));
+    QVERIFY(nested.isValid() && nested.textList());
+    QVERIFY(nested.textList()->format().indent() >= 2);
+
+    page->refreshListFormatting();
+    QCoreApplication::processEvents();
+    auto checkGeometry = [&](const char *tag) {
+      for (auto b : blocksWithList(doc)) {
+        if (Markdown::code(b))
+          continue;
+        const qreal textLeft = page->cursorRect(QTextCursor(b)).left();
+        const ListMarkerProbe probe(b);
+        const qreal markerLeft = probe.left(textLeft);
+        const int units =
+            b.blockFormat().indent() + b.textList()->format().indent();
+        QVERIFY(units >= 1);
+        QVERIFY2(markerLeft >= 0.0,
+                 qPrintable(QStringLiteral("%1: marker left %2 "
+                                           "(text %3 width %4 space %5)")
+                                .arg(tag)
+                                .arg(markerLeft)
+                                .arg(textLeft)
+                                .arg(probe.width)
+                                .arg(probe.space)));
+        QVERIFY(probe.space > 0);
+        // Marker right edge stays one space left of the item text.
+        QVERIFY(markerLeft + probe.width <= textLeft - probe.space + 0.01);
+      }
+    };
+    checkGeometry("12pt");
+
+    // Large default size (zoom-like font change) must grow the gutter.
+    QFont larger = doc->defaultFont();
+    larger.setPointSizeF(31.0);
+    doc->setDefaultFont(larger);
+    page->applyMonoSpacing();
+    page->refreshListFormatting();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->indentWidth() > 40.0);
+    checkGeometry("31pt");
+
+    // List starting at a large number (3-digit markers) and nested levels.
+    QTextBlock firstItem = findText(QStringLiteral("item 1"));
+    QVERIFY(firstItem.isValid() && firstItem.textList());
+    {
+      QTextList *list = firstItem.textList();
+      QTextListFormat listFormat = list->format();
+      listFormat.setStart(98);
+      list->setFormat(listFormat);
+      QVERIFY(list->itemText(firstItem).contains(QStringLiteral("98")));
+    }
+    page->applyMonoSpacing();
+    page->refreshListFormatting();
+    QCoreApplication::processEvents();
+    checkGeometry("start98");
+
+    // Pixel check: with a document margin the marker must not paint to the
+    // left of the content edge (it used to spill into the margin at 31pt).
+    doc->setDocumentMargin(20.0);
+    page->applyListLayout();
+    QCoreApplication::processEvents();
+    checkGeometry("margin20");
+    const QImage image = renderDocument(doc, Qt::black);
+    const int margin = qRound(doc->documentMargin());
+    QVERIFY(image.width() > margin + 10);
+    bool anyDark = false;
+    for (int y = 0; y < image.height(); ++y) {
+      for (int x = 0; x < image.width(); ++x) {
+        const QColor color = image.pixelColor(x, y);
+        if (color.red() < 130 && color.green() < 130 && color.blue() < 130)
+          anyDark = true;
+        if (x < margin) {
+          QVERIFY2(color.red() > 245 && color.green() > 245 &&
+                       color.blue() > 245,
+                   qPrintable(QStringLiteral("marker painted in left "
+                                             "margin at %1,%2 (%3)")
+                                  .arg(x)
+                                  .arg(y)
+                                  .arg(color.name())));
+        }
+      }
+    }
+    QVERIFY(anyDark);
+
+    // Export/print clone recomputes the list gutter after derived marker
+    // fonts are stripped, so PDF output keeps markers inside the page margin.
+    std::unique_ptr<QTextDocument> cleaned = prepareOutputDocument(doc, nullptr);
+    QVERIFY(cleaned);
+    QVERIFY(cleaned->indentWidth() >= 40.0);
+    cleaned->setDocumentMargin(20.0);
+    for (auto b = cleaned->begin(); b.isValid(); b = b.next()) {
+      if (Markdown::code(b) || !b.textList())
+        continue;
+      const int units =
+          b.blockFormat().indent() + b.textList()->format().indent();
+      const qreal textLeft =
+          cleaned->documentMargin() +
+          units * cleaned->indentWidth() + b.blockFormat().leftMargin() +
+          b.blockFormat().textIndent();
+      const ListMarkerProbe probe(b);
+      QVERIFY2(probe.left(textLeft) >= cleaned->documentMargin() - 0.01,
+               qPrintable(QStringLiteral("export marker left %1 margin %2")
+                              .arg(probe.left(textLeft))
+                              .arg(cleaned->documentMargin())));
+    }
+  }
+
+  void codeBlocksPaintContinuouslyAndNormalize() {
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("before\n\n```cpp\nfirst\nsecond\n\nfourth\n"
+                               "```\n\nafter\n"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    QList<QTextBlock> codeBlocks;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b))
+        codeBlocks << b;
+    QVERIFY2(codeBlocks.size() >= 4, qPrintable(QString::number(codeBlocks.size())));
+    QCOMPARE(codeBlocks.first().text(), QStringLiteral("first"));
+    bool sawEmpty = false;
+    for (const QTextBlock &b : codeBlocks)
+      if (b.text().isEmpty())
+        sawEmpty = true;
+    QVERIFY(sawEmpty);
+    for (int i = 0; i < codeBlocks.size(); ++i) {
+      const auto bf = codeBlocks.at(i).blockFormat();
+      QCOMPARE(bf.lineHeight(), 100.0);
+      QCOMPARE(bf.lineHeightType(), QTextBlockFormat::ProportionalHeight);
+      QCOMPARE(bf.background().color(), QColor(QStringLiteral("#edf1f6")));
+      QCOMPARE(bf.stringProperty(QTextFormat::BlockCodeLanguage),
+               QStringLiteral("cpp"));
+      QVERIFY(bf.nonBreakableLines());
+      QCOMPARE(bf.topMargin(), i == 0 ? 10.0 : 0.0);
+      QCOMPARE(bf.bottomMargin(),
+               i + 1 == codeBlocks.size() ? 10.0 : 0.0);
+    }
+
+    auto checkContinuous = [&](const QTextBlock &first,
+                               const QTextBlock &last, const char *tag) {
+      QCoreApplication::processEvents();
+      const QImage image = renderDocument(doc, Qt::black);
+      const int margin = qRound(doc->documentMargin());
+      const int x0 = qMax(0, margin + 14);
+      const int x1 = qMin(image.width() - 1,
+                          image.width() - margin - 14);
+      QVERIFY(x1 > x0 + 10);
+      const int y0 = qMax(0, page->cursorRect(QTextCursor(first)).top());
+      const int y1 =
+          qMin(image.height() - 1, page->cursorRect(QTextCursor(last)).bottom());
+      QVERIFY(y1 > y0);
+      for (int y = y0; y <= y1; ++y) {
+        int filled = 0;
+        for (int x = x0; x <= x1; ++x) {
+          const QColor color = image.pixelColor(x, y);
+          if (!(color.red() > 250 && color.green() > 250 &&
+                color.blue() > 250))
+            ++filled;
+        }
+        QVERIFY2(filled > (x1 - x0 + 1) * 3 / 4,
+                 qPrintable(QStringLiteral("%1: blank row inside code "
+                                           "background at y=%2 (%3/%4)")
+                                .arg(tag)
+                                .arg(y)
+                                .arg(filled)
+                                .arg(x1 - x0 + 1)));
+      }
+    };
+    checkContinuous(codeBlocks.first(), codeBlocks.last(), "code-run");
+
+    // Wrapped code lines: non-breakable is not required for a continuous
+    // background at 100% line height.
+    const QString longLine =
+        QStringLiteral("word ").repeated(90).trimmed();
+    editor.load(QStringLiteral("```text\n") + longLine +
+                    QStringLiteral("\n```\n"),
+                QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QTextBlock wrapped = doc->begin();
+    QVERIFY(Markdown::code(wrapped));
+    {
+      QTextCursor wc(wrapped);
+      auto wf = wrapped.blockFormat();
+      wf.setNonBreakableLines(false);
+      wc.setBlockFormat(wf);
+    }
+    QCoreApplication::processEvents();
+    QVERIFY(wrapped.layout()->lineCount() > 1);
+    checkContinuous(wrapped, wrapped, "wrapped-code");
+
+    // Old rich HTML with 145% code line height must normalize on load.
+    QTextDocument oldDoc;
+    oldDoc.setDefaultFont(doc->defaultFont());
+    {
+      QTextCursor c(&oldDoc);
+      c.insertText(QStringLiteral("before"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("c1"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("c2"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("after"));
+      int codeIndex = 0;
+      for (auto b = oldDoc.begin(); b.isValid(); b = b.next()) {
+        if (b.text() != QStringLiteral("c1") &&
+            b.text() != QStringLiteral("c2"))
+          continue;
+        QTextCursor bc(b);
+        auto bf = bc.blockFormat();
+        bf.setLineHeight(145, QTextBlockFormat::ProportionalHeight);
+        bf.setTopMargin(0);
+        bf.setBottomMargin(0);
+        bf.setLeftMargin(12);
+        bf.setRightMargin(12);
+        bf.setBackground(QColor(QStringLiteral("#edf1f6")));
+        bf.setNonBreakableLines(true);
+        bf.setProperty(QTextFormat::BlockCodeLanguage,
+                       QStringLiteral("cpp"));
+        bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+        bc.setBlockFormat(bf);
+        ++codeIndex;
+      }
+      QCOMPARE(codeIndex, 2);
+    }
+    const QString oldRich = RichDocument::write(&oldDoc);
+    editor.load(QString(), oldRich);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QList<QTextBlock> normalized;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b))
+        normalized << b;
+    QCOMPARE(normalized.size(), 2);
+    QCOMPARE(normalized.at(0).blockFormat().lineHeight(), 100.0);
+    QCOMPARE(normalized.at(1).blockFormat().lineHeight(), 100.0);
+    QCOMPARE(normalized.at(0).blockFormat().topMargin(), 10.0);
+    QCOMPARE(normalized.at(0).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(normalized.at(1).blockFormat().topMargin(), 0.0);
+    QCOMPARE(normalized.at(1).blockFormat().bottomMargin(), 10.0);
+    QCOMPARE(normalized.at(0).blockFormat().stringProperty(
+                 QTextFormat::BlockCodeLanguage),
+             QStringLiteral("cpp"));
+
+    // Turning code off restores standard paragraph spacing and alignment.
+    editor.load(QStringLiteral("```cpp\nkept\n```\n"), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QTextBlock codeBlock = doc->begin();
+    QVERIFY(Markdown::code(codeBlock));
+    {
+      QTextCursor ac(codeBlock);
+      auto af = ac.blockFormat();
+      af.setAlignment(Qt::AlignHCenter);
+      ac.setBlockFormat(af);
+    }
+    page->setTextCursor(QTextCursor(codeBlock));
+    QAction *codeAction = nullptr;
+    if (Office *office = editor.officeWidget()) {
+      for (QToolBar *bar : office->toolbars()) {
+        for (QAction *action : bar->actions()) {
+          if (action->text() == QStringLiteral("代码块")) {
+            codeAction = action;
+            break;
+          }
+        }
+        if (codeAction)
+          break;
+      }
+    }
+    QVERIFY(codeAction);
+    codeAction->trigger();
+    QCoreApplication::processEvents();
+    QTextBlock body = doc->findBlock(codeBlock.position());
+    QVERIFY(!Markdown::code(body));
+    const auto bodyFormat = body.blockFormat();
+    QCOMPARE(bodyFormat.lineHeight(), 155.0);
+    QCOMPARE(bodyFormat.lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QCOMPARE(bodyFormat.topMargin(), 0.0);
+    QCOMPARE(bodyFormat.bottomMargin(), 10.0);
+    QVERIFY(bodyFormat.alignment() & Qt::AlignHCenter);
+    QVERIFY(!bodyFormat.nonBreakableLines());
+    QCOMPARE(body.text(), QStringLiteral("kept"));
+  }
+
+  void codeBlocksRespectLanguageAndTableBoundaries() {
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    QFont baseFont = doc->defaultFont();
+    if (baseFont.families().isEmpty() && !QFontDatabase::families().isEmpty())
+      baseFont.setFamily(QFontDatabase::families().value(0));
+
+    auto makeCodeFormat = [](QTextBlockFormat &bf, const QString &lang) {
+      bf.setLineHeight(145, QTextBlockFormat::ProportionalHeight);
+      bf.setTopMargin(0);
+      bf.setBottomMargin(0);
+      bf.setLeftMargin(12);
+      bf.setRightMargin(12);
+      bf.setBackground(QColor(QStringLiteral("#edf1f6")));
+      bf.setNonBreakableLines(true);
+      bf.setProperty(QTextFormat::BlockCodeLanguage, lang);
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+    };
+
+    QTextDocument oldDoc;
+    oldDoc.setDefaultFont(baseFont);
+    {
+      QTextCursor c(&oldDoc);
+      c.insertText(QStringLiteral("cpp1"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("cpp2"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("py1"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("py2"));
+      const QStringList langs = {QStringLiteral("cpp"), QStringLiteral("cpp"),
+                                 QStringLiteral("python"),
+                                 QStringLiteral("python")};
+      int index = 0;
+      for (auto b = oldDoc.begin(); b.isValid(); b = b.next(), ++index) {
+        QTextCursor bc(b);
+        auto bf = bc.blockFormat();
+        makeCodeFormat(bf, langs.at(index));
+        bc.setBlockFormat(bf);
+      }
+    }
+    editor.load(QString(), RichDocument::write(&oldDoc));
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QList<QTextBlock> codeBlocks;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b))
+        codeBlocks << b;
+    QCOMPARE(codeBlocks.size(), 4);
+    QCOMPARE(codeBlocks.at(0).blockFormat().stringProperty(
+                 QTextFormat::BlockCodeLanguage),
+             QStringLiteral("cpp"));
+    QCOMPARE(codeBlocks.at(2).blockFormat().stringProperty(
+                 QTextFormat::BlockCodeLanguage),
+             QStringLiteral("python"));
+    QVERIFY(Markdown::sameCodeBlock(codeBlocks.at(0), codeBlocks.at(1)));
+    QVERIFY(!Markdown::sameCodeBlock(codeBlocks.at(1), codeBlocks.at(2)));
+    QVERIFY(Markdown::sameCodeBlock(codeBlocks.at(2), codeBlocks.at(3)));
+    QCOMPARE(codeBlocks.at(0).blockFormat().topMargin(), 10.0);
+    QCOMPARE(codeBlocks.at(0).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(codeBlocks.at(1).blockFormat().topMargin(), 0.0);
+    QCOMPARE(codeBlocks.at(1).blockFormat().bottomMargin(), 10.0);
+    QCOMPARE(codeBlocks.at(2).blockFormat().topMargin(), 10.0);
+    QCOMPARE(codeBlocks.at(2).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(codeBlocks.at(3).blockFormat().topMargin(), 0.0);
+    QCOMPARE(codeBlocks.at(3).blockFormat().bottomMargin(), 10.0);
+    for (const QTextBlock &b : codeBlocks)
+      QCOMPARE(b.blockFormat().lineHeight(), 100.0);
+
+    // Same-language code in adjacent table cells is not merged and each
+    // cell keeps its own outer spacing.
+    QTextDocument tableDoc;
+    tableDoc.setDefaultFont(baseFont);
+    {
+      QTextCursor tc(&tableDoc);
+      QTextTable *table = tc.insertTable(1, 2);
+      for (int col = 0; col < 2; ++col) {
+        QTextCursor cc = table->cellAt(0, col).firstCursorPosition();
+        cc.insertText(col == 0 ? QStringLiteral("cellA")
+                               : QStringLiteral("cellB"));
+        auto bf = cc.blockFormat();
+        makeCodeFormat(bf, QStringLiteral("cpp"));
+        cc.setBlockFormat(bf);
+      }
+    }
+    const QString tableRich = RichDocument::write(&tableDoc);
+    editor.load(QString(), tableRich);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QList<QTextBlock> cellBlocks;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b))
+        cellBlocks << b;
+    QVERIFY2(cellBlocks.size() >= 2,
+             qPrintable(tableRich.left(400)));
+    bool sawDistinctCells = false;
+    for (int i = 0; i < cellBlocks.size(); ++i)
+      for (int j = i + 1; j < cellBlocks.size(); ++j) {
+        QTextTable *aTable = QTextCursor(cellBlocks.at(i)).currentTable();
+        QTextTable *bTable = QTextCursor(cellBlocks.at(j)).currentTable();
+        if (!aTable || aTable != bTable)
+          continue;
+        if (aTable->cellAt(cellBlocks.at(i).position()) ==
+            aTable->cellAt(cellBlocks.at(j).position()))
+          continue;
+        sawDistinctCells = true;
+        QVERIFY(!Markdown::sameCodeBlock(cellBlocks.at(i),
+                                         cellBlocks.at(j)));
+        for (const QTextBlock &b : {cellBlocks.at(i), cellBlocks.at(j)}) {
+          QCOMPARE(b.blockFormat().lineHeight(), 100.0);
+          QCOMPARE(b.blockFormat().topMargin(), 10.0);
+          QCOMPARE(b.blockFormat().bottomMargin(), 10.0);
+        }
+      }
+    QVERIFY(sawDistinctCells);
   }
 
 };

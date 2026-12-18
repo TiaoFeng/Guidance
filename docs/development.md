@@ -29,7 +29,7 @@ src/
     diary_store.{h,cpp}       # DiaryStore：索引/词条读写、备份与恢复（Entry 节点经工厂回调创建）
     assetrefs.{h,cpp}         # 素材引用收集与清理
   ui/
-    writing_page.{h,cpp}      # WritingPage（拖拽、表格/图片、CJK 派生状态）
+    writing_page.{h,cpp}      # WritingPage（拖拽、表格/图片、CJK 派生状态、列表缩进）
     editor.{h,cpp}            # Editor（模式切换、序列化去抖、操作接线）
     office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步
     formatting.{h,cpp}        # Formatting 对话框与格式操作
@@ -61,6 +61,16 @@ qmarkdowntextedit 源码（只编译一次），主程序与测试共用同一�
 Qt 资源经 `guidance_res` OBJECT 库链接，避免静态库吞掉 `.qrc`
 初始化。`windeployqt` 只挂在 `Guidance` 可执行目标上。
 
+派生视图状态（不进入撤销栈、不标脏、不触发 `edited()`）：
+`WritingPage::applyMonoSpacingBlocks()` 负责 CJK 等宽间距，并在同一
+派生通道内调用 `applyListLayout()` 重算列表标记所需缩进
+（`QTextDocument::indentWidth`）；`Editor` 通过
+`WritingPage::enforceListMarkerFonts` 钩子接入
+`Editor::applyListMarkerFonts()`，`WritingPage::refreshListFormatting()`
+同时刷新标记字体与缩进。缩放/字体切换代码在更新默认字体后应调用
+`applyMonoSpacing()`，至少也要调用 `applyListLayout()`；导出/打印克隆
+在 `prepareOutputDocument()` 中重算缩进，列表标记字体派生属性不序列化。
+
 ## 构建与测试
 
 需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、ICU
@@ -85,7 +95,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言
 `:/icons` 与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
-枚举全部测试槽（当前 139 个），`-o file,txt` 为每个套件写单独
+枚举全部测试槽（当前 143 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。运行 `guidance_tests` 需要 Qt 与
 ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
@@ -93,7 +103,7 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 139 个槽中 129 通过、10 跳过
+当前基线为 143 个槽中 133 通过、10 跳过
 （另含每套件 `initTestCase`/`cleanupTestCase`）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
@@ -267,9 +277,9 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 均为既有存量（头文件实现与 vendored 上游代码中同名变量），
 不属于新增代码。基线清单：
 
-- `src/ui/editor.cpp:328` C4458 `scale` 隐藏成员；
-- `src/ui/office.cpp:370` C4458 `data` 隐藏成员；
-- `src/ui/writing_page.cpp:1418/:1423` C4458 `data` 隐藏成员；
+- `src/ui/editor.cpp:414` C4458 `scale` 隐藏成员；
+- `src/ui/office.cpp:388` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1142/:1147` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`

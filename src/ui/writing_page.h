@@ -2,12 +2,14 @@
 #include <QCursor>
 #include <QHash>
 #include <QList>
+#include <QPair>
 #include <QPoint>
 #include <QPointF>
 #include <QRect>
 #include <QSet>
 #include <QSizeF>
 #include <QTextBlock>
+#include <QTextCharFormat>
 #include <QTextEdit>
 #include <QTextImageFormat>
 
@@ -171,10 +173,29 @@ public:
   std::function<void(int)> droppedPasteImages;
   // Reports a paste rejected wholesale for exceeding the size cap.
   std::function<void()> pasteTooLarge;
+  // Editor installs this hook so list marker block char formats follow the
+  // configured script font queue / English override (and list creation or
+  // Enter on a new item can refresh the new block). WritingPage itself has
+  // no preference/Editor dependency.
+  std::function<void(const QTextBlock &)> enforceListMarkerFonts;
   WritingPage();
   // Force a full recompute of the runtime CJK spacing (load, font,
   // size, zoom and view switches call this from Editor).
   void applyMonoSpacing();
+  // Recompute the derived list gutter (QTextDocument::indentWidth) from the
+  // current list items, marker fonts and numbering. Derived view state: no
+  // undo step, no dirty mark, no edited() callback. Called by the runtime
+  // derived pass (applyMonoSpacingBlocks) so load, zoom and font changes
+  // that go through applyMonoSpacing() pick it up automatically; Editor::zoom
+  // and formatting paths also call it explicitly.
+  void applyListLayout();
+  // Refresh marker fonts (through the Editor hook when installed) and the
+  // derived gutter for one list block or the whole document.
+  void refreshListFormatting(const QTextBlock &onlyBlock = QTextBlock());
+  // Apply derived marker block char formats without touching the undo stack,
+  // dirty flag or edited() callbacks.
+  void applyDerivedBlockCharFormats(
+      const QList<QPair<int, QTextCharFormat>> &changes);
   bool isApplyingDerivedState() const;
   void setSideLayout(int maxWidth, int minMargin);
   void setFitLargeImages(bool on);

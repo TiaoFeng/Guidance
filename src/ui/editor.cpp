@@ -182,21 +182,104 @@ void Editor::zoom(int steps) {
     refreshSourceHighlightFormats();
     applyCursorOptions();
     page->applyMonoSpacing();
+    // Recompute the derived list gutter for the new default font size too;
+    // applyMonoSpacing already includes it, this is the explicit hook for
+    // zoom implementations that replace that pass.
+    page->applyListLayout();
     scale->setText(QString::number(qRound(100 * (baseSize + next) / baseSize)) +
                    "%");
+  }
+
+std::pair<QStringList, QString> Editor::defaultScriptFonts() const {
+    QStringList primary = preferences().value("fontQueue").toStringList();
+    if (primary.isEmpty() && preferences().contains("font"))
+      primary << preferences().value("font").toString();
+    if (primary.isEmpty()) {
+      auto *doc = page->document();
+      if (doc)
+        primary = doc->defaultFont().families();
+    }
+    const QString english =
+        preferences().value("englishFontOverride").toString();
+    return {primary, english};
+  }
+
+void Editor::applyListMarkerFonts(const QTextBlock &onlyBlock) {
+    auto *doc = page->document();
+    if (!doc)
+      return;
+    const auto [globalPrimary, globalEnglish] = defaultScriptFonts();
+    if (globalPrimary.isEmpty() && globalEnglish.isEmpty())
+      return;
+    QList<QPair<int, QTextCharFormat>> changes;
+    for (auto b = onlyBlock.isValid() ? onlyBlock : doc->begin();
+         b.isValid(); b = onlyBlock.isValid() ? QTextBlock() : b.next()) {
+      if (Markdown::code(b) || !b.textList())
+        continue;
+      int style = b.textList()->format().style();
+      if (b.blockFormat().hasProperty(QTextFormat::ListStyle))
+        style = b.blockFormat().intProperty(QTextFormat::ListStyle);
+      const bool asciiMarker =
+          style != QTextListFormat::ListDisc &&
+          style != QTextListFormat::ListCircle &&
+          style != QTextListFormat::ListSquare &&
+          style != QTextListFormat::ListStyleUndefined;
+      QTextCursor bc(b);
+      auto cf = bc.blockCharFormat();
+      // A per-block queue/English selection from the font dialog is explicit
+      // user formatting: derive the marker family from it and never let a
+      // later default refresh replace it.
+      const bool explicitQueue =
+          cf.hasProperty(FontMeta::Queue) || cf.hasProperty(FontMeta::English);
+      const QStringList primary =
+          explicitQueue ? cf.property(FontMeta::Queue).toStringList()
+                        : globalPrimary;
+      const QString english =
+          explicitQueue ? cf.property(FontMeta::English).toString()
+                        : globalEnglish;
+      QStringList wanted =
+          asciiMarker && !english.isEmpty() ? QStringList{english} : primary;
+      if (wanted.isEmpty() && !english.isEmpty())
+        wanted = QStringList{english};
+      if (wanted.isEmpty())
+        continue;
+      const bool autoMarked = cf.property(FontMeta::AutoFamily).toBool();
+      if (!explicitQueue && cf.hasProperty(QTextFormat::FontFamilies) &&
+          !autoMarked) {
+        const QStringList families = cf.fontFamilies().toStringList();
+        const bool autoFamily =
+            families.isEmpty() || families == globalPrimary ||
+            (!globalEnglish.isEmpty() &&
+             families == QStringList{globalEnglish});
+        if (!autoFamily)
+          continue;
+      }
+      if (cf.fontFamilies().toStringList() == wanted &&
+          (explicitQueue ? !autoMarked : autoMarked))
+        continue;
+      cf.setFontFamilies(wanted);
+      if (explicitQueue) {
+        cf.clearProperty(FontMeta::AutoFamily);
+      } else {
+        cf.setProperty(FontMeta::AutoFamily, true);
+        cf.clearProperty(FontMeta::Queue);
+        cf.clearProperty(FontMeta::English);
+      }
+      // Point size is intentionally left alone: an unset size follows the
+      // document default/zoom, while an explicit marker size (synced by
+      // formatting) must not be overwritten by a default font refresh.
+      changes.append({b.position(), cf});
+    }
+    if (!changes.isEmpty())
+      page->applyDerivedBlockCharFormats(changes);
+    page->applyListLayout();
   }
 
 void Editor::applyDefaultScriptFonts() {
     if (applyingScriptFonts)
       return;
     auto *doc = page->document();
-    QStringList primary = preferences().value("fontQueue").toStringList();
-    if (primary.isEmpty() && preferences().contains("font"))
-      primary << preferences().value("font").toString();
-    if (primary.isEmpty())
-      primary = doc->defaultFont().families();
-    const QString english =
-        preferences().value("englishFontOverride").toString();
+    const auto [primary, english] = defaultScriptFonts();
     if (primary.isEmpty() && english.isEmpty())
       return;
     auto matchesAuto = [&](const QTextCharFormat &f) {
@@ -258,6 +341,7 @@ void Editor::applyDefaultScriptFonts() {
     if (changes.isEmpty()) {
       appliedDefaultQueue = primary;
       appliedEnglishOverride = english;
+      applyListMarkerFonts();
       return;
     }
     applyingScriptFonts = true;
@@ -273,6 +357,7 @@ void Editor::applyDefaultScriptFonts() {
     appliedDefaultQueue = primary;
     appliedEnglishOverride = english;
     applyingScriptFonts = false;
+    applyListMarkerFonts();
   }
 
 void Editor::applyGlobal() {
@@ -313,6 +398,7 @@ void Editor::spaceParagraphs() {
     for (auto b = page->document()->begin(); b.isValid(); b = b.next()) {
       QTextCursor cursor(b);
       auto format = b.blockFormat();
+      format.setTopMargin(0);
       format.setLineHeight(format.headingLevel() ? 130 : 155,
                            QTextBlockFormat::ProportionalHeight);
       format.setBottomMargin(b.textList() ? 2 : 10);
@@ -406,10 +492,12 @@ void Editor::goToHeading(QListWidgetItem *item) {
 void Editor::render() {
     if (RichDocument::read(page->document(), html)) {
       normalizeHeadings();
+      normalizeCodeBlocks();
       applyDefaultScriptFonts();
       page->fitLargeImages();
       page->fitTablesToWidth();
       page->applyMonoSpacing();
+      page->applyListLayout();
       page->updateScrollPastEnd();
       updateContext();
       updateOutline();
@@ -432,10 +520,12 @@ void Editor::render() {
     }
     spaceParagraphs();
     normalizeHeadings();
+    normalizeCodeBlocks();
     applyDefaultScriptFonts();
     page->fitLargeImages();
     page->fitTablesToWidth();
     page->applyMonoSpacing();
+    page->applyListLayout();
     page->updateScrollPastEnd();
     updateContext();
     updateOutline();
@@ -469,16 +559,62 @@ void Editor::showSource(bool raw) {
     office->sync();
   }
 
-void Editor::codeAppearance(QTextBlockFormat &format) {
+void Editor::codeAppearance(QTextBlockFormat &format) const {
     format.setBackground(palette().base().color().lightness() > 128
                              ? QColor("#edf1f6")
                              : QColor("#353943"));
-    format.setLineHeight(145, QTextBlockFormat::ProportionalHeight);
+    // Qt paints a block background over the text layout rect, which does not
+    // include extra proportional line-height leading. A 100% line height keeps
+    // consecutive code lines continuously shaded (including empty and wrapped
+    // lines); outer spacing is applied per code group instead of per line.
+    format.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
     format.setLeftMargin(12);
     format.setRightMargin(12);
     format.setBottomMargin(0);
     format.setTopMargin(0);
     format.setNonBreakableLines(true);
+  }
+
+QList<QPair<int, QTextBlockFormat>>
+Editor::normalizedCodeBlockChanges() const {
+    QList<QPair<int, QTextBlockFormat>> changes;
+    auto *doc = page->document();
+    if (!doc)
+      return changes;
+    const qreal gap =
+        Markdown::standardParagraphFormat(doc).bottomMargin();
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (!Markdown::code(b))
+        continue;
+      const bool nonBreakable = b.blockFormat().nonBreakableLines();
+      auto format = b.blockFormat();
+      codeAppearance(format);
+      // Keep the existing non-breakable choice on loaded blocks: a wrapped
+      // code line still gets a continuous background at 100% line height.
+      format.setNonBreakableLines(nonBreakable);
+      const bool prevCode = Markdown::sameCodeBlock(b, b.previous());
+      const bool nextCode = Markdown::sameCodeBlock(b, b.next());
+      format.setTopMargin(prevCode ? 0 : gap);
+      format.setBottomMargin(nextCode ? 0 : gap);
+      if (format != b.blockFormat())
+        changes.append({b.position(), format});
+    }
+    return changes;
+  }
+
+void Editor::normalizeCodeBlocks() {
+    const auto changes = normalizedCodeBlockChanges();
+    if (changes.isEmpty())
+      return;
+    auto *doc = page->document();
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (const auto &change : changes) {
+      edit.setPosition(change.first);
+      edit.setBlockFormat(change.second);
+    }
+    edit.endEditBlock();
+    doc->clearUndoRedoStacks();
   }
 
 bool Editor::hasInlineCode() const {
@@ -528,9 +664,9 @@ void Editor::updateContext() {
 QTextCursor Editor::codeRange() {
     auto c = page->textCursor();
     auto a = c.block(), b = a;
-    while (Markdown::code(a.previous()))
+    while (Markdown::sameCodeBlock(a, a.previous()))
       a = a.previous();
-    while (Markdown::code(b.next()))
+    while (Markdown::sameCodeBlock(b, b.next()))
       b = b.next();
     c.setPosition(a.position());
     c.setPosition(b.position() + b.length() - 1, QTextCursor::KeepAnchor);
@@ -551,7 +687,8 @@ void Editor::exitCode() {
     } else {
       QTextCursor append(page->document());
       append.movePosition(QTextCursor::End);
-      append.insertBlock(QTextBlockFormat(), QTextCharFormat());
+      append.insertBlock(Markdown::standardParagraphFormat(page->document()),
+                         QTextCharFormat());
       page->setTextCursor(append);
     }
     page->setFocus();
@@ -568,7 +705,8 @@ void Editor::blockStyle(bool code, QString lang) {
     if (code && !c.hasSelection() && !Markdown::code(c.block()) &&
         !c.block().text().isEmpty()) {
       c.movePosition(QTextCursor::EndOfBlock);
-      c.insertBlock(QTextBlockFormat(), QTextCharFormat());
+      c.insertBlock(Markdown::standardParagraphFormat(page->document()),
+                    QTextCharFormat());
     }
     int start = c.selectionStart(), end = c.selectionEnd();
     auto first = page->document()->findBlock(start);
@@ -579,11 +717,24 @@ void Editor::blockStyle(bool code, QString lang) {
       QTextCursor line(b);
       auto f = b.blockFormat();
       if (code) {
-        f = QTextBlockFormat();
         if (turnOn) {
+          const Qt::Alignment alignment = f.hasProperty(QTextFormat::BlockAlignment)
+                                               ? f.alignment()
+                                               : Qt::Alignment();
+          f = QTextBlockFormat();
+          if (alignment != Qt::Alignment())
+            f.setAlignment(alignment);
           codeAppearance(f);
           f.setProperty(QTextFormat::BlockCodeLanguage, lang);
           f.setProperty(QTextFormat::BlockCodeFence, QString("`"));
+        } else {
+          // Turning a code block back into body text restores the standard
+          // paragraph spacing/line height, keeping its alignment.
+          const bool hadAlignment = f.hasProperty(QTextFormat::BlockAlignment);
+          const Qt::Alignment alignment = f.alignment();
+          f = Markdown::standardParagraphFormat(page->document());
+          if (hadAlignment)
+            f.setAlignment(alignment);
         }
         QTextCharFormat cf;
         if (turnOn) {
@@ -599,6 +750,14 @@ void Editor::blockStyle(bool code, QString lang) {
         f.setLeftMargin(turnOn ? 30 : 0);
       }
       line.setBlockFormat(f);
+    }
+    // Recompute code group boundary spacing inside the same undo step so
+    // toggling/splitting/merging adjacent code blocks never leaves stale
+    // inner gaps or loses the standard outer spacing.
+    for (const auto &change : normalizedCodeBlockChanges()) {
+      QTextCursor fix(page->document());
+      fix.setPosition(change.first);
+      fix.setBlockFormat(change.second);
     }
     c.endEditBlock();
     if (code) {
@@ -631,7 +790,14 @@ void Editor::codeActions() {
       QTextBlockFormat f;
       f.setProperty(QTextFormat::BlockCodeLanguage,
                     lang == "纯文本" ? QString("") : lang);
+      c.beginEditBlock();
       c.mergeBlockFormat(f);
+      for (const auto &change : normalizedCodeBlockChanges()) {
+        QTextCursor fix(page->document());
+        fix.setPosition(change.first);
+        fix.setBlockFormat(change.second);
+      }
+      c.endEditBlock();
       updateContext();
     });
     codeTools->addAction("复制代码", this, [this] {
@@ -650,14 +816,26 @@ void Editor::codeActions() {
     });
     codeTools->addAction("删除代码块", this, [this] {
       auto c = codeRange();
+      const bool hadAlignment =
+          c.blockFormat().hasProperty(QTextFormat::BlockAlignment);
+      const Qt::Alignment alignment = c.blockFormat().alignment();
       c.beginEditBlock();
       c.removeSelectedText();
-      c.setBlockFormat(QTextBlockFormat());
+      auto paragraph = Markdown::standardParagraphFormat(page->document());
+      if (hadAlignment)
+        paragraph.setAlignment(alignment);
+      c.setBlockFormat(paragraph);
       c.setBlockCharFormat(QTextCharFormat());
-      if (c.block().next().isValid()) {
+      if (c.block().next().isValid() &&
+          !Markdown::code(c.block().next())) {
         auto next = c.block().next().blockFormat();
         c.deleteChar();
         c.setBlockFormat(next);
+      }
+      for (const auto &change : normalizedCodeBlockChanges()) {
+        QTextCursor fix(page->document());
+        fix.setPosition(change.first);
+        fix.setBlockFormat(change.second);
       }
       c.endEditBlock();
       page->setTextCursor(c);
@@ -680,6 +858,7 @@ void Editor::task() {
                                               : Mark::Unchecked);
     c.setBlockFormat(f);
     c.endEditBlock();
+    applyListMarkerFonts();
     page->setFocus();
   }
 
@@ -1066,6 +1245,8 @@ void Editor::list(QTextListFormat::Style type) {
     } else
       c.createList(type);
     c.endEditBlock();
+    applyListMarkerFonts();
+    page->applyListLayout();
     page->setFocus();
   }
 
@@ -1290,6 +1471,9 @@ Editor::Editor() {
     page->pasteTooLarge = [this] {
       office->flashStatus(
           QStringLiteral("粘贴内容过大，已取消粘贴。"));
+    };
+    page->enforceListMarkerFonts = [this](const QTextBlock &onlyBlock) {
+      applyListMarkerFonts(onlyBlock);
     };
     applyGlobal();
     auto *line = new QFrame;

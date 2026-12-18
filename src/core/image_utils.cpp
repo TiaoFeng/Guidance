@@ -217,6 +217,10 @@ std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
   Markdown::stripDerivedFontFamilies(cleaned.get());
   Markdown::restoreTableWidths(cleaned.get());
   Markdown::restoreImageSizes(cleaned.get());
+  // List gutter geometry is derived display state too; recompute it for the
+  // cleaned clone (its marker fonts may differ from the live document) so
+  // print/PDF output keeps markers inside the content margin as well.
+  cleaned->setIndentWidth(Markdown::listIndentWidth(cleaned.get()));
   if (removed)
     *removed = stripped;
   return cleaned;

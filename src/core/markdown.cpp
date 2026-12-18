@@ -1,10 +1,13 @@
 #include "markdown.h"
 #include <QDir>
+#include <QFontMetricsF>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QTextCursor>
+#include <QTextList>
+#include <cmath>
 
 QString safeAssetRelativePath(const QString &name) {
   if (name.isEmpty() || name.contains(QChar('\\')))
@@ -29,6 +32,57 @@ bool code(const QTextBlock &b) {
 bool special(const QTextCharFormat &f) {
   return f.isImageFormat() || f.fontFixedPitch() || f.isAnchor() ||
          f.objectType() != QTextFormat::NoObject;
+}
+
+qreal listIndentWidth(const QTextDocument *doc) {
+  constexpr qreal kDefaultIndentWidth = 40.0;
+  constexpr qreal kMarkerPadding = 4.0;
+  if (!doc)
+    return kDefaultIndentWidth;
+  qreal needed = kDefaultIndentWidth;
+  const QFont defaultFont = doc->defaultFont();
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    if (code(b) || !b.textList())
+      continue;
+    QTextList *list = b.textList();
+    const QTextBlockFormat bf = b.blockFormat();
+    const int indentUnits = bf.indent() + list->format().indent();
+    if (indentUnits <= 0)
+      continue;
+    int style = list->format().style();
+    if (bf.hasProperty(QTextFormat::ListStyle))
+      style = bf.intProperty(QTextFormat::ListStyle);
+    const bool bullet = style == QTextListFormat::ListDisc ||
+                        style == QTextListFormat::ListCircle ||
+                        style == QTextListFormat::ListSquare;
+    const bool undefined = style == QTextListFormat::ListStyleUndefined;
+    if (undefined)
+      continue;
+    QFont font = b.charFormat().font();
+    if (font.families().isEmpty() && font.family().isEmpty())
+      font = defaultFont;
+    const QFontMetricsF metrics(font);
+    const qreal space = metrics.horizontalAdvance(QLatin1Char(' '));
+    qreal markerWidth = 0.0;
+    if (bullet) {
+      const qreal box = metrics.lineSpacing() / 3.0;
+      markerWidth = box;
+      if (bf.marker() != QTextBlockFormat::MarkerType::NoMarker) {
+        // Qt draws task boxes as a centered outline around the bullet,
+        // extending the painted left edge by another lineSpacing()/3.
+        const qreal adj = metrics.lineSpacing() / 6.0;
+        markerWidth += 2.0 * adj;
+      }
+    } else {
+      markerWidth = metrics.horizontalAdvance(list->itemText(b));
+    }
+    const qreal required =
+        (space + markerWidth + kMarkerPadding - bf.leftMargin() -
+         bf.textIndent()) /
+        qreal(indentUnits);
+    needed = qMax(needed, required);
+  }
+  return std::ceil(needed);
 }
 
 QList<QTextTable *> tables(QTextDocument *doc) {
@@ -361,10 +415,13 @@ void stripMonoSpacing(QTextDocument *doc) {
 bool hasDerivedFontFamilies(const QTextDocument *doc) {
   if (!doc)
     return false;
-  for (auto b = doc->begin(); b.isValid(); b = b.next())
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    if (b.charFormat().property(FontMeta::AutoFamily).toBool())
+      return true;
     for (auto it = b.begin(); !it.atEnd(); ++it)
       if (it.fragment().charFormat().property(FontMeta::AutoFamily).toBool())
         return true;
+  }
   return false;
 }
 
@@ -376,7 +433,18 @@ void stripDerivedFontFamilies(QTextDocument *doc) {
     QTextCharFormat format;
   };
   QList<Range> ranges;
+  struct BlockChange {
+    int position;
+    QTextCharFormat format;
+  };
+  QList<BlockChange> blocks;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    auto bcf = b.charFormat();
+    if (bcf.property(FontMeta::AutoFamily).toBool()) {
+      bcf.clearProperty(QTextFormat::FontFamilies);
+      bcf.clearProperty(FontMeta::AutoFamily);
+      blocks.append({b.position(), bcf});
+    }
     for (auto it = b.begin(); !it.atEnd(); ++it) {
       const auto frag = it.fragment();
       auto cf = frag.charFormat();
@@ -387,7 +455,7 @@ void stripDerivedFontFamilies(QTextDocument *doc) {
       ranges.append({frag.position(), frag.position() + frag.length(), cf});
     }
   }
-  if (ranges.isEmpty())
+  if (ranges.isEmpty() && blocks.isEmpty())
     return;
   QTextCursor cursor(doc);
   cursor.beginEditBlock();
@@ -395,6 +463,10 @@ void stripDerivedFontFamilies(QTextDocument *doc) {
     cursor.setPosition(range.from);
     cursor.setPosition(range.to, QTextCursor::KeepAnchor);
     cursor.setCharFormat(range.format);
+  }
+  for (const auto &block : blocks) {
+    cursor.setPosition(block.position);
+    cursor.setBlockCharFormat(block.format);
   }
   cursor.endEditBlock();
 }

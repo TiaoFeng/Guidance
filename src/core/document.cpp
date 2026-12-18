@@ -199,7 +199,14 @@ QString write(QTextDocument *doc) {
     QTextCharFormat format;
   };
   QList<FontCleanup> cleanups;
+  QList<FontCleanup> blockCleanups;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    auto bcf = b.charFormat();
+    if (bcf.property(FontMeta::AutoFamily).toBool()) {
+      bcf.clearProperty(QTextFormat::FontFamilies);
+      bcf.clearProperty(FontMeta::AutoFamily);
+      blockCleanups.append({b.position(), 0, bcf});
+    }
     for (auto it = b.begin(); !it.atEnd(); ++it) {
       auto frag = it.fragment();
       auto cf = frag.charFormat();
@@ -227,6 +234,11 @@ QString write(QTextDocument *doc) {
     fc.setPosition(cleanup.from);
     fc.setPosition(cleanup.to, QTextCursor::KeepAnchor);
     fc.setCharFormat(cleanup.format);
+  }
+  for (const auto &block : blockCleanups) {
+    QTextCursor bc(htmlDoc.get());
+    bc.setPosition(block.from);
+    bc.setBlockCharFormat(block.format);
   }
   // The HTML carries the table widths, so restore the original
   // (stored) widths on the clone before writing: display-only

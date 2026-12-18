@@ -7,7 +7,9 @@
 #include <QString>
 #include <QStringList>
 #include <QTextBlock>
+#include <QTextBlockFormat>
 #include <QTextCharFormat>
+#include <QTextCursor>
 #include <QTextDocument>
 #include <QTextFragment>
 #include <QTextTable>
@@ -51,6 +53,35 @@ QString safeAssetRelativePath(const QString &name);
 namespace Markdown {
 bool code(const QTextBlock &b);
 bool special(const QTextCharFormat &f);
+// Paragraph format used for ordinary body paragraphs and when leaving a
+// special block style (code) restores the standard paragraph spacing.
+inline QTextBlockFormat standardParagraphFormat(const QTextDocument *doc) {
+  Q_UNUSED(doc);
+  QTextBlockFormat format;
+  format.setTopMargin(0);
+  format.setLineHeight(155, QTextBlockFormat::ProportionalHeight);
+  format.setBottomMargin(10);
+  return format;
+}
+// True when two consecutive code blocks belong to the same visual group:
+// both are code, carry the same language and live in the same container
+// (same table cell or both outside tables).
+inline bool sameCodeBlock(const QTextBlock &a, const QTextBlock &b) {
+  if (!code(a) || !code(b))
+    return false;
+  if (a.blockFormat().stringProperty(QTextFormat::BlockCodeLanguage) !=
+      b.blockFormat().stringProperty(QTextFormat::BlockCodeLanguage))
+    return false;
+  QTextCursor ca(a), cb(b);
+  QTextTable *table = ca.currentTable();
+  if (table != cb.currentTable())
+    return false;
+  return !table || table->cellAt(a.position()) == table->cellAt(b.position());
+}
+// Minimal document indentWidth that keeps every list marker (at its list /
+// block indent level, with its actual marker font, numbering and task box)
+// inside the left content edge. Never below QTextDocument's 40px default.
+qreal listIndentWidth(const QTextDocument *doc);
 QList<QTextTable *> tables(QTextDocument *doc);
 // Column constraints for a pixel-width list, the rule layoutTable
 // has always used: a positive width is a fixed column, a missing
