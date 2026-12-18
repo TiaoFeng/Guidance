@@ -97,7 +97,11 @@ QString write(QTextDocument *doc) {
       meta["code"] =
           validCodeLanguageText(language) ? language : QString();
     }
-    if (f.marker() != QTextBlockFormat::MarkerType::NoMarker)
+    // Only real task markers are written; an out-of-enum value
+    // (reachable only programmatically) degrades to no marker
+    // instead of a task read() would reject with the whole block.
+    if (f.marker() == QTextBlockFormat::MarkerType::Unchecked ||
+        f.marker() == QTextBlockFormat::MarkerType::Checked)
       meta["task"] = int(f.marker());
     if (f.intProperty(QTextFormat::BlockQuoteLevel) > 0)
       meta["quote"] = qMin(f.intProperty(QTextFormat::BlockQuoteLevel),
@@ -143,9 +147,19 @@ QString write(QTextDocument *doc) {
       // bounds-checks it); new files simply do not carry it.
       if (cf.hasProperty(ImageMeta::Original) ||
           cf.hasProperty(ImageMeta::Rotation)) {
-        QJsonArray imageRun{frag.position() - b.position(),
-                            cf.property(ImageMeta::Original).toString(),
-                            cf.property(ImageMeta::Rotation).toDouble()};
+        // Programmatically reachable values the reader would
+        // reject (whole run skipped) are normalized here: an
+        // original outside assets/ degrades to "none recorded"
+        // and an insane rotation to 0, so the run stays readable.
+        QString original = cf.property(ImageMeta::Original).toString();
+        if (!original.isEmpty() &&
+            safeAssetRelativePath(original).isEmpty())
+          original.clear();
+        double rotation = cf.property(ImageMeta::Rotation).toDouble();
+        if (!std::isfinite(rotation) || std::abs(rotation) > 3600.0)
+          rotation = 0.0;
+        QJsonArray imageRun{frag.position() - b.position(), original,
+                            rotation};
         images.append(imageRun);
       }
     }

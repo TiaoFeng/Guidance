@@ -837,6 +837,66 @@ private slots:
 
 
 
+  void markdownWriteIgnoresOutOfBoundsWantedSize() {
+    // The wanted size wins only within the shared bounds:
+    // 16384x16384 passes a dimension-only check but exceeds the
+    // pixel ceiling, so the Markdown destination falls back to
+    // the fragment's own size.
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/ok.png"));
+    format.setWidth(100);
+    format.setHeight(80);
+    format.setProperty(ImageMeta::WantedWidth, 16384.0);
+    format.setProperty(ImageMeta::WantedHeight, 16384.0);
+    cursor.insertImage(format);
+    const QString markdown = Markdown::write(&doc);
+    QVERIFY(markdown.contains(QStringLiteral("|100x80]")));
+    QVERIFY(!markdown.contains(QStringLiteral("16384")));
+  }
+
+
+
+  void richWriteNormalizesIllegalOriginalMarkerAndRotation() {
+    // Programmatically constructed values the reader would
+    // reject are normalized on write: an out-of-assets original
+    // degrades to empty, an insane rotation to 0, and a marker
+    // outside the enum is omitted -- the block and run survive.
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    QTextBlockFormat blockFormat;
+    blockFormat.setMarker(
+        static_cast<QTextBlockFormat::MarkerType>(999));
+    cursor.setBlockFormat(blockFormat);
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/ok.png"));
+    format.setWidth(100);
+    format.setHeight(80);
+    format.setProperty(ImageMeta::Original,
+                       QStringLiteral("../evil.png"));
+    format.setProperty(ImageMeta::Rotation, 1e308);
+    cursor.insertImage(format);
+    const QString rich = RichDocument::write(&doc);
+    QJsonArray blocks;
+    QVERIFY(RichDocument::decodeGuidanceMetadata(rich, &blocks));
+    QCOMPARE(blocks.size(), 1);
+    const QJsonObject entry = blocks.at(0).toObject();
+    QVERIFY(!entry.contains(QStringLiteral("task")));
+    const QJsonArray runs = entry["images"].toArray();
+    QCOMPARE(runs.size(), 1);
+    QCOMPARE(runs.at(0).toArray().at(1).toString(), QString());
+    QCOMPARE(runs.at(0).toArray().at(2).toDouble(), 0.0);
+    QTextDocument restored;
+    int skipped = -1;
+    QVERIFY(RichDocument::read(&restored, rich, &skipped));
+    QCOMPARE(skipped, 0);
+    QCOMPARE(restored.findBlockByNumber(0).blockFormat().marker(),
+             QTextBlockFormat::MarkerType::NoMarker);
+  }
+
+
+
   void malformedTableMetadataDoesNotCrash() {
     // Two tables but a short, partly malformed sizes comment: fewer
     // widths than columns, non-array entries and wild numbers. The

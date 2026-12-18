@@ -745,8 +745,12 @@ void Formatting::table() {
       if (!applyTableChoice(cursor, table, rows->value(),
                             columns->value(), width->value(),
                             padding->value(), current,
-                            single ? single->value() : -1, autoColumnWidth))
+                            single ? single->value() : -1, autoColumnWidth)) {
+        // Unchanged confirm: nothing was edited, but focus should
+        // still return to the page like the changed path below.
+        page->setFocus();
         return;
+      }
     } else {
       cursor.beginEditBlock();
       table = cursor.insertTable(rows->value(), columns->value());

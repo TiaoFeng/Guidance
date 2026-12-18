@@ -516,8 +516,7 @@ QString write(QTextDocument *doc) {
               img.property(ImageMeta::WantedWidth).toDouble();
           const double wantedH =
               img.property(ImageMeta::WantedHeight).toDouble();
-          if (std::isfinite(wantedW) && std::isfinite(wantedH) &&
-              wantedW > 0 && wantedH > 0) {
+          if (storedImageSizeWithinBounds(wantedW, wantedH)) {
             storedW = wantedW;
             storedH = wantedH;
           }
