@@ -76,14 +76,15 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 测试入口为 `guidance_tests`，`ctest` 名称同为 `guidance_tests`；
 `test_main.cpp` 统一设置临时 `QSettings` 路径，并断言 `:/icons`
 与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
-枚举全部测试槽（当前 101 个），`-o file,txt` 为每个套件写单独
+枚举全部测试槽（当前 110 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。运行 `guidance_tests` 需要 Qt 与
 ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
 
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
-非 Unix 平台跳过。当前基线为 101 个槽中 94 通过、7 跳过
+非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
+当前基线为 110 个槽中 98 通过、12 跳过
 （另含每套件 `initTestCase`/`cleanupTestCase`）。
 
 ## 分支模型
@@ -190,10 +191,10 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 不属于新增代码。基线清单：
 
 - `src/ui/editor.cpp:328` C4458 `scale` 隐藏成员；
-- `src/ui/office.cpp:344` C4458 `data` 隐藏成员，
-  `:1254/:1261` C4189 `mergeCells`/`splitCells` 未使用局部
+- `src/ui/office.cpp:355` C4458 `data` 隐藏成员，
+  `:1277/:1284` C4189 `mergeCells`/`splitCells` 未使用局部
   变量（表格合并/拆分 QAction 就地创建，指针未保存）；
-- `src/ui/writing_page.cpp:1013/:1018` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1045/:1050` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
