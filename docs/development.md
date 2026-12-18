@@ -76,7 +76,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 测试入口为 `guidance_tests`，`ctest` 名称同为 `guidance_tests`；
 `test_main.cpp` 统一设置临时 `QSettings` 路径，并断言 `:/icons`
 与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
-枚举全部测试槽（当前 113 个），`-o file,txt` 为每个套件写单独
+枚举全部测试槽（当前 115 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。运行 `guidance_tests` 需要 Qt 与
 ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
@@ -84,7 +84,7 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 113 个槽中 103 通过、10 跳过
+当前基线为 115 个槽中 105 通过、10 跳过
 （另含每套件 `initTestCase`/`cleanupTestCase`）。
 
 ## 分支模型
