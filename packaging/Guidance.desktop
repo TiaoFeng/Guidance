@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Guidance
+Comment=Offline dictionary and diary editor
+Exec=Guidance
+Icon=guidance
+Terminal=false
+Categories=Office;Utility;
+StartupWMClass=Guidance

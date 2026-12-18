@@ -47,7 +47,7 @@ ctest --test-dir build --output-on-failure
 
 开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（101 个测试槽，按领域拆分，并要求 `:/icons`、`:/media` 资源链接成功）。Windows 符号链接测试在无法建链时按环境跳过，部分 Unix 权限用例在 Windows 上跳过。
 
-GitHub Actions 按同一组命令运行 Windows 必过作业（Release + 测试）与 Linux best-effort 作业（offscreen），见 `.github/workflows/ci.yml`。
+GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和测试（`.github/workflows/ci.yml` → `.github/workflows/build.yml`）。向 `origin` 推送 `v*` 标签会触发 `.github/workflows/release.yml`，打包并发布 Windows 便携 ZIP、Linux AppImage 与 tar.gz 到 GitHub Releases；也可在 Actions 页面手动运行 `Release` 且不勾选 `publish`，只下载打包产物做验证。
 
 ## 源码结构
 
