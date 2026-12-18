@@ -1,12 +1,69 @@
 #pragma once
 #include "markdown.h"
+#include <QCryptographicHash>
+#include <QHash>
+#include <QSet>
+#include <climits>
+#include <cmath>
 #include <memory>
 
 // HTML carries the rich formatting. A trailing comment preserves Qt properties
 // which have no reliable HTML round trip (notably code fences and task
 // markers).
 namespace RichDocument {
+// Identity of a block for relocation after an HTML round trip: its
+// text plus the names of any images it contains. Block numbers shift
+// when Qt re-parses HTML (merged/split paragraphs), so metadata is
+// matched back by this hash when present; metadata written before
+// this field existed has no hash and is matched by block number.
+inline QString blockTextHash(const QTextBlock &block) {
+  QByteArray data = block.text().toUtf8();
+  data.append("\n--images--");
+  for (auto it = block.begin(); !it.atEnd(); ++it) {
+    const auto cf = it.fragment().charFormat();
+    if (!cf.isImageFormat())
+      continue;
+    data.append('\x1f');
+    data.append(cf.toImageFormat().name().toUtf8());
+  }
+  return QString::fromLatin1(
+      QCryptographicHash::hash(data, QCryptographicHash::Sha1).toHex());
+}
+// Metadata numbers must be whole JSON numbers within int range.
+// Anything else (strings, booleans, fractions like 1.9, 1e20, ...)
+// is malformed and rejected instead of being coerced or truncated
+// through QJsonValue::toInt().
+inline bool metadataInt(const QJsonValue &value, qint64 &out) {
+  if (!value.isDouble())
+    return false;
+  const double number = value.toDouble();
+  if (!std::isfinite(number) || number != std::trunc(number) ||
+      number < double(INT_MIN) || number > double(INT_MAX))
+    return false;
+  out = qint64(number);
+  return true;
+}
 inline QString write(QTextDocument *doc) {
+  // Adjacent fragments with identical run payloads coalesce into one
+  // metadata run. Runtime formatting (e.g. CJK letter spacing) can
+  // split a fragment without changing any stored property, and the
+  // stored metadata must not depend on that fragmentation.
+  auto mergeRun = [](QJsonArray &runs, const QJsonArray &run) {
+    if (!runs.isEmpty()) {
+      auto last = runs.last().toArray();
+      bool merge = last.size() == run.size() && last.size() >= 2 &&
+                   last.at(0).toInt() + last.at(1).toInt() ==
+                       run.at(0).toInt();
+      for (int i = 2; merge && i < last.size(); ++i)
+        merge = last.at(i) == run.at(i);
+      if (merge) {
+        last[1] = last.at(1).toInt() + run.at(1).toInt();
+        runs.replace(runs.size() - 1, last);
+        return;
+      }
+    }
+    runs.append(run);
+  };
   QJsonArray blocks;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
     auto f = b.blockFormat();
@@ -30,7 +87,7 @@ inline QString write(QTextDocument *doc) {
           run.append(cf.property(InlineMeta::Family).toString());
           run.append(cf.property(InlineMeta::PointSize).toDouble());
         }
-        inlineCode.append(run);
+        mergeRun(inlineCode, run);
       }
     }
     if (!inlineCode.isEmpty())
@@ -66,12 +123,13 @@ inline QString write(QTextDocument *doc) {
       run.append(QJsonArray::fromStringList(
           cf.property(FontMeta::Queue).toStringList()));
       run.append(cf.property(FontMeta::English).toString());
-      fontQueues.append(run);
+      mergeRun(fontQueues, run);
     }
     if (!fontQueues.isEmpty())
       meta["fontQueues"] = fontQueues;
     if (!meta.isEmpty()) {
       meta["block"] = b.blockNumber();
+      meta["text"] = blockTextHash(b);
       blocks.append(meta);
     }
   }
@@ -84,10 +142,21 @@ inline QString write(QTextDocument *doc) {
     for (auto it = b.begin(); !it.atEnd(); ++it) {
       auto frag = it.fragment();
       auto cf = frag.charFormat();
-      if (!cf.property(FontMeta::AutoFamily).toBool())
+      const bool autoFamily = cf.property(FontMeta::AutoFamily).toBool();
+      // Runtime CJK spacing is derived state (recomputed on load)
+      // and must not reach the stored HTML either.
+      const bool monoSpacing = cf.hasProperty(MonoMeta::CjkSpacing);
+      if (!autoFamily && !monoSpacing)
         continue;
-      cf.clearProperty(QTextFormat::FontFamilies);
-      cf.clearProperty(FontMeta::AutoFamily);
+      if (autoFamily) {
+        cf.clearProperty(QTextFormat::FontFamilies);
+        cf.clearProperty(FontMeta::AutoFamily);
+      }
+      if (monoSpacing) {
+        cf.clearProperty(QTextFormat::FontLetterSpacing);
+        cf.clearProperty(QTextFormat::FontLetterSpacingType);
+        cf.clearProperty(MonoMeta::CjkSpacing);
+      }
       cleanups.append({frag.position(), frag.position() + frag.length(), cf});
     }
   }
@@ -104,15 +173,22 @@ inline QString write(QTextDocument *doc) {
          QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
          "-->";
 }
-inline bool read(QTextDocument *doc, const QString &html) {
-  int pos = html.lastIndexOf("\n<!--Guidance:");
+// Strictly decode the trailing Guidance metadata comment. Stored
+// metadata is proportional to the number of fragments, but a crafted
+// clipboard payload must not be able to force unbounded work, hence
+// the 32 MiB encoded-size cap and abort-on-error Base64. On success
+// *contentEnd (if given) is the index where the metadata starts, so
+// callers can recover the HTML portion via html.left(*contentEnd).
+inline bool decodeGuidanceMetadata(const QString &html, QJsonArray *blocks,
+                                   int *contentEnd = nullptr) {
+  if (!blocks)
+    return false;
+  const int pos = html.lastIndexOf("\n<!--Guidance:");
   if (pos < 0)
     return false;
   QString encoded = html.mid(pos + 14);
   if (encoded.endsWith("-->"))
     encoded.chop(3);
-  // Stored metadata is proportional to the number of fragments, but a
-  // crafted clipboard payload must not be able to force unbounded work.
   if (encoded.size() > 32 * 1024 * 1024)
     return false;
   const auto decoded = QByteArray::fromBase64Encoding(
@@ -120,11 +196,57 @@ inline bool read(QTextDocument *doc, const QString &html) {
       QByteArray::Base64Option::AbortOnBase64DecodingErrors);
   if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok)
     return false;
-  auto blocks = QJsonDocument::fromJson(decoded.decoded).array();
-  doc->setHtml(html.left(pos));
+  *blocks = QJsonDocument::fromJson(decoded.decoded).array();
+  if (contentEnd)
+    *contentEnd = pos;
+  return true;
+}
+inline bool read(QTextDocument *doc, const QString &html) {
+  QJsonArray blocks;
+  int contentEnd = 0;
+  if (!decodeGuidanceMetadata(html, &blocks, &contentEnd))
+    return false;
+  doc->setHtml(html.left(contentEnd));
+  QHash<QString, QList<int>> blocksByHash;
+  for (auto blk = doc->begin(); blk.isValid(); blk = blk.next())
+    blocksByHash[blockTextHash(blk)].append(blk.blockNumber());
+  QSet<int> usedBlocks;
   for (const auto &entry : blocks) {
     auto meta = entry.toObject();
-    auto b = doc->findBlockByNumber(meta["block"].toInt());
+    qint64 originalValue = -1;
+    const bool haveOriginal =
+        metadataInt(meta["block"], originalValue) && originalValue >= 0;
+    const int originalNumber = haveOriginal ? int(originalValue) : -1;
+    const QString wantedHash = meta["text"].toString();
+    int blockNumber = originalNumber;
+    const auto candidate =
+        haveOriginal ? doc->findBlockByNumber(originalNumber) : QTextBlock();
+    if (!candidate.isValid() || usedBlocks.contains(originalNumber) ||
+        (!wantedHash.isEmpty() && blockTextHash(candidate) != wantedHash)) {
+      // The recorded number no longer points at this block (HTML
+      // round trip renumbered blocks, or it was already consumed by
+      // an earlier entry): relocate to the nearest unused block
+      // whose hash matches, or skip the entry entirely -- never
+      // apply metadata to a block it does not describe. Legacy
+      // entries without a hash have no matches and are skipped here
+      // only when their recorded block is unusable.
+      int best = -1;
+      int bestDist = INT_MAX;
+      for (const int number : blocksByHash.value(wantedHash)) {
+        if (usedBlocks.contains(number))
+          continue;
+        const int dist = qAbs(number - originalNumber);
+        if (dist < bestDist) {
+          best = number;
+          bestDist = dist;
+        }
+      }
+      if (best < 0)
+        continue;
+      blockNumber = best;
+    }
+    usedBlocks.insert(blockNumber);
+    auto b = doc->findBlockByNumber(blockNumber);
     if (!b.isValid())
       continue;
     QTextCursor c(b);
@@ -145,7 +267,10 @@ inline bool read(QTextDocument *doc, const QString &html) {
       const auto range = run.toArray();
       if (range.size() < 2)
         continue;
-      const qint64 start = range.at(0).toInt(), length = range.at(1).toInt();
+      qint64 start = 0, length = 0;
+      if (!metadataInt(range.at(0), start) ||
+          !metadataInt(range.at(1), length))
+        continue;
       if (start < 0 || length < 1 || start + length > b.length() - 1)
         continue;
       c.setPosition(b.position() + int(start));
@@ -163,7 +288,9 @@ inline bool read(QTextDocument *doc, const QString &html) {
       const auto range = run.toArray();
       if (range.size() < 3)
         continue;
-      const qint64 start = range.at(0).toInt();
+      qint64 start = 0;
+      if (!metadataInt(range.at(0), start))
+        continue;
       if (start < 0 || start > b.length() - 2)
         continue;
       c.setPosition(b.position() + int(start));
@@ -183,7 +310,10 @@ inline bool read(QTextDocument *doc, const QString &html) {
       const auto range = run.toArray();
       if (range.size() < 4)
         continue;
-      const qint64 start = range.at(0).toInt(), length = range.at(1).toInt();
+      qint64 start = 0, length = 0;
+      if (!metadataInt(range.at(0), start) ||
+          !metadataInt(range.at(1), length))
+        continue;
       if (start < 0 || length < 1 || start + length > b.length() - 1)
         continue;
       c.setPosition(b.position() + int(start));

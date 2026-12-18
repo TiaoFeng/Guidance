@@ -325,6 +325,9 @@ class Office : public QWidget {
     // and ODT writing alike). Prompt on the actual fragment count.
     std::unique_ptr<QTextDocument> cleaned(doc->clone());
     const auto removed = Markdown::stripInvalidImages(cleaned.get());
+    // Runtime CJK spacing is display-only derived state; exports
+    // (HTML/Markdown/PDF/ODT alike) carry the clean document.
+    Markdown::stripMonoSpacing(cleaned.get());
     if (!removed.isEmpty() &&
         QMessageBox::question(
             this, "导出图片",
@@ -381,22 +384,23 @@ class Office : public QWidget {
     if (!ok || !file.commit())
       QMessageBox::warning(this, "导出失败", file.errorString());
   }
-  void find(bool backwards = false) {
-    if (findText->text().isEmpty())
+  // Search acts on the currently visible editor, supplied by Editor
+  // through the activeDocument/activeCursor/setActiveCursor callbacks
+  // below. Office never decides which page is showing; without those
+  // callbacks it falls back to the rich-text page it was built with.
+  QTextDocument *searchDocument() const {
+    return activeDocument ? activeDocument() : page->document();
+  }
+  QTextCursor searchCursor() const {
+    return activeCursor ? activeCursor() : page->textCursor();
+  }
+  void setSearchCursor(const QTextCursor &cursor) {
+    if (cursor.isNull() || cursor.document() != searchDocument())
       return;
-    QTextDocument::FindFlags flags;
-    if (matchCase->isChecked())
-      flags |= QTextDocument::FindCaseSensitively;
-    if (backwards)
-      flags |= QTextDocument::FindBackward;
-    if (!page->find(findText->text(), flags)) {
-      auto old = page->textCursor();
-      page->moveCursor(backwards ? QTextCursor::End : QTextCursor::Start);
-      if (!page->find(findText->text(), flags)) {
-        page->setTextCursor(old);
-        status->setText("找不到：" + findText->text());
-      }
-    }
+    if (setActiveCursor)
+      setActiveCursor(cursor);
+    else
+      page->setTextCursor(cursor);
   }
   void buildSearch() {
     auto *row = new QHBoxLayout(search);
@@ -411,47 +415,19 @@ class Office : public QWidget {
       row->addWidget(b);
       connect(b, &QPushButton::clicked, this, fn);
     };
-    connect(findText, &QLineEdit::returnPressed, this, [this] { find(); });
-    button("上一个", [this] { find(true); });
-    button("下一个", [this] { find(); });
-    button("替换", [this] {
-      auto c = page->textCursor();
-      if (c.hasSelection() &&
-          !c.selectedText().compare(
-              findText->text(),
-              matchCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive))
-        c.insertText(replacement->text());
-      find();
-    });
-    button("全部替换", [this] {
-      if (findText->text().isEmpty())
-        return;
-      QTextCursor edit(page->document()), c = edit;
-      edit.beginEditBlock();
-      int count = 0;
-      auto flags = matchCase->isChecked() ? QTextDocument::FindCaseSensitively
-                                          : QTextDocument::FindFlags();
-      while (
-          !(c = page->document()->find(findText->text(), c, flags)).isNull()) {
-        c.insertText(replacement->text());
-        ++count;
-      }
-      edit.endEditBlock();
-      status->setText(QString("已替换 %1 处").arg(count));
-    });
+    connect(findText, &QLineEdit::returnPressed, this, [this] { runFind(); });
+    button("上一个", [this] { runFind(true); });
+    button("下一个", [this] { runFind(); });
+    button("替换", [this] { runReplace(); });
+    button("全部替换", [this] { runReplaceAll(); });
     button("关闭", [this] {
       search->hide();
-      page->setFocus();
+      if (focusActiveEditor)
+        focusActiveEditor();
+      else
+        page->setFocus();
     });
     search->hide();
-  }
-  void showSearch() {
-    search->show();
-    auto c = page->textCursor();
-    if (c.hasSelection())
-      findText->setText(c.selectedText());
-    findText->setFocus();
-    findText->selectAll();
   }
   void sync() {
     auto c = page->textCursor();
@@ -527,6 +503,12 @@ public:
   std::function<void()> copyRich, copyPlain, pasteRich, pastePlain;
   std::function<bool(const QString &)> chooseDataLocation;
   std::function<void(bool)> navigation, cursorBlink, blockCursor;
+  // Currently visible editor, wired up by Editor. When unset the
+  // search helpers above fall back to the rich-text page.
+  std::function<QTextDocument *()> activeDocument;
+  std::function<QTextCursor()> activeCursor;
+  std::function<void(const QTextCursor &)> setActiveCursor;
+  std::function<void()> focusActiveEditor;
   QAction *navAction = nullptr;
   QMenuBar *menuWidget() const { return menus; }
   void matchMenuBarStyle() { matchMenuBarToToolbar(); }
@@ -542,6 +524,95 @@ public:
       it.value()->setChecked(shown);
       preferences().setValue("bar/" + it.key()->windowTitle(), shown);
     }
+  }
+  void setSearchText(const QString &text) { findText->setText(text); }
+  QString searchText() const { return findText->text(); }
+  void setReplacementText(const QString &text) { replacement->setText(text); }
+  void setMatchCase(bool on) { matchCase->setChecked(on); }
+  QString statusText() const { return status->text(); }
+  void runFind(bool backwards = false) {
+    if (findText->text().isEmpty())
+      return;
+    auto *doc = searchDocument();
+    if (!doc)
+      return;
+    QTextDocument::FindFlags flags;
+    if (matchCase->isChecked())
+      flags |= QTextDocument::FindCaseSensitively;
+    if (backwards)
+      flags |= QTextDocument::FindBackward;
+    QTextCursor found =
+        doc->find(findText->text(), searchCursor(), flags);
+    if (found.isNull()) {
+      const auto old = searchCursor();
+      QTextCursor start(doc);
+      start.movePosition(backwards ? QTextCursor::End
+                                   : QTextCursor::Start);
+      found = doc->find(findText->text(), start, flags);
+      if (found.isNull()) {
+        setSearchCursor(old);
+        status->setText(QStringLiteral("找不到：") + findText->text());
+        return;
+      }
+    }
+    setSearchCursor(found);
+  }
+  void runReplace() {
+    if (findText->text().isEmpty())
+      return;
+    auto *doc = searchDocument();
+    if (!doc)
+      return;
+    auto cursor = searchCursor();
+    if (cursor.document() == doc && cursor.hasSelection() &&
+        !cursor.selectedText().compare(
+            findText->text(), matchCase->isChecked()
+                                  ? Qt::CaseSensitive
+                                  : Qt::CaseInsensitive)) {
+      // Editing through the active document's cursor keeps this on
+      // the normal path: the visible widget emits textChanged, which
+      // Editor forwards to its edited callback / dirty saving.
+      cursor.insertText(replacement->text());
+      setSearchCursor(cursor);
+    }
+    runFind(false);
+  }
+  void runReplaceAll() {
+    if (findText->text().isEmpty())
+      return;
+    auto *doc = searchDocument();
+    if (!doc)
+      return;
+    const auto flags = matchCase->isChecked()
+                           ? QTextDocument::FindCaseSensitively
+                           : QTextDocument::FindFlags();
+    QTextCursor edit(doc);
+    int count = 0;
+    edit.beginEditBlock();
+    while (true) {
+      const QTextCursor match = doc->find(findText->text(), edit, flags);
+      if (match.isNull())
+        break;
+      edit = match;
+      edit.insertText(replacement->text());
+      ++count;
+      // insertText leaves the cursor after the inserted text, so the
+      // next search advances even when the replacement itself
+      // contains the needle (or is empty, deleting the match).
+    }
+    edit.endEditBlock();
+    if (count)
+      setSearchCursor(edit);
+    status->setText(QStringLiteral("已替换 %1 处").arg(count));
+  }
+  void showSearch() {
+    search->show();
+    const auto cursor = searchCursor();
+    if (cursor.hasSelection())
+      findText->setText(cursor.selectedText().replace(
+          QChar::ParagraphSeparator, QChar('\n')));
+    findText->setFocus();
+    findText->selectAll();
   }
   explicit Office(QTextEdit *p, Formatting *f) : page(p), formatting(f) {
     family->setLineEdit(new ElidedLineEdit(family));

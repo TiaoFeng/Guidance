@@ -1,14 +1,101 @@
 // Regression tests for security boundaries. All fixtures are synthetic.
 #include "document.h"
 #include "editor.h"
+#include "tree.h"
+#include "assetrefs.h"
 #include "formatting.h"
+#include "monometrics.h"
+#include "undohistory.h"
 #include <QApplication>
 #include <QMimeData>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <limits>
+#if defined(Q_OS_WIN)
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 class SecurityTests : public QObject {
   Q_OBJECT
+  bool writeEntryFile(const QString &dir, const QString &name,
+                      const QString &body, const QString &rich = {}) {
+    if (!QDir(dir).mkpath("entries"))
+      return false;
+    const QJsonObject entry{
+        {"title", QStringLiteral("t")}, {"body", body}, {"rich", rich}};
+    QString error;
+    return writeJson(QDir(QDir(dir).filePath("entries")).filePath(name),
+                     entry, &error);
+  }
+  bool writeAssetFile(const QString &dir, const QString &name) {
+    if (!QDir(dir).mkpath("assets"))
+      return false;
+    QFile file(QDir(QDir(dir).filePath("assets")).filePath(name));
+    return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+  }
+  QTextDocument *richDocumentOf(Editor &editor) {
+    auto *view = editor.findChild<QTextEdit *>();
+    return view ? view->document() : nullptr;
+  }
+  QTextDocument *sourceDocumentOf(Editor &editor) {
+    auto *view = editor.findChild<QPlainTextEdit *>();
+    return view ? view->document() : nullptr;
+  }
+  void setActivePosition(Editor &editor, int position) {
+    QTextCursor cursor(editor.activeDocument());
+    cursor.setPosition(position);
+    editor.setActiveCursor(cursor);
+  }
+  QTextCharFormat charFormatAt(QTextDocument *doc, int position) {
+    const auto block = doc->findBlock(position);
+    if (!block.isValid())
+      return {};
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      if (position >= frag.position() &&
+          position < frag.position() + frag.length())
+        return frag.charFormat();
+    }
+    auto last = block.begin();
+    for (auto it = block.begin(); !it.atEnd(); ++it)
+      last = it;
+    return last.fragment().charFormat();
+  }
+  // The font MonoMetrics sees for a fragment: its own families and
+  // point size when set, otherwise the fixed system family and the
+  // document default size (where zoom lives).
+  QFont monoFontFor(const QTextCharFormat &format, QTextDocument *doc) {
+    QFont font = doc->defaultFont();
+    const QStringList families =
+        format.property(QTextFormat::FontFamilies).toStringList();
+    if (!families.isEmpty())
+      font.setFamilies(families);
+    else
+      font.setFamilies(
+          QFontDatabase::systemFont(QFontDatabase::FixedFont).families());
+    font.setFixedPitch(true);
+    font.setStyleHint(QFont::Monospace);
+    if (format.fontPointSize() > 0)
+      font.setPointSizeF(format.fontPointSize());
+    return font;
+  }
+  // QFile::link() on Windows may create a shortcut/hardlink instead
+  // of a symbolic link, so ask the OS directly for a true symlink.
+  // Returns false when the platform cannot create one (tests skip).
+  bool createSymlinkFile(const QString &target, const QString &linkPath,
+                         bool directory = false) {
+#if defined(Q_OS_WIN)
+    return CreateSymbolicLinkW(
+               reinterpret_cast<const wchar_t *>(linkPath.utf16()),
+               reinterpret_cast<const wchar_t *>(target.utf16()),
+               directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) != 0;
+#else
+    Q_UNUSED(directory);
+    return QFile::link(target, linkPath);
+#endif
+  }
+
 private slots:
   void malformedRichMetadataDoesNotCrash() {
     QTextDocument doc;
@@ -698,13 +785,2762 @@ private slots:
     QVERIFY(decodeBoundedImageData(buffer.data(), false, decoded));
     QCOMPARE(decoded.size(), QSize(16, 16));
   }
+
+  void undoTrimKeepsMultiCommandBlockIntact() {
+    // The middle edit block holds three commands (insertions at
+    // disjoint positions, so Qt cannot merge them into one). Trimming
+    // to two steps must drop only the oldest whole block, leaving the
+    // multi-command block undoable/redoable as a single step. The old
+    // per-command trimming cut that block in half.
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    cursor.beginEditBlock();
+    cursor.insertText(QStringLiteral("A"));
+    cursor.endEditBlock();
+    cursor.beginEditBlock();
+    cursor.insertText(QStringLiteral("B"));
+    cursor.setPosition(0);
+    cursor.insertText(QStringLiteral("X"));
+    cursor.setPosition(2);
+    cursor.insertText(QStringLiteral("Y"));
+    cursor.endEditBlock();
+    cursor.setPosition(4);
+    cursor.beginEditBlock();
+    cursor.insertText(QStringLiteral("E"));
+    cursor.endEditBlock();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("XAYBE"));
+    const int rawBefore =
+        QTextDocumentPrivate::get(&doc)->undoStack.size();
+    QVERIFY(rawBefore >= 5);
+
+    trimUndoHistory(&doc, 2);
+    // Only the oldest single-command block was removed.
+    QCOMPARE(QTextDocumentPrivate::get(&doc)->undoStack.size(),
+             rawBefore - 1);
+    doc.undo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("XAYB"));
+    QVERIFY(doc.isUndoAvailable());
+    doc.undo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("A"));
+    QVERIFY(!doc.isUndoAvailable());
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("XAYB"));
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("XAYBE"));
+    QVERIFY(!doc.isRedoAvailable());
+  }
+
+  void undoTrimRemovesOldestWholeBlocks() {
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    for (const QString &text :
+         {QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3")}) {
+      cursor.setPosition(0);
+      cursor.beginEditBlock();
+      cursor.insertText(text);
+      cursor.endEditBlock();
+    }
+    QCOMPARE(doc.toPlainText(), QStringLiteral("321"));
+    doc.setModified(false);
+    QVERIFY(!doc.isModified());
+
+    trimUndoHistory(&doc, 2);
+    QCOMPARE(doc.availableUndoSteps(), 2);
+    QVERIFY(!doc.isModified());
+    doc.undo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("21"));
+    QVERIFY(doc.isModified());
+    doc.undo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("1"));
+    QVERIFY(!doc.isUndoAvailable());
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("21"));
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("321"));
+    QVERIFY(!doc.isRedoAvailable());
+  }
+
+  void undoTrimEdgeCases() {
+    trimUndoHistory(nullptr, 5);
+    QTextDocument empty;
+    trimUndoHistory(&empty, 5);
+    trimUndoHistory(&empty, 0);
+    trimUndoHistory(&empty, -1);
+    QVERIFY(!empty.isUndoAvailable());
+    QVERIFY(empty.toPlainText().isEmpty());
+
+    // Zero/negative limits are a no-op, and an oversized limit keeps
+    // every step.
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    cursor.insertText(QStringLiteral("hi"));
+    trimUndoHistory(&doc, 0);
+    trimUndoHistory(&doc, -3);
+    trimUndoHistory(&doc, 100);
+    doc.undo();
+    QVERIFY(doc.toPlainText().isEmpty());
+    doc.redo();
+    QCOMPARE(doc.toPlainText(), QStringLiteral("hi"));
+
+    // Commands in the redo tail do not count towards the undo limit:
+    // after undoing "C", trimming to one step drops only "A".
+    QTextDocument redoDoc;
+    QTextCursor redoCursor(&redoDoc);
+    for (const QString &text :
+         {QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C")}) {
+      redoCursor.setPosition(0);
+      redoCursor.beginEditBlock();
+      redoCursor.insertText(text);
+      redoCursor.endEditBlock();
+    }
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("CBA"));
+    redoDoc.undo();
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("BA"));
+    trimUndoHistory(&redoDoc, 1);
+    QVERIFY(redoDoc.isUndoAvailable());
+    QVERIFY(redoDoc.isRedoAvailable());
+    redoDoc.undo();
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("A"));
+    redoDoc.redo();
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("BA"));
+    redoDoc.redo();
+    QCOMPARE(redoDoc.toPlainText(), QStringLiteral("CBA"));
+    QVERIFY(!redoDoc.isRedoAvailable());
+  }
+
+  void untrackedEntryRefsProtectAssetsOnDisk() {
+    // entries/untracked.json was never loaded this session (e.g.
+    // created after a restored backup), yet it references keep.png.
+    // Closing cleanup must keep that asset while still deleting the
+    // genuinely unreferenced one.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(dir.path(), "untracked.json",
+                           QStringLiteral("![x](assets/keep.png)")));
+    QVERIFY(writeAssetFile(dir.path(), "keep.png"));
+    QVERIFY(writeAssetFile(dir.path(), "unused.png"));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/keep.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/unused.png")));
+  }
+
+  void assetCleanupDeletesOnlyConfirmedUnreferenced() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(dir.path(), "a.json",
+                           QStringLiteral("![a](assets/ondisk.png)")));
+    QVERIFY(writeAssetFile(dir.path(), "ondisk.png"));
+    QVERIFY(writeAssetFile(dir.path(), "inmem.png"));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    // Nested files are not direct assets/ children: never touched.
+    QVERIFY(QDir(dir.path()).mkpath("assets/subdir"));
+    QFile nested(QDir(dir.path()).filePath("assets/subdir/inner.png"));
+    QVERIFY(nested.open(QIODevice::WriteOnly));
+    QVERIFY(nested.write("x") > 0);
+    nested.close();
+    QVERIFY(removeUnreferencedAssets(
+        dir.path(), QSet<QString>{QStringLiteral("assets/inmem.png")}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/ondisk.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/inmem.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+    QVERIFY(QFile::exists(
+        QDir(dir.path()).filePath("assets/subdir/inner.png")));
+  }
+
+  void assetCleanupSkipsOnCorruptEntryFile() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    QFile bad(QDir(dir.path()).filePath("entries/bad.json"));
+    QVERIFY(bad.open(QIODevice::WriteOnly));
+    QVERIFY(bad.write("not json{") > 0);
+    bad.close();
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+  }
+
+  void assetCleanupSkipsOnInvalidRichMetadata() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(
+        dir.path(), "a.json", QString(),
+        QStringLiteral("<p>x</p>\n<!--Guidance:!!!not-base64!!! -->")));
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+  }
+
+  void assetCleanupSkipsOnOversizedEntryFile() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    QFile big(QDir(dir.path()).filePath("entries/big.json"));
+    QVERIFY(big.open(QIODevice::WriteOnly));
+    QVERIFY(big.write("x") > 0);
+    QVERIFY(big.resize(kMaxEntryJsonBytes + 1));
+    big.close();
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+  }
+
+  void assetCleanupSkipsOnSymlinkEntryFile() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    const QString target = QDir(dir.path()).filePath("outside.json");
+    const QJsonObject entry{{"title", QStringLiteral("t")},
+                            {"body", QStringLiteral("assets/victim.png")}};
+    QString error;
+    QVERIFY2(writeJson(target, entry, &error), qPrintable(error));
+    if (!createSymlinkFile(target,
+                           QDir(dir.path()).filePath("entries/link.json")))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(QDir(dir.path()).filePath("entries/link.json"))
+                .isSymLink());
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+  }
+
+  void richMetadataImageRefsAreCollected() {
+    // The image name exists only inside the Base64 metadata tail, so
+    // the plain text scan alone cannot find it.
+    QJsonArray imageRun;
+    imageRun << 0 << QStringLiteral("assets/meta-only.png") << 0.0;
+    QJsonArray images;
+    images << imageRun;
+    QJsonObject blockObject;
+    blockObject["block"] = 0;
+    blockObject["images"] = images;
+    QJsonArray blocks;
+    blocks << blockObject;
+    const QString rich =
+        QStringLiteral("<p>x</p>\n<!--Guidance:") +
+        QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    QSet<QString> refs;
+    QVERIFY(collectAssetRefsFromRich(rich, refs));
+    QVERIFY(refs.contains(QStringLiteral("assets/meta-only.png")));
+    // Invalid Base64 in the tail is reported, not silently skipped.
+    QVERIFY(!collectAssetRefsFromRich(
+        QStringLiteral("<p>x</p>\n<!--Guidance:!!!not-base64!!! -->"),
+        refs));
+
+    // The same reference protects the asset when it comes from an
+    // untracked entry file on disk.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(dir.path(), "meta.json", QString(), rich));
+    QVERIFY(writeAssetFile(dir.path(), "meta-only.png"));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/meta-only.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+  }
+
+  void assetCleanupDoesNotFollowAssetSymlink() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString precious = QDir(dir.path()).filePath("precious.png");
+    QFile target(precious);
+    QVERIFY(target.open(QIODevice::WriteOnly));
+    QVERIFY(target.write("x") > 0);
+    target.close();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    const QString linkPath = QDir(dir.path()).filePath("assets/link.png");
+    if (!createSymlinkFile(precious, linkPath))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(linkPath).isSymLink());
+    QVERIFY(writeEntryFile(dir.path(), "a.json", QString()));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFileInfo(linkPath).isSymLink());
+    QVERIFY(QFile::exists(precious));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+  }
+
+  void richMetadataRelocatesByHash() {
+    // Recorded block numbers are swapped relative to the parsed HTML
+    // (as happens when an HTML round trip renumbers blocks); the
+    // text hash must route each entry to its own block.
+    QTextDocument reference;
+    reference.setHtml(QStringLiteral("<p>alpha</p><p>beta</p>"));
+    const QString alphaHash = RichDocument::blockTextHash(
+        reference.findBlockByNumber(0));
+    const QString betaHash = RichDocument::blockTextHash(
+        reference.findBlockByNumber(1));
+    QJsonObject alphaMeta;
+    alphaMeta["block"] = 1;
+    alphaMeta["text"] = alphaHash;
+    alphaMeta["heading"] = 3;
+    QJsonObject betaMeta;
+    betaMeta["block"] = 0;
+    betaMeta["text"] = betaHash;
+    betaMeta["heading"] = 2;
+    QJsonArray blocks;
+    blocks << alphaMeta << betaMeta;
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 3);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+  }
+
+  void richMetadataHashPicksNearestUnusedBlock() {
+    // Three identical blocks share one hash. Entries all claim block
+    // 2; each must consume a distinct block, nearest first.
+    QTextDocument reference;
+    reference.setHtml(QStringLiteral("<p>same</p><p>same</p><p>same</p>"));
+    const QString hash = RichDocument::blockTextHash(
+        reference.findBlockByNumber(0));
+    QJsonArray blocks;
+    for (int heading = 2; heading <= 4; ++heading) {
+      QJsonObject meta;
+      meta["block"] = 2;
+      meta["text"] = hash;
+      meta["heading"] = heading;
+      blocks << meta;
+    }
+    const QString rich =
+        QStringLiteral("<p>same</p><p>same</p><p>same</p>"
+                       "\n<!--Guidance:") +
+        QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QCOMPARE(doc.findBlockByNumber(2).blockFormat().headingLevel(), 2);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 3);
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 4);
+  }
+
+  void richMetadataLegacyWithoutHashStillReadsByNumber() {
+    QJsonObject meta;
+    meta["block"] = 1;
+    meta["heading"] = 2;
+    QJsonObject outOfRange;
+    outOfRange["block"] = 99;
+    outOfRange["heading"] = 5;
+    QJsonArray blocks;
+    blocks << meta << outOfRange;
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+  }
+
+  void richMetadataHashMismatchAndMaliciousRunsAreSkipped() {
+    QJsonObject bogus;
+    bogus["block"] = 0;
+    bogus["text"] = QString(40, QChar('0'));
+    bogus["heading"] = 5;
+    QJsonArray inlineRuns;
+    {
+      QJsonArray run;
+      run << 1e20 << 2;
+      inlineRuns << run;
+      QJsonArray stringRun;
+      stringRun << QStringLiteral("0") << 2;
+      inlineRuns << stringRun;
+      QJsonArray negativeRun;
+      negativeRun << 0 << -4;
+      inlineRuns << negativeRun;
+      QJsonArray truncated;
+      truncated << 0;
+      inlineRuns << truncated;
+      QJsonArray hugeRun;
+      hugeRun << 2 << 999999999;
+      inlineRuns << hugeRun;
+      QJsonArray fractionStart;
+      fractionStart << 0.5 << 2;
+      inlineRuns << fractionStart;
+      QJsonArray fractionLength;
+      fractionLength << 0 << 1.9;
+      inlineRuns << fractionLength;
+    }
+    QJsonArray imageRuns;
+    {
+      QJsonArray run;
+      run << 1e20 << QStringLiteral("assets/x.png") << 0.0;
+      imageRuns << run;
+      QJsonArray negativeRun;
+      negativeRun << -1 << QStringLiteral("assets/x.png") << 0.0;
+      imageRuns << negativeRun;
+      QJsonArray truncated;
+      truncated << 0;
+      imageRuns << truncated;
+      QJsonArray fractionRun;
+      fractionRun << 0.5 << QStringLiteral("assets/x.png") << 0.0;
+      imageRuns << fractionRun;
+    }
+    QJsonArray fontRuns;
+    {
+      QJsonArray truncated;
+      truncated << 0 << 2;
+      fontRuns << truncated;
+      QJsonArray hugeRun;
+      hugeRun << 1e20 << 1 << QJsonArray{QStringLiteral("X")}
+              << QStringLiteral("");
+      fontRuns << hugeRun;
+      QJsonArray stringRun;
+      stringRun << QStringLiteral("0") << 1 << QJsonArray()
+                << QStringLiteral("");
+      fontRuns << stringRun;
+      QJsonArray fractionRun;
+      fractionRun << 0.5 << 1.5 << QJsonArray{QStringLiteral("X")}
+                  << QStringLiteral("");
+      fontRuns << fractionRun;
+    }
+    QJsonObject meta;
+    meta["block"] = 1;
+    meta["heading"] = 2;
+    meta["inline"] = inlineRuns;
+    meta["images"] = imageRuns;
+    meta["fontQueues"] = fontRuns;
+    QJsonArray blocks;
+    blocks << bogus << meta;
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta gamma</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("beta gamma")));
+    // Hash matching nothing: entry skipped, not applied to block 0.
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    // The valid entry applies; every malformed run inside it is
+    // skipped without marking any text as inline code.
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().fontFixedPitch());
+        QVERIFY(!it.fragment().charFormat().isImageFormat());
+        QVERIFY(!it.fragment().charFormat().hasProperty(FontMeta::Queue));
+      }
+  }
+
+  void richReadStripsInvalidImages() {
+    const QString rich =
+        QStringLiteral("<p>hi</p><p><img "
+                       "src=\"https://example.com/a.png\"></p>"
+                       "\n<!--Guidance:") +
+        QJsonDocument(QJsonArray{}).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    GuidanceDocument doc;
+    QVERIFY(RichDocument::read(&doc, rich));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("hi")));
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        QVERIFY(!it.fragment().charFormat().isImageFormat());
+  }
+
+  void richWriteReadRoundTripKeepsHashAndHeading() {
+    QTextDocument doc;
+    doc.setPlainText(QStringLiteral("alpha\nbeta\n"));
+    QTextCursor cursor(&doc);
+    cursor.setPosition(doc.findBlockByNumber(1).position());
+    QTextBlockFormat format;
+    format.setHeadingLevel(2);
+    cursor.setBlockFormat(format);
+
+    const QString rich = RichDocument::write(&doc);
+    QJsonArray blocks;
+    QVERIFY(RichDocument::decodeGuidanceMetadata(rich, &blocks));
+    QCOMPARE(blocks.size(), 1);
+    QVERIFY(blocks.at(0).toObject().contains("text"));
+    QCOMPARE(blocks.at(0).toObject()["block"].toInt(), 1);
+
+    QTextDocument restored;
+    QVERIFY(RichDocument::read(&restored, rich));
+    QCOMPARE(restored.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    QVERIFY(restored.toPlainText().contains(QStringLiteral("alpha")));
+    QVERIFY(restored.toPlainText().contains(QStringLiteral("beta")));
+  }
+
+  void monoMetricsWideClassification() {
+    QVERIFY(!MonoMetrics::isWideCodePoint(U'a'));
+    QVERIFY(!MonoMetrics::isWideCodePoint(U'1'));
+    QVERIFY(!MonoMetrics::isWideCodePoint(0x00E9)); // e-acute, narrow
+    QVERIFY(MonoMetrics::isWideCodePoint(0x4E2D));  // CJK ideograph
+    QVERIFY(MonoMetrics::isWideCodePoint(0x3042));  // hiragana
+    QVERIFY(MonoMetrics::isWideCodePoint(0x3002));  // fullwidth full stop
+    QVERIFY(MonoMetrics::isWideCodePoint(0xFF21));  // fullwidth A
+    QVERIFY(!MonoMetrics::isWideCodePoint(0xFF71)); // halfwidth kana
+    QVERIFY(MonoMetrics::isWideCodePoint(0x1F600)); // emoji
+    QVERIFY(!MonoMetrics::isWideCodePoint(0));
+    QVERIFY(!MonoMetrics::isWideCodePoint(0xD83D)); // lone surrogate half
+  }
+
+  void monoMetricsClustersKeepSurrogatesAndCombining() {
+    auto fromCps = [](std::initializer_list<char32_t> cps) {
+      return QString::fromUcs4(cps.begin(), int(cps.size()));
+    };
+    // emoji is one surrogate pair, one wide cluster.
+    const auto emoji = MonoMetrics::clusters(fromCps({0x1F600}));
+    QCOMPARE(emoji.size(), 1);
+    QCOMPARE(emoji.at(0).length, 2);
+    QVERIFY(emoji.at(0).wide);
+    QCOMPARE(emoji.at(0).codePoint, char32_t(0x1F600));
+    // combining acute stays with its ASCII base, still one cell wide.
+    const auto combined = MonoMetrics::clusters(QStringLiteral("e\u0301x"));
+    QCOMPARE(combined.size(), 2);
+    QCOMPARE(combined.at(0).start, 0);
+    QCOMPARE(combined.at(0).length, 2);
+    QVERIFY(!combined.at(0).wide);
+    QCOMPARE(combined.at(1).start, 2);
+    // skin-tone modifier joins the base emoji.
+    const auto toned = MonoMetrics::clusters(fromCps({0x1F44D, 0x1F3FD}));
+    QCOMPARE(toned.size(), 1);
+    QVERIFY(toned.at(0).wide);
+    // a regional-indicator pair is one flag glyph.
+    const auto flag = MonoMetrics::clusters(fromCps({0x1F1E6, 0x1F1F7}));
+    QCOMPARE(flag.size(), 1);
+    QCOMPARE(flag.at(0).length, 4);
+    QVERIFY(flag.at(0).wide);
+    // ZWJ sequence is one glyph.
+    const auto family =
+        MonoMetrics::clusters(fromCps({0x1F468, 0x200D, 0x1F469, 0x200D,
+                                       0x1F467}));
+    QCOMPARE(family.size(), 1);
+    QVERIFY(family.at(0).wide);
+    // VS16 (and bare form) heart: presentation decides the width.
+    const auto bareHeart = MonoMetrics::clusters(fromCps({0x2764}));
+    QCOMPARE(bareHeart.size(), 1);
+    QVERIFY(!bareHeart.at(0).wide);
+    const auto emojiHeart = MonoMetrics::clusters(fromCps({0x2764, 0xFE0F}));
+    QCOMPARE(emojiHeart.size(), 1);
+    QVERIFY(emojiHeart.at(0).wide);
+    // keycap sequence is one wide glyph.
+    const auto keycap =
+        MonoMetrics::clusters(fromCps({U'1', 0xFE0F, 0x20E3}));
+    QCOMPARE(keycap.size(), 1);
+    QVERIFY(keycap.at(0).wide);
+  }
+
+  void monoMetricsSegmentsGroupByWidth() {
+    const char32_t cps[] = {U'a', U'b', 0x4E2D, 0xFF21, 0x3002,
+                            U'x', 0x1F600, U'y'};
+    const QString text = QString::fromUcs4(cps, 8);
+    const auto segs = MonoMetrics::segments(text);
+    QCOMPARE(segs.size(), 5);
+    QVERIFY(!segs.at(0).wide);
+    QCOMPARE(segs.at(0).start, 0);
+    QCOMPARE(segs.at(0).length, 2);
+    QVERIFY(segs.at(1).wide);
+    QCOMPARE(segs.at(1).length, 3);
+    QVERIFY(!segs.at(2).wide);
+    QCOMPARE(segs.at(2).length, 1);
+    QVERIFY(segs.at(3).wide);
+    QCOMPARE(segs.at(3).length, 2); // surrogate pair, one glyph
+    QVERIFY(!segs.at(4).wide);
+    // A wide segment absorbs combining marks on its last glyph.
+    const char32_t marked[] = {0x4E2D, 0x0301, U'x'};
+    const auto withMark =
+        MonoMetrics::segments(QString::fromUcs4(marked, 3));
+    QCOMPARE(withMark.size(), 2);
+    QVERIFY(withMark.at(0).wide);
+    QCOMPARE(withMark.at(0).length, 2);
+    QVERIFY(MonoMetrics::segments(QString()).isEmpty());
+    QVERIFY(MonoMetrics::clusters(QString()).isEmpty());
+  }
+
+  void monoMetricsAdjustmentArithmetic() {
+    const double ppi = 96.0 / 72.0;
+    // cell 10px, wide glyph 16px at 12pt: spacing closes 4px.
+    const auto adj = MonoMetrics::adjustmentFromAdvances(10, 16, 12, ppi);
+    QVERIFY(adj.valid);
+    QVERIFY(adj.needsAdjustment);
+    QVERIFY(qAbs(adj.letterSpacingPixels - 4.0) < 1e-9);
+    QVERIFY(qAbs(adj.letterSpacingPoints - 3.0) < 1e-9);
+    QVERIFY(qAbs(adj.adjustedFontPointSize - 15.0) < 1e-9);
+    QVERIFY(qAbs(16 + adj.letterSpacingPixels - 20) < 1e-9);
+    // already two cells: nothing to do.
+    const auto exact = MonoMetrics::adjustmentFromAdvances(10, 20, 12, ppi);
+    QVERIFY(exact.valid);
+    QVERIFY(!exact.needsAdjustment);
+    QVERIFY(qAbs(exact.letterSpacingPixels) < 1e-9);
+    QVERIFY(qAbs(exact.adjustedFontPointSize - 12.0) < 1e-9);
+    // oversize wide glyph (emoji fallback): bounded negative spacing.
+    const auto over = MonoMetrics::adjustmentFromAdvances(10, 22, 12, ppi);
+    QVERIFY(over.valid);
+    QVERIFY(over.needsAdjustment);
+    QVERIFY(qAbs(over.letterSpacingPixels + 2.0) < 1e-9);
+    QVERIFY(over.adjustedFontPointSize > 10.0 &&
+            over.adjustedFontPointSize < 12.0);
+    // absurd advances are capped, never amplified without bound.
+    const auto tiny = MonoMetrics::adjustmentFromAdvances(10, 1, 12, ppi);
+    QVERIFY(tiny.valid);
+    QVERIFY(qAbs(tiny.letterSpacingPixels - 16.0) < 1e-9); // 1em cap
+    QVERIFY(qAbs(tiny.adjustedFontPointSize - 24.0) < 1e-9); // 2x cap
+    const auto huge = MonoMetrics::adjustmentFromAdvances(10, 1000, 12, ppi);
+    QVERIFY(huge.valid);
+    QVERIFY(qAbs(huge.letterSpacingPixels + 16.0) < 1e-9);
+    QVERIFY(qAbs(huge.adjustedFontPointSize - 6.0) < 1e-9); // 0.5x cap
+    // invariant: uncapped results land wide glyphs on two cells.
+    for (double wide : {12.0, 16.0, 18.5, 20.0, 22.0}) {
+      const auto a = MonoMetrics::adjustmentFromAdvances(10, wide, 12, ppi);
+      QVERIFY(qAbs(wide + a.letterSpacingPixels - 20.0) < 1e-9);
+    }
+  }
+
+  void monoMetricsAdjustmentRejectsDegenerateInputs() {
+    const double ppi = 96.0 / 72.0;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    for (const auto &a : {
+             MonoMetrics::adjustmentFromAdvances(0, 16, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 0, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, 0, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, 12, 0),
+             MonoMetrics::adjustmentFromAdvances(-10, 16, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, -16, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, -12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, 12, -ppi),
+             MonoMetrics::adjustmentFromAdvances(nan, 16, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, inf, 12, ppi),
+             MonoMetrics::adjustmentFromAdvances(10, 16, nan, ppi),
+         }) {
+      QVERIFY(!a.valid);
+      QVERIFY(!a.needsAdjustment);
+      QCOMPARE(a.letterSpacingPoints, 0.0);
+      QCOMPARE(a.adjustedFontPointSize, 0.0);
+    }
+  }
+
+  void monoMetricsFontAdjustmentInvariants() {
+    QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (font.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    font.setFixedPitch(true);
+    font.setStyleHint(QFont::Monospace);
+    font.setPointSizeF(12.0);
+    const double cell = MonoMetrics::asciiAdvancePx(font);
+    if (!(cell > 0))
+      QSKIP("fixed-pitch font has no measurable ASCII advance");
+    const double ppi = MonoMetrics::pixelsPerPointForFont(font);
+    if (!(ppi > 0))
+      QSKIP("fixed-pitch font has no usable point size");
+    const double capPx = 12.0 * ppi * MonoMetrics::kMaxLetterSpacingEm;
+    const char32_t emojiCp[] = {0x1F600};
+    const QStringList glyphs = {
+        QStringLiteral("中"), QStringLiteral("Ａ"), QStringLiteral("，"),
+        QString::fromUcs4(emojiCp, 1)};
+    for (const QString &glyph : glyphs) {
+      const double wide = MonoMetrics::advancePx(font, glyph);
+      QVERIFY(wide > 0);
+      const auto adj = MonoMetrics::adjustmentForFont(font, glyph);
+      QVERIFY(adj.valid);
+      QVERIFY(adj.adjustedFontPointSize >= 12.0 * MonoMetrics::kMinFontScale &&
+              adj.adjustedFontPointSize <=
+                  12.0 * MonoMetrics::kMaxFontScale);
+      QVERIFY(qAbs(adj.letterSpacingPixels) <= capPx + 1e-9);
+      QVERIFY(qAbs(adj.letterSpacingPoints * ppi -
+                   adj.letterSpacingPixels) < 1e-9);
+      const double raw = 2.0 * cell - wide;
+      if (qAbs(raw) <= capPx)
+        QVERIFY2(qAbs(wide + adj.letterSpacingPixels - 2.0 * cell) < 1e-9,
+                 qPrintable(glyph));
+      else
+        QCOMPARE(adj.letterSpacingPixels, raw > 0 ? capPx : -capPx);
+    }
+    QVERIFY(!MonoMetrics::adjustmentForFont(font, QString()).valid);
+    QVERIFY(!MonoMetrics::adjustmentForCodePoint(font, 0).valid);
+    QVERIFY(!MonoMetrics::adjustmentForCodePoint(font, 0xD800).valid);
+    const auto byCp = MonoMetrics::adjustmentForCodePoint(font, 0x4E2D);
+    const auto byText = MonoMetrics::adjustmentForFont(font, QStringLiteral("中"));
+    QVERIFY(byCp.valid);
+    QCOMPARE(byCp.letterSpacingPixels, byText.letterSpacingPixels);
+  }
+
+  void monoCodeBlockSpacingLayoutAndScope() {
+    const char32_t emojiCp[] = {0x1F600};
+    const QString emoji = QString::fromUcs4(emojiCp, 1);
+    WritingPage page;
+    page.resize(900, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    auto *doc = page.document();
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setStyleHint(QFont::Monospace);
+    fixed.setPointSizeF(12.0);
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0) ||
+        !(MonoMetrics::pixelsPerPointForFont(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+
+    const QString code0 =
+        QStringLiteral("MM") + QStringLiteral("中") +
+        QStringLiteral("Ａ") + emoji + QStringLiteral("，") +
+        QStringLiteral("MM");
+    doc->setPlainText(code0 + QStringLiteral("\n中\nx") +
+                      QStringLiteral("中") + QStringLiteral("y") +
+                      QStringLiteral("中") + QStringLiteral("z"));
+    QTextCursor all(doc);
+    all.setPosition(doc->findBlockByNumber(0).position());
+    all.setPosition(doc->findBlockByNumber(0).position() + code0.length(),
+                    QTextCursor::KeepAnchor);
+    {
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      all.setCharFormat(codeFormat);
+      QTextCursor block(doc->findBlockByNumber(0));
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QStringLiteral("cpp"));
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      block.setBlockFormat(bf);
+    }
+    {
+      // inline code over "y中" in the third block only.
+      const int base = doc->findBlockByNumber(2).position();
+      QTextCursor inlinePart(doc);
+      inlinePart.setPosition(base + 2);
+      inlinePart.setPosition(base + 4, QTextCursor::KeepAnchor);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      inlinePart.setCharFormat(codeFormat);
+    }
+    doc->clearUndoRedoStacks();
+    doc->setModified(false);
+    page.applyMonoSpacing();
+
+    const int b0 = doc->findBlockByNumber(0).position();
+    const auto format0 = charFormatAt(doc, b0);
+    const QFont expectedFont = monoFontFor(format0, doc);
+    const double cell = MonoMetrics::asciiAdvancePx(expectedFont);
+    QVERIFY(cell > 0);
+    // ASCII cells carry no derived spacing.
+    QVERIFY(!format0.hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(!charFormatAt(doc, b0 + 1).hasProperty(MonoMeta::CjkSpacing));
+    // Every wide glyph carries exactly the MonoMetrics spacing.
+    const struct {
+      int offset;
+      QString glyph;
+    } wideGlyphs[] = {{2, QStringLiteral("中")},
+                      {3, QStringLiteral("Ａ")},
+                      {4, emoji},
+                      {6, QStringLiteral("，")}};
+    for (const auto &wide : wideGlyphs) {
+      const auto f = charFormatAt(doc, b0 + wide.offset);
+      QVERIFY2(f.hasProperty(MonoMeta::CjkSpacing), qPrintable(wide.glyph));
+      QCOMPARE(f.fontLetterSpacingType(), QFont::AbsoluteSpacing);
+      const auto adj =
+          MonoMetrics::adjustmentForFont(expectedFont, wide.glyph);
+      QVERIFY(adj.valid);
+      QVERIFY(qAbs(f.fontLetterSpacing() - adj.letterSpacingPoints) < 1e-6);
+    }
+    // Layout: each wide glyph spans two ASCII cells.
+    auto cursorX = [&page, doc](int position) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(position);
+      return page.cursorRect(cursor).x();
+    };
+    QCoreApplication::processEvents();
+    const int widths[] = {cursorX(b0 + 3) - cursorX(b0 + 2),
+                          cursorX(b0 + 4) - cursorX(b0 + 3),
+                          cursorX(b0 + 6) - cursorX(b0 + 4),
+                          cursorX(b0 + 7) - cursorX(b0 + 6)};
+    for (int width : widths)
+      QVERIFY2(qAbs(width - 2.0 * cell) <= 2.5,
+               QStringLiteral("wide width %1 vs two cells %2")
+                   .arg(width)
+                   .arg(2.0 * cell)
+                   .toLatin1());
+    // Plain (non-code) text is untouched.
+    const int b1 = doc->findBlockByNumber(1).position();
+    QVERIFY(!charFormatAt(doc, b1).hasProperty(MonoMeta::CjkSpacing));
+    // Inline code: only the inline segment is adjusted.
+    const int b2 = doc->findBlockByNumber(2).position();
+    QVERIFY(!charFormatAt(doc, b2 + 1).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(!charFormatAt(doc, b2 + 2).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(charFormatAt(doc, b2 + 3).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(!charFormatAt(doc, b2 + 4).hasProperty(MonoMeta::CjkSpacing));
+
+    // A font-size change (the zoom path setDefaultFont + apply)
+    // restabilises every wide glyph at the new size.
+    QFont bigger = fixed;
+    bigger.setPointSizeF(18.0);
+    doc->setDefaultFont(bigger);
+    page.applyMonoSpacing();
+    const QFont expected18 =
+        monoFontFor(charFormatAt(doc, b0), doc);
+    const double cell18 = MonoMetrics::asciiAdvancePx(expected18);
+    const auto adj18 =
+        MonoMetrics::adjustmentForFont(expected18, QStringLiteral("中"));
+    QVERIFY(adj18.valid);
+    QVERIFY(qAbs(charFormatAt(doc, b0 + 2).fontLetterSpacing() -
+                 adj18.letterSpacingPoints) < 1e-6);
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs((cursorX(b0 + 3) - cursorX(b0 + 2)) - 2.0 * cell18) <= 3.5);
+    QVERIFY(!doc->isModified());
+  }
+
+  void monoApplyPreservesUndoRedoModifiedAndSelection() {
+    WritingPage page;
+    page.resize(700, 300);
+    page.show();
+    QCoreApplication::processEvents();
+    auto *doc = page.document();
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+    doc->setPlainText(QStringLiteral("中a"));
+    {
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      all.setCharFormat(codeFormat);
+      QTextCursor block(doc->begin());
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      block.setBlockFormat(bf);
+    }
+    {
+      QTextCursor selection(doc);
+      selection.setPosition(0);
+      selection.setPosition(2, QTextCursor::KeepAnchor);
+      page.setTextCursor(selection);
+    }
+    doc->clearUndoRedoStacks();
+    doc->setModified(false);
+    page.applyMonoSpacing();
+    QCOMPARE(doc->toPlainText(), QStringLiteral("中a"));
+    QCOMPARE(page.textCursor().position(), 2);
+    QCOMPARE(page.textCursor().anchor(), 0);
+    QVERIFY(!doc->isModified());
+    QCOMPARE(doc->availableUndoSteps(), 0);
+    const auto first = charFormatAt(doc, 0);
+    QVERIFY(first.hasProperty(MonoMeta::CjkSpacing));
+    // Idempotent: a second pass changes nothing at all.
+    page.applyMonoSpacing();
+    QCOMPARE(charFormatAt(doc, 0).fontLetterSpacing(),
+             first.fontLetterSpacing());
+    QVERIFY(!doc->isModified());
+    QCOMPARE(doc->availableUndoSteps(), 0);
+    QCOMPARE(page.textCursor().position(), 2);
+    QCOMPARE(page.textCursor().anchor(), 0);
+
+    // Typing a wide glyph into the code block spaces it through the
+    // contentsChanged hook, as a single undo step (typing), without
+    // an extra step for the derived spacing.
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(2);
+      page.setTextCursor(cursor);
+      cursor.insertText(QStringLiteral("中"));
+      page.setTextCursor(cursor);
+    }
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->toPlainText(), QStringLiteral("中a中"));
+    QCOMPARE(doc->availableUndoSteps(), 1);
+    QVERIFY(doc->isModified());
+    QVERIFY(charFormatAt(doc, 2).hasProperty(MonoMeta::CjkSpacing));
+
+    doc->undo();
+    QCOMPARE(doc->toPlainText(), QStringLiteral("中a"));
+    QVERIFY(doc->isRedoAvailable());
+    // A zoom-style recompute while a redo tail exists must neither
+    // consume nor truncate it.
+    page.applyMonoSpacing();
+    QVERIFY(doc->isRedoAvailable());
+    doc->redo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->toPlainText(), QStringLiteral("中a中"));
+    QVERIFY(charFormatAt(doc, 2).hasProperty(MonoMeta::CjkSpacing));
+  }
+
+  void monoNoCjkNoChange() {
+    WritingPage page;
+    auto *doc = page.document();
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    doc->setDefaultFont(fixed);
+    doc->setPlainText(QStringLiteral("abc 123"));
+    QTextCursor all(doc);
+    all.select(QTextCursor::Document);
+    QTextCharFormat codeFormat;
+    codeFormat.setFontFamilies(fixed.families());
+    codeFormat.setFontFixedPitch(true);
+    all.setCharFormat(codeFormat);
+    QTextCursor block(doc->begin());
+    auto bf = block.blockFormat();
+    bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+    bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+    block.setBlockFormat(bf);
+    doc->clearUndoRedoStacks();
+    doc->setModified(false);
+    page.applyMonoSpacing();
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            MonoMeta::CjkSpacing));
+    QVERIFY(!doc->isModified());
+    QCOMPARE(doc->availableUndoSteps(), 0);
+  }
+
+  void monoEditorLoadZoomRestabilises() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    // Same rule as the table tests: showing may already emit
+    // textChanged, so the edited callback must be in place first.
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+    const QString body =
+        QStringLiteral("普通中\n\n```\nMM中MM\n```\n\n行内 `x中y` 尾\n");
+    editor.load(body, QString());
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    // code block 中 is spaced, plain 中 is not.
+    int codePos = -1;
+    int plainPos = -1;
+    int inlinePos = -1;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (Markdown::code(b)) {
+        const int at = b.text().indexOf(QStringLiteral("中"));
+        if (at >= 0)
+          codePos = b.position() + at;
+      } else if (b.text().startsWith(QStringLiteral("普通"))) {
+        plainPos = b.position() + 2;
+      } else if (b.text().contains(QStringLiteral("x中y"))) {
+        inlinePos = b.position() + b.text().indexOf(QStringLiteral("中"));
+      }
+    }
+    QVERIFY(codePos >= 0);
+    QVERIFY(plainPos >= 0);
+    QVERIFY2(charFormatAt(doc, codePos).hasProperty(MonoMeta::CjkSpacing),
+             "loaded code block was not mono-spaced");
+    QVERIFY(!charFormatAt(doc, plainPos).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY2(inlinePos >= 0 &&
+                 charFormatAt(doc, inlinePos).hasProperty(
+                     MonoMeta::CjkSpacing),
+             "loaded inline code was not mono-spaced");
+    const double spacingAtLoad =
+        charFormatAt(doc, codePos).fontLetterSpacing();
+
+    // One real edit, so undo/modified have something to preserve.
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(doc->characterCount() - 1);
+      cursor.insertText(QStringLiteral("字"));
+      editor.setActiveCursor(cursor);
+    }
+    const int stepsBeforeZoom = doc->availableUndoSteps();
+    QVERIFY(stepsBeforeZoom > 0);
+    QVERIFY(doc->isModified());
+    edited.clear();
+
+    auto triggerAction = [&editor](const QString &text) {
+      for (auto *action : editor.findChildren<QAction *>())
+        if (action->text() == text) {
+          action->trigger();
+          return true;
+        }
+      for (auto *bar : editor.toolbars() + editor.contextToolbars())
+        for (auto *action : bar->actions())
+          if (action->text() == text) {
+            action->trigger();
+            return true;
+          }
+      return false;
+    };
+    const double docPointAtLoad = doc->defaultFont().pointSizeF();
+    QVERIFY(triggerAction(QStringLiteral("放大")));
+    QCoreApplication::processEvents();
+    const double spacingZoomed =
+        charFormatAt(doc, codePos).fontLetterSpacing();
+    // Zoom really happened at the document level...
+    QVERIFY(doc->defaultFont().pointSizeF() != docPointAtLoad);
+    // ...and the Markdown-loaded code fragment keeps its explicit
+    // point size, so its spacing must still match that effective
+    // font exactly (stability, not necessarily growth).
+    const auto zoomedAdj = MonoMetrics::adjustmentForFont(
+        monoFontFor(charFormatAt(doc, codePos), doc), QStringLiteral("中"));
+    QVERIFY(zoomedAdj.valid);
+    QVERIFY(qAbs(spacingZoomed - zoomedAdj.letterSpacingPoints) < 1e-6);
+    // Zoom preserves the user's undo step and dirty state, and does
+    // not report an edit of its own.
+    QCOMPARE(doc->availableUndoSteps(), stepsBeforeZoom);
+    QVERIFY(doc->isModified());
+    QVERIFY(edited.isEmpty());
+
+    QVERIFY(triggerAction(QStringLiteral("恢复默认大小")));
+    QCoreApplication::processEvents();
+    QVERIFY(qFuzzyCompare(charFormatAt(doc, codePos).fontLetterSpacing(),
+                          spacingAtLoad));
+    QCOMPARE(doc->availableUndoSteps(), stepsBeforeZoom);
+
+    // A toolbar-created code block inherits the document size, so
+    // Editor zoom must visibly rescale its spacing (this proves the
+    // zoom -> applyMonoSpacing wiring, not just stability).
+    {
+      QTextCursor selection(doc);
+      selection.setPosition(0);
+      selection.setPosition(3, QTextCursor::KeepAnchor);
+      editor.setActiveCursor(selection);
+    }
+    QVERIFY(triggerAction(QStringLiteral("代码块")));
+    QCoreApplication::processEvents();
+    QVERIFY(charFormatAt(doc, 2).hasProperty(MonoMeta::CjkSpacing));
+    const double toolbarSpacing =
+        charFormatAt(doc, 2).fontLetterSpacing();
+    const auto toolbarAdj = MonoMetrics::adjustmentForFont(
+        monoFontFor(charFormatAt(doc, 2), doc), QStringLiteral("中"));
+    QVERIFY(toolbarAdj.valid);
+    QVERIFY(qAbs(toolbarSpacing - toolbarAdj.letterSpacingPoints) < 1e-6);
+    const int stepsAfterCodeBlock = doc->availableUndoSteps();
+    QVERIFY(triggerAction(QStringLiteral("放大")));
+    QCoreApplication::processEvents();
+    QVERIFY(!qFuzzyCompare(charFormatAt(doc, 2).fontLetterSpacing(),
+                           toolbarSpacing));
+    const auto toolbarZoomAdj = MonoMetrics::adjustmentForFont(
+        monoFontFor(charFormatAt(doc, 2), doc), QStringLiteral("中"));
+    QVERIFY(toolbarZoomAdj.valid);
+    QVERIFY(qAbs(charFormatAt(doc, 2).fontLetterSpacing() -
+                 toolbarZoomAdj.letterSpacingPoints) < 1e-6);
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterCodeBlock);
+    QVERIFY(triggerAction(QStringLiteral("恢复默认大小")));
+    QCoreApplication::processEvents();
+    QVERIFY(qFuzzyCompare(charFormatAt(doc, 2).fontLetterSpacing(),
+                          toolbarSpacing));
+
+    // Toggling inline code on a plain wide glyph adds the derived
+    // spacing; toggling it off clears it again.
+    {
+      int plainWide = -1;
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        if (b.text().contains(QStringLiteral("x中y")))
+          plainWide = b.position() + b.text().indexOf(QStringLiteral("中"));
+      QVERIFY(plainWide > 0);
+      // (this 中 sits in the `x中y` span loaded as inline code, so
+      // first turn that span off by exiting inline code on it)
+      QTextCursor selection(doc);
+      selection.setPosition(plainWide);
+      selection.setPosition(plainWide + 1, QTextCursor::KeepAnchor);
+      editor.setActiveCursor(selection);
+      QVERIFY(triggerAction(QStringLiteral("退出行内代码")));
+      QCoreApplication::processEvents();
+      QVERIFY(!charFormatAt(doc, plainWide).hasProperty(
+          MonoMeta::CjkSpacing));
+      selection.setPosition(plainWide);
+      selection.setPosition(plainWide + 1, QTextCursor::KeepAnchor);
+      editor.setActiveCursor(selection);
+      QVERIFY(triggerAction(QStringLiteral("行内代码")));
+      QCoreApplication::processEvents();
+      QVERIFY(charFormatAt(doc, plainWide).hasProperty(
+          MonoMeta::CjkSpacing));
+    }
+
+    // Source -> rich round trip recomputes the same spacing.
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    editor.setSourceMode(false);
+    QVERIFY(!editor.isSourceMode());
+    doc = richDocumentOf(editor);
+    int codePosAgain = -1;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b) && b.text().contains(QStringLiteral("MM中MM")))
+        codePosAgain = b.position() + b.text().indexOf(QStringLiteral("中"));
+    QVERIFY(codePosAgain >= 0);
+    QVERIFY(charFormatAt(doc, codePosAgain).hasProperty(
+        MonoMeta::CjkSpacing));
+    QVERIFY(qFuzzyCompare(
+        charFormatAt(doc, codePosAgain).fontLetterSpacing(), spacingAtLoad));
+  }
+
+  void monoExportsStripDerivedSpacingAndRoundTripStable() {
+    const char32_t emojiCp[] = {0x1F600};
+    const QString emoji = QString::fromUcs4(emojiCp, 1);
+    const QString codeLine = QStringLiteral("MM") +
+                             QStringLiteral("中") + emoji +
+                             QStringLiteral("MM");
+    const QString markdownText =
+        QStringLiteral("普通中\n\n```cpp\n") + codeLine +
+        QStringLiteral("\n```\n\n行内 `x") + QStringLiteral("中") +
+        QStringLiteral("y` 尾\n");
+    WritingPage page;
+    page.resize(900, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    auto *doc = page.document();
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+    Markdown::read(doc, markdownText);
+    std::unique_ptr<QTextDocument> twin(doc->clone());
+    page.applyMonoSpacing();
+    QVERIFY(Markdown::hasMonoSpacing(doc));
+    QVERIFY(!Markdown::hasMonoSpacing(twin.get()));
+
+    auto codeWideWidth = [&page, doc](const QString &glyph) {
+      for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+        if (!Markdown::code(b))
+          continue;
+        const int at = b.text().indexOf(glyph);
+        if (at < 0)
+          continue;
+        QTextCursor from(doc), to(doc);
+        from.setPosition(b.position() + at);
+        to.setPosition(b.position() + at + glyph.length());
+        return page.cursorRect(to).x() - page.cursorRect(from).x();
+      }
+      return -1;
+    };
+    QCoreApplication::processEvents();
+    const int zhongWidth = codeWideWidth(QStringLiteral("中"));
+    const int emojiWidth = codeWideWidth(emoji);
+    QVERIFY(zhongWidth > 0 && emojiWidth > 0);
+
+    // Exports from the spaced document are identical to exports
+    // from its never-spaced twin: no derived state leaks.
+    const QString markdownExport = Markdown::write(doc);
+    QCOMPARE(markdownExport, Markdown::write(twin.get()));
+    QString richExport = RichDocument::write(doc);
+    const QString richTwin = RichDocument::write(twin.get());
+    auto firstDifference = [](const QString &a, const QString &b) {
+      const int n = qMin(a.size(), b.size());
+      int at = 0;
+      while (at < n && a.at(at) == b.at(at))
+        ++at;
+      return QStringLiteral("at %1: %2 !~= %3")
+          .arg(at)
+          .arg(a.mid(qMax(0, at - 20), 60))
+          .arg(b.mid(qMax(0, at - 20), 60));
+    };
+    QVERIFY2(richExport == richTwin,
+             qPrintable(firstDifference(richExport, richTwin)));
+    QVERIFY(!richExport.contains(QStringLiteral("letter-spacing"),
+                                  Qt::CaseInsensitive));
+
+    // Repeated rich and Markdown round trips: loading drops the
+    // derived spacing, applying recomputes it, and both the layout
+    // width and the exported bytes are stable.
+    for (int i = 0; i < 3; ++i) {
+      QVERIFY(RichDocument::read(doc, richExport));
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        if (Markdown::code(b))
+          for (auto it = b.begin(); !it.atEnd(); ++it)
+            QVERIFY(!it.fragment().charFormat().hasProperty(
+                MonoMeta::CjkSpacing));
+      page.applyMonoSpacing();
+      QCoreApplication::processEvents();
+      QCOMPARE(codeWideWidth(QStringLiteral("中")), zhongWidth);
+      QCOMPARE(codeWideWidth(emoji), emojiWidth);
+      const QString richAgain = RichDocument::write(doc);
+      // Qt's HTML writer normalises its own output on the first
+      // reload (e.g. table attributes); from then on the round
+      // trip is a byte fixed point, and the widths above stay put.
+      if (i == 0)
+        richExport = richAgain;
+      else
+        QVERIFY2(richAgain == richExport,
+                 qPrintable(firstDifference(richAgain, richExport)));
+
+      Markdown::read(doc, markdownExport);
+      page.applyMonoSpacing();
+      QCoreApplication::processEvents();
+      QCOMPARE(codeWideWidth(QStringLiteral("中")), zhongWidth);
+      QCOMPARE(codeWideWidth(emoji), emojiWidth);
+      QCOMPARE(Markdown::write(doc), markdownExport);
+    }
+  }
+
+  void monoClipboardRichStripsDerivedSpacing() {
+    WritingPage page;
+    auto *doc = page.document();
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+    doc->setPlainText(QStringLiteral("中a中"));
+    {
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      all.setCharFormat(codeFormat);
+      QTextCursor block(doc->begin());
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      block.setBlockFormat(bf);
+    }
+    page.applyMonoSpacing();
+    QVERIFY(charFormatAt(doc, 0).hasProperty(MonoMeta::CjkSpacing));
+    {
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      page.setTextCursor(all);
+    }
+    page.copyRich();
+    QCoreApplication::processEvents();
+    const auto *mime = QApplication::clipboard()->mimeData();
+    if (!mime ||
+        !mime->hasFormat(QStringLiteral("application/x-guidance-rich")))
+      QSKIP("native clipboard unavailable in this environment");
+    QVERIFY(!mime->html().contains(QStringLiteral("letter-spacing"),
+                                   Qt::CaseInsensitive));
+    QTextDocument restored;
+    QVERIFY(RichDocument::read(
+        &restored,
+        QString::fromUtf8(mime->data(
+            QStringLiteral("application/x-guidance-rich")))));
+    QVERIFY(restored.toPlainText().contains(QStringLiteral("中a中")));
+    for (auto b = restored.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            MonoMeta::CjkSpacing));
+  }
+
+  void monoMaliciousDerivedAttributesAreBounded() {
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    // Absurd point sizes are unmeasurable, never amplified.
+    QFont absurd = fixed;
+    absurd.setPointSizeF(100000.0);
+    QVERIFY(!MonoMetrics::adjustmentForFont(absurd, QStringLiteral("中"))
+                 .valid);
+
+    WritingPage page;
+    auto *doc = page.document();
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+    doc->setPlainText(QStringLiteral("中a"));
+    {
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      codeFormat.setFontPointSize(100000.0);
+      all.setCharFormat(codeFormat);
+      QTextCursor block(doc->begin());
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      block.setBlockFormat(bf);
+    }
+    page.applyMonoSpacing();
+    QVERIFY(!charFormatAt(doc, 0).hasProperty(MonoMeta::CjkSpacing));
+
+    // Invented mono metadata keys are ignored by the strict rich
+    // reader, and an absurd stored inline point size stays inert.
+    QJsonArray inlineRuns;
+    {
+      QJsonArray run;
+      run << 0 << 1 << true << QStringLiteral("Courier New") << 1e20;
+      inlineRuns << run;
+    }
+    QJsonObject meta;
+    meta["block"] = 0;
+    meta["monoSpacing"] = QJsonArray{0, 999999};
+    meta["mono"] = QJsonArray{1e20};
+    meta["inline"] = inlineRuns;
+    QJsonArray blocks{meta};
+    const QString rich = QStringLiteral("<p>") + QStringLiteral("中") +
+                         QStringLiteral("x</p>\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QTextDocument plain;
+    QVERIFY(RichDocument::read(&plain, rich));
+    QCOMPARE(plain.toPlainText(), QStringLiteral("中x"));
+    for (auto b = plain.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            MonoMeta::CjkSpacing));
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            QTextFormat::FontLetterSpacing));
+      }
+
+    // A huge letter-spacing coming from HTML on a code glyph is
+    // replaced by the bounded derived spacing when the editor
+    // recomputes it (it carries no derived marker of ours).
+    const QString hostile =
+        QStringLiteral("<p><span style=\"letter-spacing:9999pt\">") +
+        QStringLiteral("中") + QStringLiteral("</span></p>\n<!--Guidance:") +
+        QJsonDocument(QJsonArray{}).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    doc->setDefaultFont(fixed);
+    QVERIFY(RichDocument::read(doc, hostile));
+    {
+      QTextCursor block(doc->begin());
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      block.setBlockFormat(bf);
+      QTextCursor all(doc);
+      all.setPosition(block.position());
+      all.setPosition(block.position() + 1, QTextCursor::KeepAnchor);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      all.mergeCharFormat(codeFormat);
+    }
+    page.applyMonoSpacing();
+    const auto applied = charFormatAt(doc, doc->begin().position());
+    QVERIFY(applied.hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(qAbs(applied.fontLetterSpacing()) <= 12.0);
+  }
+
+  void monoSourceModeSyncSpacingAndUndoRedo() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+    QString body = QStringLiteral("普通中\n\n```\nMM中MM\n```\n\n行内 `x") +
+                   QStringLiteral("中") +
+                   QStringLiteral("y` 尾\n\n```\n");
+    for (int i = 0; i < 120; ++i)
+      body += QStringLiteral("中\n");
+    body += QStringLiteral("```\n");
+    editor.load(body, QString());
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    QCoreApplication::processEvents();
+    auto *sourceEdit = editor.findChild<QMarkdownTextEdit *>();
+    QVERIFY(sourceEdit && sourceEdit->highlighter());
+    sourceEdit->highlighter()->rehighlight();
+    QCoreApplication::processEvents();
+    auto *srcDoc = sourceDocumentOf(editor);
+    QVERIFY(srcDoc);
+
+    // Widget font, document default and rich default size agree.
+    const double richPoint =
+        richDocumentOf(editor)->defaultFont().pointSizeF();
+    QVERIFY(richPoint > 0);
+    QVERIFY(qFuzzyCompare(sourceEdit->font().pointSizeF(), richPoint));
+    QVERIFY(qFuzzyCompare(srcDoc->defaultFont().pointSizeF(), richPoint));
+    QVERIFY(sourceEdit->font().families().value(0) ==
+            QFontDatabase::systemFont(QFontDatabase::FixedFont).family());
+
+    auto forceSourceLayout = [&](int pos) {
+      // The syntax highlighter formats a block when it is laid out;
+      // cursorRect (and an explicit block layout for off-screen
+      // lines) forces that like a paint would.
+      QTextCursor cursor(srcDoc);
+      cursor.setPosition(pos);
+      sourceEdit->setTextCursor(cursor);
+      sourceEdit->centerCursor();
+      sourceEdit->cursorRect(cursor);
+      const auto block = srcDoc->findBlock(pos);
+      if (block.isValid() && block.layout())
+        (void)block.layout()->boundingRect();
+    };
+    // Syntax-highlighter formats live in the block layout's
+    // additional formats, not in document fragments.
+    auto sourceFormatAt = [&](int pos) {
+      forceSourceLayout(pos);
+      const auto block = srcDoc->findBlock(pos);
+      if (block.isValid() && block.layout()) {
+        for (const auto &extra : block.layout()->formats()) {
+          if (pos >= block.position() + extra.start &&
+              pos < block.position() + extra.start + extra.length)
+            return extra.format;
+        }
+      }
+      return QTextCharFormat();
+    };
+    auto sourceSpacingMatches = [&](int pos, const QString &glyph) {
+      const auto f = sourceFormatAt(pos);
+      if (!f.hasProperty(MonoMeta::CjkSpacing))
+        return false;
+      const auto adj = MonoMetrics::adjustmentForFont(
+          monoFontFor(f, srcDoc), glyph);
+      return adj.valid &&
+             qAbs(f.fontLetterSpacing() - adj.letterSpacingPoints) < 1e-6;
+    };
+    int codeLinePos = -1;
+    int plainPos = -1;
+    int inlinePos = -1;
+    int longLinePos = -1;
+    int longLinesSeen = 0;
+    for (auto b = srcDoc->begin(); b.isValid(); b = b.next()) {
+      if (b.text() == QStringLiteral("MM中MM"))
+        codeLinePos = b.position() + 2;
+      else if (b.text().startsWith(QStringLiteral("普通")))
+        plainPos = b.position() + 2;
+      else if (b.text().contains(QStringLiteral("`x")))
+        inlinePos = b.position() + b.text().indexOf(QStringLiteral("中"));
+      else if (b.text() == QStringLiteral("中")) {
+        ++longLinesSeen;
+        if (longLinesSeen == 60)
+          longLinePos = b.position();
+      }
+    }
+    QVERIFY(codeLinePos > 0 && plainPos > 0 && inlinePos > 0 &&
+            longLinePos > 0);
+    QVERIFY(sourceSpacingMatches(codeLinePos, QStringLiteral("中")));
+    QVERIFY(!sourceFormatAt(plainPos).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(sourceSpacingMatches(inlinePos, QStringLiteral("中")));
+    QVERIFY(sourceSpacingMatches(longLinePos, QStringLiteral("中")));
+
+    // Zoom in source mode resyncs font size and spacing together.
+    bool zoomed = false;
+    for (auto *action : editor.findChildren<QAction *>())
+      if (action->text() == QStringLiteral("放大")) {
+        action->trigger();
+        zoomed = true;
+        break;
+      }
+    QVERIFY(zoomed);
+    QCoreApplication::processEvents();
+    sourceEdit->highlighter()->rehighlight();
+    QCoreApplication::processEvents();
+    QVERIFY(qFuzzyCompare(sourceEdit->font().pointSizeF(),
+                          richDocumentOf(editor)->defaultFont().pointSizeF()));
+    QVERIFY(sourceSpacingMatches(codeLinePos, QStringLiteral("中")));
+
+    // Typing a wide glyph in source code: one undo step, spacing
+    // reapplied by the highlighter (also after a forced rehighlight).
+    const int stepsBefore = srcDoc->availableUndoSteps();
+    int codeLineEnd = -1;
+    for (auto b = srcDoc->begin(); b.isValid(); b = b.next())
+      if (b.text() == QStringLiteral("MM中MM"))
+        codeLineEnd = b.position() + b.length() - 1;
+    QVERIFY(codeLineEnd > 0);
+    {
+      QTextCursor cursor(srcDoc);
+      cursor.setPosition(codeLineEnd);
+      cursor.insertText(QStringLiteral("中"));
+    }
+    QCOMPARE(srcDoc->availableUndoSteps(), stepsBefore + 1);
+    QCoreApplication::processEvents();
+    sourceEdit->highlighter()->rehighlight();
+    QCoreApplication::processEvents();
+    QVERIFY(sourceSpacingMatches(codeLineEnd, QStringLiteral("中")));
+
+    srcDoc->undo();
+    QCoreApplication::processEvents();
+    bool lineRestored = false;
+    for (auto b = srcDoc->begin(); b.isValid(); b = b.next())
+      if (b.text() == QStringLiteral("MM中MM"))
+        lineRestored = true;
+    QVERIFY(lineRestored);
+    QVERIFY(srcDoc->isRedoAvailable());
+    srcDoc->redo();
+    QCoreApplication::processEvents();
+    sourceEdit->highlighter()->rehighlight();
+    QCoreApplication::processEvents();
+    QVERIFY(sourceSpacingMatches(codeLineEnd, QStringLiteral("中")));
+
+    // Back to rich: rendering recomputes the same spacing.
+    editor.setSourceMode(false);
+    QVERIFY(!editor.isSourceMode());
+    auto *richDoc = richDocumentOf(editor);
+    int richCodePos = -1;
+    for (auto b = richDoc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b) && b.text().startsWith(QStringLiteral("MM")))
+        richCodePos = b.position() + b.text().indexOf(QStringLiteral("中"));
+    QVERIFY(richCodePos > 0);
+    const auto richFormat = charFormatAt(richDoc, richCodePos);
+    QVERIFY(richFormat.hasProperty(MonoMeta::CjkSpacing));
+    const auto richAdj = MonoMetrics::adjustmentForFont(
+        monoFontFor(richFormat, richDoc), QStringLiteral("中"));
+    QVERIFY(richAdj.valid);
+    QVERIFY(qAbs(richFormat.fontLetterSpacing() -
+                 richAdj.letterSpacingPoints) < 1e-6);
+    // Undo/redo still operate on the rich document after the switch.
+    richDoc->undo();
+    richDoc->redo();
+    QCoreApplication::processEvents();
+  }
+
+  void assetSymlinkOutsideAssetsIsRejected() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(12, 12, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    QVERIFY(image.save(QDir(dir.path()).filePath("secret.png"), "PNG"));
+    const QString outsideLink =
+        QDir(dir.path()).filePath("assets/link.png");
+    const QString insideLink =
+        QDir(dir.path()).filePath("assets/alias.png");
+    if (!createSymlinkFile(QDir(dir.path()).filePath("secret.png"),
+                           outsideLink) ||
+        !createSymlinkFile(QDir(dir.path()).filePath("assets/ok.png"),
+                           insideLink))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(outsideLink).isSymLink());
+    QVERIFY(QFileInfo(insideLink).isSymLink());
+
+    // Export embeds images only through resolveAssetFile(); a link
+    // leaving assets/ must not resolve, however it is reached.
+    QVERIFY2(resolveAssetFile(QStringLiteral("assets/link.png")).isEmpty(),
+             "symlink to outside assets/ must not resolve");
+    QVERIFY(!resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
+    QVERIFY(!resolveAssetFile(QStringLiteral("assets/alias.png")).isEmpty());
+
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/link.png")))
+                 .isValid());
+    QVERIFY(!doc.resource(QTextDocument::ImageResource,
+                          QUrl(QStringLiteral("assets/link.png")))
+                 .isValid());
+    const QVariant loaded = doc.loadResource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("assets/ok.png")));
+    QVERIFY(loaded.isValid());
+    QVERIFY(!loaded.value<QImage>().isNull());
+    QVERIFY(doc.loadResource(QTextDocument::ImageResource,
+                             QUrl(QStringLiteral("assets/alias.png")))
+                .isValid());
+  }
+
+  void assetSymlinkedDirectoryIsRejected() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("realassets"));
+    QImage image(12, 12, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("realassets/ok.png"),
+                       "PNG"));
+    if (!createSymlinkFile(QDir(dir.path()).filePath("realassets"),
+                           QDir(dir.path()).filePath("assets"), true))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(QDir(dir.path()).filePath("assets")).isSymLink());
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/ok.png")))
+                 .isValid());
+  }
+
+  void resolveAssetFileMissingPathsReturnEmpty() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    // No assets/ directory at all.
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/missing.png")).isEmpty());
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/missing.png")))
+                 .isValid());
+    // assets/ present but the file is not; a broken symlink too.
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/missing.png")).isEmpty());
+    const QString brokenLink = QDir(dir.path()).filePath("assets/broken.png");
+    if (createSymlinkFile(QDir(dir.path()).filePath("assets/absent.png"),
+                          brokenLink))
+      QVERIFY(resolveAssetFile(QStringLiteral("assets/broken.png"))
+                  .isEmpty());
+    QFile::remove(brokenLink);
+    // assets is a regular file, not a directory.
+    QVERIFY(QDir(dir.path()).rmdir("assets"));
+    QFile notDir(QDir(dir.path()).filePath("assets"));
+    QVERIFY(notDir.open(QIODevice::WriteOnly));
+    QVERIFY(notDir.write("x") > 0);
+    notDir.close();
+    QVERIFY(resolveAssetFile(QStringLiteral("assets/ok.png")).isEmpty());
+  }
+
+  void failedRecoveryPreservesIndexAndUntrackedEntries() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    const QString indexPath = QDir(dir.path()).filePath("diary.json");
+    const QByteArray indexContent = QByteArrayLiteral("{\"format\":2}");
+    {
+      QFile index(indexPath);
+      QVERIFY(index.open(QIODevice::WriteOnly));
+      QCOMPARE(index.write(indexContent), qint64(indexContent.size()));
+    }
+    QVERIFY(writeEntryFile(dir.path(), "A.json", QStringLiteral("a")));
+    QVERIFY(writeEntryFile(dir.path(), "E.json", QStringLiteral("e")));
+
+    // A failed recovery attempt must leave the original index byte
+    // for byte intact and create no corrupt-index copy.
+    const auto failed = recoverThenPreserve(
+        [] { return false; },
+        [&] { return moveCorruptIndexAside(dir.path(), indexPath); });
+    QVERIFY(!failed.recovered);
+    QVERIFY(!failed.preserved);
+    QVERIFY(QFile::exists(indexPath));
+    {
+      QFile index(indexPath);
+      QVERIFY(index.open(QIODevice::ReadOnly));
+      QCOMPARE(index.readAll(), indexContent);
+    }
+    QVERIFY(QDir(dir.path())
+                .entryList({QStringLiteral("diary.corrupt-*.json")})
+                .isEmpty());
+
+    // Successful recovery moves the original aside unchanged; the
+    // untracked entry file (never loaded this session) survives the
+    // stale-tracked cleanup that removes A.json.
+    QString preservedPath;
+    const auto succeeded = recoverThenPreserve(
+        [] { return true; }, [&] {
+          return moveCorruptIndexAside(dir.path(), indexPath,
+                                       &preservedPath);
+        });
+    QVERIFY(succeeded.recovered);
+    QVERIFY(succeeded.preserved);
+    QVERIFY(!QFile::exists(indexPath));
+    {
+      QFile preserved(preservedPath);
+      QVERIFY(preserved.open(QIODevice::ReadOnly));
+      QCOMPARE(preserved.readAll(), indexContent);
+    }
+    const QSet<QString> tracked{QStringLiteral("entries/A.json")};
+    const QSet<QString> used;
+    for (const QString &rel : staleTrackedEntryFiles(tracked, used))
+      QVERIFY(QFile::remove(QDir(dir.path()).filePath(rel)));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/A.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/E.json")));
+  }
+
+  void entryAllocationAvoidsUnicodeAndCollidingNames() {
+    QCOMPARE(entryBaseNameForTitle(QStringLiteral("关于 照片")),
+             QStringLiteral("照片"));
+    QCOMPARE(entryBaseNameForTitle(QStringLiteral("关于 笔记  ")),
+             QStringLiteral("笔记"));
+    QCOMPARE(entryBaseNameForTitle(QStringLiteral("关于 笔记.")),
+             QStringLiteral("笔记"));
+    // Overlong titles truncate to 80 characters; two different long
+    // titles sharing that prefix must not allocate the same file.
+    const QString longBase = entryBaseNameForTitle(
+        QStringLiteral("关于 ") + QString(100, QChar(0x6807)) +
+        QStringLiteral("尾巴"));
+    QCOMPARE(longBase.size(), 80);
+    const QSet<QString> longUsed{
+        (QStringLiteral("entries/") + longBase + QStringLiteral(".json"))
+            .toCaseFolded()};
+    QCOMPARE(allocateEntryRelPath(longBase, longUsed),
+             QStringLiteral("entries/") + longBase +
+                 QStringLiteral("-2.json"));
+    // Unicode names collide with their case-folded forms and with
+    // untracked files already on disk.
+    const QSet<QString> photoUsed{QStringLiteral("entries/照片.json")};
+    QCOMPARE(allocateEntryRelPath(QStringLiteral("照片"), photoUsed),
+             QStringLiteral("entries/照片-2.json"));
+    const QSet<QString> disk{QStringLiteral("entries/照片.json")};
+    QCOMPARE(allocateEntryRelPath(QStringLiteral("照片"), {}, disk),
+             QStringLiteral("entries/照片-2.json"));
+    const QSet<QString> folded{QStringLiteral("entries/ä.json")};
+    QCOMPARE(allocateEntryRelPath(QStringLiteral("Ä"), folded),
+             QStringLiteral("entries/Ä-2.json"));
+  }
+
+  void richMetadataTruncatedAndOversizedDoNotCrash() {
+    // Truncated JSON inside a valid Base64 tail: decodes to no
+    // blocks, HTML is applied, no metadata is.
+    const QString truncatedJson =
+        QStringLiteral("<p>alpha</p>\n<!--Guidance:") +
+        QByteArrayLiteral("[{\"block\":0,\"heading\":2").toBase64() +
+        QStringLiteral("-->");
+    QTextDocument truncated;
+    QVERIFY(RichDocument::read(&truncated, truncatedJson));
+    QVERIFY(truncated.toPlainText().contains(QStringLiteral("alpha")));
+    QCOMPARE(truncated.findBlockByNumber(0).blockFormat().headingLevel(),
+             0);
+    // Invalid Base64: read refuses and leaves the document untouched.
+    QTextDocument untouched;
+    untouched.setPlainText(QStringLiteral("keep"));
+    QVERIFY(!RichDocument::read(
+        &untouched,
+        QStringLiteral("<p>alpha</p>\n<!--Guidance:!!!abc-->"
+                       )));
+    QCOMPARE(untouched.toPlainText(), QStringLiteral("keep"));
+    // Oversized encoded tail: refused by the 32 MiB cap, untouched.
+    const QString oversized =
+        QStringLiteral("<p>alpha</p>\n<!--Guidance:") +
+        QString(32 * 1024 * 1024 + 1, QChar('A')) +
+        QStringLiteral("-->");
+    QVERIFY(!RichDocument::read(&untouched, oversized));
+    QCOMPARE(untouched.toPlainText(), QStringLiteral("keep"));
+  }
+
+  void richHtmlBaseHrefStaysConfined() {
+    // A <base href> in stored/clipboard HTML must not retarget image
+    // resolution outside assets/: whatever survives parsing is
+    // either the plain assets/ok.png fragment or nothing at all.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    const QString rich =
+        QStringLiteral("<base href=\"https://example.com/evil/\">"
+                       "<p>hi</p><p><img src=\"assets/ok.png\"></p>"
+                       "\n<!--Guidance:") +
+        QJsonDocument(QJsonArray{}).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QVERIFY(RichDocument::read(&doc, rich));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("hi")));
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("https://example.com/"
+                                                  "evil/assets/ok.png")))
+                 .isValid());
+  }
+
+  void exportEmbedGateUsesValidatedAssetsOnly() {
+    // The HTML export embeds an image only when resolveAssetFile()
+    // accepts the fragment name on the stripped clone (office.h).
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    QImage secret(8, 8, QImage::Format_ARGB32);
+    secret.fill(Qt::red);
+    const QString secretPath = QDir(dir.path()).filePath("secret.png");
+    QVERIFY(secret.save(secretPath, "PNG"));
+
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    QTextImageFormat invalid;
+    invalid.setName(secretPath);
+    cursor.insertImage(invalid);
+    cursor.insertText(QStringLiteral(" "));
+    QTextImageFormat valid;
+    valid.setName(QStringLiteral("assets/ok.png"));
+    cursor.insertImage(valid);
+    // The embed gate itself rejects the outside file.
+    QVERIFY(resolveAssetFile(secretPath).isEmpty());
+
+    std::unique_ptr<QTextDocument> cleaned(doc.clone());
+    QCOMPARE(Markdown::stripInvalidImages(cleaned.get()).size(), 1);
+    int embedded = 0;
+    for (auto b = cleaned->begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++embedded;
+        QVERIFY(!resolveAssetFile(format.toImageFormat().name()).isEmpty());
+      }
+    QCOMPARE(embedded, 1);
+    const QString markdown = Markdown::write(cleaned.get());
+    QVERIFY(markdown.contains(QStringLiteral("assets/ok.png")));
+    QVERIFY(!markdown.contains(secretPath));
+  }
+
+  void malformedTableMetadataDoesNotCrash() {
+    // Two tables but a short, partly malformed sizes comment: fewer
+    // widths than columns, non-array entries and wild numbers. The
+    // tables parse with bounded/default layout and intact cells.
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                   "| C |\n|---|\n| 3 |\n\n"
+                   "<!--guidance-tables:[[5],[999999,\"wide\",null,-3],7]"
+                   "-->\n");
+    const auto tables = Markdown::tables(&doc);
+    QCOMPARE(tables.size(), 2);
+    QCOMPARE(tables.at(0)->rows(), 2);
+    QCOMPARE(tables.at(0)->columns(), 2);
+    QCOMPARE(tables.at(0)->format().headerRowCount(), 1);
+    QCOMPARE(tables.at(1)->rows(), 2);
+    QCOMPARE(tables.at(1)->columns(), 1);
+    for (int w : Markdown::widths(tables.at(0)))
+      QVERIFY(w >= 0 && w <= 4000);
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("1")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("3")));
+
+    // Header-only table with no sizes entry at all.
+    QTextDocument headerOnly;
+    Markdown::read(&headerOnly, "| A | B |\n|---|---|\n\n"
+                                "<!--guidance-tables:[]-->\n");
+    const auto headerTables = Markdown::tables(&headerOnly);
+    QCOMPARE(headerTables.size(), 1);
+    QCOMPARE(headerTables.at(0)->columns(), 2);
+    QCOMPARE(headerTables.at(0)->format().headerRowCount(), 1);
+  }
+
+  void assetRefsWithUnicodeAndSpaceNamesAreProtected() {
+    // The extracting regex captures non-ASCII names in full...
+    QSet<QString> refs;
+    collectAssetRefsFromText(
+        QStringLiteral("![x](assets/图片.png) seen in prose"), refs);
+    QVERIFY(refs.contains(QStringLiteral("assets/图片.png")));
+    // ...and metadata image names are complete strings, kept
+    // verbatim even with spaces and non-ASCII characters.
+    QJsonArray imageRun;
+    imageRun << 0 << QStringLiteral("assets/a b.png") << 0.0;
+    QJsonArray secondRun;
+    secondRun << 1 << QStringLiteral("assets/图 片.png") << 0.0;
+    QJsonArray images;
+    images << imageRun << secondRun;
+    QJsonObject blockObject;
+    blockObject["block"] = 0;
+    blockObject["images"] = images;
+    QJsonArray blocks;
+    blocks << blockObject;
+    const QString rich = QStringLiteral("<p>x</p>\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QVERIFY(collectAssetRefsFromRich(rich, refs));
+    QVERIFY(refs.contains(QStringLiteral("assets/a b.png")));
+    QVERIFY(refs.contains(QStringLiteral("assets/图 片.png")));
+
+    // Cleanup must keep files whose full name appears in an entry
+    // body or metadata (space names included) and still delete
+    // genuinely unreferenced ones.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(
+        dir.path(), "u.json",
+        QStringLiteral("![x](assets/图片.png)\n![y](assets/a b.png)")));
+    QVERIFY(writeEntryFile(dir.path(), "m.json", QString(), rich));
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("图片.png")));
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("a b.png")));
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("图 片.png")));
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("stale.png")));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/图片.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/a b.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/图 片.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+
+    // Names carried only by in-memory source texts (no entry file
+    // references them) are likewise protected by containment.
+    QVERIFY(writeAssetFile(dir.path(), QStringLiteral("in mem.png")));
+    QVERIFY(removeUnreferencedAssets(
+        dir.path(), {}, true,
+        QStringList{QStringLiteral("prose assets/in mem.png here")}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/in mem.png")));
+  }
+
+  void undoTrimSavedMarkerInsideRemovedPrefix() {
+    auto insertBlock = [](QTextDocument &document, const QString &text) {
+      QTextCursor cursor(&document);
+      cursor.setPosition(0);
+      cursor.beginEditBlock();
+      cursor.insertText(text);
+      cursor.endEditBlock();
+    };
+    // Initial saved marker (position 0): trimming the first block
+    // makes the original empty state unreachable, so undoing the
+    // retained block must still report the document as modified.
+    {
+      QTextDocument doc;
+      insertBlock(doc, QStringLiteral("1"));
+      insertBlock(doc, QStringLiteral("2"));
+      QVERIFY(doc.isModified());
+      trimUndoHistory(&doc, 1);
+      doc.undo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("1"));
+      QVERIFY(doc.isModified());
+    }
+    // Marker saved after the first block, then two more blocks:
+    // trimming to one step removes the marked state itself.
+    {
+      QTextDocument doc;
+      insertBlock(doc, QStringLiteral("1"));
+      doc.setModified(false);
+      QVERIFY(!doc.isModified());
+      insertBlock(doc, QStringLiteral("2"));
+      insertBlock(doc, QStringLiteral("3"));
+      trimUndoHistory(&doc, 1);
+      doc.undo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("21"));
+      QVERIFY(doc.isModified());
+    }
+    // Boundary: the marked state is exactly at the end of the
+    // removed prefix, so it becomes the new stack bottom and
+    // undoing everything retained reaches it again.
+    {
+      QTextDocument doc;
+      insertBlock(doc, QStringLiteral("1"));
+      doc.setModified(false);
+      insertBlock(doc, QStringLiteral("2"));
+      insertBlock(doc, QStringLiteral("3"));
+      trimUndoHistory(&doc, 2);
+      doc.undo();
+      QVERIFY(doc.isModified());
+      doc.undo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("1"));
+      QVERIFY(!doc.isModified());
+    }
+  }
+
+  void assetCleanupMatchesNamesCaseInsensitively() {
+    // Entries may spell a reference with different casing than the
+    // file on disk (assets/foo.png vs Foo.png); on case-insensitive
+    // filesystems that is the same file and must not be deleted.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(
+        dir.path(), "a.json",
+        QStringLiteral("![x](assets/foo.png) ![y](assets/BAR.PNG) "
+                       "![z](assets/A B.png) ![w](assets/keep.png)")));
+    QJsonArray imageRun;
+    imageRun << 0 << QStringLiteral("assets/Meta.PNG") << 0.0;
+    QJsonArray images;
+    images << imageRun;
+    QJsonObject blockObject;
+    blockObject["block"] = 0;
+    blockObject["images"] = images;
+    QJsonArray blocks;
+    blocks << blockObject;
+    const QString rich = QStringLiteral("<p>x</p>\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    QVERIFY(writeEntryFile(dir.path(), "m.json", QString(), rich));
+    for (const QString &name :
+         {QStringLiteral("Foo.png"), QStringLiteral("bar.png"),
+          QStringLiteral("a b.png"), QStringLiteral("keep.png"),
+          QStringLiteral("meta.png"), QStringLiteral("stale.png")})
+      QVERIFY(writeAssetFile(dir.path(), name));
+    QVERIFY(removeUnreferencedAssets(dir.path(), {}));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/Foo.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/bar.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/a b.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/keep.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/meta.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+  }
+
+  void findReplaceActOnRichEditor() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.resize(900, 600);
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.load(QStringLiteral("Alpha beta Alpha\nBeta alpha BETA\n"),
+                QString());
+    edited.clear();
+    QVERIFY(!editor.isSourceMode());
+    QCOMPARE(editor.activeDocument(), richDocumentOf(editor));
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+    QVERIFY(sourceDocumentOf(editor));
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().isEmpty());
+
+    office->setSearchText(QStringLiteral("Alpha"));
+    office->setMatchCase(true);
+    office->setReplacementText(QStringLiteral("One"));
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("Alpha"));
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    // Forward search wraps to the first match.
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    // Backward search from the end, then again, then wrapping.
+    setActivePosition(editor, editor.activeDocument()->characterCount() - 1);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    // Case-insensitive search also reaches the lowercase occurrence.
+    office->setMatchCase(false);
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 22);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("alpha"));
+
+    // No match restores the original cursor and reports it, both ways.
+    office->setSearchText(QStringLiteral("gamma"));
+    setActivePosition(editor, 3);
+    office->runFind(false);
+    QCOMPARE(office->statusText(), QStringLiteral("找不到：gamma"));
+    QCOMPARE(editor.activeCursor().position(), 3);
+    QVERIFY(!editor.activeCursor().hasSelection());
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().position(), 3);
+    // Empty search text changes nothing.
+    office->setSearchText(QString());
+    office->runFind(false);
+    office->runReplaceAll();
+    QCOMPARE(editor.activeCursor().position(), 3);
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("Alpha beta Alpha")));
+
+    // Single replace only touches the rich document and calls edited().
+    office->setSearchText(QStringLiteral("Alpha"));
+    office->setMatchCase(true);
+    office->setReplacementText(QStringLiteral("One"));
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    edited.clear();
+    office->runReplace();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("One beta Alpha")));
+    QVERIFY(!edited.isEmpty());
+    QVERIFY(edited.last().contains(QStringLiteral("One beta Alpha")));
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().isEmpty());
+    editor.activeDocument()->undo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("Alpha beta Alpha")));
+    editor.activeDocument()->redo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("One beta Alpha")));
+
+    // Replace all is one edit block and still leaves the source alone.
+    office->setSearchText(QStringLiteral("alpha"));
+    office->setMatchCase(false);
+    office->setReplacementText(QStringLiteral("X"));
+    edited.clear();
+    office->runReplaceAll();
+    QCOMPARE(office->statusText(), QStringLiteral("已替换 2 处"));
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta X")));
+    QVERIFY(!edited.isEmpty());
+    QVERIFY(!edited.last().contains(QStringLiteral("alpha"),
+                                     Qt::CaseInsensitive));
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().isEmpty());
+    editor.activeDocument()->undo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta Alpha")));
+    editor.activeDocument()->redo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta X")));
+  }
+
+  void findReplaceActOnSourceEditor() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.resize(900, 600);
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    const QString body =
+        QStringLiteral("Alpha beta Alpha\nBeta alpha BETA\n");
+    editor.load(body, QString());
+    edited.clear();
+    const QString richBefore = richDocumentOf(editor)->toPlainText();
+
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(editor.activeDocument(), sourceDocumentOf(editor));
+    QCOMPARE(editor.activeDocument()->toPlainText(), body);
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+
+    office->setSearchText(QStringLiteral("Alpha"));
+    office->setMatchCase(true);
+    office->setReplacementText(QStringLiteral("One"));
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("Alpha"));
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    setActivePosition(editor, editor.activeDocument()->characterCount() - 1);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 0);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().selectionStart(), 11);
+    office->setMatchCase(false);
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    office->runFind(false);
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectionStart(), 22);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("alpha"));
+    // Searching alone neither edits nor reaches the hidden document.
+    QVERIFY(edited.isEmpty());
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
+
+    office->setSearchText(QStringLiteral("gamma"));
+    setActivePosition(editor, 3);
+    office->runFind(false);
+    QCOMPARE(office->statusText(), QStringLiteral("找不到：gamma"));
+    QCOMPARE(editor.activeCursor().position(), 3);
+    office->runFind(true);
+    QCOMPARE(editor.activeCursor().position(), 3);
+    office->setSearchText(QString());
+    office->runFind(false);
+    office->runReplaceAll();
+    QCOMPARE(editor.activeCursor().position(), 3);
+    QCOMPARE(editor.activeDocument()->toPlainText(), body);
+    QVERIFY(edited.isEmpty());
+
+    // Opening search seeds the find field from the source selection.
+    {
+      QTextCursor cursor(editor.activeDocument());
+      cursor.setPosition(6);
+      cursor.setPosition(10, QTextCursor::KeepAnchor);
+      editor.setActiveCursor(cursor);
+    }
+    office->showSearch();
+    QCOMPARE(office->searchText(), QStringLiteral("beta"));
+
+    // Single replace goes through the source document, firing edited()
+    // with the source text; the hidden rich document is untouched.
+    office->setSearchText(QStringLiteral("Alpha"));
+    office->setMatchCase(true);
+    office->setReplacementText(QStringLiteral("One"));
+    setActivePosition(editor, 0);
+    office->runFind(false);
+    edited.clear();
+    office->runReplace();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("One beta Alpha")));
+    QVERIFY(!edited.isEmpty());
+    QCOMPARE(edited.last(), editor.activeDocument()->toPlainText());
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
+    editor.activeDocument()->undo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("Alpha beta Alpha")));
+    editor.activeDocument()->redo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .startsWith(QStringLiteral("One beta Alpha")));
+
+    office->setSearchText(QStringLiteral("alpha"));
+    office->setMatchCase(false);
+    office->setReplacementText(QStringLiteral("X"));
+    edited.clear();
+    office->runReplaceAll();
+    QCOMPARE(office->statusText(), QStringLiteral("已替换 2 处"));
+    QCOMPARE(editor.activeDocument()->toPlainText(),
+             QStringLiteral("One beta X\nBeta X BETA\n"));
+    QVERIFY(!edited.isEmpty());
+    QCOMPARE(edited.last(), editor.activeDocument()->toPlainText());
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
+    editor.activeDocument()->undo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta Alpha")));
+    editor.activeDocument()->redo();
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta X")));
+
+    // Returning to the rich view renders the edited source.
+    editor.setSourceMode(false);
+    QVERIFY(!editor.isSourceMode());
+    QCOMPARE(editor.activeDocument(), richDocumentOf(editor));
+    QVERIFY(editor.activeDocument()
+                ->toPlainText()
+                .contains(QStringLiteral("One beta X")));
+  }
+
+  void tableWidthsSurviveSavedRoundTrips() {
+    auto widthsOf = [](QTextDocument *doc, int index) {
+      return Markdown::widths(Markdown::tables(doc).at(index));
+    };
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n"
+                   "| D | E |\n|---|---|\n| 4 | 5 |\n\n"
+                   "<!--guidance-tables:[[5,100,201,77],[3,50,60]]-->\n");
+    QCOMPARE(widthsOf(&doc, 0), QList<int>({100, 201, 77}));
+    QCOMPARE(widthsOf(&doc, 1), QList<int>({50, 60}));
+
+    // Repeated Markdown save/reload cycles reproduce the widths
+    // exactly instead of drifting a pixel or two each time.
+    QString markdown = Markdown::write(&doc);
+    for (int i = 0; i < 3; ++i) {
+      QTextDocument next;
+      Markdown::read(&next, markdown);
+      QCOMPARE(widthsOf(&next, 0), QList<int>({100, 201, 77}));
+      QCOMPARE(widthsOf(&next, 1), QList<int>({50, 60}));
+      markdown = Markdown::write(&next);
+    }
+    // The rich representation, which the editor loads preferentially,
+    // is just as stable.
+    QString rich = RichDocument::write(&doc);
+    for (int i = 0; i < 3; ++i) {
+      QTextDocument next;
+      QVERIFY(RichDocument::read(&next, rich));
+      QCOMPARE(widthsOf(&next, 0), QList<int>({100, 201, 77}));
+      QCOMPARE(widthsOf(&next, 1), QList<int>({50, 60}));
+      rich = RichDocument::write(&next);
+    }
+
+    // A table with no stored widths stays automatic (zero widths).
+    QTextDocument automatic;
+    Markdown::read(&automatic,
+                   "| A | B |\n|---|---|\n| 1 | 2 |\n");
+    QCOMPARE(widthsOf(&automatic, 0), QList<int>({0, 0}));
+    QTextDocument automaticReloaded;
+    Markdown::read(&automaticReloaded, Markdown::write(&automatic));
+    QCOMPARE(widthsOf(&automaticReloaded, 0), QList<int>({0, 0}));
+    QCOMPARE(Markdown::tables(&automaticReloaded).at(0)->columns(), 2);
+
+    // Erroneous stored widths keep the existing parser bounds:
+    // oversized values clamp to 4000, non-numbers and negatives to 0.
+    QTextDocument malformed;
+    Markdown::read(&malformed,
+                   "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n"
+                   "<!--guidance-tables:[[0,999999,\"wide\",-3]]-->\n");
+    QCOMPARE(widthsOf(&malformed, 0), QList<int>({4000, 0, 0}));
+  }
+
+  void tableColumnInsertDeleteKeepsWidths() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    // The edited callback must be in place before the editor is
+    // shown: showing may already emit textChanged.
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.resize(1600, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.load("| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n"
+                "<!--guidance-tables:[[5,100,200,300]]-->\n",
+                QString());
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QVERIFY(doc->textWidth() > 1100);
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             QList<int>({100, 200, 300}));
+
+    auto *tableTools = editor.contextToolbars().at(0);
+    auto widthsNow = [&doc] {
+      return Markdown::widths(Markdown::tables(doc).at(0));
+    };
+    auto putCursorInCell = [&editor, doc](int row, int col) {
+      auto *table = Markdown::tables(doc).at(0);
+      editor.setActiveCursor(table->cellAt(row, col).firstCursorPosition());
+    };
+    auto trigger = [&tableTools](const QString &name) {
+      for (auto *action : tableTools->actions())
+        if (action->text() == name) {
+          action->trigger();
+          return true;
+        }
+      return false;
+    };
+
+    putCursorInCell(0, 1);
+    QVERIFY(trigger(QStringLiteral("右侧插列")));
+    QCOMPARE(widthsNow(), QList<int>({100, 200, 200, 300}));
+    putCursorInCell(0, 0);
+    QVERIFY(trigger(QStringLiteral("左侧插列")));
+    QCOMPARE(widthsNow(), QList<int>({100, 100, 200, 200, 300}));
+    putCursorInCell(1, 2);
+    QVERIFY(trigger(QStringLiteral("下方插行")));
+    QCOMPARE(widthsNow(), QList<int>({100, 100, 200, 200, 300}));
+    QCOMPARE(Markdown::tables(doc).at(0)->rows(), 3);
+    putCursorInCell(0, 1);
+    QVERIFY(trigger(QStringLiteral("删列")));
+    QCOMPARE(widthsNow(), QList<int>({100, 200, 200, 300}));
+    putCursorInCell(0, 2);
+    QVERIFY(trigger(QStringLiteral("删列")));
+    QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
+
+    // Repeated insert/delete cycles return to the exact original
+    // widths; no rounding error accumulates.
+    for (int i = 0; i < 3; ++i) {
+      putCursorInCell(0, 0);
+      QVERIFY(trigger(QStringLiteral("右侧插列")));
+      QCOMPARE(widthsNow(), QList<int>({100, 100, 200, 300}));
+      putCursorInCell(0, 1);
+      QVERIFY(trigger(QStringLiteral("删列")));
+      QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
+      putCursorInCell(0, 0);
+      QVERIFY(trigger(QStringLiteral("下方插行")));
+      QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
+      putCursorInCell(1, 0);
+      QVERIFY(trigger(QStringLiteral("删行")));
+      QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
+    }
+    QVERIFY(!edited.isEmpty());
+    QVERIFY(Markdown::write(doc).contains(
+        QStringLiteral("[5,100,200,300]")));
+  }
+
+  void tableFitWidthsOnlyShrinksOverWideTables() {
+    // Within the available width nothing is touched, not even widths
+    // below the readable minimum or automatic (zero) columns.
+    QCOMPARE(Markdown::fitTableWidths({100, 200, 300}, 600),
+             QList<int>({100, 200, 300}));
+    QCOMPARE(Markdown::fitTableWidths({100, 200, 300}, 601),
+             QList<int>({100, 200, 300}));
+    QCOMPARE(Markdown::fitTableWidths({20, 20}, 100),
+             QList<int>({20, 20}));
+    QCOMPARE(Markdown::fitTableWidths({0, 0, 0}, 10),
+             QList<int>({0, 0, 0}));
+    QCOMPARE(Markdown::fitTableWidths({}, 100), QList<int>());
+    QCOMPARE(Markdown::fitTableWidths({100, 200}, 0),
+             QList<int>({100, 200}));
+
+    // Over-wide tables shrink proportionally to exactly the
+    // available width, respecting the minimum column width.
+    const QList<int> fitted = Markdown::fitTableWidths({100, 200, 300}, 300);
+    QCOMPARE(fitted.size(), 3);
+    int sum = 0;
+    for (int w : fitted) {
+      QVERIFY(w >= 30);
+      sum += w;
+    }
+    QCOMPARE(sum, 300);
+    QVERIFY(fitted.at(0) < fitted.at(1));
+    QVERIFY(fitted.at(1) < fitted.at(2));
+    QVERIFY(qAbs(fitted.at(0) - 50) <= 12);
+    QVERIFY(qAbs(fitted.at(1) - 100) <= 12);
+    QVERIFY(qAbs(fitted.at(2) - 150) <= 12);
+
+    QCOMPARE(Markdown::fitTableWidths({200}, 100), QList<int>({100}));
+    QCOMPARE(Markdown::fitTableWidths({100, 200, 300}, 90),
+             QList<int>({30, 30, 30}));
+    // Below three minimum widths the minimum wins instead of
+    // squeezing columns under the readable floor.
+    QCOMPARE(Markdown::fitTableWidths({100, 200, 300}, 60),
+             QList<int>({30, 30, 30}));
+    // An automatic column in an over-wide mixed table materializes
+    // at the average width before proportional shrinking.
+    QCOMPARE(Markdown::fitTableWidths({0, 300}, 150),
+             QList<int>({75, 75}));
+  }
+
+  void overWideTableFitsEditorWidthOnLoadResizeAndInsert() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+
+    // A table that fits keeps its stored widths untouched on load.
+    editor.load("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                "<!--guidance-tables:[[5,50,60]]-->\n",
+                QString());
+    const int wideAvailable = qRound(doc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             QList<int>({50, 60}));
+
+    // A table twice the available width is compressed on load to
+    // fit, keeping every column at or above the minimum.
+    const QString overWide =
+        QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                       "<!--guidance-tables:[[5,%1,%1]]-->\n")
+            .arg(wideAvailable);
+    editor.load(overWide, QString());
+    QList<int> widths = Markdown::widths(Markdown::tables(doc).at(0));
+    QCOMPARE(widths.size(), 2);
+    for (int w : widths)
+      QVERIFY(w >= 30);
+    QVERIFY(widths.at(0) + widths.at(1) <= wideAvailable);
+    QVERIFY(qAbs(widths.at(0) - widths.at(1)) <= 1);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("1")));
+
+    // Narrowing the window compresses further; restoring the width
+    // does not expand the columns again or change them at all.
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    const int narrowAvailable = qRound(doc->textWidth());
+    widths = Markdown::widths(Markdown::tables(doc).at(0));
+    for (int w : widths)
+      QVERIFY(w >= 30);
+    QVERIFY(widths.at(0) + widths.at(1) <= qMax(narrowAvailable, 60));
+    const QList<int> narrowed = widths;
+
+    editor.resize(1200, 700);
+    QCoreApplication::processEvents();
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)), narrowed);
+    QVERIFY(qRound(doc->textWidth()) >= wideAvailable - 400);
+
+    // Inserting a column into a fitted table at narrow width keeps
+    // the result inside the available width.
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    const int insertAvailable = qRound(doc->textWidth());
+    auto *tableTools = editor.contextToolbars().at(0);
+    editor.setActiveCursor(
+        Markdown::tables(doc).at(0)->cellAt(0, 0).firstCursorPosition());
+    bool triggered = false;
+    for (auto *action : tableTools->actions())
+      if (action->text() == QStringLiteral("右侧插列")) {
+        action->trigger();
+        triggered = true;
+        break;
+      }
+    QVERIFY(triggered);
+    widths = Markdown::widths(Markdown::tables(doc).at(0));
+    QCOMPARE(widths.size(), 3);
+    int sum = 0;
+    for (int w : widths) {
+      QVERIFY(w >= 30);
+      sum += w;
+    }
+    QVERIFY(sum <= qMax(insertAvailable, 90));
+  }
+
+  void lastSelectedEntryRestoresTopAndChild() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+
+    Tree tree;
+    Branch branch(&tree);
+    auto *top = new Entry(tree.invisibleRootItem(), QStringLiteral("Alpha"));
+    top->setData(0, EntryFile, QStringLiteral("entries/alpha.json"));
+    auto *child = new Entry(top, QStringLiteral("Beta"));
+    child->setData(0, EntryFile, QStringLiteral("entries/beta.json"));
+    auto *second = new Entry(tree.invisibleRootItem(),
+                             QStringLiteral("Gamma"));
+    second->setData(0, EntryFile, QStringLiteral("entries/gamma.json"));
+    tree.expandAll();
+
+    // A second-level entry is selected again after a restart, with
+    // the first-level entry current in the tree and the child current
+    // in the branch column.
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/beta.json"), dir.path()));
+    Item *restored = restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                               dir.path());
+    QCOMPARE(restored, child);
+    selectRestoredEntry(&tree, &branch, restored);
+    QCOMPARE(tree.currentItem(), top);
+    QCOMPARE(branch.current(), child);
+
+    // A first-level entry restores with no branch selection.
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/alpha.json"), dir.path()));
+    restored = restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                         dir.path());
+    QCOMPARE(restored, top);
+    selectRestoredEntry(&tree, &branch, restored);
+    QCOMPARE(tree.currentItem(), top);
+    QVERIFY(branch.current() == nullptr);
+
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/gamma.json"), dir.path()));
+    restored = restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                         dir.path());
+    QCOMPARE(restored, second);
+    selectRestoredEntry(&tree, &branch, restored);
+    QCOMPARE(tree.currentItem(), second);
+  }
+
+  void lastSelectedEntryRejectsInvalidOrUnloadedIdentifiers() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(writeEntryFile(dir.path(), "ghost.json",
+                           QStringLiteral("ghost")));
+
+    Tree tree;
+    auto *top = new Entry(tree.invisibleRootItem(), QStringLiteral("Alpha"));
+    top->setData(0, EntryFile, QStringLiteral("entries/alpha.json"));
+
+    const QStringList invalid = {
+        QString(),
+        QStringLiteral("."),
+        QStringLiteral("entries"),
+        QStringLiteral("entries/"),
+        QStringLiteral("entries/../secret.json"),
+        QStringLiteral("../entries/alpha.json"),
+        QStringLiteral("../../etc/passwd"),
+        QStringLiteral("/absolute/entries/alpha.json"),
+        QStringLiteral("C:/temp/entries/alpha.json"),
+        QStringLiteral("//server/share/entries/alpha.json"),
+        QDir(dir.path()).filePath("entries/alpha.json"),
+        QStringLiteral("assets/alpha.json"),
+        QStringLiteral("entries\\alpha.json"),
+        QStringLiteral("entries/../../etc/passwd"),
+    };
+    for (const QString &saved : invalid) {
+      QCOMPARE(validatedLastSelectedEntryFile(saved, dir.path()),
+               QString());
+      preferences().setValue(lastSelectedEntryPreferenceKey(dir.path()),
+                             saved);
+      QVERIFY2(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                         dir.path()) == nullptr,
+               qPrintable(saved));
+    }
+
+    // A well-formed identifier whose file exists on disk but which
+    // was never loaded into the tree must not be selected: restore
+    // only ever looks inside the loaded set, never at the saved path.
+    QCOMPARE(validatedLastSelectedEntryFile(
+                 QStringLiteral("entries/ghost.json"), dir.path()),
+             QStringLiteral("entries/ghost.json"));
+    preferences().setValue(lastSelectedEntryPreferenceKey(dir.path()),
+                           QStringLiteral("entries/ghost.json"));
+    QVERIFY(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                      dir.path()) == nullptr);
+    preferences().setValue(lastSelectedEntryPreferenceKey(dir.path()),
+                           QStringLiteral("entries/missing.json"));
+    QVERIFY(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                      dir.path()) == nullptr);
+
+    // An empty index has nothing to restore.
+    preferences().setValue(lastSelectedEntryPreferenceKey(dir.path()),
+                           QStringLiteral("entries/alpha.json"));
+    Tree emptyTree;
+    QVERIFY(restoredLastSelectedEntry(emptyTree.invisibleRootItem(),
+                                      dir.path()) == nullptr);
+    QVERIFY(restoredLastSelectedEntry(nullptr, dir.path()) == nullptr);
+    preferences().remove(lastSelectedEntryPreferenceKey(dir.path()));
+  }
+
+  void lastSelectedEntryIsPerDirectoryAndSavedOnlyAfterDiarySave() {
+    QTemporaryDir dirA;
+    QTemporaryDir dirB;
+    QVERIFY(dirA.isValid());
+    QVERIFY(dirB.isValid());
+
+    Tree tree;
+    auto *top = new Entry(tree.invisibleRootItem(), QStringLiteral("Alpha"));
+    top->setData(0, EntryFile, QStringLiteral("entries/alpha.json"));
+    auto *second = new Entry(tree.invisibleRootItem(),
+                             QStringLiteral("Gamma"));
+    second->setData(0, EntryFile, QStringLiteral("entries/gamma.json"));
+
+    const QString keyA = lastSelectedEntryPreferenceKey(dirA.path());
+    const QString keyB = lastSelectedEntryPreferenceKey(dirB.path());
+    QVERIFY(!keyA.isEmpty());
+    QVERIFY(keyA != keyB);
+    // Trailing separators spell the same directory.
+    QCOMPARE(lastSelectedEntryPreferenceKey(dirA.path() + QStringLiteral("/")),
+             keyA);
+    QCOMPARE(lastSelectedEntryPreferenceKey(dirA.path() + QStringLiteral("/.")),
+             keyA);
+
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/alpha.json"), dirA.path()));
+    QCOMPARE(preferences().value(keyA).toString(),
+             QStringLiteral("entries/alpha.json"));
+    QVERIFY(preferences().value(keyB).isNull());
+    // Switching data directory must not apply the old directory's
+    // selection there, even when the same relative entry exists.
+    QVERIFY(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                      dirB.path()) == nullptr);
+    QCOMPARE(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                       dirA.path()),
+             top);
+
+    // A failed diary save must not replace the recorded selection.
+    QVERIFY(!persistLastSelectedEntryFile(
+        false, QStringLiteral("entries/gamma.json"), dirA.path()));
+    QCOMPARE(preferences().value(keyA).toString(),
+             QStringLiteral("entries/alpha.json"));
+
+    // Each directory keeps its own record after both have been used.
+    QVERIFY(persistLastSelectedEntryFile(
+        true, QStringLiteral("entries/gamma.json"), dirB.path()));
+    QCOMPARE(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                       dirB.path()),
+             second);
+    QCOMPARE(restoredLastSelectedEntry(tree.invisibleRootItem(),
+                                       dirA.path()),
+             top);
+
+    // Saving no selection (or an invalid one) clears only that key.
+    QVERIFY(!persistLastSelectedEntryFile(true, QString(), dirA.path()));
+    QVERIFY(preferences().value(keyA).isNull());
+    QCOMPARE(preferences().value(keyB).toString(),
+             QStringLiteral("entries/gamma.json"));
+    QVERIFY(!persistLastSelectedEntryFile(
+        true, QStringLiteral("../evil.json"), dirB.path()));
+    QVERIFY(preferences().value(keyB).isNull());
+  }
 };
 
 int main(int argc, char **argv) {
+  // Keep preferences() inside a throwaway profile: widget
+  // constructors read and write settings, and tests must never
+  // depend on, or mutate, the real user's configuration.
+  static QTemporaryDir settingsDir;
+  if (!settingsDir.isValid())
+    return 1;
+  QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                     settingsDir.path());
   // Platform is chosen by the environment (offscreen on headless CI,
   // native elsewhere); forcing offscreen here breaks when the plugin
   // is not deployed next to the test binary.
   QApplication app(argc, argv);
+  app.setOrganizationName(QStringLiteral("Guidance"));
+  app.setApplicationName(QStringLiteral("Guidance"));
   SecurityTests tests;
   return QTest::qExec(&tests, argc, argv);
 }

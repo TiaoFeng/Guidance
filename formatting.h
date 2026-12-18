@@ -98,14 +98,30 @@ inline bool pathInsideDirectory(const QString &dir, const QString &path) {
 }
 
 // Resolve a document image reference to a file that must live directly
-// under <dataDirectory>/assets. Returns {} for anything else.
+// under <dataDirectory>/assets. Returns {} for anything else,
+// including a symlinked assets/ directory and files whose final
+// target (after resolving any symlink) is not directly inside the
+// canonical assets directory -- a string-prefix check alone would
+// happily read through a link planted inside assets/ to anywhere on
+// disk. Missing directories/files simply yield {}.
 inline QString resolveAssetFile(const QString &name) {
   const QString rel = safeAssetRelativePath(name);
   if (rel.isEmpty())
     return {};
+  const QString assetsDir = QDir(dataDirectory()).filePath("assets");
+  const QFileInfo assetsInfo(assetsDir);
+  if (assetsInfo.isSymLink())
+    return {};
   const QString absolute = QDir(dataDirectory()).filePath(rel);
-  if (!pathInsideDirectory(QDir(dataDirectory()).filePath("assets"), absolute) ||
-      !QFileInfo(absolute).isFile())
+  const QFileInfo info(absolute);
+  if (!info.isFile())
+    return {};
+  const QString canonicalAssets =
+      normalizedPathSeparators(assetsInfo.canonicalFilePath());
+  const QString canonicalFile =
+      normalizedPathSeparators(info.canonicalFilePath());
+  if (canonicalAssets.isEmpty() || canonicalFile.isEmpty() ||
+      QFileInfo(canonicalFile).absolutePath() != canonicalAssets)
     return {};
   return absolute;
 }

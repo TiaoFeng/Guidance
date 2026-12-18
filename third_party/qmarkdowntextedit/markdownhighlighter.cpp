@@ -38,6 +38,12 @@
 
 #include "qownlanguagedata.h"
 
+#include <QHash>
+
+// Guidance: runtime CJK monospace spacing for source-mode code
+// ranges (see applyMonoSpacing below).
+#include "monometrics.h"
+
 // We enable QStringView with Qt 5.15.14
 // Note: QStringView::mid wasn't working correctly at least with 5.15.2
 // and 5.15.3, but 5.15.14 was fine
@@ -246,6 +252,11 @@ void MarkdownHighlighter::initTextFormats(int defaultFontSize) {
     // set character format for code blocks
     format = QTextCharFormat();
     format.setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    // Guidance: code formats use the synced default size, not the
+    // system font's own point size, so source view matches the
+    // rich view's code size at every zoom level.
+    format.setFontPointSize(defaultFontSize);
+    format.setFontFixedPitch(true);
     // format.setBackground(QColor(220, 220, 220));
     _formats[CodeBlock] = format;
     _formats[InlineCodeBlock] = format;
@@ -279,6 +290,8 @@ void MarkdownHighlighter::initTextFormats(int defaultFontSize) {
     // set character format for tables
     format = QTextCharFormat();
     format.setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    format.setFontPointSize(defaultFontSize);
+    format.setFontFixedPitch(true);
     format.setForeground(QColor(100, 148, 73));
     _formats[Table] = std::move(format);
 
@@ -301,36 +314,50 @@ void MarkdownHighlighter::initTextFormats(int defaultFontSize) {
 
     format = QTextCharFormat();
     format.setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    format.setFontPointSize(defaultFontSize);
+    format.setFontFixedPitch(true);
     format.setForeground(QColor(249, 38, 114));
     _formats[CodeKeyWord] = std::move(format);
 
     format = QTextCharFormat();
     format.setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    format.setFontPointSize(defaultFontSize);
+    format.setFontFixedPitch(true);
     format.setForeground(QColor(163, 155, 78));
     _formats[CodeString] = std::move(format);
 
     format = QTextCharFormat();
     format.setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    format.setFontPointSize(defaultFontSize);
+    format.setFontFixedPitch(true);
     format.setForeground(QColor(117, 113, 94));
     _formats[CodeComment] = std::move(format);
 
     format = QTextCharFormat();
     format.setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    format.setFontPointSize(defaultFontSize);
+    format.setFontFixedPitch(true);
     format.setForeground(QColor(84, 174, 191));
     _formats[CodeType] = std::move(format);
 
     format = QTextCharFormat();
     format.setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    format.setFontPointSize(defaultFontSize);
+    format.setFontFixedPitch(true);
     format.setForeground(QColor(219, 135, 68));
     _formats[CodeOther] = std::move(format);
 
     format = QTextCharFormat();
     format.setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    format.setFontPointSize(defaultFontSize);
+    format.setFontFixedPitch(true);
     format.setForeground(QColor(174, 129, 255));
     _formats[CodeNumLiteral] = std::move(format);
 
     format = QTextCharFormat();
     format.setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    format.setFontPointSize(defaultFontSize);
+    format.setFontFixedPitch(true);
     format.setForeground(QColor(1, 138, 15));
     _formats[CodeBuiltIn] = std::move(format);
 }
@@ -479,7 +506,88 @@ void MarkdownHighlighter::highlightBlock(const QString &text) {
         highlightMarkdown(text);
     }
     highlightWhitespaceMarkers(text);
+    applyMonoSpacing(text);
     _highlightingFinished = true;
+}
+
+// Guidance addition: wide clusters inside this block's code ranges
+// (fenced/indented code blocks and inline code spans) receive the
+// absolute letter spacing MonoMetrics computes for the block's
+// effective code font, putting each wide glyph on exactly two
+// monospace cells. Runs inside highlightBlock, so only the block
+// being (re)highlighted is ever measured.
+void MarkdownHighlighter::applyMonoSpacing(const QString &text) {
+    if (text.isEmpty() || isCodeBlockEnd(currentBlockState()) ||
+        text.startsWith(QLatin1String("```")) ||
+        text.startsWith(QLatin1String("~~~")))
+        return;
+    const bool blockCode = isCodeBlock(currentBlockState()) ||
+                           currentBlockState() == CodeBlockIndented;
+    if (!blockCode && !text.contains(QLatin1Char('`')))
+        return;
+    bool anyNonAscii = false;
+    for (const QChar ch : text) {
+        if (ch.unicode() > 0x7F) {
+            anyNonAscii = true;
+            break;
+        }
+    }
+    if (!anyNonAscii)
+        return;
+
+    const auto fontForFormat = [this](const QTextCharFormat &f) {
+        QFont font = document() ? document()->defaultFont() : QFont();
+        const QStringList families =
+            f.property(QTextFormat::FontFamilies).toStringList();
+        if (!families.isEmpty()) {
+            font.setFamilies(families);
+        } else {
+            const QFont fixed =
+                QFontDatabase::systemFont(QFontDatabase::FixedFont);
+            if (!fixed.families().isEmpty())
+                font.setFamilies(fixed.families());
+        }
+        font.setFixedPitch(true);
+        font.setStyleHint(QFont::Monospace);
+        if (f.fontPointSize() > 0) {
+            font.setPointSizeF(f.fontPointSize());
+        } else if (!(font.pointSizeF() > 0)) {
+            font.setPointSizeF(QFontInfo(QFontDatabase::systemFont(
+                                       QFontDatabase::FixedFont))
+                                   .pointSizeF());
+        }
+        if (f.hasProperty(QTextFormat::FontWeight))
+            font.setWeight(QFont::Weight(f.fontWeight()));
+        if (f.hasProperty(QTextFormat::FontItalic))
+            font.setItalic(f.fontItalic());
+        return font;
+    };
+
+    QHash<QString, MonoMetrics::Adjustment> cache;
+    for (const auto &cluster : MonoMetrics::clusters(text)) {
+        if (!cluster.wide)
+            continue;
+        QTextCharFormat f = format(cluster.start);
+        if (!blockCode && !f.fontFixedPitch())
+            continue;
+        const QFont font = fontForFormat(f);
+        const QString key =
+            font.families().join(QChar(0x1f)) +
+            QLatin1Char('|') + QString::number(font.pointSizeF()) +
+            QLatin1Char('|') + text.mid(cluster.start, cluster.length);
+        auto cached = cache.find(key);
+        if (cached == cache.end()) {
+            cached = cache.insert(
+                key, MonoMetrics::adjustmentForFont(
+                         font, text.mid(cluster.start, cluster.length)));
+        }
+        if (!cached->valid || !cached->needsAdjustment)
+            continue;
+        f.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+        f.setFontLetterSpacing(cached->letterSpacingPoints);
+        f.setProperty(MonoMeta::CjkSpacing, true);
+        setFormat(cluster.start, cluster.length, f);
+    }
 }
 
 void MarkdownHighlighter::setMarkdownHighlightingEnabled(bool enabled) {

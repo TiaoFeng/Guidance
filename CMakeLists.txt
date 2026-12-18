@@ -19,7 +19,7 @@ if(WIN32)
     target_sources(Guidance PRIVATE resources/Guidance.rc)
 endif()
 set_target_properties(Guidance PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
-target_include_directories(Guidance PRIVATE ${md})
+target_include_directories(Guidance PRIVATE ${CMAKE_SOURCE_DIR} ${md})
 target_link_libraries(Guidance PRIVATE Qt6::Widgets Qt6::Svg Qt6::PrintSupport Qt6::GuiPrivate ICU::i18n ICU::uc)
 target_compile_features(Guidance PRIVATE cxx_std_17)
 if(MSVC)
@@ -43,12 +43,19 @@ option(GUIDANCE_BUILD_TESTS "Build security regression tests" OFF)
 if(GUIDANCE_BUILD_TESTS)
     enable_testing()
     find_package(Qt6 REQUIRED COMPONENTS Test)
-    add_executable(security_tests tests/security_tests.cpp)
+    add_executable(security_tests tests/security_tests.cpp
+        ${md}/qmarkdowntextedit.cpp
+        ${md}/markdownhighlighter.cpp
+        ${md}/qownlanguagedata.cpp
+        ${md}/linenumberarea.h
+        ${md}/qplaintexteditsearchwidget.cpp
+        ${md}/qplaintexteditsearchwidget.ui
+        ${md}/media.qrc)
     target_include_directories(security_tests PRIVATE ${CMAKE_SOURCE_DIR} ${md})
-    set_target_properties(security_tests PROPERTIES AUTOMOC ON)
+    set_target_properties(security_tests PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
     target_link_libraries(security_tests PRIVATE Qt6::Test Qt6::Widgets
                                                      Qt6::Svg Qt6::PrintSupport
-                                                     Qt6::GuiPrivate)
+                                                     Qt6::GuiPrivate ICU::i18n ICU::uc)
     target_compile_features(security_tests PRIVATE cxx_std_17)
     add_custom_command(TARGET security_tests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

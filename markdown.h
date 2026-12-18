@@ -1,4 +1,5 @@
 #pragma once
+#include "monometrics.h"
 #include <QtWidgets>
 
 namespace InlineMeta {
@@ -95,6 +96,65 @@ inline QList<int> widths(QTextTable *table) {
     result << (w.type() == QTextLength::FixedLength ? qRound(w.rawValue()) : 0);
   return result;
 }
+// Smallest width a column is shrunk to when a table must fit a
+// narrower area; the drag-to-resize boundary uses the same floor.
+inline constexpr int kMinimumTableColumnWidth = 30;
+// Compress widths proportionally only when their total exceeds the
+// available width. Widths that already fit -- including automatic
+// (zero) columns and positive totals at or below the available
+// width -- are returned untouched, so stored user widths are never
+// rewritten unconditionally. Shrinking keeps every column at or
+// above the minimum readable width (which wins when the available
+// width cannot hold even the minimums) and lands exactly on the
+// available width otherwise.
+inline QList<int> fitTableWidths(QList<int> widths, int availableWidth) {
+  if (availableWidth <= 0 || widths.isEmpty())
+    return widths;
+  qint64 positiveSum = 0;
+  int positiveCount = 0;
+  for (int w : widths)
+    if (w > 0) {
+      positiveSum += w;
+      ++positiveCount;
+    }
+  if (positiveCount == 0 || positiveSum <= availableWidth)
+    return widths;
+  if (positiveCount < widths.size()) {
+    const int average =
+        qMax(1, qRound(double(positiveSum) / positiveCount));
+    for (int &w : widths)
+      if (w <= 0)
+        w = average;
+  }
+  const int count = widths.size();
+  const int minimum = kMinimumTableColumnWidth;
+  const qint64 minimumTotal = qint64(minimum) * count;
+  if (availableWidth < minimumTotal)
+    return QList<int>(count, minimum);
+  qint64 excessTotal = 0;
+  QList<int> excesses;
+  for (int w : widths) {
+    const int excess = qMax(0, w - minimum);
+    excesses << excess;
+    excessTotal += excess;
+  }
+  const qint64 remaining = availableWidth - minimumTotal;
+  QList<int> result;
+  qint64 allocated = 0;
+  for (int i = 0; i < count; ++i) {
+    const qint64 extra = excessTotal > 0
+                             ? remaining * excesses.at(i) / excessTotal
+                             : remaining / count;
+    result << minimum + int(extra);
+    allocated += minimum + extra;
+  }
+  for (int i = 0, leftover = int(availableWidth - allocated); leftover > 0;
+       ++i) {
+    result[i % count] += 1;
+    --leftover;
+  }
+  return result;
+}
 // Remove image fragments whose name is not a plain assets/ file.
 // Returns the ascending positions that were removed.
 inline QList<int> stripInvalidImages(QTextDocument *doc) {
@@ -116,6 +176,52 @@ inline QList<int> stripInvalidImages(QTextDocument *doc) {
     cursor.removeSelectedText();
   }
   return invalid;
+}
+// The runtime CJK letter spacing (MonoMeta::CjkSpacing plus the
+// standard letter-spacing properties it sets) is derived state:
+// recomputed after every load and never serialized. Exporters call
+// this on their working clone so saved/exported HTML and Markdown
+// stay clean; the live document keeps its spacing. Letter spacing
+// without our marker is not ours and is left alone.
+inline bool hasMonoSpacing(const QTextDocument *doc) {
+  if (!doc)
+    return false;
+  for (auto b = doc->begin(); b.isValid(); b = b.next())
+    for (auto it = b.begin(); !it.atEnd(); ++it)
+      if (it.fragment().charFormat().hasProperty(MonoMeta::CjkSpacing))
+        return true;
+  return false;
+}
+inline void stripMonoSpacing(QTextDocument *doc) {
+  if (!doc)
+    return;
+  struct Range {
+    int from, to;
+    QTextCharFormat format;
+  };
+  QList<Range> ranges;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      auto cf = frag.charFormat();
+      if (!cf.hasProperty(MonoMeta::CjkSpacing))
+        continue;
+      cf.clearProperty(QTextFormat::FontLetterSpacing);
+      cf.clearProperty(QTextFormat::FontLetterSpacingType);
+      cf.clearProperty(MonoMeta::CjkSpacing);
+      ranges.append({frag.position(), frag.position() + frag.length(), cf});
+    }
+  }
+  if (ranges.isEmpty())
+    return;
+  QTextCursor cursor(doc);
+  cursor.beginEditBlock();
+  for (const auto &range : ranges) {
+    cursor.setPosition(range.from);
+    cursor.setPosition(range.to, QTextCursor::KeepAnchor);
+    cursor.setCharFormat(range.format);
+  }
+  cursor.endEditBlock();
 }
 inline void read(QTextDocument *doc, QString source) {
   // Table layout is an optional comment; the table itself stays ordinary GFM.
@@ -257,10 +363,18 @@ inline QString write(QTextDocument *doc) {
     sizes.append(row);
   }
   QString result;
-  if (replacements.isEmpty())
+  if (replacements.isEmpty() && !hasMonoSpacing(doc))
     result = doc->toMarkdown();
-  else {
+  else if (replacements.isEmpty()) {
+    // Markdown has no letter-spacing syntax, but serialize the
+    // cleaned clone anyway so no derived state can leak through a
+    // future Qt writer change.
     std::unique_ptr<QTextDocument> copy(doc->clone());
+    stripMonoSpacing(copy.get());
+    result = copy->toMarkdown();
+  } else {
+    std::unique_ptr<QTextDocument> copy(doc->clone());
+    stripMonoSpacing(copy.get());
     QTextCursor c(copy.get());
     QString prefix = QChar(0xe000);
     const auto raw = doc->toRawText();

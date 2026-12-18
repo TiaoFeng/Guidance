@@ -1,3 +1,4 @@
+#include "assetrefs.h"
 #include "editor.h"
 #include "tree.h"
 #include <QSet>
@@ -333,47 +334,30 @@ class Diary : public QMainWindow {
             .arg(target));
     return true;
   }
-  static void collectAssetRefs(const QString &text, QSet<QString> &refs) {
-    static const QRegularExpression assetRe("assets/[A-Za-z0-9._-]+");
-    auto it = assetRe.globalMatch(text);
-    while (it.hasNext())
-      refs.insert(it.next().captured(0));
-  }
-  static void collectItemAssetRefs(Item *item, QSet<QString> &refs) {
-    const QString rich = item->data(0, Rich).toString();
-    collectAssetRefs(rich, refs);
-    collectAssetRefs(item->data(0, Body).toString(), refs);
-    const int marker = rich.lastIndexOf("\n<!--Guidance:");
-    if (marker >= 0) {
-      QByteArray encoded = rich.mid(marker + 14).toUtf8();
-      if (encoded.endsWith("-->"))
-        encoded.chop(3);
-      const auto blocks =
-          QJsonDocument::fromJson(QByteArray::fromBase64(encoded)).array();
-      for (const auto &block : blocks) {
-        for (const auto &image : block.toObject()["images"].toArray()) {
-          const auto values = image.toArray();
-          if (values.size() >= 2)
-            collectAssetRefs(values.at(1).toString(), refs);
-        }
-      }
-    }
+  // In-memory references come from the loaded tree; the on-disk half
+  // (including untracked entry files) is scanned by assetrefs.h.
+  static bool collectItemAssetRefs(Item *item, QSet<QString> &refs,
+                                   QStringList &sources) {
+    bool complete = collectAssetRefsFromRich(item->data(0, Rich).toString(),
+                                             refs, &sources);
+    collectAssetRefsFromText(item->data(0, Body).toString(), refs, &sources);
     for (int i = 0; i < item->childCount(); ++i)
-      collectItemAssetRefs(item->child(i), refs);
+      complete =
+          collectItemAssetRefs(item->child(i), refs, sources) && complete;
+    return complete;
   }
   void cleanupUnusedAssets() {
-    const QString assetsPath =
-        QDir(QFileInfo(path).absolutePath()).filePath("assets");
-    QDir assets(assetsPath);
-    if (!assets.exists())
-      return;
     QSet<QString> referenced;
+    QStringList sources;
+    bool complete = true;
     for (int i = 0; i < tree->topLevelItemCount(); ++i)
-      collectItemAssetRefs(tree->topLevelItem(i), referenced);
-    const QStringList files = assets.entryList(QDir::Files);
-    for (const QString &file : files)
-      if (!referenced.contains("assets/" + file))
-        QFile::remove(assets.filePath(file));
+      complete = collectItemAssetRefs(tree->topLevelItem(i), referenced,
+                                      sources) &&
+                 complete;
+    // Skipped entirely when any entry that should be scanned could
+    // not be (assetrefs.h), so untracked entries' assets survive.
+    removeUnreferencedAssets(QFileInfo(path).absolutePath(), referenced,
+                             complete, sources);
   }
   void closeEvent(QCloseEvent *event) override {
     tree->setFocus(); // Commit an in-progress rename before writing.
@@ -383,6 +367,11 @@ class Diary : public QMainWindow {
       event->ignore();
       return;
     }
+    // Only a successfully saved diary may record its selection, so
+    // the restored entry on the next start is one that reached disk.
+    persistLastSelectedEntryFile(
+        true, active ? active->data(0, EntryFile).toString() : QString(),
+        QFileInfo(path).absolutePath());
     // Images whose reference count has dropped to zero are kept for the
     // session so Ctrl+Z still works; finally release them on close.
     cleanupUnusedAssets();
@@ -806,7 +795,10 @@ public:
     }
     tree->sortAbout();
     tree->expandAll();
-    if (tree->topLevelItemCount())
+    if (Item *restored = restoredLastSelectedEntry(
+            tree->invisibleRootItem(), QFileInfo(path).absolutePath()))
+      selectRestoredEntry(tree, branch, restored);
+    else if (tree->topLevelItemCount())
       tree->setCurrentItem(tree->topLevelItem(0));
     else {
       branch->showBranch(nullptr);
