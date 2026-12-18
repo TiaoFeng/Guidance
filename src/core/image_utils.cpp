@@ -6,8 +6,10 @@
 #include <QImageReader>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QTransform>
 #include <QTextCursor>
 #include <QVariant>
+#include <cmath>
 
 QString storeImageAsset(const QImage &image) {
   QByteArray bytes;
@@ -88,13 +90,31 @@ QString resolveAssetFile(const QString &name) {
   return absolute;
 }
 
+QSize rotatedImageSize(const QSize &size, double degrees) {
+  if (size.isEmpty() || !std::isfinite(degrees))
+    return size;
+  const QRectF rotated = QTransform().rotate(degrees).mapRect(
+      QRectF(QPointF(0, 0), QSizeF(size)));
+  return QSize(qMax(1, qRound(rotated.width())),
+               qMax(1, qRound(rotated.height())));
+}
+
+double rotatedImageAspect(const QSize &size, double degrees) {
+  const QSize rotated = rotatedImageSize(size, degrees);
+  return double(rotated.width()) / qMax(1, rotated.height());
+}
+
 bool decodeBoundedImage(QImageReader &reader, bool allowSvg,
                                QImage &image) {
   reader.setAutoTransform(true);
-  // Compressed SVG variants report as "svgz", not "svg"; both are
-  // SVG to the plugin and must obey the same allowlist.
+  // Compressed SVG ("svgz") is rejected unconditionally, even
+  // where plain SVG is allowed: it must be decompressed before
+  // its real size is visible, so the bounded reader cannot vet
+  // it. Plain SVG obeys the caller's allowlist.
   const QByteArray format = reader.format().toLower();
-  if (!allowSvg && (format == "svg" || format == "svgz"))
+  if (format == "svgz")
+    return false;
+  if (!allowSvg && format == "svg")
     return false;
   const QSize size = reader.size();
   if (size.isValid() &&
@@ -111,8 +131,8 @@ bool decodeBoundedImageData(const QByteArray &bytes, bool allowSvg,
   // Belt and braces alongside the format check in
   // decodeBoundedImage(): a gzip header is how a compressed SVG
   // payload starts, whatever name or format a plugin reports.
-  if (!allowSvg && bytes.size() >= 2 &&
-      static_cast<uchar>(bytes.at(0)) == 0x1f &&
+  // Rejected unconditionally, like the "svgz" format itself.
+  if (bytes.size() >= 2 && static_cast<uchar>(bytes.at(0)) == 0x1f &&
       static_cast<uchar>(bytes.at(1)) == 0x8b)
     return false;
   QBuffer buffer;
@@ -126,7 +146,9 @@ bool decodeBoundedImageFile(const QString &path, bool allowSvg,
                                    QImage &image) {
   if (QFileInfo(path).size() > kMaxImageBytes)
     return false;
-  if (!allowSvg) {
+  {
+    // Gzip magic means a compressed SVG payload: rejected even
+    // when plain SVG is allowed (see decodeBoundedImage()).
     QFile file(path);
     if (file.open(QIODevice::ReadOnly)) {
       const QByteArray magic = file.read(2);

@@ -397,14 +397,14 @@ private slots:
     QVERIFY(svgz.size() > 2);
     QCOMPARE(static_cast<uchar>(svgz.at(0)), 0x1f);
     QCOMPARE(static_cast<uchar>(svgz.at(1)), 0x8b);
-    // Without an SVG-capable plugin this environment cannot
-    // exercise the distinction at all.
-    QImage probe;
-    if (!decodeBoundedImageData(svgz, true, probe))
-      QSKIP("SVG plugin unavailable in this environment");
+    // Compressed SVG is rejected even where plain SVG is allowed:
+    // the size checks cannot vet a payload that must be
+    // decompressed first. This holds without any SVG plugin,
+    // because the gzip magic is refused before decoding.
     QImage image;
     QVERIFY(!decodeBoundedImageData(svgz, false, image));
-    // The file path applies the same rejection.
+    QVERIFY(!decodeBoundedImageData(svgz, true, image));
+    // The file path applies the same rejection, both ways.
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     const QString disguised = QDir(dir.path()).filePath("disguised.png");
@@ -413,11 +413,65 @@ private slots:
     QCOMPARE(file.write(svgz), qint64(svgz.size()));
     file.close();
     QVERIFY(!decodeBoundedImageFile(disguised, false, image));
-    // Plain (uncompressed) SVG is rejected on the same terms.
+    QVERIFY(!decodeBoundedImageFile(disguised, true, image));
+    // Plain (uncompressed) SVG is rejected when not allowed, and
+    // accepted when allowed (plugin permitting).
     const QByteArray svg =
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" "
         "height=\"4\"><rect width=\"4\" height=\"4\"/></svg>";
     QVERIFY(!decodeBoundedImageData(svg, false, image));
+    QImage probe;
+    if (!decodeBoundedImageData(svg, true, probe))
+      QSKIP("SVG plugin unavailable in this environment");
+    QVERIFY(!probe.isNull());
+  }
+
+
+  void boundedDecodeRejectsOversizedImageFile() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QImage source(16, 16, QImage::Format_ARGB32);
+    source.fill(Qt::red);
+    const QString okPath = QDir(dir.path()).filePath("ok.png");
+    QVERIFY(source.save(okPath, "PNG"));
+    QImage decoded;
+    QVERIFY(decodeBoundedImageFile(okPath, false, decoded));
+    QVERIFY(decodeBoundedImageFile(okPath, true, decoded));
+    // One byte over the byte cap: refused before any decoding,
+    // whether or not SVG is allowed (the chooser's file path over
+    // the cap is exactly the replace/insert route).
+    const QString bigPath = QDir(dir.path()).filePath("big.png");
+    {
+      QFile big(bigPath);
+      QVERIFY(big.open(QIODevice::WriteOnly));
+      QVERIFY(big.write("x") > 0);
+      QVERIFY(big.resize(kMaxImageBytes + 1));
+      big.close();
+    }
+    QVERIFY(!decodeBoundedImageFile(bigPath, false, decoded));
+    QVERIFY(!decodeBoundedImageFile(bigPath, true, decoded));
+    // The pixel-limit helper behind the chooser's replacement
+    // check, including its no-overflow division form.
+    QVERIFY(!exceedsImagePixelLimit(8000, 6000));
+    QVERIFY(!exceedsImagePixelLimit(50'000'000, 1));
+    QVERIFY(exceedsImagePixelLimit(8000, 7000));
+    QVERIFY(exceedsImagePixelLimit(100000, 100000));
+    QVERIFY(!exceedsImagePixelLimit(0, 100));
+    QVERIFY(!exceedsImagePixelLimit(-5, 100));
+    QVERIFY(!exceedsImagePixelLimit(source));
+  }
+
+
+  void rotatedImageSizeUsesBoundingRect() {
+    QCOMPARE(rotatedImageSize(QSize(100, 50), 0.0), QSize(100, 50));
+    QCOMPARE(rotatedImageSize(QSize(100, 50), 90.0), QSize(50, 100));
+    QCOMPARE(rotatedImageSize(QSize(100, 50), 180.0), QSize(100, 50));
+    QCOMPARE(rotatedImageSize(QSize(100, 50), 270.0), QSize(50, 100));
+    // 45 degrees: both sides become (100 + 50) / sqrt(2) ~= 106.
+    QCOMPARE(rotatedImageSize(QSize(100, 50), 45.0), QSize(106, 106));
+    QCOMPARE(rotatedImageSize(QSize(0, 0), 45.0), QSize(0, 0));
+    QVERIFY(qFuzzyCompare(rotatedImageAspect(QSize(100, 50), 90.0), 0.5));
+    QVERIFY(qFuzzyCompare(rotatedImageAspect(QSize(100, 50), 0.0), 2.0));
   }
 
 

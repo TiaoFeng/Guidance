@@ -27,6 +27,24 @@ QString resolveAssetFile(const QString &name);
 
 inline constexpr int kMaxImageBytes = 32 * 1024 * 1024;
 inline constexpr qint64 kMaxImagePixels = 50'000'000;
+// Pixel-count check written as a division so extreme dimensions
+// cannot overflow a multiplication first.
+inline bool exceedsImagePixelLimit(qint64 width, qint64 height) {
+  if (width <= 0 || height <= 0)
+    return false;
+  return width > kMaxImagePixels / height;
+}
+inline bool exceedsImagePixelLimit(const QImage &image) {
+  return exceedsImagePixelLimit(image.width(), image.height());
+}
+// Bounding size of an image rotated by `degrees`, computed from
+// the rotated corner rectangle only -- callers adjusting a
+// rotation interactively must not pay for a full-image transform
+// on every angle change; the one real transform happens when the
+// rotation is confirmed.
+QSize rotatedImageSize(const QSize &size, double degrees);
+// Width/height of rotatedImageSize(), with a 1px floor.
+double rotatedImageAspect(const QSize &size, double degrees);
 // Upper bound on data: images decoded per HTML paste; excess images are
 // left for stripInvalidImages() to remove.
 inline constexpr int kMaxEmbeddedDataImagesPerPaste = 20;
