@@ -333,6 +333,57 @@ inline void stripMonoSpacing(QTextDocument *doc) {
   }
   cursor.endEditBlock();
 }
+// Markdown image destination for an asset name. Plain names keep
+// the historical form. Names with spaces or parentheses go into
+// an angle-bracket destination (<assets/a b.png>), which Qt's
+// Markdown parser reads back verbatim (spaces, parentheses,
+// '&' and non-ASCII included); a plain destination would end the
+// image at the space. Names containing '<', '>' or control
+// characters cannot use angle brackets either, so those (plus
+// '%', spaces and parentheses) are percent-encoded instead and
+// decodeMarkdownImageName() restores them on read.
+inline QString encodeMarkdownImageDestination(const QString &name) {
+  const auto needsPercent = [&name] {
+    for (const QChar ch : name)
+      if (ch == QChar('<') || ch == QChar('>') || ch.unicode() < 0x20 ||
+          ch.unicode() == 0x7f)
+        return true;
+    return false;
+  };
+  if (needsPercent()) {
+    QString encoded;
+    for (const QChar ch : name) {
+      if (ch == QChar('%') || ch == QChar('<') || ch == QChar('>') ||
+          ch == QChar(' ') || ch == QChar('(') || ch == QChar(')') ||
+          ch.unicode() < 0x20 || ch.unicode() == 0x7f) {
+        encoded += QChar('%');
+        encoded += QString::number(int(ch.unicode()), 16)
+                       .rightJustified(2, QChar('0'))
+                       .toUpper();
+      } else
+        encoded += ch;
+    }
+    return encoded;
+  }
+  if (name.contains(QChar(' ')) || name.contains(QChar('(')) ||
+      name.contains(QChar(')')))
+    return QChar('<') + name + QChar('>');
+  return name;
+}
+// Restore a percent-encoded image name (see above). Qt leaves
+// %XX sequences untouched when parsing, and legacy files may
+// contain literal '%' names (a%20b.png is a real file name), so
+// decoding applies only to names carrying the fallback markers
+// for '<', '>' or control characters.
+inline QString decodeMarkdownImageName(const QString &name) {
+  static const QRegularExpression marker(
+      QStringLiteral("%(?:3c|3e|0[0-9a-f]|1[0-9a-f]|7f)"),
+      QRegularExpression::CaseInsensitiveOption);
+  if (!marker.match(name).hasMatch())
+    return name;
+  return QUrl::fromPercentEncoding(name.toUtf8());
+}
+
 inline void read(QTextDocument *doc, QString source) {
   // Table layout is an optional comment; the table itself stays ordinary GFM.
   static const QRegularExpression layout(
@@ -388,6 +439,23 @@ inline void read(QTextDocument *doc, QString source) {
         f.setHeight(qBound(1, m.captured(2).toInt(), 8192));
       f.setProperty(QTextFormat::ImageAltText, alt.left(m.capturedStart()));
       c.setCharFormat(f);
+    }
+  }
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      auto f = frag.charFormat();
+      if (!f.isImageFormat())
+        continue;
+      auto image = f.toImageFormat();
+      const QString decoded = decodeMarkdownImageName(image.name());
+      if (decoded == image.name())
+        continue;
+      QTextCursor c(b);
+      c.setPosition(frag.position());
+      c.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+      image.setName(decoded);
+      c.setCharFormat(image);
     }
   }
   stripInvalidImages(doc);
@@ -458,7 +526,8 @@ inline QString write(QTextDocument *doc) {
           if (img.height() > 0)
             alt += "x" + QString::number(qRound(img.height()));
         }
-        value = "![" + alt + "](" + img.name() + ")";
+        value = "![" + alt + "](" +
+                encodeMarkdownImageDestination(img.name()) + ")";
       } else
         value = span(frag);
       if (!value.isEmpty())

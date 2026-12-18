@@ -4,6 +4,7 @@
 #include "tree.h"
 #include "assetrefs.h"
 #include "formatting.h"
+#include "storage.h"
 #include "monometrics.h"
 #include "undohistory.h"
 #include <QApplication>
@@ -3678,6 +3679,7 @@ private slots:
     QVERIFY(editor.activeDocument()
                 ->toPlainText()
                 .startsWith(QStringLiteral("One beta Alpha")));
+    editor.flushPendingEdits();
     QVERIFY(!edited.isEmpty());
     QVERIFY(edited.last().contains(QStringLiteral("One beta Alpha")));
     QVERIFY(sourceDocumentOf(editor)->toPlainText().isEmpty());
@@ -3700,6 +3702,7 @@ private slots:
     QVERIFY(editor.activeDocument()
                 ->toPlainText()
                 .contains(QStringLiteral("One beta X")));
+    editor.flushPendingEdits();
     QVERIFY(!edited.isEmpty());
     QVERIFY(!edited.last().contains(QStringLiteral("alpha"),
                                      Qt::CaseInsensitive));
@@ -3812,6 +3815,7 @@ private slots:
     QVERIFY(editor.activeDocument()
                 ->toPlainText()
                 .startsWith(QStringLiteral("One beta Alpha")));
+    editor.flushPendingEdits();
     QVERIFY(!edited.isEmpty());
     QCOMPARE(edited.last(), editor.activeDocument()->toPlainText());
     QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
@@ -3832,6 +3836,7 @@ private slots:
     QCOMPARE(office->statusText(), QStringLiteral("已替换 2 处"));
     QCOMPARE(editor.activeDocument()->toPlainText(),
              QStringLiteral("One beta X\nBeta X BETA\n"));
+    editor.flushPendingEdits();
     QVERIFY(!edited.isEmpty());
     QCOMPARE(edited.last(), editor.activeDocument()->toPlainText());
     QCOMPARE(richDocumentOf(editor)->toPlainText(), richBefore);
@@ -4682,6 +4687,738 @@ private slots:
     QVERIFY(!persistLastSelectedEntryFile(
         true, QStringLiteral("../evil.json"), dirB.path()));
     QVERIFY(preferences().value(keyB).isNull());
+  }
+
+  void diaryStoreRoundTripStaleAndUntracked() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // An entry file this session never loaded (e.g. created after a
+    // restored backup): saves must leave it alone and count it.
+    QVERIFY(writeEntryFile(dir.path(), "untracked.json",
+                           QStringLiteral("keep me")));
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    auto *alpha =
+        DiaryStore::createEntry(root, QStringLiteral("关于 Alpha"),
+                                QStringLiteral("body-a"));
+    alpha->setData(0, Rich, QStringLiteral("<p>a</p>"));
+    auto *child = DiaryStore::createEntry(alpha, QStringLiteral("Child"),
+                                          QStringLiteral("body-child"));
+    child->setData(0, Rich, QStringLiteral("<p>child</p>"));
+    auto *beta = DiaryStore::createEntry(root, QStringLiteral("Beta"),
+                                         QStringLiteral("body-b"));
+    DiaryStore::SaveStats stats;
+    QString error;
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 3);
+    QVERIFY(stats.bytesWritten > 0);
+    QCOMPARE(store.countUntrackedEntryFiles(), 1);
+    QCOMPARE(store.trackedEntryFiles().size(), 3);
+    {
+      QFile index(store.indexPath());
+      QVERIFY(index.open(QIODevice::ReadOnly));
+      const auto parsed = QJsonDocument::fromJson(index.readAll()).object();
+      QCOMPARE(parsed["format"].toInt(), 2);
+      const auto about = parsed["about"].toArray();
+      QCOMPARE(about.size(), 2);
+      QCOMPARE(about.at(0).toObject()["children"].toArray().size(), 1);
+    }
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Alpha.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Child.json")));
+
+    // Round trip through a fresh store and tree.
+    DiaryStore store2(dir.path());
+    QTreeWidget tree2;
+    QVERIFY2(store2.loadIndexFile(tree2.invisibleRootItem(), &error),
+             qPrintable(error));
+    auto *root2 = tree2.invisibleRootItem();
+    QCOMPARE(root2->childCount(), 2);
+    QCOMPARE(root2->child(0)->text(0), QStringLiteral("关于 Alpha"));
+    QCOMPARE(root2->child(0)->data(0, Body).toString(),
+             QStringLiteral("body-a"));
+    QCOMPARE(root2->child(0)->data(0, Rich).toString(),
+             QStringLiteral("<p>a</p>"));
+    QCOMPARE(root2->child(0)->childCount(), 1);
+    QCOMPARE(root2->child(0)->child(0)->data(0, Body).toString(),
+             QStringLiteral("body-child"));
+
+    // Renaming writes the new file and deletes the stale tracked
+    // one; deleting the child does the same; the untracked file and
+    // the untouched entry survive.
+    beta->setText(0, QStringLiteral("Gamma"));
+    auto *taken = alpha->takeChild(0);
+    delete taken;
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Beta.json")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Child.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Gamma.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Alpha.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/untracked.json")));
+    QCOMPARE(store.countUntrackedEntryFiles(), 1);
+
+    DiaryStore store3(dir.path());
+    QTreeWidget tree3;
+    QVERIFY2(store3.loadIndexFile(tree3.invisibleRootItem(), &error),
+             qPrintable(error));
+    QCOMPARE(tree3.invisibleRootItem()->childCount(), 2);
+    QCOMPARE(tree3.invisibleRootItem()->child(0)->childCount(), 0);
+  }
+
+  void diaryStoreBackupRotationAndRecovery() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+                            QStringLiteral("body-a"));
+    DiaryStore::createEntry(root, QStringLiteral("Beta"),
+                            QStringLiteral("body-b"));
+    QString error;
+    QVERIFY2(store.save(root, nullptr, &error), qPrintable(error));
+
+    // Five ancient backups with the same stamp: the plain name is
+    // the oldest (not the -1 sibling), so rotation removes it first
+    // and keeps the newest five.
+    const QString stamp = QStringLiteral("20200101-000000-000");
+    auto touch = [](const QString &path) {
+      QFile file(path);
+      return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+    };
+    QVERIFY(touch(QDir(dir.path()).filePath("diary.before-" + stamp +
+                                            ".json")));
+    for (int n = 1; n <= 4; ++n)
+      QVERIFY(touch(QDir(dir.path()).filePath(
+          QStringLiteral("diary.before-%1-%2.json").arg(stamp).arg(n))));
+    QVERIFY(store.backupIndex());
+    QCOMPARE(sortedBackupFiles(dir.path()).size(), 5);
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("diary.before-" +
+                                                     stamp + ".json")));
+    QVERIFY(QFile::exists(
+        QDir(dir.path()).filePath("diary.before-" + stamp + "-4.json")));
+    const QString newest = store.latestBackup({});
+    QVERIFY(!newest.isEmpty());
+    QVERIFY(!newest.contains(stamp));
+
+    // Corrupt the index: loading fails and leaves it byte-for-byte
+    // intact; a failed backup load must not touch it either.
+    {
+      QFile index(store.indexPath());
+      QVERIFY(index.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      QVERIFY(index.write("not json{") > 0);
+    }
+    DiaryStore store2(dir.path());
+    QTreeWidget tree2;
+    QString failure;
+    QVERIFY(!store2.loadIndexFile(tree2.invisibleRootItem(), &failure));
+    QVERIFY(!failure.isEmpty());
+    {
+      QFile index(store.indexPath());
+      QVERIFY(index.open(QIODevice::ReadOnly));
+      QCOMPARE(index.readAll(), QByteArrayLiteral("not json{"));
+    }
+    const QString badBackup =
+        QDir(dir.path()).filePath("diary.before-19990101-000000-000.json");
+    QVERIFY(touch(badBackup));
+    {
+      QFile bad(badBackup);
+      QVERIFY(bad.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      QVERIFY(bad.write("broken[") > 0);
+    }
+    QVERIFY(!store2.loadIndexFile(tree2.invisibleRootItem(), badBackup,
+                                  &failure));
+    QVERIFY(QFile::exists(store.indexPath()));
+
+    // The newest good backup loads; only then may the corrupt index
+    // be moved aside, contents intact.
+    QTreeWidget tree3;
+    QVERIFY2(store2.loadIndexFile(tree3.invisibleRootItem(), newest,
+                                  &failure),
+             qPrintable(failure));
+    QCOMPARE(tree3.invisibleRootItem()->childCount(), 2);
+    QVERIFY2(store2.preserveCorruptIndex(&error), qPrintable(error));
+    QVERIFY(!QFile::exists(store.indexPath()));
+    const QStringList corrupt =
+        QDir(dir.path()).entryList({"diary.corrupt-*.json"});
+    QCOMPARE(corrupt.size(), 1);
+    {
+      QFile preserved(QDir(dir.path()).filePath(corrupt.first()));
+      QVERIFY(preserved.open(QIODevice::ReadOnly));
+      QCOMPARE(preserved.readAll(), QByteArrayLiteral("not json{"));
+    }
+
+    // Rebuild flattens the entries that remain on disk.
+    DiaryStore store3(dir.path());
+    QTreeWidget tree4;
+    QVERIFY(store3.rebuildFromEntries(tree4.invisibleRootItem()));
+    QCOMPARE(tree4.invisibleRootItem()->childCount(), 2);
+    QCOMPARE(store3.countUntrackedEntryFiles(), 0);
+    QVERIFY(!store3.rebuildFromEntries(nullptr));
+  }
+
+  void diaryStoreWritesOnlyChangedEntries() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    auto *alpha = DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+                                          QStringLiteral("body-a"));
+    auto *beta = DiaryStore::createEntry(root, QStringLiteral("Beta"),
+                                         QStringLiteral("body-b"));
+    DiaryStore::createEntry(root, QStringLiteral("Gamma"),
+                            QStringLiteral("body-c"));
+    DiaryStore::SaveStats stats;
+    QString error;
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 3);
+    QCOMPARE(stats.entriesSkipped, 0);
+    QVERIFY(stats.bytesWritten > 0);
+    QCOMPARE(store.cachedEntryCount(), 3);
+
+    // Unchanged: nothing rewritten, index still written.
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 0);
+    QCOMPARE(stats.entriesSkipped, 3);
+    QCOMPARE(stats.bytesWritten, qint64(0));
+
+    // One changed entry: only it is written.
+    beta->setData(0, Body, QStringLiteral("body-b2"));
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 1);
+    QCOMPARE(stats.entriesSkipped, 2);
+
+    // Rename: new file written, old tracked file and its cache entry gone.
+    beta->setText(0, QStringLiteral("Beta2"));
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 1);
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Beta.json")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Beta2.json")));
+    QCOMPARE(store.cachedEntryCount(), 3);
+
+    // Delete Gamma: no writes, stale file and cache entry removed.
+    auto *gamma = root->child(2);
+    root->takeChild(2);
+    delete gamma;
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 0);
+    QCOMPARE(stats.entriesSkipped, 2);
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Gamma.json")));
+    QCOMPARE(store.cachedEntryCount(), 2);
+
+    // A fresh store prefills the cache from canonical on-disk
+    // bytes, so its first save rewrites nothing; an externally
+    // deleted entry file is rewritten despite the cache hit.
+    DiaryStore store2(dir.path());
+    QTreeWidget tree2;
+    QVERIFY2(store2.loadIndexFile(tree2.invisibleRootItem(), &error),
+             qPrintable(error));
+    QCOMPARE(store2.cachedEntryCount(), 2);
+    QVERIFY2(store2.save(tree2.invisibleRootItem(), &stats, &error),
+             qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 0);
+    QCOMPARE(stats.entriesSkipped, 2);
+    QVERIFY(QFile::remove(QDir(dir.path()).filePath("entries/Alpha.json")));
+    QVERIFY2(store2.save(tree2.invisibleRootItem(), &stats, &error),
+             qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 1);
+    QCOMPARE(stats.entriesSkipped, 1);
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Alpha.json")));
+
+    // A failed entry write must not pollute the cache: after the
+    // blocker (a directory squatting on the target path) is
+    // removed, the entry is written, not skipped.
+    auto *delta = DiaryStore::createEntry(tree2.invisibleRootItem(),
+                                          QStringLiteral("Delta"),
+                                          QStringLiteral("body-d"));
+    Q_UNUSED(delta);
+    QVERIFY(QDir(dir.path()).mkpath("entries/Delta.json"));
+    QVERIFY(!store2.save(tree2.invisibleRootItem(), &stats, &error));
+    QCOMPARE(store2.cachedEntryCount(), 2);
+    QVERIFY(QDir(dir.path()).rmdir(QStringLiteral("entries/Delta.json")));
+    QVERIFY2(store2.save(tree2.invisibleRootItem(), &stats, &error),
+             qPrintable(error));
+    QCOMPARE(stats.entriesWritten, 1);
+    QCOMPARE(store2.cachedEntryCount(), 3);
+  }
+
+  void diaryStoreBackupThrottledToTenMinutes() {
+    const QDateTime now(QDate(2026, 1, 2), QTime(12, 34, 56));
+    const auto stampOf = [](const QDateTime &dt) {
+      return dt.toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+    };
+    auto countBackups = [](const QString &dir) {
+      return QDir(dir).entryList({"diary.before-*.json"}).size();
+    };
+    auto writeIndex = [](const QString &dir) {
+      QFile index(QDir(dir).filePath("diary.json"));
+      return index.open(QIODevice::WriteOnly) && index.write("{}") > 0;
+    };
+    auto touchBackup = [&](const QString &dir, const QDateTime &dt) {
+      QFile file(QDir(dir).filePath("diary.before-" + stampOf(dt) + ".json"));
+      return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+    };
+
+    // No backup yet: created immediately, even back to back.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      QVERIFY(writeIndex(dir.path()));
+      DiaryStore store(dir.path());
+      QVERIFY(store.backupIndex(now));
+      QCOMPARE(countBackups(dir.path()), 1);
+      QVERIFY(QFile::exists(QDir(dir.path()).filePath(
+          "diary.before-" + stampOf(now) + ".json")));
+      // Within ten minutes a second call creates nothing.
+      QVERIFY(store.backupIndex(now.addSecs(60)));
+      QCOMPARE(countBackups(dir.path()), 1);
+      QVERIFY(store.backupIndex(now.addSecs(9 * 60)));
+      QCOMPARE(countBackups(dir.path()), 1);
+      // At the ten-minute boundary a new backup is made.
+      QVERIFY(store.backupIndex(now.addSecs(600)));
+      QCOMPARE(countBackups(dir.path()), 2);
+    }
+    // A recent planted backup (e.g. from a previous run) throttles.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      QVERIFY(writeIndex(dir.path()));
+      QVERIFY(touchBackup(dir.path(), now.addSecs(-5 * 60)));
+      DiaryStore store(dir.path());
+      QVERIFY(store.backupIndex(now));
+      QCOMPARE(countBackups(dir.path()), 1);
+    }
+    // An eleven-minute-old latest backup no longer throttles.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      QVERIFY(writeIndex(dir.path()));
+      QVERIFY(touchBackup(dir.path(), now.addSecs(-11 * 60)));
+      DiaryStore store(dir.path());
+      QVERIFY(store.backupIndex(now));
+      QCOMPARE(countBackups(dir.path()), 2);
+    }
+    // Rotation still prunes oldest-first by (timestamp, suffix):
+    // five ancient backups keep the suffix-newest, lose the plain.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      QVERIFY(writeIndex(dir.path()));
+      const QString old = QStringLiteral("20200101-000000-000");
+      auto touchName = [](const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+      };
+      QVERIFY(touchName(QDir(dir.path()).filePath("diary.before-" + old +
+                                                  ".json")));
+      for (int n = 1; n <= 4; ++n)
+        QVERIFY(touchName(QDir(dir.path()).filePath(
+            QStringLiteral("diary.before-%1-%2.json").arg(old).arg(n))));
+      DiaryStore store(dir.path());
+      QVERIFY(store.backupIndex(now));
+      QCOMPARE(countBackups(dir.path()), 5);
+      QVERIFY(!QFile::exists(QDir(dir.path()).filePath("diary.before-" +
+                                                       old + ".json")));
+      QVERIFY(QFile::exists(QDir(dir.path()).filePath(
+          "diary.before-" + old + "-4.json")));
+      QVERIFY(QFile::exists(QDir(dir.path()).filePath(
+          "diary.before-" + stampOf(now) + ".json")));
+    }
+    // Through save(): the first save that finds an index backs it
+    // up, immediate repeats do not pile up backups.
+    {
+      QTemporaryDir dir;
+      QVERIFY(dir.isValid());
+      DiaryStore store(dir.path());
+      QTreeWidget tree;
+      DiaryStore::createEntry(tree.invisibleRootItem(),
+                              QStringLiteral("Alpha"),
+                              QStringLiteral("body"));
+      QString error;
+      QVERIFY2(store.save(tree.invisibleRootItem(), nullptr, &error),
+               qPrintable(error));
+      QCOMPARE(countBackups(dir.path()), 0);
+      QVERIFY2(store.save(tree.invisibleRootItem(), nullptr, &error),
+               qPrintable(error));
+      QCOMPARE(countBackups(dir.path()), 1);
+      QVERIFY2(store.save(tree.invisibleRootItem(), nullptr, &error),
+               qPrintable(error));
+      QCOMPARE(countBackups(dir.path()), 1);
+    }
+  }
+
+  void editorSerializationIsDebouncedAndFlushed() {
+    Editor editor;
+    editor.resize(900, 600);
+    QStringList bodies, riches;
+    editor.edited = [&bodies, &riches](const QString &body,
+                                       const QString &rich) {
+      bodies << body;
+      riches << rich;
+    };
+    editor.load(QStringLiteral("hello"), QString());
+    QVERIFY(bodies.isEmpty());
+
+    auto appendActive = [&editor](const QString &text) {
+      QTextCursor cursor(editor.activeDocument());
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(text);
+      editor.setActiveCursor(cursor);
+    };
+
+    // Typing does not serialize immediately; an explicit flush
+    // delivers exactly one edited() with the current content.
+    appendActive(QStringLiteral(" world"));
+    QVERIFY(bodies.isEmpty());
+    QVERIFY(editor.flushPendingEdits());
+    QCOMPARE(bodies.size(), 1);
+    QVERIFY(bodies.last().contains(QStringLiteral("hello world")));
+    QVERIFY(riches.last().contains(QStringLiteral("hello world")));
+    QVERIFY(!editor.flushPendingEdits());
+    QCOMPARE(bodies.size(), 1);
+
+    // The debounce timer delivers on its own after the interval.
+    appendActive(QStringLiteral("!"));
+    QVERIFY(bodies.size() == 1);
+    QTest::qWait(250);
+    QCOMPARE(bodies.size(), 2);
+    QVERIFY(bodies.last().contains(QStringLiteral("hello world!")));
+
+    // Switching to source flushes the rich edit first, so the
+    // source view already contains it.
+    appendActive(QStringLiteral("?"));
+    QCOMPARE(bodies.size(), 2);
+    editor.setSourceMode(true);
+    QCOMPARE(bodies.size(), 3);
+    QVERIFY(bodies.last().contains(QStringLiteral("hello world!?")));
+    QVERIFY(editor.activeDocument()->toPlainText().contains(
+        QStringLiteral("hello world!?")));
+
+    // A source edit is flushed by switching back, and renders.
+    appendActive(QStringLiteral(" src"));
+    QCOMPARE(bodies.size(), 3);
+    editor.setSourceMode(false);
+    QCOMPARE(bodies.size(), 4);
+    QVERIFY(bodies.last().contains(QStringLiteral("src")));
+    QVERIFY(editor.activeDocument()->toPlainText().contains(
+        QStringLiteral("src")));
+
+    // Loading another entry flushes the outgoing edit first, then
+    // replaces the document.
+    appendActive(QStringLiteral(" last"));
+    QCOMPARE(bodies.size(), 4);
+    editor.load(QStringLiteral("fresh"), QString());
+    QCOMPARE(bodies.size(), 5);
+    QVERIFY(bodies.last().contains(QStringLiteral("last")));
+    QCOMPARE(editor.activeDocument()->toPlainText().trimmed(),
+             QStringLiteral("fresh"));
+  }
+
+  void assetCleanupSkipsLoadedEntryFiles() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    // A loaded entry whose on-disk copy is unreadable garbage: it
+    // is in the skip set, so cleanup must not read/parse it (its
+    // references come from memory instead).
+    {
+      QFile loaded(QDir(dir.path()).filePath("entries/loaded.json"));
+      QVERIFY(loaded.open(QIODevice::WriteOnly));
+      QVERIFY(loaded.write("not json{") > 0);
+    }
+    QVERIFY(writeEntryFile(dir.path(), "untracked.json",
+                           QStringLiteral("![x](assets/keep.png)")));
+    QVERIFY(writeAssetFile(dir.path(), "keep.png"));
+    QVERIFY(writeAssetFile(dir.path(), "inmem.png"));
+    QVERIFY(writeAssetFile(dir.path(), "unused.png"));
+    // Without the skip the corrupt loaded file fails the scan; with
+    // it (matched case-insensitively) the scan succeeds, the
+    // untracked reference and the in-memory reference protect
+    // their assets, and only the unreferenced one is deleted.
+    QSet<QString> refs;
+    QVERIFY(!collectAssetRefsFromEntryFiles(dir.path(), refs));
+    const QSet<QString> skip{QStringLiteral("Entries/LOADED.JSON")};
+    refs.clear();
+    QVERIFY(collectAssetRefsFromEntryFiles(dir.path(), refs, nullptr,
+                                           &skip));
+    QVERIFY(refs.contains(QStringLiteral("assets/keep.png")));
+    QVERIFY(removeUnreferencedAssets(
+        dir.path(), QSet<QString>{QStringLiteral("assets/inmem.png")},
+        true, {}, skip));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/keep.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/inmem.png")));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath("assets/unused.png")));
+  }
+
+  void assetCleanupStillFailsOnUntrackedBadFileWhenSkippingLoaded() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    {
+      QFile loaded(QDir(dir.path()).filePath("entries/loaded.json"));
+      QVERIFY(loaded.open(QIODevice::WriteOnly));
+      QVERIFY(loaded.write("not json{") > 0);
+      QFile bad(QDir(dir.path()).filePath("entries/bad.json"));
+      QVERIFY(bad.open(QIODevice::WriteOnly));
+      QVERIFY(bad.write("broken[") > 0);
+    }
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    QVERIFY(writeAssetFile(dir.path(), "stale.png"));
+    const QSet<QString> skip{QStringLiteral("entries/loaded.json")};
+    // The untracked bad file is not skipped: cleanup is skipped
+    // entirely and deletes nothing.
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}, true, {}, skip));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/stale.png")));
+  }
+
+  void assetCleanupStillFailsOnUntrackedSymlinkWhenSkippingLoaded() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    const QString target = QDir(dir.path()).filePath("outside.json");
+    {
+      QFile outside(target);
+      QVERIFY(outside.open(QIODevice::WriteOnly));
+      QVERIFY(outside.write("{}") > 0);
+    }
+    if (!createSymlinkFile(target,
+                             QDir(dir.path()).filePath("entries/link.json")))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(writeAssetFile(dir.path(), "victim.png"));
+    const QSet<QString> skip{QStringLiteral("entries/loaded.json")};
+    QVERIFY(!removeUnreferencedAssets(dir.path(), {}, true, {}, skip));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath("assets/victim.png")));
+  }
+
+  void entryNamesDoNotSplitSurrogatePairs() {
+    const QString emoji =
+        QString(QChar(0xD83D)) + QChar(0xDE00); // U+1F600
+    auto hasLoneSurrogate = [](const QString &text) {
+      for (int i = 0; i < text.size(); ++i) {
+        const QChar ch = text.at(i);
+        if (ch.isHighSurrogate() &&
+            (i + 1 >= text.size() || !text.at(i + 1).isLowSurrogate()))
+          return true;
+        if (ch.isLowSurrogate() &&
+            (i == 0 || !text.at(i - 1).isHighSurrogate()))
+          return true;
+      }
+      return false;
+    };
+    // 79 ASCII + emoji: cutting at 80 would keep only the high
+    // surrogate, so the name backs off to 79.
+    const QString split = entryBaseNameForTitle(
+        QStringLiteral("关于 ") + QString(79, QChar('a')) + emoji +
+        QStringLiteral("tail"));
+    QCOMPARE(split, QString(79, QChar('a')));
+    QVERIFY(!hasLoneSurrogate(split));
+
+    // 78 ASCII + emoji is exactly 80 units: the pair stays intact.
+    const QString intact = entryBaseNameForTitle(
+        QStringLiteral("关于 ") + QString(78, QChar('a')) + emoji +
+        QStringLiteral("tail"));
+    QCOMPARE(intact.size(), 80);
+    QVERIFY(intact.endsWith(emoji));
+
+    // Multiple emoji at the boundary: 77 ASCII + emoji + emoji
+    // cuts after the first pair, at 79 units.
+    const QString multi = entryBaseNameForTitle(
+        QStringLiteral("关于 ") + QString(77, QChar('a')) + emoji + emoji +
+        emoji);
+    QCOMPARE(multi.size(), 79);
+    QVERIFY(multi.endsWith(emoji));
+    QVERIFY(!hasLoneSurrogate(multi));
+    QCOMPARE(multi.count(emoji), 1);
+
+    // A title of exactly 80 units ending in a pair is untouched.
+    const QString exact = QString(78, QChar('a')) + emoji;
+    QCOMPARE(entryBaseNameForTitle(exact), exact);
+  }
+
+  void markdownImageDestinationsRoundTrip() {
+    auto imageNames = [](QTextDocument *doc) {
+      QStringList names;
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const auto format = it.fragment().charFormat();
+          if (format.isImageFormat())
+            names << format.toImageFormat().name();
+        }
+      return names;
+    };
+    auto docWithImage = [](const QString &name) {
+      auto doc = std::unique_ptr<QTextDocument>(new QTextDocument);
+      QTextCursor cursor(doc.get());
+      QTextImageFormat format;
+      format.setName(name);
+      format.setProperty(QTextFormat::ImageAltText, QStringLiteral("x"));
+      format.setWidth(42);
+      cursor.insertImage(format);
+      return doc;
+    };
+
+    const QStringList names = {
+        QStringLiteral("assets/plain.png"),
+        QStringLiteral("assets/a b.png"),
+        QStringLiteral("assets/a(b).png"),
+        QStringLiteral("assets/a&b.png"),
+        QStringLiteral("assets/照片.png"),
+        QStringLiteral("assets/a b(c)&照片.png"),
+        QStringLiteral("assets/a<b>.png"),
+        QStringLiteral("assets/a%20b.png"),
+    };
+    for (const QString &name : names) {
+      const auto doc = docWithImage(name);
+      const QString written = Markdown::write(doc.get());
+      QTextDocument back;
+      Markdown::read(&back, written);
+      QCOMPARE(imageNames(&back), QStringList{name});
+      // The |42 size comment in the alt text still parses.
+      double width = 0;
+      for (auto b = back.begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            width = it.fragment().charFormat().toImageFormat().width();
+      QCOMPARE(width, 42.0);
+    }
+
+    // Simple names keep the historical plain form; spaces and
+    // parentheses use angle brackets; '&' and non-ASCII stay raw.
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/plain.png")).get())
+                .contains(QStringLiteral("![x|42](assets/plain.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a b.png")).get())
+                .contains(QStringLiteral("](<assets/a b.png>)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a(b).png")).get())
+                .contains(QStringLiteral("](<assets/a(b).png>)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a&b.png")).get())
+                .contains(QStringLiteral("](assets/a&b.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/照片.png")).get())
+                .contains(QStringLiteral("](assets/照片.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a<b>.png")).get())
+                .contains(QStringLiteral("](assets/a%3Cb%3E.png)")));
+
+    // Legacy forms still read: a literal %20 file name stays
+    // literal, angle destinations and percent fallbacks decode,
+    // and the size comment keeps working throughout.
+    auto readOne = [&imageNames](const QString &source) {
+      QTextDocument doc;
+      Markdown::read(&doc, source + QStringLiteral("\n"));
+      return imageNames(&doc);
+    };
+    QCOMPARE(readOne(QStringLiteral("![x|42](assets/a%20b.png)")),
+             QStringList{QStringLiteral("assets/a%20b.png")});
+    QCOMPARE(readOne(QStringLiteral("![x](<assets/a b.png>)")),
+             QStringList{QStringLiteral("assets/a b.png")});
+    QCOMPARE(readOne(QStringLiteral("![x](assets/a%3Cb%3E.png)")),
+             QStringList{QStringLiteral("assets/a<b>.png")});
+    QCOMPARE(readOne(QStringLiteral("![x|7](assets/plain.png)")),
+             QStringList{QStringLiteral("assets/plain.png")});
+  }
+
+  void monoRangeInvalidationKeepsSpacingCorrect() {
+    WritingPage page;
+    page.resize(900, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    auto *doc = page.document();
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setStyleHint(QFont::Monospace);
+    fixed.setPointSizeF(12.0);
+    doc->setDefaultFont(fixed);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0) ||
+        !(MonoMetrics::pixelsPerPointForFont(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+
+    doc->setPlainText(QStringLiteral("MM中MM\nplain中\n中x"));
+    auto makeCodeBlock = [&doc, &fixed](int number) {
+      const auto block = doc->findBlockByNumber(number);
+      QTextCursor all(block);
+      all.setPosition(block.position());
+      all.setPosition(block.position() + block.length() - 1,
+                      QTextCursor::KeepAnchor);
+      QTextCharFormat codeFormat;
+      codeFormat.setFontFamilies(fixed.families());
+      codeFormat.setFontFixedPitch(true);
+      all.setCharFormat(codeFormat);
+      auto bf = block.blockFormat();
+      bf.setProperty(QTextFormat::BlockCodeLanguage, QStringLiteral("cpp"));
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+      QTextCursor cursor(block);
+      cursor.setBlockFormat(bf);
+    };
+    makeCodeBlock(0);
+    makeCodeBlock(2);
+    doc->clearUndoRedoStacks();
+    doc->setModified(false);
+    page.applyMonoSpacing();
+    QCoreApplication::processEvents();
+    const int b0 = doc->findBlockByNumber(0).position();
+    QVERIFY(charFormatAt(doc, b0 + 2).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(!charFormatAt(doc, doc->findBlockByNumber(1).position() + 5)
+                 .hasProperty(MonoMeta::CjkSpacing));
+
+    // Editing inside a code block: the pass is range-scheduled,
+    // and the newly typed wide glyph gets its spacing.
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(b0 + 5);
+      cursor.insertText(QStringLiteral("中"));
+      QCoreApplication::processEvents();
+      QVERIFY(charFormatAt(doc, b0 + 5).hasProperty(MonoMeta::CjkSpacing));
+    }
+    // Editing plain text stays unspaced.
+    {
+      const int b1 = doc->findBlockByNumber(1).position();
+      QTextCursor cursor(doc);
+      cursor.setPosition(b1 + 6);
+      cursor.insertText(QStringLiteral("中"));
+      QCoreApplication::processEvents();
+      QVERIFY(!charFormatAt(doc, b1 + 6).hasProperty(MonoMeta::CjkSpacing));
+    }
+    // Switching the plain block to a code block (block-format
+    // change) brings its wide glyphs under spacing.
+    makeCodeBlock(1);
+    QCoreApplication::processEvents();
+    const int b1 = doc->findBlockByNumber(1).position();
+    QVERIFY(charFormatAt(doc, b1 + 5).hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(charFormatAt(doc, b1 + 6).hasProperty(MonoMeta::CjkSpacing));
+
+    // Splitting a code block: the new block is processed too, and
+    // blocks after it keep their (shifted) cached state.
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(b0 + 3);
+      cursor.insertText(QStringLiteral("\n中"));
+      QCoreApplication::processEvents();
+      QCOMPARE(doc->blockCount(), 4);
+      const int nb = doc->findBlockByNumber(1).position();
+      QVERIFY(charFormatAt(doc, nb).hasProperty(MonoMeta::CjkSpacing));
+      const int last = doc->findBlockByNumber(3).position();
+      QVERIFY(charFormatAt(doc, last).hasProperty(MonoMeta::CjkSpacing));
+    }
+    // Undoing the split restores the earlier layout and spacing.
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 3);
+    QVERIFY(charFormatAt(doc, b0 + 2).hasProperty(MonoMeta::CjkSpacing));
+
+    // Zoom (default font size + forced pass) restabilises values.
+    QFont bigger = fixed;
+    bigger.setPointSizeF(18.0);
+    doc->setDefaultFont(bigger);
+    page.applyMonoSpacing();
+    const QFont expected =
+        MonoMetrics::codeFontFor(charFormatAt(doc, b0), doc->defaultFont());
+    const auto adj =
+        MonoMetrics::adjustmentForFont(expected, QStringLiteral("中"));
+    QVERIFY(adj.valid);
+    QVERIFY(qAbs(charFormatAt(doc, b0 + 2).fontLetterSpacing() -
+                 adj.letterSpacingPoints) < 1e-6);
   }
 };
 

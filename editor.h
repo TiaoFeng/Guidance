@@ -40,6 +40,20 @@ class WritingPage : public QTextEdit {
   bool applyingDerivedState = false;
   bool monoApplyPending = false;
   QHash<int, quint64> monoBlockSignatures;
+  // Range invalidation on top of the signature cache: a
+  // contentsChange marks only the affected block numbers dirty
+  // (shifting cached signatures when blocks were inserted or
+  // removed), so a keystroke pass need not re-hash every block in
+  // a long document -- it hashes only dirty blocks. Tracking is
+  // valid only between completed passes; anything the range logic
+  // cannot account for (a contentsChanged with no preceding
+  // contentsChange, e.g. a block-format-only change, or a range
+  // that does not line up) falls back to a full signature scan.
+  int monoKnownBlockCount = 0;
+  bool monoTrackingValid = false;
+  bool monoFullScanNeeded = true;
+  bool monoSawContentsChange = false;
+  QSet<int> monoDirtyBlocks;
 
   static QCursor mirroredArrowCursor() {
     QCursor base(Qt::ArrowCursor);
@@ -457,6 +471,68 @@ class WritingPage : public QTextEdit {
     }
     return changes;
   }
+  // Record the block range a contentsChange just affected, in
+  // current-document block numbers. Signatures of blocks after
+  // the affected range shift by the block-count delta; affected
+  // entries are dropped and their numbers marked dirty. Ranges
+  // that do not line up with the tracked block count invalidate
+  // tracking instead of guessing.
+  void noteMonoContentsChange(int position, int charsRemoved,
+                              int charsAdded) {
+    Q_UNUSED(charsRemoved);
+    monoSawContentsChange = true;
+    if (applyingDerivedState)
+      return;
+    auto *doc = document();
+    if (!doc || !monoTrackingValid || monoKnownBlockCount <= 0) {
+      monoFullScanNeeded = true;
+      return;
+    }
+    const int count = doc->blockCount();
+    const int charCount = doc->characterCount();
+    if (count <= 0 || charCount <= 0) {
+      monoFullScanNeeded = true;
+      monoTrackingValid = false;
+      return;
+    }
+    const int pos = qBound(0, position, charCount - 1);
+    const int first = doc->findBlock(pos).blockNumber();
+    int lastNew = first;
+    if (charsAdded > 0) {
+      const int endPos = qMin(position + charsAdded, charCount - 1);
+      lastNew = doc->findBlock(qMax(pos, endPos)).blockNumber();
+    }
+    const int delta = count - monoKnownBlockCount;
+    const int oldAffectedLast = lastNew - delta;
+    if (first < 0 || lastNew < first || lastNew >= count ||
+        oldAffectedLast < first || oldAffectedLast >= monoKnownBlockCount) {
+      monoFullScanNeeded = true;
+      monoTrackingValid = false;
+      monoDirtyBlocks.clear();
+      return;
+    }
+    QHash<int, quint64> shifted;
+    shifted.reserve(monoBlockSignatures.size());
+    for (auto it = monoBlockSignatures.begin();
+         it != monoBlockSignatures.end(); ++it) {
+      if (it.key() < first)
+        shifted.insert(it.key(), it.value());
+      else if (it.key() > oldAffectedLast)
+        shifted.insert(it.key() + delta, it.value());
+    }
+    monoBlockSignatures = shifted;
+    QSet<int> shiftedDirty;
+    for (const int number : monoDirtyBlocks) {
+      if (number < first)
+        shiftedDirty.insert(number);
+      else if (number > oldAffectedLast)
+        shiftedDirty.insert(number + delta);
+    }
+    monoDirtyBlocks = shiftedDirty;
+    for (int number = first; number <= lastNew; ++number)
+      monoDirtyBlocks.insert(number);
+    monoKnownBlockCount = count;
+  }
   // Queue a cached pass for the next event-loop turn. Used where
   // running now would nest inside Qt's own layout/edit handling
   // (contentsChanged, resize).
@@ -477,8 +553,10 @@ class WritingPage : public QTextEdit {
   // the tail included), whether the trigger was load, zoom or a
   // keystroke. Text, cursor and selection never move (format-only
   // edits on a side cursor). Re-entrant calls return immediately.
-  // With force=false, blocks whose signature is unchanged since the
-  // last pass are skipped.
+  // With force=false and valid range tracking, only blocks marked
+  // dirty by contentsChange are reworked (the rest keep their
+  // cached signatures unhashed); otherwise a full pass skips
+  // blocks whose signature is unchanged since the last pass.
   void applyMonoSpacingBlocks(bool force) {
     auto *doc = document();
     if (applyingDerivedState || !doc)
@@ -486,15 +564,28 @@ class WritingPage : public QTextEdit {
     applyingDerivedState = true;
     QList<int> processed;
     QList<MonoChange> changes;
+    const bool full =
+        force || monoFullScanNeeded || !monoTrackingValid;
     for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      const int number = b.blockNumber();
+      if (!full) {
+        // Trusted range: blocks outside the dirty set keep their
+        // cached signature and are not even re-hashed.
+        if (!monoDirtyBlocks.contains(number) &&
+            monoBlockSignatures.contains(number))
+          continue;
+        processed.append(number);
+        changes.append(monoChangesForBlock(b));
+        continue;
+      }
       if (!force) {
         const quint64 signature = monoBlockSignature(b);
-        const auto known = monoBlockSignatures.find(b.blockNumber());
+        const auto known = monoBlockSignatures.find(number);
         if (known != monoBlockSignatures.end() &&
             known.value() == signature)
           continue;
       }
-      processed.append(b.blockNumber());
+      processed.append(number);
       changes.append(monoChangesForBlock(b));
     }
     if (!changes.isEmpty()) {
@@ -521,6 +612,13 @@ class WritingPage : public QTextEdit {
       else
         ++it;
     }
+    // The pass brought every block up to date: signatures and the
+    // tracked block count are the new baseline.
+    monoDirtyBlocks.clear();
+    monoFullScanNeeded = false;
+    monoTrackingValid = true;
+    monoKnownBlockCount = doc->blockCount();
+    monoSawContentsChange = false;
     applyingDerivedState = false;
     viewport()->update();
   }
@@ -572,8 +670,20 @@ public:
     // fires while Qt is still executing the originating edit
     // command (its edit block open, its undo command not yet
     // pushed), and nesting another edit there corrupts that command.
-    connect(document(), &QTextDocument::contentsChanged, this,
-            [this] { scheduleMonoApply(); });
+    connect(document(), &QTextDocument::contentsChange, this,
+            [this](int position, int charsRemoved, int charsAdded) {
+              noteMonoContentsChange(position, charsRemoved, charsAdded);
+            });
+    connect(document(), &QTextDocument::contentsChanged, this, [this] {
+      // A change with no preceding contentsChange (e.g. a
+      // block-format-only change) is not covered by the dirty
+      // range: fall back to a full signature scan for it.
+      if (!applyingDerivedState && monoTrackingValid &&
+          !monoSawContentsChange)
+        monoFullScanNeeded = true;
+      monoSawContentsChange = false;
+      scheduleMonoApply();
+    });
   }
   // Force a full recompute of the runtime CJK spacing (load, font,
   // size, zoom and view switches call this from Editor).
@@ -1253,6 +1363,16 @@ class Editor : public QFrame {
   QToolButton *modeButton = nullptr;
   QAction *language = nullptr;
   QTimer outlineTimer;
+  // Rich/source serialization is debounced: textChanged only marks
+  // the visible document dirty, and a single 120ms timer coalesces
+  // a burst of keystrokes into one Markdown+rich serialization.
+  // flushPendingEdits() forces the pending serialization out at
+  // every point where the content is about to be consumed
+  // elsewhere (save, entry switch, mode switch, load); without it
+  // the last keystrokes would be lost when the pending timer is
+  // stopped by a page switch or the window closes.
+  QTimer serializeTimer;
+  bool serializePending = false;
   QAction *bold, *italic, *strike;
   bool loading = false;
   QString markdown, html;
@@ -1677,6 +1797,11 @@ private:
     updateOutline();
   }
   void showSource(bool raw) {
+    // Serialize the outgoing view first: rich -> markdown/html for
+    // the source widget, or source text -> markdown (rich cleared)
+    // for rendering. Flushing here also stops the debounce timer,
+    // so it can never fire against the newly shown page.
+    flushPendingEdits();
     QScopedValueRollback<bool> guard(loading, true);
     office->updateSourceModeActions(raw);
     tools->setEnabled(!raw);
@@ -2613,20 +2738,22 @@ public:
     connect(page, &QTextEdit::currentCharFormatChanged, this,
             &Editor::syncTools);
     connect(page, &QTextEdit::cursorPositionChanged, this, &Editor::syncTools);
+    serializeTimer.setSingleShot(true);
+    serializeTimer.setInterval(120);
+    connect(&serializeTimer, &QTimer::timeout, this,
+            [this] { flushPendingEdits(); });
     connect(page, &QTextEdit::textChanged, this, [this] {
       if (loading || page->isApplyingDerivedState() ||
           pages->currentWidget() != page)
         return;
-      markdown = Markdown::write(page->document());
-      html = RichDocument::write(page->document());
-      edited(markdown, html);
+      serializePending = true;
+      serializeTimer.start();
     });
     connect(source, &QMarkdownTextEdit::textChanged, this, [this] {
       if (loading || pages->currentWidget() != source)
         return;
-      markdown = source->toPlainText();
-      html.clear();
-      edited(markdown, html);
+      serializePending = true;
+      serializeTimer.start();
     });
     // Route source-mode link clicks through the same scheme allowlist;
     // having a receiver also suppresses the vendored openUrl fallback.
@@ -2728,7 +2855,30 @@ public:
       widget->setFocus();
   }
   Office *officeWidget() const { return office; }
+  // Serialize pending edits now and deliver them through edited().
+  // Returns true when a pending serialization was flushed. No-op
+  // while loading (load-time text changes never mark pending, and
+  // every flush point flushes before loading is set).
+  bool flushPendingEdits() {
+    if (!serializePending || loading)
+      return false;
+    serializePending = false;
+    serializeTimer.stop();
+    if (pages->currentWidget() == source) {
+      markdown = source->toPlainText();
+      html.clear();
+    } else {
+      markdown = Markdown::write(page->document());
+      html = RichDocument::write(page->document());
+    }
+    if (edited)
+      edited(markdown, html);
+    return true;
+  }
   void load(const QString &body, const QString &rich) {
+    // The outgoing entry's last keystrokes must reach its edited()
+    // consumer before its documents are overwritten.
+    flushPendingEdits();
     page->clearImageSelection();
     loading = true;
     markdown = body;
