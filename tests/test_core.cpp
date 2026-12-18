@@ -439,9 +439,12 @@ private slots:
     QVERIFY(resolveAssetFile(QStringLiteral("assets/missing.png")).isEmpty());
     const QString brokenLink = QDir(dir.path()).filePath("assets/broken.png");
     if (createSymlinkFile(QDir(dir.path()).filePath("assets/absent.png"),
-                          brokenLink))
+                          brokenLink)) {
       QVERIFY(resolveAssetFile(QStringLiteral("assets/broken.png"))
                   .isEmpty());
+      QVERIFY(saveEmbeddedImageSource(QStringLiteral("assets/broken.png"))
+                  .isEmpty());
+    }
     QFile::remove(brokenLink);
     // assets is a regular file, not a directory.
     QVERIFY(QDir(dir.path()).rmdir("assets"));

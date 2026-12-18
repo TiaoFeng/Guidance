@@ -49,8 +49,10 @@ QString resolveAssetFile(const QString &name) {
       normalizedPathSeparators(assetsInfo.canonicalFilePath());
   const QString canonicalFile =
       normalizedPathSeparators(info.canonicalFilePath());
+  const QFileInfo targetInfo(canonicalFile);
   if (canonicalAssets.isEmpty() || canonicalFile.isEmpty() ||
-      QFileInfo(canonicalFile).absolutePath() != canonicalAssets)
+      targetInfo.isSymLink() || !targetInfo.isFile() ||
+      normalizedPathSeparators(targetInfo.absolutePath()) != canonicalAssets)
     return {};
   return absolute;
 }

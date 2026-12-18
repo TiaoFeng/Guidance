@@ -19,7 +19,9 @@ QString storeImageAsset(const QImage &image);
 // target (after resolving any symlink) is not directly inside the
 // canonical assets directory -- a string-prefix check alone would
 // happily read through a link planted inside assets/ to anywhere on
-// disk. Missing directories/files simply yield {}.
+// disk. Missing directories/files simply yield {}. The final target
+// after resolving links must itself exist as a regular file (not a
+// link), so a dangling symlink is rejected on every platform.
 QString resolveAssetFile(const QString &name);
 
 inline constexpr int kMaxImageBytes = 32 * 1024 * 1024;
