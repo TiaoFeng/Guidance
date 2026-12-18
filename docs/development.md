@@ -90,13 +90,20 @@ Windows 本地参考（MSVC 2022 + Ninja，已验证）：
 cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUIDANCE_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="C:/Qt/6.10.3/msvc2022_64;<conda ICU prefix>" && cmake --build build'
 ```
 
+使用 Visual Studio 等多配置生成器时，构建加 `--config Release`，测试用
+`ctest --test-dir build -C Release --output-on-failure`。
+
 测试入口为 `guidance_tests`，`ctest` 名称同为 `guidance_tests`；
 `test_main.cpp` 统一设置临时 `QSettings` 路径、启用
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言
 `:/icons` 与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
 枚举全部测试槽（当前 158 个），`-o file,txt` 为每个套件写单独
-日志（`file.<SuiteName>.txt`）。运行 `guidance_tests` 需要 Qt 与
+日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
+Qt/ICU `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
+`QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
+从 `Qt6::qmake` / `ICU::uc` 导入目标推导并写入 CTest 属性
+（CMake ≥ 3.22），无需手动设置。直接运行 `guidance_tests` 仍需 Qt 与
 ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
 

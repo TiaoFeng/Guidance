@@ -101,4 +101,50 @@ if(GUIDANCE_BUILD_TESTS)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 $<TARGET_FILE:Qt6::Test> $<TARGET_FILE_DIR:guidance_tests>)
     add_test(NAME guidance_tests COMMAND guidance_tests)
+
+    if(WIN32 AND TARGET Qt6::qmake)
+        # Derive the Qt/ICU runtime locations from imported targets so the
+        # source tree never contains machine-specific paths.
+        get_target_property(_guidance_test_qmake Qt6::qmake IMPORTED_LOCATION)
+        get_filename_component(_guidance_qt_bin "${_guidance_test_qmake}" DIRECTORY)
+        get_filename_component(_guidance_qt_prefix "${_guidance_qt_bin}" DIRECTORY)
+
+        get_target_property(_guidance_icu_uc ICU::uc IMPORTED_LOCATION_RELEASE)
+        if(NOT _guidance_icu_uc)
+            get_target_property(_guidance_icu_uc ICU::uc IMPORTED_LOCATION)
+        endif()
+        if(_guidance_icu_uc)
+            get_filename_component(_guidance_icu_lib_dir "${_guidance_icu_uc}" DIRECTORY)
+            get_filename_component(_guidance_icu_prefix "${_guidance_icu_lib_dir}" DIRECTORY)
+            set(_guidance_icu_bin "${_guidance_icu_prefix}/bin")
+        endif()
+
+        set(_guidance_font_dir "C:/Windows/Fonts")
+        if(DEFINED ENV{WINDIR})
+            file(TO_CMAKE_PATH "$ENV{WINDIR}/Fonts" _guidance_font_dir)
+        endif()
+
+        set(_guidance_test_env "")
+
+        # ENVIRONMENT_MODIFICATION applies entries in order; prepend ICU first
+        # so Qt stays ahead of it on PATH, matching the CI environment.
+        if(_guidance_icu_bin AND EXISTS "${_guidance_icu_bin}")
+            list(APPEND _guidance_test_env
+                "PATH=path_list_prepend:${_guidance_icu_bin}")
+        endif()
+        list(APPEND _guidance_test_env
+            "PATH=path_list_prepend:${_guidance_qt_bin}"
+            "QT_PLUGIN_PATH=set:${_guidance_qt_prefix}/plugins"
+            "QT_QPA_PLATFORM=set:offscreen"
+            "QT_QPA_FONTDIR=set:${_guidance_font_dir}"
+            "QT_FORCE_STDERR_LOGGING=set:1")
+
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+            set_tests_properties(guidance_tests PROPERTIES
+                ENVIRONMENT_MODIFICATION "${_guidance_test_env}")
+        else()
+            message(STATUS
+                "CMake < 3.22: guidance_tests runtime environment must be set manually")
+        endif()
+    endif()
 endif()
