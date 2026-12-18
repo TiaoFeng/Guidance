@@ -23,6 +23,9 @@
     Directory containing the icu*.dll runtime libraries.
 .PARAMETER Version
     Package version string, e.g. a tag name or dev-<short sha>.
+    Only [A-Za-z0-9._-] is accepted: the version becomes part of
+    the staging directory and ZIP names, and Git tags may
+    contain '/' path separators.
 .PARAMETER OutputDir
     Directory the ZIP is written to. Defaults to .\dist.
 .PARAMETER StageRoot
@@ -55,6 +58,10 @@ param(
     [string]$VsRoot = ""
 )
 $ErrorActionPreference = "Stop"
+
+if ($Version -notmatch '^[A-Za-z0-9._-]+$') {
+    throw "Invalid version '$Version': only [A-Za-z0-9._-] are allowed (no path separators)"
+}
 
 function Resolve-MaybeRelativePath([string]$Path) {
     if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
