@@ -88,6 +88,14 @@ private:
 
   static void clearItems(Item *parent);
 
+  // The entries directory must be a real directory: when it
+  // exists it may not be a symlink, and its canonical path must
+  // stay inside the canonical data directory (the data directory
+  // itself may be a user-chosen symlink path). A missing entries
+  // directory is fine here; save() creates it and re-validates.
+  // On failure *error (when given) carries the reason.
+  bool validateEntriesDirectory(QString *error = nullptr) const;
+
   static QByteArray normalizedEntryBytes(const QJsonObject &entry);
 
   static QByteArray entryHash(const QByteArray &normalized);

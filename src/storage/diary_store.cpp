@@ -30,6 +30,39 @@ Item *DiaryStore::createEntry(Item *parent, const QString &title,
     return item;
   }
 
+bool DiaryStore::validateEntriesDirectory(QString *error) const {
+    auto fail = [error](const QString &message) {
+      if (error)
+        *error = message;
+      return false;
+    };
+    const QString entriesPath = QDir(dataDir_).filePath("entries");
+    const QFileInfo info(entriesPath);
+    if (info.isSymLink())
+      return fail(QStringLiteral("词条目录是符号链接，已拒绝访问：\n") +
+                  entriesPath);
+    if (info.exists() && !info.isDir())
+      return fail(QStringLiteral("词条目录不是目录：\n") + entriesPath);
+    if (!info.exists())
+      return true;
+    // Canonical containment: the data directory itself may be a
+    // user-chosen symlink, but the entries directory must resolve
+    // to somewhere inside its canonical form.
+    const QString canonicalData =
+        normalizedPathSeparators(QFileInfo(dataDir_).canonicalFilePath());
+    const QString canonicalEntries =
+        normalizedPathSeparators(info.canonicalFilePath());
+    QString dataPrefix = canonicalData;
+    while (dataPrefix.size() > 1 && dataPrefix.endsWith(QChar('/')))
+      dataPrefix.chop(1);
+    if (!dataPrefix.endsWith(QChar('/')))
+      dataPrefix += QChar('/');
+    if (canonicalData.isEmpty() || canonicalEntries.isEmpty() ||
+        !canonicalEntries.startsWith(dataPrefix))
+      return fail(QStringLiteral("词条目录越界，已拒绝访问：\n") + entriesPath);
+    return true;
+  }
+
 bool DiaryStore::loadIndexFile(Item *parent, QString *failure) {
     return loadIndexFile(parent, indexPath_, failure);
   }
@@ -43,6 +76,14 @@ bool DiaryStore::loadIndexFile(Item *parent, const QString &indexPath,
     };
     if (!parent)
       return fail(QStringLiteral("无词条树"));
+    // A symlinked index is never followed, here or in backups:
+    // reading it would pull an outside file into the diary, and
+    // copying it for backup would import the target's contents.
+    if (QFileInfo(indexPath).isSymLink())
+      return fail(QStringLiteral("索引文件是符号链接，已拒绝读取"));
+    QString entriesError;
+    if (!validateEntriesDirectory(&entriesError))
+      return fail(entriesError);
     clearItems(parent);
     QFile file(indexPath);
     if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
@@ -78,9 +119,17 @@ bool DiaryStore::save(Item *root, SaveStats *stats,
     };
     if (!root)
       return fail(QStringLiteral("无词条树"));
+    // Refuse to write through a symlinked entries directory;
+    // re-validate after creation so a link planted or swapped in
+    // around mkpath is caught before any entry file is written.
+    QString entriesError;
+    if (!validateEntriesDirectory(&entriesError))
+      return fail(entriesError);
     if (!QDir().mkpath(QDir(dataDir_).filePath("entries")))
       return fail(QStringLiteral("无法创建目录：\n") +
                   QDir(dataDir_).filePath("entries"));
+    if (!validateEntriesDirectory(&entriesError))
+      return fail(entriesError);
     if (!backupIndex())
       return fail(QStringLiteral("无法备份现有索引，已停止保存：\n") +
                   indexPath_);
@@ -121,6 +170,11 @@ bool DiaryStore::save(Item *root, SaveStats *stats,
   }
 
 bool DiaryStore::backupIndex(const QDateTime &now) {
+    // Never copy through a symlinked index into the data
+    // directory; loadIndexFile already refuses such an index, and
+    // save() must not proceed on the strength of a backup either.
+    if (QFileInfo(indexPath_).isSymLink())
+      return false;
     if (!QFile::exists(indexPath_))
       return true;
     const QStringList backups = sortedBackupFiles(dataDir_);
@@ -154,14 +208,25 @@ bool DiaryStore::preserveCorruptIndex(QString *error) {
 bool DiaryStore::rebuildFromEntries(Item *parent) {
     if (!parent)
       return false;
+    if (!validateEntriesDirectory())
+      return false;
     clearItems(parent);
     QDir entries(QDir(dataDir_).filePath("entries"));
-    const QStringList names =
-        entries.entryList({"*.json"}, QDir::Files, QDir::Name);
+    const QFileInfoList infos =
+        entries.entryInfoList({"*.json"}, QDir::AllEntries, QDir::Name);
+    // A symlinked entry (file or directory) fails the rebuild
+    // outright instead of being silently skipped or read through
+    // to whatever it points at.
+    for (const QFileInfo &info : infos)
+      if (info.isSymLink())
+        return false;
     int created = 0;
     QSet<QString> loaded;
     QHash<QString, QByteArray> cache;
-    for (const QString &name : names) {
+    for (const QFileInfo &info : infos) {
+      if (info.isDir())
+        continue;
+      const QString name = info.fileName();
       QFile file(entries.filePath(name));
       if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
         continue;
@@ -255,6 +320,22 @@ QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
     if (written)
       written->insert(rel);
     const QString absolute = QDir(dataDir_).filePath(rel);
+    // Re-validate the destination at write time: the relative
+    // path must stay lexically inside entries/, the resolved
+    // path must stay inside the real entries directory, and an
+    // existing target (or parent) must not be a symlink -- a
+    // planted link must never be followed or overwritten through.
+    const QString cleanRel = QDir::cleanPath(rel);
+    const QString entriesDir = QDir(dataDir_).filePath("entries");
+    const QFileInfo targetInfo(absolute);
+    if (!cleanRel.startsWith(QStringLiteral("entries/")) ||
+        cleanRel.size() <= QStringLiteral("entries/").size() ||
+        !pathInsideDirectory(entriesDir, absolute) ||
+        targetInfo.isSymLink() ||
+        (targetInfo.exists() && !targetInfo.isFile()) ||
+        QFileInfo(targetInfo.absolutePath()).isSymLink())
+      return fail(QStringLiteral("词条文件路径非法或为符号链接，已拒绝写入：\n") +
+                  absolute);
     if (!QDir().mkpath(QFileInfo(absolute).absolutePath()))
       return fail(QStringLiteral("无法创建目录：\n") + absolute);
     const QJsonObject entry{{"title", title},
@@ -321,6 +402,11 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
       const QString absolute = QDir(dir).filePath(rel);
       if (!pathInsideDirectory(dir, absolute))
         return fail(QStringLiteral("词条文件路径越界：%1").arg(rel));
+      // Never follow a symlinked entry file into whatever it
+      // points at (same policy as asset references).
+      if (QFileInfo(absolute).isSymLink())
+        return fail(QStringLiteral("词条文件是符号链接，已拒绝读取：%1")
+                        .arg(rel));
       QFile file(absolute);
       if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
         return fail(QStringLiteral("词条文件缺失或无法读取：%1").arg(rel));

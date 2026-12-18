@@ -20,10 +20,41 @@ QString storeImageAsset(const QImage &image) {
       QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() +
       ".png";
   QDir dir(dataDirectory());
+  const QString assetsPath = dir.filePath("assets");
+  // Never write through a planted assets/ link: the directory
+  // itself must be a real directory inside the data directory,
+  // before and after creation.
+  const QFileInfo assetsBefore(assetsPath);
+  if (assetsBefore.isSymLink() ||
+      (assetsBefore.exists() && !assetsBefore.isDir()))
+    return {};
   if (!dir.mkpath("assets"))
     return {};
-  if (!dir.exists(name)) {
-    QSaveFile file(dir.filePath(name));
+  const QFileInfo assetsInfo(assetsPath);
+  if (assetsInfo.isSymLink() || !assetsInfo.isDir())
+    return {};
+  const QString canonicalData =
+      normalizedPathSeparators(QFileInfo(dataDirectory()).canonicalFilePath());
+  const QString canonicalAssets =
+      normalizedPathSeparators(assetsInfo.canonicalFilePath());
+  QString dataPrefix = canonicalData;
+  while (dataPrefix.size() > 1 && dataPrefix.endsWith(QChar('/')))
+    dataPrefix.chop(1);
+  if (!dataPrefix.endsWith(QChar('/')))
+    dataPrefix += QChar('/');
+  if (canonicalData.isEmpty() || canonicalAssets.isEmpty() ||
+      !canonicalAssets.startsWith(dataPrefix))
+    return {};
+  const QString targetPath = dir.filePath(name);
+  const QFileInfo targetInfo(targetPath);
+  // A pre-existing entry under the content-hash name is trusted
+  // only as a plain regular file: a symlink (dangling or not)
+  // must neither be followed nor reported as a stored asset.
+  if (targetInfo.isSymLink() ||
+      (targetInfo.exists() && !targetInfo.isFile()))
+    return {};
+  if (!targetInfo.exists()) {
+    QSaveFile file(targetPath);
     if (!file.open(QIODevice::WriteOnly) ||
         !file.setPermissions(QFileDevice::ReadOwner |
                              QFileDevice::WriteOwner) ||
