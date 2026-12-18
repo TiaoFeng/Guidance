@@ -150,13 +150,7 @@ void restoreImageSizes(QTextDocument *doc) {
             img.property(ImageMeta::WantedWidth).toDouble();
         const double wantedH =
             img.property(ImageMeta::WantedHeight).toDouble();
-        // Same bounds read() enforces for stored wanted sizes
-        // (16384 = RichDocument::kMaxImageDimension, the decode
-        // dimension bound; kept a literal here because markdown.h
-        // sits below document.h in the layering).
-        if (std::isfinite(wantedW) && std::isfinite(wantedH) &&
-            wantedW >= 1 && wantedH >= 1 && wantedW <= 16384 &&
-            wantedH <= 16384) {
+        if (storedImageSizeWithinBounds(wantedW, wantedH)) {
           img.setWidth(wantedW);
           img.setHeight(wantedH);
         }

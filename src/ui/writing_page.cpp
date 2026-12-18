@@ -666,10 +666,7 @@ void WritingPage::fitLargeImages() {
         // within the decode bounds may drive fitting or be stored
         // back as the wanted size. Anything else skips this image.
         const auto boundedPair = [](double w, double h) {
-          return std::isfinite(w) && std::isfinite(h) && w >= 1 && h >= 1 &&
-                 w <= RichDocument::kMaxImageDimension &&
-                 h <= RichDocument::kMaxImageDimension &&
-                 w * h <= double(kMaxImagePixels);
+          return Markdown::storedImageSizeWithinBounds(w, h);
         };
         const bool hasWantedProps =
             img.hasProperty(ImageMeta::WantedWidth) &&
@@ -692,11 +689,9 @@ void WritingPage::fitLargeImages() {
             // Same pre-decode bounds as decodeBoundedImage(): the
             // header alone must not be able to claim a size that
             // fitting would then trust.
-            if (size.isValid() && size.width() >= 1 &&
-                size.height() >= 1 &&
-                size.width() <= RichDocument::kMaxImageDimension &&
-                size.height() <= RichDocument::kMaxImageDimension &&
-                qint64(size.width()) * size.height() <= kMaxImagePixels) {
+            if (size.isValid() &&
+                Markdown::storedImageSizeWithinBounds(size.width(),
+                                                      size.height())) {
               if (wantedW <= 0)
                 wantedW = size.width();
               if (wantedH <= 0)

@@ -97,12 +97,9 @@ bool decodeBoundedImage(QImageReader &reader, bool allowSvg,
   if (!allowSvg && (format == "svg" || format == "svgz"))
     return false;
   const QSize size = reader.size();
-  if (size.isValid()) {
-    const qint64 pixels = qint64(size.width()) * size.height();
-    if (pixels < 1 || pixels > kMaxImagePixels || size.width() > 16384 ||
-        size.height() > 16384)
-      return false;
-  }
+  if (size.isValid() &&
+      !Markdown::storedImageSizeWithinBounds(size.width(), size.height()))
+    return false;
   image = reader.read();
   return !image.isNull();
 }
