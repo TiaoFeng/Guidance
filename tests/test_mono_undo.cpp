@@ -306,12 +306,21 @@ private slots:
       return page.cursorRect(cursor).x();
     };
     QCoreApplication::processEvents();
+    // Cursor positions are whole pixels, so each measured span carries
+    // up to a pixel of rounding at either end; a wide glyph may also
+    // resolve to a fallback font whose advance differs slightly from
+    // the measured one. Allow that plus a fifth of a cell, which keeps
+    // the "spans two cells" property meaningful on every rasterizer
+    // (the FreeType-based offscreen plugin differs from DirectWrite).
+    auto spansTwoCells = [](int width, double cellWidth) {
+      return qAbs(width - 2.0 * cellWidth) <= 2.0 + 0.2 * cellWidth;
+    };
     const int widths[] = {cursorX(b0 + 3) - cursorX(b0 + 2),
                           cursorX(b0 + 4) - cursorX(b0 + 3),
                           cursorX(b0 + 6) - cursorX(b0 + 4),
                           cursorX(b0 + 7) - cursorX(b0 + 6)};
     for (int width : widths)
-      QVERIFY2(qAbs(width - 2.0 * cell) <= 2.5,
+      QVERIFY2(spansTwoCells(width, cell),
                QStringLiteral("wide width %1 vs two cells %2")
                    .arg(width)
                    .arg(2.0 * cell)
@@ -341,7 +350,7 @@ private slots:
     QVERIFY(qAbs(charFormatAt(doc, b0 + 2).fontLetterSpacing() -
                  adj18.letterSpacingPoints) < 1e-6);
     QCoreApplication::processEvents();
-    QVERIFY(qAbs((cursorX(b0 + 3) - cursorX(b0 + 2)) - 2.0 * cell18) <= 3.5);
+    QVERIFY(spansTwoCells(cursorX(b0 + 3) - cursorX(b0 + 2), cell18));
     QVERIFY(!doc->isModified());
   }
 

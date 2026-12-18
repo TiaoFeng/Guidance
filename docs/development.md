@@ -106,12 +106,14 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
   `ctest --output-on-failure`；运行时配置 Qt/ICU 的 `PATH`、
   `QT_PLUGIN_PATH` 与 `QT_QPA_PLATFORM=offscreen`。
 - Linux（必过）：`ubuntu-latest` + Qt 6.10.3（aqtinstall）+
-  `libicu-dev`、`fonts-dejavu-core`、`ninja-build` 与 OpenGL/EGL
+  `libicu-dev`、`fonts-dejavu-core`、`ninja-build`、OpenGL/EGL
   开发包（`libgl-dev`、`libglx-dev`、`libopengl-dev`、`libegl-dev`）
-  等系统依赖，Ninja 构建，offscreen 运行。Qt6Gui 的 `WrapOpenGL`
-  依赖 `find_package(OpenGL)`，仅运行时 `libgl1`/`libegl1` 不够：
-  缺 `GL/gl.h`、`GL/glx.h` 与 `libGL.so`/`libGLX.so`/`libOpenGL.so`
-  符号链接，configure 会报 `Qt6Gui` 找不到。
+  与 `libxkbcommon-dev` 等系统依赖，Ninja 构建，offscreen 运行。
+  Qt6Gui 的 `WrapOpenGL` 依赖 `find_package(OpenGL)`，仅运行时
+  `libgl1`/`libegl1` 不够：缺 `GL/gl.h`、`GL/glx.h` 与
+  `libGL.so`/`libGLX.so`/`libOpenGL.so` 符号链接，configure 会报
+  `Qt6Gui` 找不到；`Qt6GuiPrivate` 的 `FindXKB` 则需要
+  `xkbcommon/xkbcommon.h` 与 `libxkbcommon.so`。
 
 配置要点：
 
@@ -131,6 +133,13 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
   `QT_PLUGIN_PATH` 必须用 `msvc2022_64`；workflow 在 Windows 的
   `Resolve Qt root` 步骤把它一次性导出为 `QT_INSTALL_DIR`，其余
   步骤只引用该变量，目录名只出现一处。
+- Windows 测试步骤额外设置两个环境变量：`QT_QPA_FONTDIR=C:\Windows\Fonts`
+  与 `QT_FORCE_STDERR_LOGGING=1`。Windows 的 offscreen 插件使用
+  `QFreeTypeFontDatabase`，只扫描 `QT_QPA_FONTDIR` 或 `<Qt>/lib/fonts`；
+  aqt 安装的 Qt 不含字体，不指定时 `QFontInfo::pixelSize()` 返回 -1，
+  等宽/CJK 间距用例无法测量而失败。Qt 6.10 的 `QPlainTestLogger`
+  在 Windows 上默认把结果写到 `OutputDebugStringA`，只有强制
+  stderr 日志后 `ctest --output-on-failure` 才能看到 `PASS/FAIL`。
 - 两个作业的 `QT_ROOT` 都在 checkout 后的 `Resolve Qt root`
   步骤中由 `RUNNER_TEMP` 计算并经 `GITHUB_ENV` 导出：`runner`
   上下文在作业级 `env` 不可用，写在那里会导致整个 workflow

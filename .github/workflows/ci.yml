@@ -80,6 +80,15 @@ jobs:
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
+          # The Windows offscreen plugin uses QFreeTypeFontDatabase, which
+          # only scans QT_QPA_FONTDIR or <Qt>/lib/fonts. The aqt install
+          # ships no fonts, so QFontInfo::pixelSize() would be -1 and the
+          # mono-spacing tests could not measure anything.
+          QT_QPA_FONTDIR: C:\Windows\Fonts
+          # Qt 6.10's plain test logger sends output to OutputDebugStringA
+          # on Windows unless stderr logging is forced, which would hide
+          # every PASS/FAIL line from ctest.
+          QT_FORCE_STDERR_LOGGING: "1"
         run: |
           # Set here rather than in step-level env: values written to
           # GITHUB_ENV are not visible to step-level `env:` expressions.
@@ -108,9 +117,11 @@ jobs:
           # Qt6Gui's WrapOpenGL needs FindOpenGL's libs and headers; the
           # runtime libgl1/libegl1 alone provide neither GL/*.h nor the
           # unversioned .so symlinks (libGL.so, libGLX.so, libOpenGL.so).
+          # Qt6GuiPrivate's FindXKB needs xkbcommon/xkbcommon.h and
+          # libxkbcommon.so from libxkbcommon-dev.
           sudo apt-get install -y libicu-dev fonts-dejavu-core ninja-build \
             libgl1 libegl1 libgl-dev libglx-dev libopengl-dev libegl-dev \
-            libxkbcommon0 libdbus-1-3
+            libxkbcommon0 libxkbcommon-dev libdbus-1-3
 
       - name: Cache Qt ${{ env.QT_VERSION }} (aqtinstall)
         id: qt-cache
