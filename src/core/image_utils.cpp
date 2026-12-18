@@ -151,6 +151,26 @@ int stripImagesFailingExportValidation(QTextDocument *doc) {
   return invalid.size();
 }
 
+std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
+                                                     int *removed) {
+  if (!doc) {
+    if (removed)
+      *removed = 0;
+    return nullptr;
+  }
+  std::unique_ptr<QTextDocument> cleaned(doc->clone());
+  const int stripped = stripImagesFailingExportValidation(cleaned.get());
+  // Runtime CJK spacing and display fitting (tables and images)
+  // are derived view state: output carries the clean document at
+  // the stored sizes, exactly like a saved entry.
+  Markdown::stripMonoSpacing(cleaned.get());
+  Markdown::restoreTableWidths(cleaned.get());
+  Markdown::restoreImageSizes(cleaned.get());
+  if (removed)
+    *removed = stripped;
+  return cleaned;
+}
+
 QString mimeTypeForImageFile(const QString &path) {
   const QByteArray format = QImageReader(path).format().toLower();
   if (format == "png")

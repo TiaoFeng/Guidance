@@ -7,6 +7,7 @@
 #include <QtPrintSupport>
 #include <QtWidgets>
 #include <functional>
+#include <memory>
 
 class QTextEdit;
 class Formatting;
@@ -76,6 +77,15 @@ class Office : public QWidget {
   void paragraph();
   void openFile();
   void exportFile(QString type);
+  // Build the cleaned output clone shared by export, print and
+  // print preview (see prepareOutputDocument) and, when images
+  // failed validation, ask whether output may continue without
+  // them. verb names the output action in the prompt ("导出" /
+  // "打印"). On success *out receives the clone and true is
+  // returned; false means the user declined (or there is no
+  // document), and the caller must not produce output.
+  bool cleanedOutputDocument(std::unique_ptr<QTextDocument> *out,
+                             const QString &verb);
   // Search acts on the currently visible editor, supplied by Editor
   // through the activeDocument/activeCursor/setActiveCursor callbacks
   // below. Office never decides which page is showing; without those
