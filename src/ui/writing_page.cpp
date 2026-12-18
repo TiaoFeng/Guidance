@@ -494,7 +494,7 @@ void WritingPage::applyMonoSpacingBlocks(bool force) {
     auto *doc = document();
     if (applyingDerivedState || !doc)
       return;
-    applyingDerivedState = true;
+    DerivedStateGuard guard(this);
     QList<int> processed;
     QList<MonoChange> changes;
     const bool full =
@@ -552,7 +552,6 @@ void WritingPage::applyMonoSpacingBlocks(bool force) {
     monoTrackingValid = true;
     monoKnownBlockCount = doc->blockCount();
     monoSawContentsChange = false;
-    applyingDerivedState = false;
     viewport()->update();
   }
 
@@ -620,12 +619,12 @@ void WritingPage::setSideLayout(int maxWidth, int minMargin) {
     updateSideMargins();
     // Viewport-width sync is derived state, like in resizeEvent:
     // it must not leave an undo step or a dirty mark behind.
-    const bool wasApplyingDerivedState = applyingDerivedState;
-    applyingDerivedState = true;
-    applyWithoutUndo(document(), [&] {
-      document()->setTextWidth(viewport()->width());
-    });
-    applyingDerivedState = wasApplyingDerivedState;
+    {
+      DerivedStateGuard guard(this);
+      applyWithoutUndo(document(), [&] {
+        document()->setTextWidth(viewport()->width());
+      });
+    }
     fitLargeImages();
     fitTablesToWidth();
     scheduleMonoApply();
@@ -738,15 +737,23 @@ void WritingPage::fitLargeImages() {
     }
     if (changes.isEmpty())
       return;
+    // Automatic fitting is display-derived state (the wanted
+    // properties remember the original size): it must not leave
+    // an undo step, a dirty mark, or an edited() callback behind.
+    // A manual resize by the user goes through its own edit block
+    // in resizeImageTo() and stays undoable.
     fittingImages = true;
-    QTextCursor edit(doc);
-    edit.beginEditBlock();
-    for (const auto &change : changes) {
-      edit.setPosition(change.from);
-      edit.setPosition(change.to, QTextCursor::KeepAnchor);
-      edit.setCharFormat(change.format);
-    }
-    edit.endEditBlock();
+    DerivedStateGuard guard(this);
+    applyWithoutUndo(doc, [&] {
+      QTextCursor edit(doc);
+      edit.beginEditBlock();
+      for (const auto &change : changes) {
+        edit.setPosition(change.from);
+        edit.setPosition(change.to, QTextCursor::KeepAnchor);
+        edit.setCharFormat(change.format);
+      }
+      edit.endEditBlock();
+    });
     fittingImages = false;
     viewport()->update();
   }
@@ -760,7 +767,7 @@ void WritingPage::fitTablesToWidth() {
     const int available = qRound(doc->textWidth());
     if (available <= 0)
       return;
-    applyingDerivedState = true;
+    DerivedStateGuard guard(this);
     applyWithoutUndo(doc, [&] {
       for (auto *table : Markdown::tables(doc)) {
         QList<QTextLength> original = Markdown::originalConstraints(table);
@@ -786,7 +793,6 @@ void WritingPage::fitTablesToWidth() {
           Markdown::applyConstraints(table, desired);
       }
     });
-    applyingDerivedState = false;
     viewport()->update();
   }
 
@@ -834,6 +840,7 @@ void WritingPage::copyRich() {
     // does it again for its own clone).
     Markdown::stripMonoSpacing(copy.get());
     Markdown::restoreTableWidths(copy.get());
+    Markdown::restoreImageSizes(copy.get());
     {
       QTextCursor whole(copy.get());
       whole.setPosition(0);
@@ -1275,8 +1282,14 @@ void WritingPage::updateScrollPastEnd() {
     if (qAbs(format.bottomMargin() - extra) <= 0.5)
       return;
     format.setBottomMargin(extra);
+    // The extra scroll room is derived view state: writing the
+    // root frame format must not leave a GroupFormatChange undo
+    // step, a dirty mark, or an edited() callback behind.
     adjustingScrollMargin = true;
-    document()->rootFrame()->setFrameFormat(format);
+    DerivedStateGuard guard(this);
+    applyWithoutUndo(document(), [&] {
+      document()->rootFrame()->setFrameFormat(format);
+    });
     adjustingScrollMargin = false;
   }
 
@@ -1290,14 +1303,14 @@ void WritingPage::resizeEvent(QResizeEvent *event) {
     // margins/base/sync segment as derived state. A nested
     // resizeEvent triggered from inside it sees the flag already
     // set and restores it on the way out.
-    const bool wasApplyingDerivedState = applyingDerivedState;
-    applyingDerivedState = true;
-    applyWithoutUndo(document(), [&] {
-      updateSideMargins();
-      QTextEdit::resizeEvent(event);
-      document()->setTextWidth(viewport()->width());
-    });
-    applyingDerivedState = wasApplyingDerivedState;
+    {
+      DerivedStateGuard guard(this);
+      applyWithoutUndo(document(), [&] {
+        updateSideMargins();
+        QTextEdit::resizeEvent(event);
+        document()->setTextWidth(viewport()->width());
+      });
+    }
     fitLargeImages();
     fitTablesToWidth();
     scheduleMonoApply();

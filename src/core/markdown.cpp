@@ -128,6 +128,57 @@ void restoreTableWidths(QTextDocument *doc) {
   }
 }
 
+void restoreImageSizes(QTextDocument *doc) {
+  if (!doc)
+    return;
+  struct Change {
+    int from, to;
+    QTextCharFormat format;
+  };
+  QList<Change> changes;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      auto img = frag.charFormat().toImageFormat();
+      if (!frag.charFormat().isImageFormat() ||
+          (!img.hasProperty(ImageMeta::WantedWidth) &&
+           !img.hasProperty(ImageMeta::WantedHeight)))
+        continue;
+      if (img.hasProperty(ImageMeta::WantedWidth) &&
+          img.hasProperty(ImageMeta::WantedHeight)) {
+        const double wantedW =
+            img.property(ImageMeta::WantedWidth).toDouble();
+        const double wantedH =
+            img.property(ImageMeta::WantedHeight).toDouble();
+        // Same bounds read() enforces for stored wanted sizes
+        // (16384 = RichDocument::kMaxImageDimension, the decode
+        // dimension bound; kept a literal here because markdown.h
+        // sits below document.h in the layering).
+        if (std::isfinite(wantedW) && std::isfinite(wantedH) &&
+            wantedW >= 1 && wantedH >= 1 && wantedW <= 16384 &&
+            wantedH <= 16384) {
+          img.setWidth(wantedW);
+          img.setHeight(wantedH);
+        }
+      }
+      img.clearProperty(ImageMeta::WantedWidth);
+      img.clearProperty(ImageMeta::WantedHeight);
+      changes.append(
+          {frag.position(), frag.position() + frag.length(), img});
+    }
+  }
+  if (changes.isEmpty())
+    return;
+  QTextCursor cursor(doc);
+  cursor.beginEditBlock();
+  for (const auto &change : changes) {
+    cursor.setPosition(change.from);
+    cursor.setPosition(change.to, QTextCursor::KeepAnchor);
+    cursor.setCharFormat(change.format);
+  }
+  cursor.endEditBlock();
+}
+
 void layoutTable(QTextTable *table, const QList<int> &widths,
                         int padding) {
   auto f = table->format();
@@ -461,10 +512,26 @@ QString write(QTextDocument *doc) {
         auto img = f.toImageFormat();
         QString alt = img.stringProperty(QTextFormat::ImageAltText);
         alt.replace(']', "&#93;").replace('|', "&#124;");
-        if (img.width() > 0) {
-          alt += "|" + QString::number(qRound(img.width()));
-          if (img.height() > 0)
-            alt += "x" + QString::number(qRound(img.height()));
+        // Stored dimensions win over the display-fitted ones,
+        // exactly like storedWidths() for tables: a narrow-window
+        // compression must not shrink what gets saved.
+        double storedW = img.width(), storedH = img.height();
+        if (img.hasProperty(ImageMeta::WantedWidth) &&
+            img.hasProperty(ImageMeta::WantedHeight)) {
+          const double wantedW =
+              img.property(ImageMeta::WantedWidth).toDouble();
+          const double wantedH =
+              img.property(ImageMeta::WantedHeight).toDouble();
+          if (std::isfinite(wantedW) && std::isfinite(wantedH) &&
+              wantedW > 0 && wantedH > 0) {
+            storedW = wantedW;
+            storedH = wantedH;
+          }
+        }
+        if (storedW > 0) {
+          alt += "|" + QString::number(qRound(storedW));
+          if (storedH > 0)
+            alt += "x" + QString::number(qRound(storedH));
         }
         value = "![" + alt + "](" +
                 encodeMarkdownImageDestination(img.name()) + ")";
@@ -490,10 +557,12 @@ QString write(QTextDocument *doc) {
     // future Qt writer change.
     std::unique_ptr<QTextDocument> copy(doc->clone());
     stripMonoSpacing(copy.get());
+    restoreImageSizes(copy.get());
     result = copy->toMarkdown();
   } else {
     std::unique_ptr<QTextDocument> copy(doc->clone());
     stripMonoSpacing(copy.get());
+    restoreImageSizes(copy.get());
     QTextCursor c(copy.get());
     QString prefix = QChar(0xe000);
     const auto raw = doc->toRawText();

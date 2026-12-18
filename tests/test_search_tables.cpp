@@ -540,6 +540,11 @@ private slots:
       QVERIFY(trigger(QStringLiteral("删行")));
       QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
     }
+    // The insert/delete cycles are real user edits: their
+    // debounced edited() must be pending (deliver it through the
+    // synchronous flush instead of depending on the 120 ms timer
+    // firing inside this synchronous loop).
+    QVERIFY(editor.flushPendingEdits());
     QVERIFY(!edited.isEmpty());
     QVERIFY(Markdown::write(doc).contains(
         QStringLiteral("[5,100,200,300]")));
@@ -743,6 +748,104 @@ private slots:
     QVERIFY(edited.isEmpty());
     QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
              QList<int>({wideAvailable, wideAvailable}));
+
+    // Height changes move the derived scroll-past-end margin, and
+    // combined width+height changes refit the tables: none of it
+    // may add an undo step, dirty the document, or fire edited().
+    editor.resize(500, 400);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+
+    editor.resize(1200, 900);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+  }
+
+
+
+  void imageFittingDoesNotDirtyUndoOrEditedAndSavesOriginalSize() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage wide(1600, 800, QImage::Format_ARGB32);
+    wide.fill(Qt::green);
+    QVERIFY(wide.save(QDir(dir.path()).filePath("assets/wide.png"), "PNG"));
+
+    Editor editor;
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    editor.load(QStringLiteral("![x|1600x800](assets/wide.png)\n"),
+                QString());
+    QCoreApplication::processEvents();
+    const auto imageFormat = [doc] {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const auto format = it.fragment().charFormat();
+          if (format.isImageFormat())
+            return format.toImageFormat();
+        }
+      return QTextImageFormat();
+    };
+    // The 1600px image is fitted to the narrower window on load,
+    // with its original size remembered in the wanted properties.
+    QVERIFY(qRound(doc->textWidth()) < 1600);
+    QCOMPARE(qRound(imageFormat().width()),
+             qRound(doc->textWidth()));
+    QCOMPARE(imageFormat().property(ImageMeta::WantedWidth).toDouble(),
+             1600.0);
+    QCOMPARE(imageFormat().property(ImageMeta::WantedHeight).toDouble(),
+             800.0);
+    const int stepsAfterLoad = doc->availableUndoSteps();
+    const bool modifiedAfterLoad = doc->isModified();
+    const double displayAtWide = imageFormat().width();
+    edited.clear();
+
+    // Narrowing (both dimensions) refits the display only: no
+    // undo step, no dirty mark, no edited() callback.
+    editor.resize(500, 400);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+    QVERIFY(imageFormat().width() < displayAtWide);
+    const double displayAtNarrow = imageFormat().width();
+
+    // Widening past the original size restores it exactly.
+    editor.resize(2800, 900);
+    QCoreApplication::processEvents();
+    QCOMPARE(qRound(imageFormat().width()), 1600);
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+
+    // Back at a narrow width the live document stays fitted, but
+    // both serializers write the original size, and writing does
+    // not disturb the live display state.
+    editor.resize(500, 400);
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), displayAtNarrow);
+    const QString markdown = Markdown::write(doc);
+    QVERIFY(markdown.contains(QStringLiteral("|1600x800]")));
+    const QString rich = RichDocument::write(doc);
+    QVERIFY(rich.contains(QStringLiteral("width=\"1600\"")));
+    QVERIFY(rich.contains(QStringLiteral("height=\"800\"")));
+    QCOMPARE(imageFormat().width(), displayAtNarrow);
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
   }
 
 

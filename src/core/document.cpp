@@ -190,8 +190,10 @@ QString write(QTextDocument *doc) {
   }
   // The HTML carries the table widths, so restore the original
   // (stored) widths on the clone before writing: display-only
-  // fitting must never shrink what gets saved.
+  // fitting must never shrink what gets saved. Image sizes get
+  // the same restore-and-clear treatment.
   Markdown::restoreTableWidths(htmlDoc.get());
+  Markdown::restoreImageSizes(htmlDoc.get());
   QString html = htmlDoc->toHtml();
   // Drop Qt's body font attributes (the editor re-supplies them on
   // load), but keep whitespace preservation on the stored body

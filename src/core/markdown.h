@@ -76,6 +76,15 @@ void applyConstraints(QTextTable *table,
 // Restore every table's original widths on the given document
 // (a clone, before serializing or exporting it).
 void restoreTableWidths(QTextDocument *doc);
+// Restore every image's original size on the given document
+// (a clone, before serializing or exporting it): images carrying
+// the derived WantedWidth/WantedHeight display-fit properties go
+// back to those dimensions and the properties are cleared, the
+// same rule restoreTableWidths applies to tables. Images whose
+// wanted pair is missing or malformed keep their current size;
+// the properties are cleared either way so derived display state
+// never reaches a saved or exported document.
+void restoreImageSizes(QTextDocument *doc);
 void layoutTable(QTextTable *table, const QList<int> &widths,
                         int padding);
 QList<int> widths(QTextTable *table);
