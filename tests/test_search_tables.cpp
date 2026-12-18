@@ -850,6 +850,102 @@ private slots:
 
 
 
+  void tableDialogChoicePreservesStoredWidthsWhenUnchanged() {
+    // A fitted (display-compressed) table whose dialog is
+    // confirmed without changes must keep its stored original
+    // widths byte-for-byte and gain no undo step; real changes
+    // build on the stored widths, never the fitted ones.
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                   "<!--guidance-tables:[[5,800,600]]-->\n");
+    QCOMPARE(Markdown::tables(&doc).size(), 1);
+    auto *table = Markdown::tables(&doc).at(0);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({800, 600}));
+    // Markdown::read lays out from the sizes comment but leaves
+    // original-constraint adoption to the page's fitting pass;
+    // record the originals the way that pass does, then simulate
+    // the fitted display state.
+    Markdown::setOriginalConstraints(
+        table, Markdown::constraintsFromWidths({800, 600}, 2));
+    Markdown::applyConstraints(
+        table, Markdown::constraintsFromWidths({100, 90}, 2));
+    QCOMPARE(Markdown::widths(table), QList<int>({100, 90}));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({800, 600}));
+    const int stepsBefore = doc.availableUndoSteps();
+
+    QTextCursor cursor(&doc);
+    // Unchanged choice (the dialog opens on stored widths):
+    QVERIFY(!Formatting::applyTableChoice(cursor, table, 2, 2, 800, 5,
+                                          0, 800, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({800, 600}));
+    QCOMPARE(Markdown::widths(table), QList<int>({100, 90}));
+    QCOMPARE(doc.availableUndoSteps(), stepsBefore);
+
+    // Uniform width change: every column takes the new width as
+    // its stored original.
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 2, 400, 5,
+                                         0, 800, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 400}));
+
+    // Current-column-only change touches only that column.
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 2, 400, 5,
+                                         1, 250, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 250}));
+
+    // Padding-only change is a real change but keeps the widths.
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 2, 400, 9,
+                                         1, 250, 30));
+    QCOMPARE(table->format().cellPadding(), 9.0);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 250}));
+
+    // Adding a column pads with the uniform width on the stored
+    // scale; dropping it again truncates to the surviving columns.
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 3, 400, 9,
+                                         1, 250, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 250, 400}));
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 2, 400, 9,
+                                         1, 250, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 250}));
+
+    // The same guarantee inside a live fitted Editor document:
+    // an unchanged choice changes nothing at all.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *edoc = richDocumentOf(editor);
+    QVERIFY(edoc);
+    const int wideAvailable = qRound(edoc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                               "<!--guidance-tables:[[5,%1,%1]]-->\n")
+                    .arg(wideAvailable),
+                QString());
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    auto *etable = Markdown::tables(edoc).at(0);
+    QVERIFY(etable);
+    QCOMPARE(Markdown::storedWidths(etable),
+             QList<int>({wideAvailable, wideAvailable}));
+    QVERIFY(Markdown::widths(etable).at(0) < wideAvailable);
+    const int editorSteps = edoc->availableUndoSteps();
+    QTextCursor ecursor(etable->cellAt(0, 0).firstCursorPosition());
+    QVERIFY(!Formatting::applyTableChoice(
+        ecursor, etable, 2, 2, wideAvailable, 5, 0, wideAvailable, 30));
+    QCOMPARE(Markdown::storedWidths(etable),
+             QList<int>({wideAvailable, wideAvailable}));
+    QCOMPARE(edoc->availableUndoSteps(), editorSteps);
+  }
+
+
+
   void tableDragInFittedStateKeepsOriginalScale() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
