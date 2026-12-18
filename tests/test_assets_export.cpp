@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include <QAbstractTextDocumentLayout>
 #include <QPrinter>
 #include <QtTest>
 
@@ -630,6 +631,473 @@ private slots:
   }
 
 
+
+  void fitOutputDocumentToPageFitsTablesAndClearsScrollMargins() {
+    QTextDocument doc;
+    {
+      auto format = doc.rootFrame()->frameFormat();
+      format.setLeftMargin(7);
+      format.setRightMargin(9);
+      format.setTopMargin(3);
+      format.setBottomMargin(800);
+      doc.rootFrame()->setFrameFormat(format);
+    }
+    QTextCursor cursor(&doc);
+    cursor.insertText(QStringLiteral("intro\n"));
+    auto *fixedTable = cursor.insertTable(2, 2);
+    Markdown::layoutTable(fixedTable, {100, 80}, 5);
+    Markdown::setOriginalConstraints(
+        fixedTable, Markdown::constraintsFromWidths({1200, 600}, 2));
+
+    cursor = QTextCursor(&doc);
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertBlock();
+    auto *mixed = cursor.insertTable(2, 2);
+    Markdown::layoutTable(mixed, {150, 80}, 5);
+    Markdown::setOriginalConstraints(mixed,
+                                     Markdown::constraintsFromWidths({900, 0}, 2));
+
+    cursor = QTextCursor(&doc);
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertBlock();
+    auto *percentage = cursor.insertTable(2, 2);
+    Markdown::layoutTable(percentage, {100, 100}, 5);
+    const QList<QTextLength> percentOriginal{
+        QTextLength(QTextLength::PercentageLength, 80),
+        QTextLength(QTextLength::PercentageLength, 80)};
+    Markdown::setOriginalConstraints(percentage, percentOriginal);
+    Markdown::applyConstraints(percentage,
+                               Markdown::constraintsFromWidths({100, 100}, 2));
+
+    cursor = QTextCursor(&doc);
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertBlock();
+    auto *smallTable = cursor.insertTable(1, 2);
+    Markdown::layoutTable(smallTable, {100, 80}, 5);
+    Markdown::setOriginalConstraints(
+        smallTable, Markdown::constraintsFromWidths({100, 80}, 2));
+
+    auto outputClone = prepareOutputDocument(&doc);
+    QVERIFY(outputClone);
+    // Serialization preparation alone keeps the stored originals and
+    // the scroll margin: the page-fitting pass is separate.
+    QCOMPARE(outputClone->rootFrame()->frameFormat().topMargin(), 3.0);
+    QCOMPARE(outputClone->rootFrame()->frameFormat().bottomMargin(), 800.0);
+    QCOMPARE(outputClone->rootFrame()->frameFormat().leftMargin(), 7.0);
+    QCOMPARE(outputClone->rootFrame()->frameFormat().rightMargin(), 9.0);
+    auto outputTables = Markdown::tables(outputClone.get());
+    QCOMPARE(outputTables.size(), 4);
+    QCOMPARE(Markdown::widths(outputTables.at(0)), QList<int>({1200, 600}));
+    QCOMPARE(Markdown::widths(outputTables.at(1)), QList<int>({900, 0}));
+    QCOMPARE(Markdown::widths(outputTables.at(2)), QList<int>({0, 0}));
+    QCOMPARE(Markdown::widths(outputTables.at(3)), QList<int>({100, 80}));
+
+    const double pageWidth = 500.0;
+    fitOutputDocumentToPage(outputClone.get(), pageWidth);
+    QCOMPARE(outputClone->rootFrame()->frameFormat().topMargin(), 0.0);
+    QCOMPARE(outputClone->rootFrame()->frameFormat().bottomMargin(), 0.0);
+    QCOMPARE(outputClone->rootFrame()->frameFormat().leftMargin(), 7.0);
+    QCOMPARE(outputClone->rootFrame()->frameFormat().rightMargin(), 9.0);
+
+    // The live document was never mutated by preparation or fitting.
+    QCOMPARE(Markdown::widths(fixedTable), QList<int>({100, 80}));
+    QCOMPARE(Markdown::widths(mixed), QList<int>({150, 80}));
+    QCOMPARE(Markdown::widths(percentage), QList<int>({100, 100}));
+    QCOMPARE(Markdown::widths(smallTable), QList<int>({100, 80}));
+
+    auto checkFitted = [pageWidth](QTextTable *table, const QList<QTextLength> &original,
+                           int columns) {
+      const auto constraints = table->format().columnWidthConstraints();
+      QCOMPARE(constraints.size(), columns);
+      for (const auto &length : constraints)
+        QCOMPARE(length.type(), QTextLength::FixedLength);
+      const QList<int> widths = Markdown::widths(table);
+      QCOMPARE(widths.size(), columns);
+      qint64 sum = 0;
+      for (int width : widths) {
+        QVERIFY(width >= 1);
+        sum += width;
+      }
+      // layoutTable(): border 1, cell spacing 0, zero frame margins/
+      // padding -> Qt adds 2*(columns+1) around the column widths.
+      const double overhead = 2.0 * double(columns + 1);
+      QVERIFY2(double(sum) + overhead <= pageWidth + 0.5,
+               qPrintable(QStringLiteral("sum %1 overhead %2 page %3")
+                              .arg(sum)
+                              .arg(overhead)
+                              .arg(pageWidth)));
+      QCOMPARE(Markdown::originalConstraints(table).size(), original.size());
+      for (int i = 0; i < original.size(); ++i) {
+        QCOMPARE(Markdown::originalConstraints(table).at(i).type(),
+                 original.at(i).type());
+        QCOMPARE(Markdown::originalConstraints(table).at(i).rawValue(),
+                 original.at(i).rawValue());
+      }
+    };
+    checkFitted(outputTables.at(0),
+                Markdown::constraintsFromWidths({1200, 600}, 2), 2);
+    checkFitted(outputTables.at(1),
+                Markdown::constraintsFromWidths({900, 0}, 2), 2);
+    checkFitted(outputTables.at(2), percentOriginal, 2);
+    // A small fitting table stays at its stored constraints.
+    QCOMPARE(Markdown::widths(outputTables.at(3)), QList<int>({100, 80}));
+
+    const QList<int> fixedWidths = Markdown::widths(outputTables.at(0));
+    QVERIFY(fixedWidths.at(0) > fixedWidths.at(1));
+    QVERIFY(qAbs(double(fixedWidths.at(0)) /
+                     double(fixedWidths.at(1)) -
+                 2.0) < 0.15);
+    const QList<int> pctWidths = Markdown::widths(outputTables.at(2));
+    QVERIFY(qAbs(pctWidths.at(0) - pctWidths.at(1)) <= 1);
+
+    // Layout proxy: the fitted clones' tables stay within the page
+    // content width and a single page holds the whole content.
+    outputClone->setDocumentMargin(0.0);
+    outputClone->setPageSize(QSizeF(pageWidth, 4000));
+    QCOMPARE(outputClone->pageCount(), 1);
+    auto *layout = outputClone->documentLayout();
+    for (auto *table : Markdown::tables(outputClone.get())) {
+      const QRectF bounds = layout->frameBoundingRect(table);
+      QVERIFY2(bounds.width() <= pageWidth + 1.0,
+               qPrintable(QStringLiteral("table width %1 page %2")
+                              .arg(bounds.width())
+                              .arg(pageWidth)));
+    }
+  }
+
+  void fitOutputDocumentToPageCompressesExtremeColumnCounts() {
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    const int columns = 40;
+    auto *table = cursor.insertTable(1, columns);
+    QList<int> wide;
+    for (int i = 0; i < columns; ++i)
+      wide << 4000;
+    Markdown::layoutTable(table, wide, 0);
+    Markdown::setOriginalConstraints(
+        table, Markdown::constraintsFromWidths(wide, columns));
+
+    auto outputClone = prepareOutputDocument(&doc);
+    QVERIFY(outputClone);
+    fitOutputDocumentToPage(outputClone.get(), 500.0);
+    auto *fitted = Markdown::tables(outputClone.get()).at(0);
+    const QList<int> widths = Markdown::widths(fitted);
+    QCOMPARE(widths.size(), columns);
+    qint64 sum = 0;
+    for (int width : widths) {
+      QVERIFY(width >= 1);
+      sum += width;
+    }
+    const double overhead = 2.0 * double(columns + 1);
+    QVERIFY2(double(sum) + overhead <= 500.5,
+             qPrintable(QStringLiteral("sum %1 overhead %2")
+                            .arg(sum)
+                            .arg(overhead)));
+    const QList<int> stored = Markdown::storedWidths(fitted);
+    QCOMPARE(stored.size(), columns);
+    QCOMPARE(stored.first(), 4000);
+    QCOMPARE(stored.last(), 4000);
+
+    outputClone->setDocumentMargin(0.0);
+    outputClone->setPageSize(QSizeF(500, 2000));
+    const QRectF bounds =
+        outputClone->documentLayout()->frameBoundingRect(fitted);
+    QVERIFY2(bounds.width() <= 501.0,
+             qPrintable(QString::number(bounds.width())));
+  }
+
+  void fitOutputDocumentToPageFitsImagesAndPreservesMetadata() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    auto saveImage = [&dir](const QString &name, int width, int height) {
+      QImage image(width, height, QImage::Format_ARGB32);
+      image.fill(Qt::green);
+      return image.save(QDir(dir.path()).filePath(name), "PNG");
+    };
+    QVERIFY(saveImage(QStringLiteral("assets/wide.png"), 8, 8));
+    QVERIFY(saveImage(QStringLiteral("assets/small.png"), 100, 50));
+    QVERIFY(saveImage(QStringLiteral("assets/large.png"), 1600, 800));
+
+    auto addImage = [](QTextCursor &cursor, const QString &name,
+                       double width, double height, const QString &alt,
+                       const QString &original = {}, double rotation = 0.0,
+                       bool wanted = false) {
+      QTextImageFormat format;
+      format.setName(name);
+      if (width > 0) {
+        format.setWidth(wanted ? 100.0 : width);
+        if (wanted)
+          format.setProperty(ZoomMeta::ImageWidth, width);
+      }
+      if (height > 0) {
+        format.setHeight(wanted ? 50.0 : height);
+        if (wanted)
+          format.setProperty(ZoomMeta::ImageHeight, height);
+      }
+      format.setProperty(QTextFormat::ImageAltText, alt);
+      if (!original.isEmpty())
+        format.setProperty(ImageMeta::Original, original);
+      if (rotation != 0.0)
+        format.setProperty(ImageMeta::Rotation, rotation);
+      if (wanted) {
+        format.setProperty(ImageMeta::WantedWidth, width);
+        format.setProperty(ImageMeta::WantedHeight, height);
+      }
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    };
+    auto formatsByAlt = [](QTextDocument *document) {
+      QHash<QString, QTextImageFormat> result;
+      for (auto block = document->begin(); block.isValid(); block = block.next())
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const auto format = it.fragment().charFormat();
+          if (!format.isImageFormat())
+            continue;
+          const auto image = format.toImageFormat();
+          const QString alt =
+              image.stringProperty(QTextFormat::ImageAltText);
+          if (!alt.isEmpty())
+            result.insert(alt, image);
+        }
+      return result;
+    };
+
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    cursor.insertText(QStringLiteral("images:\n"));
+    addImage(cursor, QStringLiteral("assets/wide.png"), 1200, 600,
+             QStringLiteral("wide"), QStringLiteral("assets/orig.png"), 90.0,
+             true);
+    cursor.insertBlock();
+    addImage(cursor, QStringLiteral("assets/small.png"), 0, 0,
+             QStringLiteral("small"));
+    cursor.insertBlock();
+    addImage(cursor, QStringLiteral("assets/large.png"), 0, 0,
+             QStringLiteral("large"));
+    cursor.insertBlock();
+    addImage(cursor, QStringLiteral("assets/wide.png"), 50, 40,
+             QStringLiteral("explicit-small"));
+
+    cursor = QTextCursor(&doc);
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertBlock();
+    auto *cellTable = cursor.insertTable(1, 1);
+    Markdown::layoutTable(cellTable, {300}, 5);
+    Markdown::setOriginalConstraints(
+        cellTable, Markdown::constraintsFromWidths({300}, 1));
+    {
+      QTextCursor cellCursor =
+          cellTable->cellAt(0, 0).firstCursorPosition();
+      addImage(cellCursor, QStringLiteral("assets/large.png"), 0, 0,
+               QStringLiteral("cell-normal"));
+    }
+
+    cursor = QTextCursor(&doc);
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertBlock();
+    auto *wideCellTable = cursor.insertTable(1, 1);
+    Markdown::layoutTable(wideCellTable, {800}, 5);
+    Markdown::setOriginalConstraints(
+        wideCellTable, Markdown::constraintsFromWidths({800}, 1));
+    {
+      QTextCursor cellCursor =
+          wideCellTable->cellAt(0, 0).firstCursorPosition();
+      addImage(cellCursor, QStringLiteral("assets/large.png"), 0, 0,
+               QStringLiteral("cell-wide"));
+    }
+
+    const auto liveBefore = formatsByAlt(&doc);
+    auto outputClone = prepareOutputDocument(&doc);
+    QVERIFY(outputClone);
+    fitOutputDocumentToPage(outputClone.get(), 500.0);
+    const auto fitted = formatsByAlt(outputClone.get());
+    const auto liveAfter = formatsByAlt(&doc);
+
+    QCOMPARE(liveAfter.value(QStringLiteral("wide")).width(),
+             liveBefore.value(QStringLiteral("wide")).width());
+    QCOMPARE(liveAfter.value(QStringLiteral("large")).width(), 0.0);
+    QCOMPARE(liveAfter.value(QStringLiteral("cell-wide")).width(), 0.0);
+
+    const auto wide = fitted.value(QStringLiteral("wide"));
+    QVERIFY(wide.width() <= 500.0 + 0.01);
+    QVERIFY(qAbs(wide.width() - 500.0) < 0.01);
+    QVERIFY(qAbs(wide.height() - 250.0) < 0.01);
+    QCOMPARE(wide.stringProperty(QTextFormat::ImageAltText),
+             QStringLiteral("wide"));
+    QCOMPARE(wide.property(ImageMeta::Original).toString(),
+             QStringLiteral("assets/orig.png"));
+    QCOMPARE(wide.property(ImageMeta::Rotation).toDouble(), 90.0);
+    QVERIFY(!wide.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!wide.hasProperty(ImageMeta::WantedHeight));
+    QVERIFY(!wide.hasProperty(ZoomMeta::ImageWidth));
+    QVERIFY(!wide.hasProperty(ZoomMeta::ImageHeight));
+    QVERIFY(!wide.hasProperty(ZoomMeta::NaturalImage));
+
+    const auto smallImage = fitted.value(QStringLiteral("small"));
+    QCOMPARE(smallImage.width(), 0.0);
+    QCOMPARE(smallImage.height(), 0.0);
+    const auto large = fitted.value(QStringLiteral("large"));
+    QVERIFY(qAbs(large.width() - 500.0) < 0.01);
+    QVERIFY(qAbs(large.height() - 250.0) < 0.01);
+    const auto explicitSmall =
+        fitted.value(QStringLiteral("explicit-small"));
+    QCOMPARE(explicitSmall.width(), 50.0);
+    QCOMPARE(explicitSmall.height(), 40.0);
+
+    // Natural image in a 300px cell: column 300 minus cell padding
+    // 2*5 and right border 1 -> 289.
+    const auto cellNormal = fitted.value(QStringLiteral("cell-normal"));
+    QVERIFY(qAbs(cellNormal.width() - 289.0) < 0.01);
+    QVERIFY(qAbs(cellNormal.height() - 144.5) < 0.01);
+    // Table column 800 on a 500px page fits to 500-4=496; the image
+    // inside gets 496 - 2*5 - 1 = 485.
+    const auto cellWide = fitted.value(QStringLiteral("cell-wide"));
+    QVERIFY(qAbs(cellWide.width() - 485.0) < 0.01);
+    QVERIFY(qAbs(cellWide.height() - 242.5) < 0.01);
+    const auto outputTables = Markdown::tables(outputClone.get());
+    QCOMPARE(Markdown::widths(outputTables.at(1)), QList<int>({496}));
+
+    QVERIFY(outputClone->resource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/large.png")))
+                .isValid());
+
+    // A width-0 image with no resolvable intrinsic size stays
+    // untouched.
+    QTextDocument missing;
+    QTextCursor missingCursor(&missing);
+    QTextImageFormat missingFormat;
+    missingFormat.setName(QStringLiteral("assets/missing.png"));
+    missingCursor.insertImage(missingFormat);
+    fitOutputDocumentToPage(&missing, 200.0);
+    for (auto it = missing.begin().begin(); !it.atEnd(); ++it) {
+      const auto format = it.fragment().charFormat();
+      if (!format.isImageFormat())
+        continue;
+      QCOMPARE(format.toImageFormat().width(), 0.0);
+      QCOMPARE(format.toImageFormat().height(), 0.0);
+    }
+  }
+
+  void pagedOutputHelperFitsPdfAndGeometry() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage photo(8, 8, QImage::Format_ARGB32);
+    photo.fill(Qt::blue);
+    QVERIFY(photo.save(QDir(dir.path()).filePath("assets/photo.png"), "PNG"));
+
+    QPrinter pdf(QPrinter::HighResolution);
+    pdf.setOutputFormat(QPrinter::PdfFormat);
+    const QRect paint =
+        pdf.pageLayout().paintRectPixels(pdf.resolution());
+    QVERIFY(paint.width() > 0);
+    const double expected =
+        double(paint.width()) * 96.0 / double(pdf.resolution()) -
+        2.0 * double(int((2.0 / 2.54) * 96.0));
+    const double contentWidth = printableContentWidthDocUnits(pdf);
+    QVERIFY(contentWidth > 0.0);
+    QVERIFY(qAbs(contentWidth - expected) < 1e-6);
+    QVERIFY(qAbs(printableContentWidthDocUnits(pdf.pageLayout(),
+                                               pdf.resolution()) -
+                 contentWidth) < 1e-6);
+    const double contentPoints = contentWidth * 72.0 / 96.0;
+    QVERIFY2(contentPoints > 350.0 && contentPoints < 550.0,
+             qPrintable(QString::number(contentPoints)));
+
+    QTextDocument doc;
+    {
+      auto format = doc.rootFrame()->frameFormat();
+      format.setTopMargin(50);
+      format.setBottomMargin(900);
+      doc.rootFrame()->setFrameFormat(format);
+    }
+    QTextCursor cursor(&doc);
+    cursor.insertText(QStringLiteral("Paged export text\n"));
+    auto *table = cursor.insertTable(2, 2);
+    Markdown::layoutTable(table, {1200, 800}, 5);
+    Markdown::setOriginalConstraints(
+        table, Markdown::constraintsFromWidths({1200, 800}, 2));
+    QTextCursor end(&doc);
+    end.movePosition(QTextCursor::End);
+    end.insertBlock();
+    QTextImageFormat image;
+    image.setName(QStringLiteral("assets/photo.png"));
+    image.setWidth(1200);
+    image.setHeight(600);
+    image.setProperty(QTextFormat::ImageAltText, QStringLiteral("photo"));
+    end.insertImage(image);
+
+    auto outputClone = prepareOutputDocument(&doc);
+    QVERIFY(outputClone);
+    fitOutputDocumentToPage(outputClone.get(), contentWidth);
+    QCOMPARE(outputClone->rootFrame()->frameFormat().topMargin(), 0.0);
+    QCOMPARE(outputClone->rootFrame()->frameFormat().bottomMargin(), 0.0);
+    auto *fittedTable = Markdown::tables(outputClone.get()).at(0);
+    const QList<int> widths = Markdown::widths(fittedTable);
+    qint64 widthSum = 0;
+    for (int width : widths)
+      widthSum += width;
+    QVERIFY2(double(widthSum) + 6.0 <= contentWidth + 0.5,
+             qPrintable(QStringLiteral("sum %1 width %2")
+                            .arg(widthSum)
+                            .arg(contentWidth)));
+    for (auto block = outputClone->begin(); block.isValid(); block = block.next())
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        const auto fittedImage = format.toImageFormat();
+        QVERIFY(fittedImage.width() <= contentWidth + 0.01);
+        QVERIFY(qAbs(fittedImage.width() - contentWidth) < 0.01);
+        QVERIFY(qAbs(fittedImage.height() - contentWidth / 2.0) < 0.01);
+      }
+
+    const QString pdfPath = QDir(dir.path()).filePath("paged.pdf");
+    pdf.setOutputFileName(pdfPath);
+    outputClone->print(&pdf);
+    QVERIFY(pdf.printerState() != QPrinter::Error);
+    QFile pdfFile(pdfPath);
+    QVERIFY(pdfFile.open(QIODevice::ReadOnly));
+    const QByteArray pdfBytes = pdfFile.readAll();
+    QVERIFY(pdfBytes.startsWith("%PDF-"));
+    QVERIFY(pdfBytes.size() > 1000);
+    QVERIFY(pdfBytes.contains("/MediaBox"));
+    QVERIFY2(pdfBytes.contains("/Count 1"),
+             "expected a single page without a blank trailing page");
+
+    std::unique_ptr<QTextDocument> proxy(outputClone->clone());
+    proxy->setDocumentMargin(0.0);
+    proxy->setPageSize(QSizeF(contentWidth, contentWidth * 1.5));
+    QCOMPARE(proxy->pageCount(), 1);
+    auto *layout = proxy->documentLayout();
+    auto *proxyTable = Markdown::tables(proxy.get()).at(0);
+    QVERIFY2(layout->frameBoundingRect(proxyTable).width() <=
+                 contentWidth + 1.0,
+             qPrintable(QStringLiteral("table %1 page %2")
+                            .arg(layout->frameBoundingRect(proxyTable).width())
+                            .arg(contentWidth)));
+    QTextBlock imageBlock;
+    for (auto block = proxy->begin(); block.isValid(); block = block.next()) {
+      if (block.text().contains(QChar::ObjectReplacementCharacter)) {
+        imageBlock = block;
+        break;
+      }
+    }
+    QVERIFY(imageBlock.isValid());
+    QVERIFY(imageBlock.layout());
+    QVERIFY(imageBlock.layout()->lineCount() > 0);
+    const QTextLine imageLine = imageBlock.layout()->lineForTextPosition(0);
+    QVERIFY(imageLine.isValid());
+    QVERIFY2(imageLine.naturalTextWidth() <= contentWidth + 1.0,
+             qPrintable(QStringLiteral("image line %1 page %2")
+                            .arg(imageLine.naturalTextWidth())
+                            .arg(contentWidth)));
+  }
 
   void assetCleanupStillFailsOnUntrackedSymlinkWhenSkippingLoaded() {
     QTemporaryDir dir;

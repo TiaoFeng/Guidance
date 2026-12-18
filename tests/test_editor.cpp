@@ -1240,6 +1240,113 @@ private slots:
     }
   }
 
+  void pagedOutputFitsZoomedDocumentAtLogicalSizes() {
+    ZoomPrefsGuard prefsGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 1);
+    preferences().sync();
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage wide(400, 200, QImage::Format_ARGB32);
+    wide.fill(Qt::green);
+    QVERIFY(wide.save(QDir(dir.path()).filePath("assets/wide.png"), "PNG"));
+
+    QTextDocument saved;
+    QFont savedFont = saved.defaultFont();
+    savedFont.setPointSizeF(12.0);
+    saved.setDefaultFont(savedFont);
+    QTextCursor cursor(&saved);
+    cursor.insertText(QStringLiteral("plain "));
+    QTextCharFormat explicitFormat;
+    explicitFormat.setFontPointSize(20);
+    cursor.insertText(QStringLiteral("explicit"), explicitFormat);
+    cursor.insertBlock();
+    cursor.insertText(QStringLiteral("Heading"));
+    cursor.insertBlock();
+    QTextImageFormat savedImage;
+    savedImage.setName(QStringLiteral("assets/wide.png"));
+    savedImage.setWidth(200);
+    savedImage.setHeight(100);
+    cursor.insertImage(savedImage);
+    const QString savedRich = RichDocument::write(&saved);
+
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QString(), savedRich);
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const double factor = 13.0 / 12.0;
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 13.0) < 1e-3);
+    int explicitPos = -1, headingPos = -1, imagePos = -1;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (b.text().contains(QStringLiteral("explicit")))
+        explicitPos =
+            b.position() + b.text().indexOf(QStringLiteral("explicit"));
+      if (b.text() == QStringLiteral("Heading"))
+        headingPos = b.position();
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        if (it.fragment().charFormat().isImageFormat())
+          imagePos = it.fragment().position();
+    }
+    QVERIFY(explicitPos >= 0 && headingPos >= 0 && imagePos >= 0);
+    QAction *headingAction = findEditorAction(editor, QStringLiteral("标题 1"));
+    QVERIFY(headingAction);
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    {
+      QTextCursor headingCursor(doc);
+      headingCursor.setPosition(headingPos);
+      headingCursor.setPosition(headingPos + 7, QTextCursor::KeepAnchor);
+      page->setTextCursor(headingCursor);
+      headingAction->trigger();
+      QCoreApplication::processEvents();
+    }
+    QVERIFY(qAbs(charFormatAt(doc, explicitPos).fontPointSize() -
+                 20.0 * factor) < 1e-3);
+    const double liveHeadingSize = charFormatAt(doc, headingPos).fontPointSize();
+    QVERIFY2(qAbs(liveHeadingSize - 24.0 * factor) < 1e-3,
+             qPrintable(QStringLiteral("heading %1 expected %2")
+                            .arg(liveHeadingSize)
+                            .arg(24.0 * factor)));
+    const auto liveImage =
+        charFormatAt(doc, imagePos).toImageFormat();
+    QVERIFY(qAbs(liveImage.width() - 200.0 * factor) < 1e-2);
+    QVERIFY(qAbs(liveImage.height() - 100.0 * factor) < 1e-2);
+
+    auto cleaned = prepareOutputDocument(doc);
+    QVERIFY(cleaned);
+    fitOutputDocumentToPage(cleaned.get(), 150.0);
+    QCOMPARE(ZoomMeta::factor(cleaned.get()), 1.0);
+    QVERIFY(qAbs(cleaned->defaultFont().pointSizeF() - 12.0) < 1e-3);
+    const auto explicitFmt = charFormatAt(cleaned.get(), explicitPos);
+    QVERIFY(qAbs(explicitFmt.fontPointSize() - 20.0) < 1e-4);
+    QVERIFY(!explicitFmt.hasProperty(ZoomMeta::PointSize));
+    const auto headingFmt = charFormatAt(cleaned.get(), headingPos);
+    QVERIFY(qAbs(headingFmt.fontPointSize() - 24.0) < 1e-4);
+    QVERIFY(!headingFmt.hasProperty(ZoomMeta::PointSize));
+    const auto fittedImage =
+        charFormatAt(cleaned.get(), imagePos).toImageFormat();
+    QVERIFY(qAbs(fittedImage.width() - 150.0) < 1e-2);
+    QVERIFY(qAbs(fittedImage.height() - 75.0) < 1e-2);
+    QVERIFY(!fittedImage.hasProperty(ZoomMeta::ImageWidth));
+    QVERIFY(!fittedImage.hasProperty(ZoomMeta::ImageHeight));
+
+    // The live zoomed document stays untouched by paged fitting.
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 13.0) < 1e-3);
+    QVERIFY(qAbs(ZoomMeta::factor(doc) - factor) < 1e-4);
+    const auto liveAfter =
+        charFormatAt(doc, imagePos).toImageFormat();
+    QVERIFY(qAbs(liveAfter.width() - 200.0 * factor) < 1e-2);
+    QVERIFY(qAbs(liveAfter.height() - 100.0 * factor) < 1e-2);
+  }
+
   void zoomLoadSavedBodyAppliesZoomAndCleansOutputs() {
     ZoomPrefsGuard prefsGuard;
     preferences().setValue("fontSize", 12.0);

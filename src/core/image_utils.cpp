@@ -3,9 +3,12 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QImageReader>
+#include <QPixmap>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QTextTable>
 #include <QTransform>
 #include <QTextCursor>
 #include <QVariant>
@@ -226,6 +229,352 @@ std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
   if (removed)
     *removed = stripped;
   return cleaned;
+}
+
+namespace {
+constexpr double kPagedFitEpsilon = 0.01;
+
+double nonNegativeFinite(double value) {
+  return std::isfinite(value) ? qMax(0.0, value) : 0.0;
+}
+
+int boundedFitColumnWidth(double value) {
+  if (!std::isfinite(value))
+    return 0;
+  return qBound(0, qRound(qBound(0.0, value,
+                                 double(Markdown::kMaxTableColumnWidth))),
+                Markdown::kMaxTableColumnWidth);
+}
+
+double boundedFitPercentage(double value) {
+  if (!std::isfinite(value))
+    return 0.0;
+  return qBound(0.0, value, 100.0);
+}
+
+// Width Qt adds around the column constraints when laying out a
+// QTextTable without border collapse: frame margins/padding plus the
+// per-cell border and spacing Qt repeats on both sides of every
+// column (and once more at the table edges).
+double tableFrameOverhead(const QTextTableFormat &format, int columns) {
+  const double border = nonNegativeFinite(format.border());
+  const double spacing = nonNegativeFinite(format.cellSpacing());
+  const double padding = nonNegativeFinite(format.padding());
+  const double margins =
+      nonNegativeFinite(format.leftMargin()) +
+      nonNegativeFinite(format.rightMargin());
+  const int count = qMax(1, columns);
+  if (format.borderCollapse())
+    return margins + 3.0 * padding + 4.0 * border;
+  return margins + 3.0 * padding +
+         (2.0 * border + spacing) * double(count + 1);
+}
+
+QList<double> resolveColumnWidths(const QList<QTextLength> &constraints,
+                                  int columns, double columnBudget) {
+  QList<double> widths;
+  widths.reserve(columns);
+  for (int i = 0; i < columns; ++i) {
+    const QTextLength length = constraints.value(i);
+    double width = 0.0;
+    if (length.type() == QTextLength::FixedLength) {
+      width = double(boundedFitColumnWidth(length.rawValue()));
+    } else if (length.type() == QTextLength::PercentageLength) {
+      const double pct = boundedFitPercentage(length.rawValue());
+      width = qMax(0.0, columnBudget) * pct / 100.0;
+    }
+    widths << width;
+  }
+  return widths;
+}
+
+QList<int> scaleWidthsToFit(const QList<int> &widths, int target) {
+  const int count = widths.size();
+  if (count <= 0 || target < count)
+    return {};
+  qint64 excessTotal = 0;
+  QList<int> excesses;
+  excesses.reserve(count);
+  for (int width : widths) {
+    const int excess = qMax(0, width - 1);
+    excesses << excess;
+    excessTotal += excess;
+  }
+  const qint64 remaining = qint64(target) - count;
+  QList<int> result;
+  result.reserve(count);
+  qint64 allocated = 0;
+  for (int i = 0; i < count; ++i) {
+    const qint64 extra =
+        excessTotal > 0 ? remaining * excesses.at(i) / excessTotal
+                        : remaining / count;
+    result << int(1 + extra);
+    allocated += 1 + extra;
+  }
+  for (int i = 0, leftover = int(qint64(target) - allocated); leftover > 0;
+       ++i, --leftover)
+    ++result[i % count];
+  return result;
+}
+
+QSize intrinsicOutputImageSize(QTextDocument *doc, const QString &name) {
+  if (!doc || safeAssetRelativePath(name).isEmpty())
+    return {};
+  const QVariant resource =
+      doc->resource(QTextDocument::ImageResource, QUrl(name));
+  if (resource.isValid()) {
+    const QImage image = resource.value<QImage>();
+    if (!image.isNull() &&
+        Markdown::storedImageSizeWithinBounds(image.width(), image.height()))
+      return image.size();
+    const QPixmap pixmap = resource.value<QPixmap>();
+    if (!pixmap.isNull() &&
+        Markdown::storedImageSizeWithinBounds(pixmap.width(), pixmap.height()))
+      return pixmap.size();
+  }
+  const QString file = resolveAssetFile(name);
+  if (!file.isEmpty()) {
+    const QSize header = QImageReader(file).size();
+    if (header.isValid() &&
+        Markdown::storedImageSizeWithinBounds(header.width(), header.height()))
+      return header;
+  }
+  return {};
+}
+} // namespace
+
+void fitOutputDocumentToPage(QTextDocument *doc, double pageContentWidth) {
+  if (!doc)
+    return;
+  if (QTextFrame *root = doc->rootFrame()) {
+    auto format = root->frameFormat();
+    if (format.topMargin() != 0.0 || format.bottomMargin() != 0.0) {
+      format.setTopMargin(0);
+      format.setBottomMargin(0);
+      root->setFrameFormat(format);
+    }
+  }
+  if (!std::isfinite(pageContentWidth) || pageContentWidth <= 0.0)
+    return;
+
+  QHash<QTextTable *, QList<double>> effectiveColumns;
+  for (auto *table : Markdown::tables(doc)) {
+    if (!table)
+      continue;
+    const int columns = table->columns();
+    if (columns <= 0)
+      continue;
+    const QTextTableFormat format = table->format();
+    QList<QTextLength> constraints = Markdown::originalConstraints(table);
+    if (constraints.size() != columns)
+      constraints = format.columnWidthConstraints();
+    if (constraints.size() != columns)
+      continue;
+    const double overhead = tableFrameOverhead(format, columns);
+    const double budget = pageContentWidth - overhead;
+    if (!(budget > 0.0))
+      continue;
+
+    bool anyFixed = false, anyPercentage = false;
+    for (const auto &length : constraints) {
+      anyFixed = anyFixed || length.type() == QTextLength::FixedLength;
+      anyPercentage =
+          anyPercentage || length.type() == QTextLength::PercentageLength;
+    }
+    const QList<double> resolved =
+        resolveColumnWidths(constraints, columns, budget);
+    double total = 0.0;
+    for (double width : resolved)
+      total += width;
+
+    const bool mixed = anyFixed && anyPercentage;
+    if (!mixed && total <= budget + kPagedFitEpsilon) {
+      QList<double> recorded;
+      recorded.reserve(columns);
+      for (double width : resolved)
+        recorded << qMax(0.0, std::floor(width));
+      effectiveColumns.insert(table, recorded);
+      continue;
+    }
+
+    const int target = qMax(0, int(std::floor(budget)));
+    QList<int> integerWidths;
+    integerWidths.reserve(columns);
+    for (double width : resolved) {
+      const double bounded =
+          qBound(0.0, width, double(Markdown::kMaxTableColumnWidth));
+      int value = int(std::floor(bounded));
+      if (target >= columns)
+        value = qMax(1, value);
+      integerWidths << value;
+    }
+    qint64 sum = 0;
+    for (int width : integerWidths)
+      sum += width;
+    if (sum > target) {
+      QList<int> fitted = Markdown::fitTableWidths(integerWidths, target);
+      qint64 fittedSum = 0;
+      for (int width : fitted)
+        fittedSum += width;
+      if (fittedSum > target) {
+        if (target >= columns) {
+          fitted = scaleWidthsToFit(fitted, target);
+          fittedSum = 0;
+          for (int width : fitted)
+            fittedSum += width;
+        } else {
+          // Extreme column counts can leave fewer than one pixel per
+          // column: emit fractional fixed widths so the table still
+          // stays within the page budget instead of forcing the
+          // 30px readable minimum (or even 1px per column) over it.
+          const double share = qMax(0.0, budget) / double(columns);
+          QList<QTextLength> desired;
+          desired.reserve(columns);
+          for (int i = 0; i < columns; ++i)
+            desired << QTextLength(QTextLength::FixedLength, share);
+          Markdown::applyConstraints(table, desired);
+          effectiveColumns.insert(table, QList<double>(columns, share));
+          continue;
+        }
+      }
+      integerWidths = fitted;
+    }
+    Markdown::applyConstraints(
+        table, Markdown::constraintsFromWidths(integerWidths, columns));
+    QList<double> recorded;
+    recorded.reserve(columns);
+    for (int width : integerWidths)
+      recorded << double(width);
+    effectiveColumns.insert(table, recorded);
+  }
+
+  struct ImageChange {
+    int from, to;
+    QTextCharFormat format;
+  };
+  QList<ImageChange> imageChanges;
+  for (auto block = doc->begin(); block.isValid(); block = block.next()) {
+    const QTextBlockFormat blockFormat = block.blockFormat();
+    QTextTable *table = nullptr;
+    QTextTableCell cell;
+    const QList<double> *columnWidths = nullptr;
+    {
+      QTextCursor owner(block);
+      table = owner.currentTable();
+      if (table) {
+        cell = table->cellAt(owner);
+        if (cell.isValid()) {
+          const auto found = effectiveColumns.constFind(table);
+          if (found != effectiveColumns.constEnd())
+            columnWidths = &found.value();
+        }
+      }
+    }
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      const QTextCharFormat format = fragment.charFormat();
+      if (!format.isImageFormat())
+        continue;
+      auto image = format.toImageFormat();
+      double width = image.width();
+      double height = image.height();
+      if (!std::isfinite(width) || width < 0.0)
+        width = 0.0;
+      if (!std::isfinite(height) || height < 0.0)
+        height = 0.0;
+      QSize intrinsic;
+      if (width <= 0.0 && height <= 0.0) {
+        intrinsic = intrinsicOutputImageSize(doc, image.name());
+        if (intrinsic.isEmpty())
+          continue;
+        width = intrinsic.width();
+        height = intrinsic.height();
+      } else if (width <= 0.0 || height <= 0.0) {
+        intrinsic = intrinsicOutputImageSize(doc, image.name());
+        if (width <= 0.0) {
+          if (intrinsic.isEmpty())
+            continue;
+          width = height * double(intrinsic.width()) /
+                  double(intrinsic.height());
+        }
+      }
+      if (!(width > 0.0))
+        continue;
+
+      double available = pageContentWidth;
+      if (columnWidths && cell.isValid() &&
+          columnWidths->size() >= cell.column() + cell.columnSpan()) {
+        double spanWidth = 0.0;
+        for (int i = 0; i < cell.columnSpan(); ++i)
+          spanWidth += columnWidths->value(cell.column() + i);
+        const double tablePadding =
+            nonNegativeFinite(table->format().cellPadding());
+        const QTextTableCellFormat cellFormat =
+            cell.format().toTableCellFormat();
+        const double leftPadding =
+            cellFormat.hasProperty(QTextFormat::TableCellLeftPadding)
+                ? nonNegativeFinite(cellFormat.leftPadding())
+                : tablePadding;
+        const double rightPadding =
+            cellFormat.hasProperty(QTextFormat::TableCellRightPadding)
+                ? nonNegativeFinite(cellFormat.rightPadding())
+                : tablePadding;
+        const double leftBorder =
+            cellFormat.hasProperty(QTextFormat::TableCellLeftBorder)
+                ? nonNegativeFinite(cellFormat.leftBorder())
+                : 0.0;
+        const double rightBorder =
+            cellFormat.hasProperty(QTextFormat::TableCellRightBorder)
+                ? nonNegativeFinite(cellFormat.rightBorder())
+                : 0.0;
+        available = spanWidth - leftPadding - rightPadding - leftBorder -
+                    rightBorder;
+      }
+      available -= nonNegativeFinite(blockFormat.leftMargin()) +
+                   nonNegativeFinite(blockFormat.rightMargin()) +
+                   qMax(0.0, blockFormat.textIndent());
+      available = qMax(1.0, available);
+      if (width <= available + kPagedFitEpsilon)
+        continue;
+
+      const double scale = available / width;
+      const double targetWidth = available;
+      double targetHeight = 0.0;
+      if (height > 0.0) {
+        targetHeight = qMax(1.0, height * scale);
+      } else if (!intrinsic.isEmpty() && intrinsic.width() > 0) {
+        targetHeight = qMax(1.0, double(intrinsic.height()) *
+                                     targetWidth / double(intrinsic.width()));
+      }
+      if (!std::isfinite(targetWidth) || targetWidth <= 0.0 ||
+          !std::isfinite(targetHeight) || targetHeight < 0.0)
+        continue;
+      auto updated = image;
+      updated.setWidth(targetWidth);
+      if (targetHeight > 0.0)
+        updated.setHeight(targetHeight);
+      updated.clearProperty(ImageMeta::WantedWidth);
+      updated.clearProperty(ImageMeta::WantedHeight);
+      updated.clearProperty(ZoomMeta::ImageWidth);
+      updated.clearProperty(ZoomMeta::ImageHeight);
+      updated.clearProperty(ZoomMeta::NaturalImage);
+      if (updated == image)
+        continue;
+      imageChanges.append(
+          {fragment.position(), fragment.position() + fragment.length(),
+           updated});
+    }
+  }
+  if (!imageChanges.isEmpty()) {
+    QTextCursor cursor(doc);
+    cursor.beginEditBlock();
+    for (const auto &change : imageChanges) {
+      cursor.setPosition(change.from);
+      cursor.setPosition(change.to, QTextCursor::KeepAnchor);
+      cursor.setCharFormat(change.format);
+    }
+    cursor.endEditBlock();
+  }
 }
 
 QString mimeTypeForImageFile(const QString &path) {

@@ -18,6 +18,19 @@ class Formatting;
 // or QStyleFactory.
 void applyInterfaceStyle(const QString &key);
 
+// Width in QTextDocument logical units available for page content
+// when printing through QTextDocument::print() on an unpaginated
+// document (the editor's live/clone document always has an invalid
+// page height, so Qt takes that path). Converts the printer's
+// printable paint rect at the printer resolution to 96-DPI document
+// units and removes the 2 cm left/right document margins that
+// QTextDocument::print() itself applies around the root frame.
+// Taking the page layout and resolution separately lets print
+// preview use the actual previewPrinter's current layout.
+double printableContentWidthDocUnits(const QPageLayout &pageLayout,
+                                     int resolution);
+double printableContentWidthDocUnits(const QPrinter &printer);
+
 
 class ElidedLineEdit : public QLineEdit {
 public:

@@ -11,7 +11,34 @@
 #include "writing_page.h"
 #include <QSvgRenderer>
 #include <QtWidgets>
+#include <cmath>
 #include <memory>
+
+namespace {
+constexpr double kDocumentDpi = 96.0;
+// Mirrors QTextDocument::print(): non-paginated documents get
+// int((2/2.54) * qt_defaultDpiX()) logical units of margin on each
+// side around the root frame, independent of the printer margins.
+constexpr int kPrintDocumentMarginDocUnits =
+    int((2.0 / 2.54) * kDocumentDpi);
+} // namespace
+
+double printableContentWidthDocUnits(const QPageLayout &pageLayout,
+                                     int resolution) {
+  if (resolution <= 0)
+    return 0.0;
+  const QRect paint = pageLayout.paintRectPixels(resolution);
+  if (paint.width() <= 0)
+    return 0.0;
+  const double pageWidthDoc =
+      double(paint.width()) * kDocumentDpi / double(resolution);
+  return qMax(0.0, pageWidthDoc - 2.0 * kPrintDocumentMarginDocUnits);
+}
+
+double printableContentWidthDocUnits(const QPrinter &printer) {
+  return printableContentWidthDocUnits(printer.pageLayout(),
+                                       printer.resolution());
+}
 
 void applyInterfaceStyle(const QString &key) {
     preferences().setValue("style", key);
@@ -521,6 +548,8 @@ void Office::exportFile(QString type) {
       pdf.setOutputFormat(QPrinter::PdfFormat);
       pdf.setPageLayout(printer.pageLayout());
       pdf.setOutputFileName(name);
+      fitOutputDocumentToPage(cleaned.get(),
+                              printableContentWidthDocUnits(pdf));
       cleaned->print(&pdf);
       if (pdf.printerState() == QPrinter::Error || !QFileInfo::exists(name))
         QMessageBox::warning(this, "导出失败", name);
@@ -987,6 +1016,8 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
       std::unique_ptr<QTextDocument> cleaned;
       if (!cleanedOutputDocument(&cleaned, QStringLiteral("打印")))
         return;
+      fitOutputDocumentToPage(cleaned.get(),
+                              printableContentWidthDocUnits(printer));
       cleaned->print(&printer);
     })->setShortcut(QKeySequence::Print);
     standardAction(file, "打印预览", "document-print-preview", [this] {
@@ -996,7 +1027,15 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
       QPrintPreviewDialog preview(&printer, this);
       connect(&preview, &QPrintPreviewDialog::paintRequested, this,
               [&cleaned](QPrinter *previewPrinter) {
-                cleaned->print(previewPrinter);
+                // Fit a fresh clone for the preview printer's current
+                // page setup so repeated previews (including after a
+                // page-setup change) start from the restored original
+                // sizes rather than re-fitting an already fitted clone.
+                std::unique_ptr<QTextDocument> fitted(cleaned->clone());
+                fitOutputDocumentToPage(
+                    fitted.get(),
+                    printableContentWidthDocUnits(*previewPrinter));
+                fitted->print(previewPrinter);
               });
       preview.exec();
     });
