@@ -28,6 +28,15 @@ QDialogButtonBox *Formatting::buttons(QDialog &dialog, QFormLayout *form) {
 
 Formatting::Formatting(QTextEdit *view) : page(view) {}
 
+QColor Formatting::textColor(bool highlight) {
+    const QColor fallback(highlight ? "#ffff00" : "#ff0000");
+    const QColor color(
+        preferences()
+            .value(highlight ? "highlightColor" : "fontColor", fallback.name())
+            .toString());
+    return color.isValid() ? color : fallback;
+}
+
 void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) {
     auto c = page->textCursor();
     if (!c.hasSelection())
@@ -58,9 +67,13 @@ void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) 
           f.setFontFamilies(before.fontFamilies().toStringList());
           f.setFontFixedPitch(true);
         }
+        if (f == before)
+          continue;
         runs.append({from, to, f});
       }
     }
+    if (runs.isEmpty())
+      return;
     c.beginEditBlock();
     for (const auto &run : runs) {
       c.setPosition(run.a);
@@ -68,6 +81,92 @@ void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) 
       c.setCharFormat(run.format);
     }
     c.endEditBlock();
+    page->viewport()->update();
+  }
+
+void Formatting::applyColor(bool highlight, const QColor &color, bool toggle) {
+    if (page->isReadOnly())
+      return;
+    const int property = highlight ? QTextFormat::BackgroundBrush
+                                   : QTextFormat::ForegroundBrush;
+    auto matches = [property, color](const QTextCharFormat &f) {
+      if (!color.isValid())
+        return false;
+      const QBrush brush = f.brushProperty(property);
+      return brush.style() != Qt::NoBrush && brush.color() == color;
+    };
+    const QTextCursor original = page->textCursor();
+    QTextCursor target = original;
+    bool wordSelected = false;
+    if (!target.hasSelection()) {
+      if (Markdown::code(target.block()))
+        return;
+      const auto current = page->currentCharFormat();
+      if (Markdown::special(current) && !current.fontFixedPitch())
+        return;
+      QTextCursor word = target;
+      word.select(QTextCursor::WordUnderCursor);
+      if (word.hasSelection()) {
+        target = word;
+        page->setTextCursor(target);
+        wordSelected = true;
+      } else {
+        // No word to select: update the insertion format for later
+        // typing, mirroring the old highlight fallback.
+        QTextCharFormat f = current;
+        const bool remove = !color.isValid() || (toggle && matches(f));
+        if (remove)
+          f.clearProperty(property);
+        else
+          f.setProperty(property, QBrush(color));
+        if (f != current) {
+          page->setCurrentCharFormat(f);
+          page->viewport()->update();
+        }
+        return;
+      }
+    }
+    const int start = target.selectionStart(), end = target.selectionEnd();
+    bool any = false;
+    bool allMatch = true;
+    for (auto b = page->document()->findBlock(start);
+         b.isValid() && b.position() < end; b = b.next()) {
+      if (Markdown::code(b))
+        continue;
+      for (auto i = b.begin(); !i.atEnd(); ++i) {
+        auto frag = i.fragment();
+        auto f = frag.charFormat();
+        const bool inlineCode = f.fontFixedPitch();
+        if (Markdown::special(f) && !inlineCode)
+          continue;
+        const int from = qMax(start, frag.position()),
+                  to = qMin(end, frag.position() + frag.length());
+        if (from >= to)
+          continue;
+        any = true;
+        if (!matches(f))
+          allMatch = false;
+      }
+    }
+    if (!any) {
+      if (wordSelected)
+        page->setTextCursor(original);
+      return;
+    }
+    const bool remove = !color.isValid() || (toggle && allMatch);
+    changeSelection([remove, color, property](QTextCharFormat &f) {
+      if (remove)
+        f.clearProperty(property);
+      else
+        f.setProperty(property, QBrush(color));
+    });
+    // Collapse to the end of the target so Qt's selection overlay no
+    // longer hides the applied background when the action fires.
+    QTextCursor collapsed = page->textCursor();
+    collapsed.setPosition(end);
+    page->setTextCursor(collapsed);
+    page->ensureCursorVisible();
+    page->viewport()->update();
   }
 
 bool Formatting::isWesternCharacter(QChar ch) {

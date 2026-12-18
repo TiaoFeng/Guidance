@@ -883,71 +883,14 @@ void Editor::extraTools(QToolBar *bar) {
     bar->addAction(icon("M5 4v7a7 7 0 0 0 14 0V4M4 22h16"), "下划线",
                    QKeySequence::Underline, this,
                    [this] { page->setFontUnderline(!page->fontUnderline()); });
-    bar->addAction(icon("M5 15L17 3l4 4L9 19zM3 21h10"), "高亮", this, [this] {
-      QColor color(preferences().value("highlightColor", "#ffff00").toString());
-      if (!color.isValid())
-        color = QColor("#ffff00");
-      auto allHighlighted = [this] {
-        auto c = page->textCursor();
-        if (!c.hasSelection())
-          return false;
-        bool any = false;
-        const int start = c.selectionStart(), end = c.selectionEnd();
-        for (auto b = page->document()->findBlock(start);
-             b.isValid() && b.position() < end; b = b.next()) {
-          if (Markdown::code(b))
-            continue;
-          for (auto it = b.begin(); !it.atEnd(); ++it) {
-            auto frag = it.fragment();
-            auto f = frag.charFormat();
-            if (Markdown::special(f) && !f.fontFixedPitch())
-              continue;
-            const int from = qMax(start, frag.position());
-            const int to = qMin(end, frag.position() + frag.length());
-            if (from >= to)
-              continue;
-            any = true;
-            if (!f.hasProperty(QTextFormat::BackgroundBrush))
-              return false;
-          }
-        }
-        return any;
-      };
-      auto c = page->textCursor();
-      if (!c.hasSelection()) {
-        QTextCursor word = c;
-        word.select(QTextCursor::WordUnderCursor);
-        if (word.hasSelection()) {
-          page->setTextCursor(word);
-        } else if (!Markdown::code(c.block()) &&
-                   (!Markdown::special(page->currentCharFormat()) ||
-                    page->currentCharFormat().fontFixedPitch())) {
-          QTextCharFormat f = page->currentCharFormat();
-          if (f.hasProperty(QTextFormat::BackgroundBrush))
-            f.clearBackground();
-          else
-            f.setBackground(color);
-          page->setCurrentCharFormat(f);
-          return;
-        } else {
-          return;
-        }
-      }
-      const bool remove = allHighlighted();
-      formatting.changeSelection([remove, color](QTextCharFormat &f) {
-        if (remove)
-          f.clearBackground();
-        else
-          f.setBackground(color);
-      });
-    });
-    bar->addAction(
-        icon("M4 19l6-15h2l6 15M6 14h10M3 22h18"), "文字颜色", this, [this] {
-          auto color = QColorDialog::getColor(page->textColor(), this);
-          if (color.isValid())
-            formatting.changeSelection(
-                [color](auto &f) { f.setForeground(color); });
-        });
+    for (bool highlight : {true, false})
+      bar->addAction(
+          icon(highlight ? "M5 15L17 3l4 4L9 19zM3 21h10"
+                         : "M4 19l6-15h2l6 15M6 14h10M3 22h18"),
+          highlight ? "高亮" : "文字颜色", this, [this, highlight] {
+            formatting.applyColor(highlight, Formatting::textColor(highlight),
+                                  true);
+          });
     bar->addAction(icon("M3 4h14M10 4v14M4 19L20 3M16 17l5 5M21 17l-5 5"),
                    "清除选中格式", this, [this] {
                      formatting.changeSelection(

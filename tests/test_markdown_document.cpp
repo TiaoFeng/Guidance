@@ -1255,6 +1255,81 @@ private slots:
     QCOMPARE(images, 1);
   }
 
+  void colorPropertiesRoundTripIndependently() {
+    auto setup = [](QTextDocument &doc, bool foreground, bool background) {
+      doc.setPlainText(QStringLiteral("both plain\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      cursor.setPosition(4, QTextCursor::KeepAnchor);
+      QTextCharFormat format;
+      if (foreground)
+        format.setForeground(QColor("#112233"));
+      if (background)
+        format.setBackground(QColor("#ffff00"));
+      cursor.setCharFormat(format);
+    };
+    auto clearProperty = [](QTextDocument &doc, int property) {
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      cursor.setPosition(4, QTextCursor::KeepAnchor);
+      QTextCharFormat format = cursor.charFormat();
+      format.clearProperty(property);
+      cursor.setCharFormat(format);
+    };
+    auto verify = [](QTextDocument &doc, bool expectForeground,
+                     bool expectBackground) {
+      QTextDocument markdown;
+      Markdown::read(&markdown, Markdown::write(&doc));
+      QTextDocument rich;
+      QVERIFY(RichDocument::read(&rich, RichDocument::write(&doc)));
+      for (QTextDocument *restored : {&markdown, &rich}) {
+        const auto format = charFormatAt(restored, 0);
+        if (expectForeground) {
+          QCOMPARE(format.foreground().color(), QColor("#112233"));
+          QCOMPARE(format.foreground().style(), Qt::SolidPattern);
+        } else {
+          QCOMPARE(format.foreground().style(), Qt::NoBrush);
+        }
+        if (expectBackground) {
+          QCOMPARE(format.background().color(), QColor("#ffff00"));
+          QCOMPARE(format.background().style(), Qt::SolidPattern);
+        } else {
+          QCOMPARE(format.background().style(), Qt::NoBrush);
+        }
+      }
+    };
+
+    {
+      QTextDocument doc;
+      setup(doc, true, true);
+      const QString markdown = Markdown::write(&doc);
+      QVERIFY(markdown.contains(QStringLiteral("color:#112233")));
+      QVERIFY(markdown.contains(QStringLiteral("background-color:#ffff00")));
+      verify(doc, true, true);
+    }
+    {
+      // Removing foreground leaves background intact in both formats.
+      QTextDocument doc;
+      setup(doc, true, true);
+      clearProperty(doc, QTextFormat::ForegroundBrush);
+      const QString markdown = Markdown::write(&doc);
+      QVERIFY(markdown.contains(QStringLiteral("background-color:#ffff00")));
+      QVERIFY(!markdown.contains(QStringLiteral("#112233")));
+      QVERIFY(!markdown.contains(QStringLiteral("; color:")));
+      verify(doc, false, true);
+    }
+    {
+      // Removing background leaves foreground intact in both formats.
+      QTextDocument doc;
+      setup(doc, true, true);
+      clearProperty(doc, QTextFormat::BackgroundBrush);
+      const QString markdown = Markdown::write(&doc);
+      QVERIFY(markdown.contains(QStringLiteral("color:#112233")));
+      QVERIFY(!markdown.contains(QStringLiteral("background-color")));
+      verify(doc, true, false);
+    }
+  }
+
 };
 
 QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }

@@ -61,6 +61,7 @@ class Office : public QWidget {
         *formatMenu = nullptr, *toolsMenu = nullptr, *tableMenu = nullptr;
   QAction *findAction = nullptr, *replaceAction = nullptr,
           *undoLimitAction = nullptr;
+  QAction *fontColorAction = nullptr, *highlightAction = nullptr;
   // Enabled states captured on entering source mode, restored on
   // leaving it (undo/redo availability is signal-driven and must
   // not be reset to enabled unconditionally).
@@ -74,7 +75,9 @@ class Office : public QWidget {
   QPrinter printer{QPrinter::HighResolution};
   QFont defaultFont() const;
   static QIcon image(QString name, QIcon fallback = {});
-  static QIcon colorSwatchIcon(const QColor &color);
+  static QIcon colorIcon(bool highlight, const QColor &color);
+  void setupColorButton(QAction *action, QMenu *formatMenuWidget,
+                        bool highlight);
   void applyMenuBarStyle(const QColor &sampled = {});
   void matchMenuBarToToolbar();
   static void decorate(QAction *action, const QString &name);

@@ -1,6 +1,42 @@
 #include "test_support.h"
 #include <QtTest>
 
+namespace {
+struct ColorPrefsGuard {
+  bool hadHighlight = preferences().contains("highlightColor");
+  QVariant highlight = preferences().value("highlightColor");
+  bool hadFont = preferences().contains("fontColor");
+  QVariant font = preferences().value("fontColor");
+  ~ColorPrefsGuard() {
+    if (hadHighlight)
+      preferences().setValue("highlightColor", highlight);
+    else
+      preferences().remove("highlightColor");
+    if (hadFont)
+      preferences().setValue("fontColor", font);
+    else
+      preferences().remove("fontColor");
+    preferences().sync();
+  }
+};
+
+QToolBar *formatToolbarOf(Editor &editor) {
+  for (auto *bar : editor.toolbars())
+    if (bar && bar->objectName() == QStringLiteral("formatToolbar"))
+      return bar;
+  return nullptr;
+}
+
+QAction *toolbarAction(QToolBar *bar, const QString &text) {
+  if (!bar)
+    return nullptr;
+  for (auto *action : bar->actions())
+    if (action && action->text() == text)
+      return action;
+  return nullptr;
+}
+} // namespace
+
 class EditorTests : public QObject {
   Q_OBJECT
 
@@ -350,6 +386,376 @@ private slots:
     QVERIFY(!fitted.hasProperty(ImageMeta::WantedHeight));
   }
 
+
+  void highlightActionIsVisibleTogglesAndUndoesInOneStep() {
+    ColorPrefsGuard guard;
+    preferences().setValue("highlightColor", "#00ff00");
+    preferences().sync();
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QStringLiteral("alpha beta\n"), QString());
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = editor.activeDocument();
+    QVERIFY(doc);
+    auto *bar = formatToolbarOf(editor);
+    QVERIFY(bar);
+    auto *highlight = toolbarAction(bar, QStringLiteral("高亮"));
+    QVERIFY(highlight);
+    auto select = [&](int from, int to) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      page->setTextCursor(cursor);
+    };
+    auto alphaFormat = [&] { return charFormatAt(doc, 0); };
+
+    select(0, 5);
+    QVERIFY(page->textCursor().hasSelection());
+    highlight->trigger();
+    // Collapsing makes the applied background immediately visible
+    // instead of leaving it hidden under Qt's selection overlay.
+    QVERIFY(!page->textCursor().hasSelection());
+    QCOMPARE(page->textCursor().position(), 5);
+    QCOMPARE(alphaFormat().background().color(), QColor("#00ff00"));
+    QCOMPARE(alphaFormat().background().style(), Qt::SolidPattern);
+    QCOMPARE(alphaFormat().foreground().style(), Qt::NoBrush);
+    QCOMPARE(page->currentCharFormat().background().color(),
+             QColor("#00ff00"));
+    QVERIFY(highlight->isChecked());
+    // A single undo/redo step reverts/reapplies the whole selection edit.
+    page->undo();
+    QCOMPARE(alphaFormat().background().style(), Qt::NoBrush);
+    QCOMPARE(alphaFormat().foreground().style(), Qt::NoBrush);
+    page->redo();
+    QCOMPARE(alphaFormat().background().color(), QColor("#00ff00"));
+
+    // Re-selecting and triggering the same color toggles it off.
+    select(0, 5);
+    highlight->trigger();
+    QVERIFY(!page->textCursor().hasSelection());
+    QCOMPARE(page->textCursor().position(), 5);
+    QCOMPARE(alphaFormat().background().style(), Qt::NoBrush);
+    QCOMPARE(alphaFormat().foreground().style(), Qt::NoBrush);
+    QVERIFY(!highlight->isChecked());
+    // One undo restores the highlight; a second undoes the first apply.
+    page->undo();
+    QCOMPARE(alphaFormat().background().color(), QColor("#00ff00"));
+    page->undo();
+    QCOMPARE(alphaFormat().background().style(), Qt::NoBrush);
+  }
+
+  void colorControlsUseIndependentPreferencesAndPalette() {
+    ColorPrefsGuard guard;
+    preferences().remove("highlightColor");
+    preferences().remove("fontColor");
+    preferences().sync();
+    QCOMPARE(Formatting::textColor(true), QColor("#ffff00"));
+    QCOMPARE(Formatting::textColor(false), QColor("#ff0000"));
+    preferences().setValue("highlightColor", "#00ff00");
+    preferences().setValue("fontColor", "#0070c0");
+    preferences().sync();
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QStringLiteral("alpha beta\n"), QString());
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = editor.activeDocument();
+    auto *bar = formatToolbarOf(editor);
+    QVERIFY(bar);
+    auto *highlightButton =
+        bar->findChild<QToolButton *>("highlightColorButton");
+    auto *fontButton = bar->findChild<QToolButton *>("fontColorButton");
+    QVERIFY(highlightButton);
+    QVERIFY(fontButton);
+    QCOMPARE(highlightButton->popupMode(), QToolButton::MenuButtonPopup);
+    QCOMPARE(fontButton->popupMode(), QToolButton::MenuButtonPopup);
+    QVERIFY(highlightButton->toolTip().contains("#00ff00"));
+    QVERIFY(fontButton->toolTip().contains("#0070c0"));
+    auto *highlightAction = toolbarAction(bar, QStringLiteral("高亮"));
+    auto *fontAction = toolbarAction(bar, QStringLiteral("文字颜色"));
+    QVERIFY(highlightAction && highlightAction->isCheckable());
+    QVERIFY(fontAction && fontAction->isCheckable());
+
+    auto select = [&](int from, int to) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      page->setTextCursor(cursor);
+    };
+    // Main buttons reuse the stored preferences and toggle independently.
+    select(0, 5);
+    highlightAction->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().color(), QColor("#00ff00"));
+    QCOMPARE(charFormatAt(doc, 0).foreground().style(), Qt::NoBrush);
+    select(6, 10);
+    fontAction->trigger();
+    QCOMPARE(charFormatAt(doc, 6).foreground().color(), QColor("#0070c0"));
+    QCOMPARE(charFormatAt(doc, 6).background().style(), Qt::NoBrush);
+
+    auto paletteTile = [](QMenu *menu, const QString &hex) {
+      QWidget *palette = nullptr;
+      for (auto *action : menu->actions())
+        if (auto *widgetAction = qobject_cast<QWidgetAction *>(action))
+          palette = widgetAction->defaultWidget();
+      if (!palette)
+        return static_cast<QToolButton *>(nullptr);
+      for (auto *tile : palette->findChildren<QToolButton *>())
+        if (tile->toolTip() == hex)
+          return tile;
+      return static_cast<QToolButton *>(nullptr);
+    };
+    auto *highlightMenu = highlightButton->menu();
+    QVERIFY(highlightMenu);
+    bool hasClear = false, hasOther = false;
+    for (auto *action : highlightMenu->actions()) {
+      hasClear |= action->text() == QStringLiteral("无颜色");
+      hasOther |= action->text() == QStringLiteral("其他颜色…");
+    }
+    QVERIFY(hasClear);
+    QVERIFY(hasOther);
+    auto *tile = paletteTile(highlightMenu, QStringLiteral("#0070c0"));
+    QVERIFY(tile);
+    select(0, 5);
+    tile->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(preferences().value("highlightColor").toString(),
+             QStringLiteral("#0070c0"));
+    QCOMPARE(charFormatAt(doc, 0).background().color(), QColor("#0070c0"));
+    QVERIFY(highlightAction->toolTip().contains("#0070c0"));
+    QVERIFY(highlightAction->isChecked());
+
+    // The format menu retains the named custom-color entry and has
+    // explicit clear actions for each property.
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+    QAction *customHighlight = nullptr, *customFont = nullptr;
+    QAction *clearHighlight = nullptr, *clearFont = nullptr;
+    for (auto *action : office->findChildren<QAction *>()) {
+      if (action->text() == QStringLiteral("高亮颜色…"))
+        customHighlight = action;
+      else if (action->text() == QStringLiteral("字体颜色…"))
+        customFont = action;
+      else if (action->text() == QStringLiteral("清除高亮"))
+        clearHighlight = action;
+      else if (action->text() == QStringLiteral("清除文字颜色"))
+        clearFont = action;
+    }
+    QVERIFY(customHighlight);
+    QVERIFY(customFont);
+    QVERIFY(clearHighlight);
+    QVERIFY(clearFont);
+    QVERIFY(customHighlight->toolTip().contains("#0070c0"));
+
+    QAction *clearMenuAction = nullptr;
+    for (auto *action : highlightMenu->actions())
+      if (action->text() == QStringLiteral("无颜色"))
+        clearMenuAction = action;
+    QVERIFY(clearMenuAction);
+    select(0, 5);
+    clearMenuAction->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().style(), Qt::NoBrush);
+    QVERIFY(!highlightAction->isChecked());
+    // Clearing one property never touches the other.
+    select(0, 5);
+    highlightAction->trigger();
+    select(0, 5);
+    fontAction->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().color(), QColor("#0070c0"));
+    QCOMPARE(charFormatAt(doc, 0).foreground().color(), QColor("#0070c0"));
+    select(0, 5);
+    clearHighlight->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().style(), Qt::NoBrush);
+    QCOMPARE(charFormatAt(doc, 0).foreground().color(), QColor("#0070c0"));
+    select(0, 5);
+    highlightAction->trigger();
+    select(0, 5);
+    clearFont->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().color(), QColor("#0070c0"));
+    QCOMPARE(charFormatAt(doc, 0).foreground().style(), Qt::NoBrush);
+    QCOMPARE(preferences().value("highlightColor").toString(),
+             QStringLiteral("#0070c0"));
+    QCOMPARE(preferences().value("fontColor").toString(),
+             QStringLiteral("#0070c0"));
+  }
+
+  void colorIndependenceMixedToggleNoSelectionAndCodeGuards() {
+    ColorPrefsGuard guard;
+    WritingPage page;
+    page.resize(700, 500);
+    Formatting formatting(&page);
+    page.setPlainText(QStringLiteral("one two three\n\n"));
+    auto *doc = page.document();
+    auto select = [&](int from, int to) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      page.setTextCursor(cursor);
+    };
+    auto formatAt = [&](int pos) { return charFormatAt(doc, pos); };
+
+    select(0, 3);
+    formatting.applyColor(false, QColor("#112233"));
+    QCOMPARE(formatAt(0).foreground().color(), QColor("#112233"));
+    QCOMPARE(formatAt(0).background().style(), Qt::NoBrush);
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().position(), 3);
+
+    select(0, 3);
+    formatting.applyColor(true, QColor("#ffff00"));
+    QCOMPARE(formatAt(0).foreground().color(), QColor("#112233"));
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+
+    select(0, 3);
+    formatting.applyColor(false, QColor());
+    QCOMPARE(formatAt(0).foreground().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+
+    select(0, 3);
+    formatting.applyColor(false, QColor("#445566"));
+    formatting.applyColor(true, QColor());
+    QCOMPARE(formatAt(0).background().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(0).foreground().color(), QColor("#445566"));
+
+    // Explicit clear removes the property regardless of mixed values.
+    select(0, 3);
+    formatting.applyColor(true, QColor("#ffff00"));
+    select(4, 7);
+    formatting.applyColor(true, QColor("#00ff00"));
+    select(0, 7);
+    formatting.applyColor(true, QColor());
+    QCOMPARE(formatAt(0).background().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(4).background().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(0).foreground().color(), QColor("#445566"));
+
+    // Toggle on a mixed selection applies to all, then removes on the
+    // next toggle once every target fragment matches.
+    select(0, 3);
+    formatting.applyColor(true, QColor("#ffff00"));
+    select(4, 7);
+    formatting.applyColor(true, QColor("#00ff00"));
+    select(0, 7);
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+    QCOMPARE(formatAt(4).background().color(), QColor("#ffff00"));
+    // One undo restores the mixed pre-toggle state as a whole.
+    doc->undo();
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+    QCOMPARE(formatAt(4).background().color(), QColor("#00ff00"));
+    doc->redo();
+    QCOMPARE(formatAt(4).background().color(), QColor("#ffff00"));
+    select(0, 7);
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(0).background().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(4).background().style(), Qt::NoBrush);
+
+    // Uniform different color: toggle applies the requested color.
+    select(0, 3);
+    formatting.applyColor(true, QColor("#00ff00"));
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+    // No selection: a plain word under the cursor is formatted and
+    // the selection is collapsed to its end.
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(5);
+      page.setTextCursor(cursor);
+    }
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(4).background().color(), QColor("#ffff00"));
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().position(), 7);
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(5);
+      page.setTextCursor(cursor);
+    }
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(4).background().style(), Qt::NoBrush);
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().position(), 7);
+
+    // Empty paragraph: no word, so the insertion format is changed
+    // and toggling it again clears it.
+    page.setPlainText(QStringLiteral("word\n"));
+    QTextCursor empty(doc);
+    empty.movePosition(QTextCursor::End);
+    page.setTextCursor(empty);
+    formatting.applyColor(true, QColor("#ffff00"), false);
+    QTextCursor typed = page.textCursor();
+    typed.insertText(QStringLiteral("typed"));
+    page.setTextCursor(typed);
+    QVERIFY(charFormatAt(doc, 5).background().color() == QColor("#ffff00"));
+    {
+      WritingPage emptyPage;
+      emptyPage.resize(400, 300);
+      Formatting emptyFormatting(&emptyPage);
+      emptyPage.setPlainText(QString());
+      QTextCursor cursor(emptyPage.document());
+      cursor.movePosition(QTextCursor::End);
+      emptyPage.setTextCursor(cursor);
+      emptyFormatting.applyColor(true, QColor("#ffff00"), false);
+      QCOMPARE(emptyPage.currentCharFormat().background().color(),
+               QColor("#ffff00"));
+      emptyFormatting.applyColor(true, QColor("#ffff00"), true);
+      QCOMPARE(emptyPage.currentCharFormat().background().style(),
+               Qt::NoBrush);
+    }
+
+    // Code blocks are skipped; inline code keeps its fixed-pitch
+    // family while still allowing foreground/background colors.
+    page.setPlainText(QString());
+    WritingPage codePage;
+    codePage.resize(700, 500);
+    codePage.setPlainText(QStringLiteral("code\nplain inline\n"));
+    Formatting codeFormatting(&codePage);
+    auto *codeDoc = codePage.document();
+    auto codeSelect = [&](int from, int to) {
+      QTextCursor cursor(codeDoc);
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      codePage.setTextCursor(cursor);
+    };
+    QTextCursor codeBlock(codeDoc);
+    codeBlock.setPosition(0);
+    QTextBlockFormat codeBlockFormat;
+    codeBlockFormat.setProperty(QTextFormat::BlockCodeLanguage,
+                                QStringLiteral("cpp"));
+    codeBlock.setBlockFormat(codeBlockFormat);
+    const int inlineStart =
+        codeDoc->toPlainText().indexOf(QStringLiteral("inline"));
+    QVERIFY(inlineStart >= 0);
+    {
+      QTextCursor inlineCursor(codeDoc);
+      inlineCursor.setPosition(inlineStart);
+      inlineCursor.setPosition(inlineStart + 6, QTextCursor::KeepAnchor);
+      QTextCharFormat inlineCode;
+      inlineCode.setFontFixedPitch(true);
+      inlineCode.setFontFamilies({QStringLiteral("Courier New")});
+      inlineCursor.setCharFormat(inlineCode);
+    }
+    codeSelect(0, 4);
+    codeFormatting.applyColor(true, QColor("#ffff00"));
+    QCOMPARE(charFormatAt(codeDoc, 0).background().style(), Qt::NoBrush);
+    QVERIFY(codePage.textCursor().hasSelection());
+    codeSelect(0, 0);
+    codeFormatting.applyColor(true, QColor("#ffff00"));
+    QCOMPARE(charFormatAt(codeDoc, 0).background().style(), Qt::NoBrush);
+    QVERIFY(!codePage.textCursor().hasSelection());
+    codeSelect(inlineStart, inlineStart + 6);
+    codeFormatting.applyColor(true, QColor("#ffff00"));
+    codeSelect(inlineStart, inlineStart + 6);
+    codeFormatting.applyColor(false, QColor("#112233"));
+    const auto inlineFormat = charFormatAt(codeDoc, inlineStart);
+    QCOMPARE(inlineFormat.background().color(), QColor("#ffff00"));
+    QCOMPARE(inlineFormat.foreground().color(), QColor("#112233"));
+    QVERIFY(inlineFormat.fontFixedPitch());
+    QCOMPARE(inlineFormat.fontFamilies().toStringList(),
+             QStringList{QStringLiteral("Courier New")});
+  }
 
   void derivedAutoFamilyDoesNotLeakThroughEditorOutputs() {
     // With a configured font queue / English override, loading

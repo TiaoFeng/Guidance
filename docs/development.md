@@ -43,7 +43,7 @@ tests/
   test_markdown_document.cpp  # Markdown 与富文本元数据往返
   test_mono_undo.cpp          # CJK 等宽度量与撤销栈
   test_assets_export.cpp      # 素材清理与导出校验
-  test_editor.cpp             # 编辑器粘贴/孤行选择/序列化去抖
+  test_editor.cpp             # 编辑器粘贴/孤行选择/颜色高亮/序列化去抖
   test_search_tables.cpp      # 查找替换与表格宽度
   test_storage_recovery.cpp   # DiaryStore、备份与损坏恢复
   test_naming.cpp             # 词条命名与分配
@@ -85,7 +85,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言
 `:/icons` 与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
-枚举全部测试槽（当前 128 个），`-o file,txt` 为每个套件写单独
+枚举全部测试槽（当前 132 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。运行 `guidance_tests` 需要 Qt 与
 ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
@@ -93,7 +93,7 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 128 个槽中 118 通过、10 跳过
+当前基线为 132 个槽中 122 通过、10 跳过
 （另含每套件 `initTestCase`/`cleanupTestCase`）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
