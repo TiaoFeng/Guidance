@@ -45,7 +45,7 @@ void Diary::select(Item *item) {
 
 void Diary::add(Item *parent) {
     auto *item =
-        DiaryStore::createEntry(parent ? parent : tree->invisibleRootItem(), "");
+        store.createEntry(parent ? parent : tree->invisibleRootItem(), "");
     if (parent) {
       tree->expandItem(parent);
       tree->scrollToItem(item);
@@ -237,6 +237,11 @@ void Diary::closeEvent(QCloseEvent *event) {
 
 Diary::Diary(const QString &dir)
       : store(dir), lock(dir + "/diary.lock") {
+    // Entry nodes belong to the UI layer; storage creates them
+    // only through this factory (app -> ui -> storage).
+    store.setEntryFactory([](Item *parent, const QString &title) {
+      return new Entry(parent, title);
+    });
     setWindowTitle("Guidance");
     resize(1150, 680);
     setMenuBar(text->takeMenuBar());
@@ -585,7 +590,7 @@ bool Diary::start() {
         changed();
       }
     } else {
-      DiaryStore::createEntry(tree->invisibleRootItem(), "今天");
+      store.createEntry(tree->invisibleRootItem(), "今天");
     }
     tree->sortAbout();
     tree->expandAll();

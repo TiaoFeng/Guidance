@@ -246,13 +246,13 @@ private slots:
     QTreeWidget tree;
     auto *root = tree.invisibleRootItem();
     auto *alpha =
-        DiaryStore::createEntry(root, QStringLiteral("关于 Alpha"),
+        store.createEntry(root, QStringLiteral("关于 Alpha"),
                                 QStringLiteral("body-a"));
     alpha->setData(0, Rich, QStringLiteral("<p>a</p>"));
-    auto *child = DiaryStore::createEntry(alpha, QStringLiteral("Child"),
+    auto *child = store.createEntry(alpha, QStringLiteral("Child"),
                                           QStringLiteral("body-child"));
     child->setData(0, Rich, QStringLiteral("<p>child</p>"));
-    auto *beta = DiaryStore::createEntry(root, QStringLiteral("Beta"),
+    auto *beta = store.createEntry(root, QStringLiteral("Beta"),
                                          QStringLiteral("body-b"));
     DiaryStore::SaveStats stats;
     QString error;
@@ -319,9 +319,9 @@ private slots:
     DiaryStore store(dir.path());
     QTreeWidget tree;
     auto *root = tree.invisibleRootItem();
-    DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+    store.createEntry(root, QStringLiteral("Alpha"),
                             QStringLiteral("body-a"));
-    DiaryStore::createEntry(root, QStringLiteral("Beta"),
+    store.createEntry(root, QStringLiteral("Beta"),
                             QStringLiteral("body-b"));
     QString error;
     QVERIFY2(store.save(root, nullptr, &error), qPrintable(error));
@@ -413,11 +413,11 @@ private slots:
     DiaryStore store(dir.path());
     QTreeWidget tree;
     auto *root = tree.invisibleRootItem();
-    DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+    store.createEntry(root, QStringLiteral("Alpha"),
                             QStringLiteral("body-a"));
-    auto *beta = DiaryStore::createEntry(root, QStringLiteral("Beta"),
+    auto *beta = store.createEntry(root, QStringLiteral("Beta"),
                                          QStringLiteral("body-b"));
-    DiaryStore::createEntry(root, QStringLiteral("Gamma"),
+    store.createEntry(root, QStringLiteral("Gamma"),
                             QStringLiteral("body-c"));
     DiaryStore::SaveStats stats;
     QString error;
@@ -479,7 +479,7 @@ private slots:
     // A failed entry write must not pollute the cache: after the
     // blocker (a directory squatting on the target path) is
     // removed, the entry is written, not skipped.
-    auto *delta = DiaryStore::createEntry(tree2.invisibleRootItem(),
+    auto *delta = store2.createEntry(tree2.invisibleRootItem(),
                                           QStringLiteral("Delta"),
                                           QStringLiteral("body-d"));
     Q_UNUSED(delta);
@@ -584,7 +584,7 @@ private slots:
       QVERIFY(dir.isValid());
       DiaryStore store(dir.path());
       QTreeWidget tree;
-      DiaryStore::createEntry(tree.invisibleRootItem(),
+      store.createEntry(tree.invisibleRootItem(),
                               QStringLiteral("Alpha"),
                               QStringLiteral("body"));
       QString error;
@@ -786,7 +786,7 @@ private slots:
       DiaryStore store(dir.path());
       QTreeWidget tree;
       auto *root = tree.invisibleRootItem();
-      auto *item = DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+      auto *item = store.createEntry(root, QStringLiteral("Alpha"),
                                            QStringLiteral("body-a"));
       item->setData(0, EntryFile,
                     QStringLiteral("entries/sub/deep.json"));
@@ -834,7 +834,7 @@ private slots:
     DiaryStore store(dir.path());
     QTreeWidget tree;
     auto *root = tree.invisibleRootItem();
-    DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+    store.createEntry(root, QStringLiteral("Alpha"),
                             QStringLiteral("body-a"));
     DiaryStore::SaveStats stats;
     QString error;
@@ -889,7 +889,7 @@ private slots:
     {
       DiaryStore fresh(dir.path());
       QTreeWidget freshTree;
-      DiaryStore::createEntry(freshTree.invisibleRootItem(),
+      fresh.createEntry(freshTree.invisibleRootItem(),
                               QStringLiteral("Beta"),
                               QStringLiteral("body-b"));
       QVERIFY(!fresh.save(freshTree.invisibleRootItem(), &stats, &error));
@@ -932,7 +932,7 @@ private slots:
     {
       DiaryStore linked(dataLink);
       QTreeWidget linkedTree;
-      DiaryStore::createEntry(linkedTree.invisibleRootItem(),
+      linked.createEntry(linkedTree.invisibleRootItem(),
                               QStringLiteral("Linked"),
                               QStringLiteral("body-linked"));
       QVERIFY2(linked.save(linkedTree.invisibleRootItem(), &stats, &error),
@@ -956,7 +956,7 @@ private slots:
       SymlinkCleanup realEntriesCleanup(realEntries, true);
       DiaryStore linked(dataLink);
       QTreeWidget blockedTree;
-      DiaryStore::createEntry(blockedTree.invisibleRootItem(),
+      linked.createEntry(blockedTree.invisibleRootItem(),
                               QStringLiteral("Blocked"),
                               QStringLiteral("body-blocked"));
       QVERIFY(!linked.save(blockedTree.invisibleRootItem(), &stats, &error));
@@ -979,7 +979,7 @@ private slots:
     DiaryStore store(dir.path());
     QTreeWidget tree;
     auto *root = tree.invisibleRootItem();
-    DiaryStore::createEntry(
+    store.createEntry(
         root, QStringLiteral("Huge"),
         QString(12 * 1024 * 1024, QChar(0x01)));
     QString error;
@@ -1040,6 +1040,62 @@ private slots:
     // Missing/unreadable lock file (negative age): nothing left
     // to protect, the retry after removal decides.
     QVERIFY(lockFileIsStale(false, false, false, -1, 30000));
+  }
+
+
+  void diaryStoreUsesEntryFactoryForLoadedItems() {
+    // Storage must not construct the UI's Entry type: load and
+    // rebuild create nodes only through the installed factory,
+    // while the default factory yields plain items.
+    class FactoryEntry : public Item {
+    public:
+      FactoryEntry(Item *parent, const QString &title) : Item(parent) {
+        setText(0, title);
+      }
+    };
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    auto *alpha = store.createEntry(root, QStringLiteral("Alpha"),
+                                    QStringLiteral("body-a"));
+    QVERIFY(dynamic_cast<FactoryEntry *>(alpha) == nullptr);
+    store.createEntry(alpha, QStringLiteral("Child"),
+                      QStringLiteral("body-child"));
+    QString error;
+    QVERIFY2(store.save(root, nullptr, &error), qPrintable(error));
+
+    const DiaryStore::EntryFactory factory =
+        [](Item *parent, const QString &title) {
+          return new FactoryEntry(parent, title);
+        };
+    DiaryStore loaded(dir.path(), factory);
+    QTreeWidget loadedTree;
+    QVERIFY2(loaded.loadIndexFile(loadedTree.invisibleRootItem(), &error),
+             qPrintable(error));
+    auto *loadedAlpha = loadedTree.invisibleRootItem()->child(0);
+    QVERIFY(dynamic_cast<FactoryEntry *>(loadedAlpha) != nullptr);
+    QCOMPARE(loadedAlpha->text(0), QStringLiteral("Alpha"));
+    QCOMPARE(loadedAlpha->data(0, Body).toString(),
+             QStringLiteral("body-a"));
+    auto *loadedChild = loadedAlpha->child(0);
+    QVERIFY(dynamic_cast<FactoryEntry *>(loadedChild) != nullptr);
+
+    // Rebuild goes through the same factory, and a factory
+    // installed after construction (the Diary window's path)
+    // applies to loads and later creations alike.
+    DiaryStore rebuilt(dir.path());
+    rebuilt.setEntryFactory(factory);
+    QTreeWidget rebuiltTree;
+    QVERIFY(rebuilt.rebuildFromEntries(rebuiltTree.invisibleRootItem()));
+    QCOMPARE(rebuiltTree.invisibleRootItem()->childCount(), 2);
+    QVERIFY(dynamic_cast<FactoryEntry *>(
+                rebuiltTree.invisibleRootItem()->child(0)) != nullptr);
+    auto *later = rebuilt.createEntry(rebuiltTree.invisibleRootItem(),
+                                      QStringLiteral("Later"));
+    QVERIFY(dynamic_cast<FactoryEntry *>(later) != nullptr);
   }
 
 };

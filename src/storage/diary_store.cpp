@@ -3,7 +3,6 @@
 #include "entry_files.h"
 #include "path_utils.h"
 #include "preferences.h"
-#include "tree.h"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -11,9 +10,31 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 
-DiaryStore::DiaryStore(const QString &dir)
-      : dataDir_(QDir(dir).absolutePath()),
-        indexPath_(QDir(dataDir_).filePath("diary.json")) {}
+namespace {
+// The default entry node: a plain tree item (tests and any
+// headless use). The Diary window installs a factory instead so
+// loaded/created entries are its UI Entry subclass.
+Item *makePlainEntry(Item *parent, const QString &title) {
+  auto *item = new Item(parent);
+  item->setText(0, title);
+  return item;
+}
+
+Item *makeEntryWithFactory(const DiaryStore::EntryFactory *factory,
+                           Item *parent, const QString &title) {
+  Item *item = factory && *factory ? (*factory)(parent, title) : nullptr;
+  return item ? item : makePlainEntry(parent, title);
+}
+} // namespace
+
+DiaryStore::DiaryStore(const QString &dir, EntryFactory factory)
+    : dataDir_(QDir(dir).absolutePath()),
+      indexPath_(QDir(dataDir_).filePath("diary.json")),
+      entryFactory_(std::move(factory)) {}
+
+void DiaryStore::setEntryFactory(EntryFactory factory) {
+  entryFactory_ = std::move(factory);
+}
 
 const QString &DiaryStore::directory() const { return dataDir_; }
 
@@ -24,11 +45,11 @@ const QSet<QString> &DiaryStore::trackedEntryFiles() const { return tracked_; }
 int DiaryStore::cachedEntryCount() const { return entryHashCache_.size(); }
 
 Item *DiaryStore::createEntry(Item *parent, const QString &title,
-                           const QString &body) {
-    auto *item = new Entry(parent, title);
-    item->setData(0, Body, body);
-    return item;
-  }
+                              const QString &body) const {
+  auto *item = makeEntryWithFactory(&entryFactory_, parent, title);
+  item->setData(0, Body, body);
+  return item;
+}
 
 bool DiaryStore::validateEntriesDirectory(QString *error) const {
     auto fail = [error](const QString &message) {
@@ -97,7 +118,7 @@ bool DiaryStore::loadIndexFile(Item *parent, const QString &indexPath,
     QHash<QString, QByteArray> cache;
     QString decodeFailure;
     if (!decodeFiles(parent, obj["about"].toArray(), dataDir_, 0, &loaded,
-                     &decodeFailure, &cache)) {
+                     &decodeFailure, &cache, &entryFactory_)) {
       clearItems(parent);
       qWarning("Failed to load index %s: %s", qPrintable(indexPath),
                qPrintable(decodeFailure));
@@ -408,7 +429,8 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
                           const QString &dir, int depth,
                           QSet<QString> *tracked,
                           QString *failure,
-                          QHash<QString, QByteArray> *cache) {
+                          QHash<QString, QByteArray> *cache,
+                          const EntryFactory *factory) {
     auto fail = [failure](const QString &reason) {
       if (failure)
         *failure = reason;
@@ -449,8 +471,9 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
       if (!entry["body"].isString() ||
           (entry.contains("rich") && !entry["rich"].isString()))
         return fail(QStringLiteral("词条文件内容格式非法：%1").arg(rel));
-      auto *item = createEntry(parent, obj["title"].toString(),
-                               entry["body"].toString());
+      auto *item = makeEntryWithFactory(factory, parent,
+                                        obj["title"].toString());
+      item->setData(0, Body, entry["body"].toString());
       item->setData(0, Rich, entry["rich"].toString());
       item->setData(0, EntryFile, rel);
       item->setData(0, EntryTitle, obj["title"].toString());
@@ -469,7 +492,7 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
           cache->insert(rel, entryHash(normalized));
       }
       if (!decodeFiles(item, obj["children"].toArray(), dir, depth + 1,
-                       tracked, failure, cache))
+                       tracked, failure, cache, factory))
         return false;
     }
     return true;

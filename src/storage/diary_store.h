@@ -7,6 +7,7 @@
 #include <QSet>
 #include <QString>
 #include <QTreeWidgetItem>
+#include <functional>
 
 using Item = QTreeWidgetItem;
 // Tree item data roles (shared by storage and UI).
@@ -30,15 +31,29 @@ public:
     int entriesSkipped = 0;
   };
 
-  explicit DiaryStore(const QString &dir);
+  // Node factory for entry items. Storage stays below UI in the
+  // layering (app -> ui -> storage), so it must not construct the
+  // UI's Entry subclass itself: the Diary window installs a
+  // factory that creates Entry nodes, and the default (and the
+  // tests) use plain tree items. The factory must return a new
+  // item parented as requested; a null return falls back to a
+  // plain item.
+  using EntryFactory =
+      std::function<Item *(Item *parent, const QString &title)>;
+
+  explicit DiaryStore(const QString &dir, EntryFactory factory = {});
+
+  void setEntryFactory(EntryFactory factory);
 
   const QString &directory() const;
   const QString &indexPath() const;
   const QSet<QString> &trackedEntryFiles() const;
   int cachedEntryCount() const;
 
-  static Item *createEntry(Item *parent, const QString &title,
-                           const QString &body = {});
+  // Create one entry node through the installed factory (plain
+  // item by default) with its Body role preset.
+  Item *createEntry(Item *parent, const QString &title,
+                    const QString &body = {}) const;
 
   bool loadIndexFile(Item *parent, QString *failure = nullptr);
 
@@ -78,6 +93,7 @@ public:
 private:
   QString dataDir_;
   QString indexPath_;
+  EntryFactory entryFactory_;
   // Entry files this session has loaded or written (original case).
   QSet<QString> tracked_;
   // Normalized-content hashes of entry files known to match disk
@@ -112,5 +128,6 @@ private:
                           const QString &dir, int depth = 0,
                           QSet<QString> *tracked = nullptr,
                           QString *failure = nullptr,
-                          QHash<QString, QByteArray> *cache = nullptr);
+                          QHash<QString, QByteArray> *cache = nullptr,
+                          const EntryFactory *factory = nullptr);
 };
