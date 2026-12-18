@@ -419,7 +419,7 @@ void Editor::render() {
         markdown.contains("<!--guidance-tables:") ||
         markdown.contains("<span ") || markdown.contains("![") ||
         markdown.contains("- [") || markdown.contains("> "))
-      Markdown::read(page->document(), markdown);
+      Markdown::read(page->document(), markdown, page->palette().mid());
     else {
       // Qt exports the view's zoom as a body font size. Inherit the current
       // view size instead, leaving explicit inline formatting intact.

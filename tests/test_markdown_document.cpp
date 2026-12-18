@@ -912,6 +912,9 @@ private slots:
     QCOMPARE(tables.at(0)->rows(), 2);
     QCOMPARE(tables.at(0)->columns(), 2);
     QCOMPARE(tables.at(0)->format().headerRowCount(), 1);
+    // Headless read without a caller brush uses the gray default.
+    QCOMPARE(tables.at(0)->format().borderBrush().color(),
+             QColor(Qt::gray));
     QCOMPARE(tables.at(1)->rows(), 2);
     QCOMPARE(tables.at(1)->columns(), 1);
     for (int w : Markdown::widths(tables.at(0)))

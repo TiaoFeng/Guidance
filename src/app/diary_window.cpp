@@ -470,10 +470,13 @@ bool Diary::start() {
       }
 #endif
       const QFileInfo lockInfo(lock.fileName());
+      // -1 is reserved for "file gone": a timestamp in the future
+      // (clock skew) clamps to fresh (0) instead of looking like
+      // the missing-file sentinel.
       const qint64 lockAgeMs =
-          lockInfo.exists()
-              ? lockInfo.lastModified().msecsTo(QDateTime::currentDateTime())
-              : -1;
+          lockInfo.exists() ? qMax<qint64>(0, lockInfo.lastModified().msecsTo(
+                                                  QDateTime::currentDateTime()))
+                            : -1;
       const bool stale = lockFileIsStale(hasInfo, ownerAliveKnown,
                                          ownerAlive, lockAgeMs,
                                          staleLockTimeMs);

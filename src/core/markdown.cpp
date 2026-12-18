@@ -437,7 +437,7 @@ QString decodeMarkdownImageName(const QString &name) {
   return QUrl::fromPercentEncoding(name.toUtf8());
 }
 
-void read(QTextDocument *doc, QString source) {
+void read(QTextDocument *doc, QString source, const QBrush &borderBrush) {
   // Table layout is an optional comment; the table itself stays ordinary GFM.
   static const QRegularExpression layout(
       R"(\n*<!--guidance-tables:(\[[^\n]*\])-->\s*$)");
@@ -468,7 +468,7 @@ void read(QTextDocument *doc, QString source) {
       }
     }
     ++n;
-    layoutTable(table, w, padding);
+    layoutTable(table, w, padding, borderBrush);
   }
   static const QRegularExpression dimensions(R"(\|(\d{1,5})(?:x(\d{1,5}))?$)");
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
