@@ -1,0 +1,45 @@
+#pragma once
+#include "diary_store.h"
+#include "editor.h"
+#include "tree.h"
+#include <QLockFile>
+#include <QMainWindow>
+#include <QTimer>
+
+class QSplitter;
+
+class Diary : public QMainWindow {
+  QSplitter *split = new QSplitter;
+  Tree *tree = new Tree;
+  Branch *branch = new Branch(tree);
+  Item *active = nullptr;
+  Editor *text = new Editor;
+  DiaryStore store;
+  QLockFile lock;
+  QTimer timer, layoutTimer;
+  bool dirty = false;
+  void changed();
+  bool save();
+  void select(Item *item);
+  void add(Item *parent);
+  void remove(Item *item);
+  void layoutDefaultToolbars();
+  void saveLayoutState();
+  void resetDefaultLayout();
+  bool eventFilter(QObject *watched, QEvent *event) override;
+  void showEvent(QShowEvent *event) override;
+  bool switchDataLocation(const QString &key);
+  // In-memory references come from the loaded tree; the on-disk half
+  // (including untracked entry files) is scanned by assetrefs.h.
+  static bool collectItemAssetRefs(Item *item, QSet<QString> &refs,
+                                   QStringList &sources);
+  void cleanupUnusedAssets();
+  void closeEvent(QCloseEvent *event) override;
+
+public:
+  explicit Diary(const QString &dir);
+  // The dialog stays in Diary; DiaryStore performs the rename and
+  // reports failure so recovery can abort before overwriting data.
+  bool preserveCorruptIndex();
+  bool start();
+};

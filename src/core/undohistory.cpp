@@ -1,17 +1,12 @@
-#pragma once
+#include "undohistory.h"
 #include <QtWidgets>
-#include <functional>
 
-// QTextDocument does not expose its undo limit publicly. Trim the oldest
-// edit blocks from its internal undo stack so Ctrl+Z keeps only the
-// configured number of steps without splitting a multi-command block:
-// every command of a block between beginEditBlock()/endEditBlock() has
-// block_part set, and the last one also has block_end set.
 #define private public
 #include <QtGui/private/qtextdocument_p.h>
 #undef private
 
-inline void trimUndoHistory(QTextDocument *doc, int undoLimit) {
+
+void trimUndoHistory(QTextDocument *doc, int undoLimit) {
   if (!doc || undoLimit <= 0)
     return;
   auto *priv = QTextDocumentPrivate::get(doc);
@@ -88,7 +83,7 @@ inline void trimUndoHistory(QTextDocument *doc, int undoLimit) {
 // not end on the intermediate dirty mark. `apply` must run its
 // own begin/endEditBlock if it groups commands; nesting is safe
 // (the previous enabled state is restored).
-inline void applyWithoutUndo(QTextDocument *doc,
+void applyWithoutUndo(QTextDocument *doc,
                              const std::function<void()> &apply) {
   if (!doc || !apply)
     return;

@@ -1,55 +1,41 @@
-#pragma once
+#include "diary_store.h"
 #include "assetrefs.h"
+#include "entry_files.h"
+#include "path_utils.h"
+#include "preferences.h"
 #include "tree.h"
 #include <QCryptographicHash>
 #include <QDir>
-#include <QHash>
 #include <QFile>
 #include <QFileInfo>
-#include <QJsonArray>
 #include <QJsonDocument>
-#include <QJsonObject>
-#include <QSet>
+#include <QRegularExpression>
 
-// On-disk diary storage, extracted from the Diary window so save,
-// backup, recovery and rebuild can be tested end to end without
-// dialogs. DiaryStore owns the data directory, the index path, the
-// set of entry files this session has loaded or written, and the
-// cache of normalized entry hashes known to match disk; the Diary
-// window keeps only dialogs and UI dispatch. Failures are reported
-// through return values and error strings (for Diary to show),
-// never through message boxes here.
-// The storage format is unchanged by this extraction.
-class DiaryStore {
-public:
-  struct SaveStats {
-    int entriesWritten = 0;
-    qint64 bytesWritten = 0;
-    int entriesSkipped = 0;
-  };
-
-  explicit DiaryStore(const QString &dir)
+DiaryStore::DiaryStore(const QString &dir)
       : dataDir_(QDir(dir).absolutePath()),
         indexPath_(QDir(dataDir_).filePath("diary.json")) {}
 
-  const QString &directory() const { return dataDir_; }
-  const QString &indexPath() const { return indexPath_; }
-  const QSet<QString> &trackedEntryFiles() const { return tracked_; }
-  int cachedEntryCount() const { return entryHashCache_.size(); }
+const QString &DiaryStore::directory() const { return dataDir_; }
 
-  static Item *createEntry(Item *parent, const QString &title,
-                           const QString &body = {}) {
+const QString &DiaryStore::indexPath() const { return indexPath_; }
+
+const QSet<QString> &DiaryStore::trackedEntryFiles() const { return tracked_; }
+
+int DiaryStore::cachedEntryCount() const { return entryHashCache_.size(); }
+
+Item *DiaryStore::createEntry(Item *parent, const QString &title,
+                           const QString &body) {
     auto *item = new Entry(parent, title);
     item->setData(0, Body, body);
     return item;
   }
 
-  bool loadIndexFile(Item *parent, QString *failure = nullptr) {
+bool DiaryStore::loadIndexFile(Item *parent, QString *failure) {
     return loadIndexFile(parent, indexPath_, failure);
   }
 
-  bool loadIndexFile(Item *parent, const QString &indexPath,
-                     QString *failure = nullptr) {
+bool DiaryStore::loadIndexFile(Item *parent, const QString &indexPath,
+                     QString *failure) {
     auto fail = [failure](const QString &reason) {
       if (failure)
         *failure = reason;
@@ -81,11 +67,8 @@ public:
     return true;
   }
 
-  // Save the whole entry tree: back up the existing index first,
-  // write every entry file, then the index, then delete stale
-  // tracked files. Untracked files under entries/ are never touched.
-  bool save(Item *root, SaveStats *stats = nullptr,
-            QString *error = nullptr) {
+bool DiaryStore::save(Item *root, SaveStats *stats,
+            QString *error) {
     if (stats)
       *stats = SaveStats{};
     auto fail = [error](const QString &message) {
@@ -137,15 +120,7 @@ public:
     return true;
   }
 
-  // Copy the current index aside before it is overwritten, at most
-  // once per ten minutes: with no backup yet the first save creates
-  // one immediately, afterwards a new backup is made only when the
-  // newest backup's filename timestamp is at least ten minutes old
-  // (by file mtime when a name carries no parseable stamp). The
-  // decision reads only the directory, so it holds across restarts.
-  // Keeps the newest five backups (ordered by timestamp, then
-  // collision suffix).
-  bool backupIndex(const QDateTime &now = QDateTime::currentDateTime()) {
+bool DiaryStore::backupIndex(const QDateTime &now) {
     if (!QFile::exists(indexPath_))
       return true;
     const QStringList backups = sortedBackupFiles(dataDir_);
@@ -168,21 +143,15 @@ public:
     return true;
   }
 
-  QString latestBackup(const QSet<QString> &tried) const {
+QString DiaryStore::latestBackup(const QSet<QString> &tried) const {
     return latestBackupFile(dataDir_, tried);
   }
 
-  // Move the unreadable index aside before any auto-save can overwrite
-  // it. Callers invoke this only after a recovery path has fully
-  // succeeded and always before changed() starts the auto-save timer, so
-  // backupIndex() can never treat the corrupt file as a new backup.
-  // Returns false with `error` when the rename fails, so callers can
-  // abort recovery instead of destroying the original file.
-  bool preserveCorruptIndex(QString *error = nullptr) {
+bool DiaryStore::preserveCorruptIndex(QString *error) {
     return moveCorruptIndexAside(dataDir_, indexPath_, nullptr, error);
   }
 
-  bool rebuildFromEntries(Item *parent) {
+bool DiaryStore::rebuildFromEntries(Item *parent) {
     if (!parent)
       return false;
     clearItems(parent);
@@ -226,23 +195,11 @@ public:
     return created > 0;
   }
 
-  int countUntrackedEntryFiles() const {
+int DiaryStore::countUntrackedEntryFiles() const {
     return ::countUntrackedEntryFiles(dataDir_, tracked_);
   }
 
-private:
-  QString dataDir_;
-  QString indexPath_;
-  // Entry files this session has loaded or written (original case).
-  QSet<QString> tracked_;
-  // Normalized-content hashes of entry files known to match disk
-  // (rel path -> SHA-256 of the canonical JSON bytes). An entry
-  // enters the cache only once its write succeeded, and leaves it
-  // when its file is deleted as stale, renamed away, or replaced by
-  // a fresh load/rebuild.
-  QHash<QString, QByteArray> entryHashCache_;
-
-  static void clearItems(Item *parent) {
+void DiaryStore::clearItems(Item *parent) {
     if (!parent)
       return;
     while (parent->childCount()) {
@@ -251,24 +208,24 @@ private:
     }
   }
 
-  static QByteArray normalizedEntryBytes(const QJsonObject &entry) {
+QByteArray DiaryStore::normalizedEntryBytes(const QJsonObject &entry) {
     return QJsonDocument(entry).toJson();
   }
 
-  static QByteArray entryHash(const QByteArray &normalized) {
+QByteArray DiaryStore::entryHash(const QByteArray &normalized) {
     return QCryptographicHash::hash(normalized, QCryptographicHash::Sha256);
   }
 
-  void pruneBackups() const {
+void DiaryStore::pruneBackups() const {
     const QStringList backups = sortedBackupFiles(dataDir_);
     for (int i = 0; i + 5 < backups.size(); ++i)
       QFile::remove(backups.at(i));
   }
 
-  QJsonObject saveEntry(Item *item, QSet<QString> &used,
+QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
                         const QSet<QString> &existingOnDisk, bool &ok,
-                        QString *error, SaveStats *stats, int depth = 0,
-                        QSet<QString> *written = nullptr) {
+                        QString *error, SaveStats *stats, int depth,
+                        QSet<QString> *written) {
     if (!ok)
       return {};
     auto fail = [&](const QString &message) {
@@ -340,11 +297,11 @@ private:
     return QJsonObject{{"title", title}, {"file", rel}, {"children", children}};
   }
 
-  static bool decodeFiles(Item *parent, const QJsonArray &array,
-                          const QString &dir, int depth = 0,
-                          QSet<QString> *tracked = nullptr,
-                          QString *failure = nullptr,
-                          QHash<QString, QByteArray> *cache = nullptr) {
+bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
+                          const QString &dir, int depth,
+                          QSet<QString> *tracked,
+                          QString *failure,
+                          QHash<QString, QByteArray> *cache) {
     auto fail = [failure](const QString &reason) {
       if (failure)
         *failure = reason;
@@ -400,4 +357,3 @@ private:
     }
     return true;
   }
-};

@@ -1,0 +1,88 @@
+#pragma once
+#include "diary_store.h"
+#include <QStyledItemDelegate>
+#include <QTreeView>
+#include <QTreeWidget>
+#include <QWidget>
+#include <functional>
+
+
+QString pronunciation(const QString &title);
+
+class Entry : public Item {
+public:
+  Entry(Item *parent, const QString &title);
+  void setData(int column, int role, const QVariant &value) override;
+  bool operator<(const Item &other) const override;
+};
+
+// The last selected entry is recorded by its stable relative file
+// path (entries/...), never by an absolute local path. Records are
+// keyed by a hash of the data directory so switching the data
+// location cannot apply one directory's selection to another's
+// entries. Validation is lexical plus a containment check; the
+// saved path is never opened -- restore only matches entries that
+// were actually loaded into the tree.
+QString validatedLastSelectedEntryFile(
+    const QString &saved, const QString &dataDirectoryPath);
+QString lastSelectedEntryPreferenceKey(
+    const QString &dataDirectoryPath);
+Item *findEntryItemByFile(Item *item, const QString &relPath);
+Item *restoredLastSelectedEntry(Item *root,
+                                       const QString &dataDirectoryPath);
+// Persist the selection only once the diary itself has been saved
+// successfully, so an unsaved session cannot leave a record pointing
+// at entries that never reached disk. An empty/invalid selection
+// clears this directory's record.
+bool persistLastSelectedEntryFile(bool diarySaved,
+                                         const QString &relPath,
+                                         const QString &dataDirectoryPath);
+Item *topLevelEntryAncestor(Item *item);
+
+class TitleDelegate : public QStyledItemDelegate {
+public:
+  using QStyledItemDelegate::QStyledItemDelegate;
+  void initStyleOption(QStyleOptionViewItem *option,
+                       const QModelIndex &index) const override;
+};
+
+class Tree : public QTreeWidget {
+public:
+  Tree();
+  void sortAbout();
+  void jump(QChar letter);
+};
+
+// Both columns use the same model. Only the second view can move children.
+class Branch : public QTreeView {
+  Tree *tree;
+
+public:
+  std::function<void()> moved;
+  explicit Branch(Tree *owner);
+  Item *current() const;
+  void showBranch(Item *item);
+  void selectItem(Item *item);
+
+protected:
+  void dropEvent(QDropEvent *event) override;
+};
+
+// Make a restored entry current in both columns: its top-level
+// ancestor in the tree, and the entry itself in the branch column
+// when it is not already that ancestor.
+void selectRestoredEntry(Tree *tree, Branch *branch, Item *item);
+
+class Alphabet : public QWidget {
+  Tree *tree;
+  const QString letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ#";
+  int active = -1;
+  void choose(int y);
+
+public:
+  explicit Alphabet(Tree *t);
+  void mousePressEvent(QMouseEvent *e) override;
+  void mouseMoveEvent(QMouseEvent *e) override;
+  void mouseReleaseEvent(QMouseEvent *) override;
+  void paintEvent(QPaintEvent *) override;
+};

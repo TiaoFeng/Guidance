@@ -1,14 +1,12 @@
-#pragma once
-#include "formatting.h"
+#include "tree.h"
+#include "path_utils.h"
+#include "preferences.h"
 #include <QCryptographicHash>
 #include <QtWidgets>
 #include <memory>
 #include <unicode/translit.h>
 
-using Item = QTreeWidgetItem;
-enum { Body = Qt::UserRole, Pinyin, Rich, EntryFile, EntryTitle };
-
-inline QString pronunciation(const QString &title) {
+QString pronunciation(const QString &title) {
   static const auto converter = [] {
     UErrorCode status = U_ZERO_ERROR;
     auto result = std::unique_ptr<icu::Transliterator>(
@@ -29,31 +27,23 @@ inline QString pronunciation(const QString &title) {
   return key;
 }
 
-class Entry : public Item {
-public:
-  Entry(Item *parent, const QString &title) : Item(parent) {
+Entry::Entry(Item *parent, const QString &title) : Item(parent) {
     setText(0, title);
     setFlags(flags() | Qt::ItemIsEditable);
   }
-  void setData(int column, int role, const QVariant &value) override {
+
+void Entry::setData(int column, int role, const QVariant &value) {
     if (role == Qt::EditRole || role == Qt::DisplayRole)
       Item::setData(column, Pinyin, pronunciation(value.toString()));
     Item::setData(column, role, value);
   }
-  bool operator<(const Item &other) const override {
+
+bool Entry::operator<(const Item &other) const {
     auto a = data(0, Pinyin).toString(), b = other.data(0, Pinyin).toString();
     return a == b ? text(0) < other.text(0) : a < b;
   }
-};
 
-// The last selected entry is recorded by its stable relative file
-// path (entries/...), never by an absolute local path. Records are
-// keyed by a hash of the data directory so switching the data
-// location cannot apply one directory's selection to another's
-// entries. Validation is lexical plus a containment check; the
-// saved path is never opened -- restore only matches entries that
-// were actually loaded into the tree.
-inline QString validatedLastSelectedEntryFile(
+QString validatedLastSelectedEntryFile(
     const QString &saved, const QString &dataDirectoryPath) {
   if (saved.isEmpty() || saved.contains(QChar('\\')))
     return {};
@@ -71,7 +61,8 @@ inline QString validatedLastSelectedEntryFile(
     return {};
   return clean;
 }
-inline QString lastSelectedEntryPreferenceKey(
+
+QString lastSelectedEntryPreferenceKey(
     const QString &dataDirectoryPath) {
   QString cleaned = QDir::cleanPath(
       QFileInfo(dataDirectoryPath).absoluteFilePath());
@@ -86,7 +77,8 @@ inline QString lastSelectedEntryPreferenceKey(
           .toHex());
   return QStringLiteral("lastSelectedEntry/%1").arg(hash);
 }
-inline Item *findEntryItemByFile(Item *item, const QString &relPath) {
+
+Item *findEntryItemByFile(Item *item, const QString &relPath) {
   if (!item || relPath.isEmpty())
     return nullptr;
   if (QDir::cleanPath(item->data(0, EntryFile).toString()) == relPath)
@@ -96,7 +88,8 @@ inline Item *findEntryItemByFile(Item *item, const QString &relPath) {
       return found;
   return nullptr;
 }
-inline Item *restoredLastSelectedEntry(Item *root,
+
+Item *restoredLastSelectedEntry(Item *root,
                                        const QString &dataDirectoryPath) {
   if (!root)
     return nullptr;
@@ -110,11 +103,8 @@ inline Item *restoredLastSelectedEntry(Item *root,
     return nullptr;
   return findEntryItemByFile(root, valid);
 }
-// Persist the selection only once the diary itself has been saved
-// successfully, so an unsaved session cannot leave a record pointing
-// at entries that never reached disk. An empty/invalid selection
-// clears this directory's record.
-inline bool persistLastSelectedEntryFile(bool diarySaved,
+
+bool persistLastSelectedEntryFile(bool diarySaved,
                                          const QString &relPath,
                                          const QString &dataDirectoryPath) {
   if (!diarySaved)
@@ -131,7 +121,8 @@ inline bool persistLastSelectedEntryFile(bool diarySaved,
   preferences().sync();
   return true;
 }
-inline Item *topLevelEntryAncestor(Item *item) {
+
+Item *topLevelEntryAncestor(Item *item) {
   if (!item)
     return nullptr;
   while (item->parent())
@@ -139,22 +130,16 @@ inline Item *topLevelEntryAncestor(Item *item) {
   return item;
 }
 
-class TitleDelegate : public QStyledItemDelegate {
-public:
-  using QStyledItemDelegate::QStyledItemDelegate;
-  void initStyleOption(QStyleOptionViewItem *option,
-                       const QModelIndex &index) const override {
+void TitleDelegate::initStyleOption(QStyleOptionViewItem *option,
+                       const QModelIndex &index) const {
     QStyledItemDelegate::initStyleOption(option, index);
     if (option->text.isEmpty())
       option->text = "未命名";
     if (!index.parent().isValid())
       option->text = "关于 " + option->text + "......";
   }
-};
 
-class Tree : public QTreeWidget {
-public:
-  Tree() {
+Tree::Tree() {
     setHeaderHidden(true);
     setRootIsDecorated(true);
     setItemsExpandable(true);
@@ -165,8 +150,10 @@ public:
     connect(itemDelegate(), &QAbstractItemDelegate::commitData, this,
             [this] { QTimer::singleShot(0, this, [this] { sortAbout(); }); });
   }
-  void sortAbout() { invisibleRootItem()->sortChildren(0, Qt::AscendingOrder); }
-  void jump(QChar letter) {
+
+void Tree::sortAbout() { invisibleRootItem()->sortChildren(0, Qt::AscendingOrder); }
+
+void Tree::jump(QChar letter) {
     for (int i = 0; i < topLevelItemCount(); ++i) {
       auto *item = topLevelItem(i);
       if (!item->data(0, Pinyin).toString().startsWith(letter))
@@ -176,15 +163,8 @@ public:
       return;
     }
   }
-};
 
-// Both columns use the same model. Only the second view can move children.
-class Branch : public QTreeView {
-  Tree *tree;
-
-public:
-  std::function<void()> moved;
-  explicit Branch(Tree *owner) : tree(owner) {
+Branch::Branch(Tree *owner) : tree(owner) {
     setModel(tree->model());
     setHeaderHidden(true);
     setItemDelegate(new TitleDelegate(this));
@@ -194,22 +174,24 @@ public:
     setDefaultDropAction(Qt::MoveAction);
     setIndentation(14);
   }
-  Item *current() const { return tree->itemFromIndex(currentIndex()); }
-  void showBranch(Item *item) {
+
+Item *Branch::current() const { return tree->itemFromIndex(currentIndex()); }
+
+void Branch::showBranch(Item *item) {
     selectionModel()->clear();
     setRootIndex(tree->indexFromItem(item));
     setEnabled(item != nullptr);
     if (item)
       expandAll();
   }
-  void selectItem(Item *item) {
+
+void Branch::selectItem(Item *item) {
     auto idx = tree->indexFromItem(item);
     setCurrentIndex(idx);
     scrollTo(idx);
   }
 
-protected:
-  void dropEvent(QDropEvent *event) override {
+void Branch::dropEvent(QDropEvent *event) {
     auto *item = current();
     auto *target = tree->itemFromIndex(indexAt(event->position().toPoint()));
     if (event->source() != this || !item || !item->parent())
@@ -245,12 +227,8 @@ protected:
     event->accept();
     moved();
   }
-};
 
-// Make a restored entry current in both columns: its top-level
-// ancestor in the tree, and the entry itself in the branch column
-// when it is not already that ancestor.
-inline void selectRestoredEntry(Tree *tree, Branch *branch, Item *item) {
+void selectRestoredEntry(Tree *tree, Branch *branch, Item *item) {
   if (!tree || !item)
     return;
   Item *top = topLevelEntryAncestor(item);
@@ -265,11 +243,7 @@ inline void selectRestoredEntry(Tree *tree, Branch *branch, Item *item) {
   tree->scrollToItem(item);
 }
 
-class Alphabet : public QWidget {
-  Tree *tree;
-  const QString letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ#";
-  int active = -1;
-  void choose(int y) {
+void Alphabet::choose(int y) {
     int index = qBound(0, y * 27 / height(), 26);
     if (index == active)
       return;
@@ -278,19 +252,22 @@ class Alphabet : public QWidget {
     update();
   }
 
-public:
-  explicit Alphabet(Tree *t) : tree(t) {
+Alphabet::Alphabet(Tree *t) : tree(t) {
     setFixedWidth(fontMetrics().horizontalAdvance('W') + 12);
     setMinimumHeight(27 * 12);
     setCursor(Qt::PointingHandCursor);
   }
-  void mousePressEvent(QMouseEvent *e) override { choose(e->position().y()); }
-  void mouseMoveEvent(QMouseEvent *e) override { choose(e->position().y()); }
-  void mouseReleaseEvent(QMouseEvent *) override {
+
+void Alphabet::mousePressEvent(QMouseEvent *e) { choose(e->position().y()); }
+
+void Alphabet::mouseMoveEvent(QMouseEvent *e) { choose(e->position().y()); }
+
+void Alphabet::mouseReleaseEvent(QMouseEvent *) {
     active = -1;
     update();
   }
-  void paintEvent(QPaintEvent *) override {
+
+void Alphabet::paintEvent(QPaintEvent *) {
     QPainter p(this);
     for (int i = 0; i < 27; ++i) {
       QRectF cell(0, i * height() / 27., width(), height() / 27.);
@@ -303,4 +280,3 @@ public:
       p.drawText(cell, Qt::AlignCenter, letters.mid(i, 1));
     }
   }
-};

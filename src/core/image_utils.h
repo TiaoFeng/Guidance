@@ -1,0 +1,97 @@
+#pragma once
+#include "markdown.h"
+#include "path_utils.h"
+#include "preferences.h"
+#include <QImage>
+#include <QSet>
+#include <QTextDocument>
+#include <QUrl>
+
+class QImageReader;
+
+// Encode the image as PNG and store it under assets/ by content hash.
+// (Moved from Formatting::storeImage so core does not depend on ui.)
+QString storeImageAsset(const QImage &image);
+
+// Resolve a document image reference to a file that must live directly
+// under <dataDirectory>/assets. Returns {} for anything else,
+// including a symlinked assets/ directory and files whose final
+// target (after resolving any symlink) is not directly inside the
+// canonical assets directory -- a string-prefix check alone would
+// happily read through a link planted inside assets/ to anywhere on
+// disk. Missing directories/files simply yield {}.
+QString resolveAssetFile(const QString &name);
+
+inline constexpr int kMaxImageBytes = 32 * 1024 * 1024;
+inline constexpr qint64 kMaxImagePixels = 50'000'000;
+// Upper bound on data: images decoded per HTML paste; excess images are
+// left for stripInvalidImages() to remove.
+inline constexpr int kMaxEmbeddedDataImagesPerPaste = 20;
+
+// Decode with pre-read size checks so crafted headers cannot force
+// unbounded allocations. The global QImageReader limit set in main()
+// is a second backstop.
+bool decodeBoundedImage(QImageReader &reader, bool allowSvg,
+                               QImage &image);
+
+bool decodeBoundedImageData(const QByteArray &bytes, bool allowSvg,
+                                   QImage &image);
+
+bool decodeBoundedImageFile(const QString &path, bool allowSvg,
+                                   QImage &image);
+
+// Pre-resolve every image fragment of an export clone before any
+// format writer (HTML, Markdown, PDF, ODT, plain text) sees it,
+// and remove the ones that cannot be exported safely: names that
+// are not plain assets/ files, asset files whose final target
+// leaves assets/ (symlinks included), oversized files, and files
+// that do not decode within the same bounds the document loader
+// applies. Checking only the name is not enough -- a clone handed
+// to a printer or ODF writer must never be able to pull an
+// outside-system file through a link planted in assets/, and an
+// undecodable or oversized asset must not reach any format as a
+// dangling reference either. Returns how many fragments were
+// removed so the caller can report them.
+int stripImagesFailingExportValidation(QTextDocument *doc);
+
+// MIME type of a validated asset file, from the image plugin's
+// format name with a magic-byte fallback. Never assumed PNG:
+// assets written by older versions may be JPEG/GIF/etc.
+QString mimeTypeForImageFile(const QString &path);
+
+// Embed every resolvable asset image of `doc` into serialized
+// HTML as a data: URI with the file's actual MIME type. The src
+// needle is matched in its HTML-escaped form first (Qt escapes
+// e.g. '&' in asset names to "&amp;" in attributes, which a raw
+// string replace would miss and leave a dangling relative path),
+// then in raw form. Unresolvable names are left alone (export
+// validation has already stripped those fragments).
+QString embedAssetImagesInHtml(const QString &html,
+                                        QTextDocument *doc);
+
+// Document resource backstop: only plain files under
+// <dataDirectory>/assets may be loaded as images, within the
+// size/pixel/decode limits. Returning an invalid QVariant for
+// everything else (including data: URIs and local files outside
+// assets/) prevents QTextDocument's default data:/file fallback
+// from loading resources the document should never reference.
+class GuidanceDocument : public QTextDocument {
+public:
+  using QTextDocument::QTextDocument;
+  QVariant loadResource(int type, const QUrl &name) override;
+};
+
+// Clipboard image sources are untrusted and must never trigger a
+// network request or a local-file read. Only an existing assets/
+// file or a strictly validated data:image/*;base64 URI (byte,
+// pixel and decode limits, no SVG) is stored; every other source
+// (http/https, protocol-relative, file://, relative paths ...) is
+// rejected here and left for stripInvalidImages() to remove.
+QString saveEmbeddedImageSource(const QString &source);
+
+// Rewrite acceptable data: <img> sources in clipboard HTML to
+// stored assets/ files. Other <img> tags are left untouched for
+// stripInvalidImages() after insertion. At most
+// kMaxEmbeddedDataImagesPerPaste data: images are decoded; any excess
+// images are stripped after insertion to bound decoding work.
+QString localizeEmbeddedImagesInHtml(const QString &html);

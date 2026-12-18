@@ -34,12 +34,25 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线交互式词典兼日记软�
 
 ## 构建与运行
 
-需要 Qt 6.10（Widgets、Svg、PrintSupport）、ICU 和 CMake。
+需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、ICU 和 CMake。
 
 ```bash
-cmake -S Guidance -B build -G Ninja
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DGUIDANCE_BUILD_TESTS=ON \
+      -DCMAKE_PREFIX_PATH="<Qt prefix>;<ICU prefix>"
 cmake --build build
+ctest --test-dir build --output-on-failure
 ./build/Guidance
 ```
 
-开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`undohistory.h` 使用 Qt 私有头文件，升级 Qt 后需重新验证。调试构建可用 `-DGUIDANCE_BUILD_TESTS=ON` 构建并运行安全回归测试（`ctest --test-dir build`）。
+开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（101 个测试槽，按领域拆分，并要求 `:/icons`、`:/media` 资源链接成功）。Windows 符号链接测试在无法建链时按环境跳过，部分 Unix 权限用例在 Windows 上跳过。
+
+GitHub Actions 按同一组命令运行 Windows 必过作业（Release + 测试）与 Linux best-effort 作业（offscreen），见 `.github/workflows/ci.yml`。
+
+## 源码结构
+
+- `src/app/`：`main.cpp` 启动与 `Diary` 主窗口（`diary_window.*`）。
+- `src/core/`：Markdown/富文本读写、图片处理、路径与 URL 策略、偏好设置、CJK 纯度量与撤销栈裁剪；不依赖 UI。
+- `src/storage/`：`DiaryStore` 索引/备份/恢复与素材引用清理。
+- `src/ui/`：`WritingPage` / `Editor` / `Office` / `Formatting` / 词条树，及应用侧源码高亮子类 `guidance_highlighter.*`。
+- `guidance_core` 静态库被主程序与测试共用（vendored qmarkdowntextedit 源码只编译一次）；本地补丁与升级步骤见 `third_party/qmarkdowntextedit/PATCHES.md`，模块、构建、分支与上游分叉说明见 `docs/development.md`、`docs/upstream.md`。
