@@ -36,6 +36,34 @@ bool metadataInt(const QJsonValue &value, qint64 &out) {
   return true;
 }
 
+bool metadataFiniteDouble(const QJsonValue &value, double &out) {
+  if (!value.isDouble())
+    return false;
+  const double number = value.toDouble();
+  if (!std::isfinite(number))
+    return false;
+  out = number;
+  return true;
+}
+
+namespace {
+// A code-fence language comes back out as the info string of a
+// ``` fence on write, so it must never carry a backtick, line
+// break or other control character that could break out of the
+// fence. Empty (a bare fence) stays valid.
+bool validCodeLanguage(const QJsonValue &value, QString &out) {
+  if (!value.isString())
+    return false;
+  out = value.toString();
+  if (out.size() > kMaxCodeLanguageLength)
+    return false;
+  for (const QChar ch : out)
+    if (ch.unicode() < 0x20 || ch.unicode() == 0x7f || ch == QChar('`'))
+      return false;
+  return true;
+}
+} // namespace
+
 QString write(QTextDocument *doc) {
   // Adjacent fragments with identical run payloads coalesce into one
   // metadata run. Runtime formatting (e.g. CJK letter spacing) can
@@ -256,19 +284,46 @@ bool read(QTextDocument *doc, const QString &html,
       ++skipped;
       continue;
     }
+    // Block-level fields are validated as a group first: any
+    // malformed one (heading 2e9, quote 1e9, task 999, a code
+    // language carrying control characters, ...) discards the
+    // whole block entry -- never a partial application -- so an
+    // extreme value cannot reach layout code that trusts the
+    // heading/quote levels.
+    qint64 heading = 0, quote = 0, task = 0;
+    QString codeLanguage;
+    bool blockValid = true;
+    if (meta.contains("heading"))
+      blockValid = blockValid && metadataInt(meta["heading"], heading) &&
+                   heading >= 0 && heading <= kMaxHeadingLevel;
+    if (meta.contains("quote"))
+      blockValid = blockValid && metadataInt(meta["quote"], quote) &&
+                   quote >= 0 && quote <= kMaxQuoteLevel;
+    if (meta.contains("task"))
+      blockValid = blockValid && metadataInt(meta["task"], task) &&
+                   (task ==
+                        int(QTextBlockFormat::MarkerType::NoMarker) ||
+                    task == int(QTextBlockFormat::MarkerType::Unchecked) ||
+                    task == int(QTextBlockFormat::MarkerType::Checked));
+    if (meta.contains("code"))
+      blockValid = blockValid && validCodeLanguage(meta["code"], codeLanguage);
+    if (!blockValid) {
+      ++skipped;
+      continue;
+    }
     QTextCursor c(b);
     auto f = b.blockFormat();
     if (meta.contains("code")) {
-      f.setProperty(QTextFormat::BlockCodeLanguage, meta["code"].toString());
+      f.setProperty(QTextFormat::BlockCodeLanguage, codeLanguage);
       f.setProperty(QTextFormat::BlockCodeFence, "`");
       f.setNonBreakableLines(true);
     }
     if (meta.contains("task"))
-      f.setMarker(QTextBlockFormat::MarkerType(meta["task"].toInt()));
+      f.setMarker(QTextBlockFormat::MarkerType(int(task)));
     if (meta.contains("quote"))
-      f.setProperty(QTextFormat::BlockQuoteLevel, meta["quote"].toInt());
+      f.setProperty(QTextFormat::BlockQuoteLevel, int(quote));
     if (meta.contains("heading"))
-      f.setHeadingLevel(meta["heading"].toInt());
+      f.setHeadingLevel(int(heading));
     c.setBlockFormat(f);
     for (auto run : meta["inline"].toArray()) {
       const auto range = run.toArray();
@@ -286,14 +341,36 @@ bool read(QTextDocument *doc, const QString &html,
         ++skipped;
         continue;
       }
+      // Extended run fields are validated as a group: a malformed
+      // one (non-bool FamilySet, oversized family name, point size
+      // 1e308) skips the whole run instead of half-applying it.
+      // Point size 0 is the writer's "unset" sentinel
+      // (fontPointSize() of a format without a size) and stays
+      // valid; restoreInlineBase treats it as unset.
+      bool familySet = false;
+      QString family;
+      double pointSize = 0.0;
+      if (range.size() >= 5) {
+        const bool valid =
+            range.at(2).isBool() && range.at(3).isString() &&
+            range.at(3).toString().size() <= kMaxFontNameLength &&
+            metadataFiniteDouble(range.at(4), pointSize) && pointSize >= 0 &&
+            pointSize <= kMaxInlinePointSize;
+        if (!valid) {
+          ++skipped;
+          continue;
+        }
+        familySet = range.at(2).toBool();
+        family = range.at(3).toString();
+      }
       c.setPosition(b.position() + int(start));
       c.setPosition(c.position() + int(length), QTextCursor::KeepAnchor);
       QTextCharFormat fixed;
       fixed.setFontFixedPitch(true);
       if (range.size() >= 5) {
-        fixed.setProperty(InlineMeta::FamilySet, range.at(2).toBool());
-        fixed.setProperty(InlineMeta::Family, range.at(3).toString());
-        fixed.setProperty(InlineMeta::PointSize, range.at(4).toDouble());
+        fixed.setProperty(InlineMeta::FamilySet, familySet);
+        fixed.setProperty(InlineMeta::Family, family);
+        fixed.setProperty(InlineMeta::PointSize, pointSize);
       }
       c.mergeCharFormat(fixed);
     }
@@ -319,11 +396,36 @@ bool read(QTextDocument *doc, const QString &html,
         ++skipped;
         continue;
       }
-      imageFormat.setProperty(ImageMeta::Original, range.at(1).toString());
-      imageFormat.setProperty(ImageMeta::Rotation, range.at(2).toDouble());
+      // The recorded original must stay inside assets/ (or be
+      // empty when none was recorded) and the rotation must be a
+      // finite, sane angle; either malformed skips the whole run.
+      // The wanted display size is derived state: an out-of-range
+      // pair (1e308, a denormal, ...) is simply not restored, the
+      // run still applies without it.
+      if (!range.at(1).isString()) {
+        ++skipped;
+        continue;
+      }
+      const QString original = range.at(1).toString();
+      double rotation = 0.0;
+      if ((!original.isEmpty() &&
+           safeAssetRelativePath(original).isEmpty()) ||
+          !metadataFiniteDouble(range.at(2), rotation) ||
+          std::abs(rotation) > 3600.0) {
+        ++skipped;
+        continue;
+      }
+      imageFormat.setProperty(ImageMeta::Original, original);
+      imageFormat.setProperty(ImageMeta::Rotation, rotation);
       if (range.size() >= 5) {
-        imageFormat.setProperty(ImageMeta::WantedWidth, range.at(3).toDouble());
-        imageFormat.setProperty(ImageMeta::WantedHeight, range.at(4).toDouble());
+        double wantedW = 0.0, wantedH = 0.0;
+        if (metadataFiniteDouble(range.at(3), wantedW) &&
+            metadataFiniteDouble(range.at(4), wantedH) && wantedW >= 1 &&
+            wantedW <= kMaxImageDimension && wantedH >= 1 &&
+            wantedH <= kMaxImageDimension) {
+          imageFormat.setProperty(ImageMeta::WantedWidth, wantedW);
+          imageFormat.setProperty(ImageMeta::WantedHeight, wantedH);
+        }
       }
       c.setCharFormat(imageFormat);
     }
@@ -343,12 +445,33 @@ bool read(QTextDocument *doc, const QString &html,
         ++skipped;
         continue;
       }
+      // Queue bounds: a bounded number of bounded names. Anything
+      // else (non-array, huge queue, non-string or oversized
+      // entries) skips the run.
+      if (!range.at(2).isArray() ||
+          range.at(2).toArray().size() > kMaxFontQueueLength ||
+          !range.at(3).isString() ||
+          range.at(3).toString().size() > kMaxFontNameLength) {
+        ++skipped;
+        continue;
+      }
+      bool queueValid = true;
+      QStringList queue;
+      for (const auto &value : range.at(2).toArray()) {
+        if (!value.isString() ||
+            value.toString().size() > kMaxFontNameLength) {
+          queueValid = false;
+          break;
+        }
+        queue << value.toString();
+      }
+      if (!queueValid) {
+        ++skipped;
+        continue;
+      }
       c.setPosition(b.position() + int(start));
       c.setPosition(c.position() + int(length), QTextCursor::KeepAnchor);
       QTextCharFormat format;
-      QStringList queue;
-      for (const auto &value : range.at(2).toArray())
-        queue << value.toString();
       format.setProperty(FontMeta::Queue, queue);
       format.setProperty(FontMeta::English, range.at(3).toString());
       c.mergeCharFormat(format);

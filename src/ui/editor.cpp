@@ -369,6 +369,9 @@ void Editor::updateOutline() {
       int level = b.blockFormat().headingLevel();
       if (level <= 0)
         continue;
+      // Defensive: the indent below allocates (level - 1) * 2
+      // ideographs, so an out-of-range level must never reach it.
+      level = qBound(1, level, RichDocument::kMaxHeadingLevel);
       QString title = b.text().trimmed();
       if (title.isEmpty())
         title = "（空标题）";

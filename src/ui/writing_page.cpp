@@ -661,22 +661,43 @@ void WritingPage::fitLargeImages() {
         if (!cf.isImageFormat())
           continue;
         auto img = cf.toImageFormat();
-        const bool hasWanted =
+        // Dimensions from metadata, HTML width/height attributes
+        // or an image header are untrusted magnitudes (1e308, a
+        // header claiming 100000x100000): only a finite pair
+        // within the decode bounds may drive fitting or be stored
+        // back as the wanted size. Anything else skips this image.
+        const auto boundedPair = [](double w, double h) {
+          return std::isfinite(w) && std::isfinite(h) && w >= 1 && h >= 1 &&
+                 w <= RichDocument::kMaxImageDimension &&
+                 h <= RichDocument::kMaxImageDimension &&
+                 w * h <= double(kMaxImagePixels);
+        };
+        const bool hasWantedProps =
             img.hasProperty(ImageMeta::WantedWidth) &&
-            img.hasProperty(ImageMeta::WantedHeight) &&
-            img.property(ImageMeta::WantedWidth).toDouble() > 0 &&
-            img.property(ImageMeta::WantedHeight).toDouble() > 0;
-        double wantedW = hasWanted
-                             ? img.property(ImageMeta::WantedWidth).toDouble()
-                             : (img.width() > 0 ? img.width() : 0);
-        double wantedH = hasWanted
-                             ? img.property(ImageMeta::WantedHeight).toDouble()
-                             : (img.height() > 0 ? img.height() : 0);
+            img.hasProperty(ImageMeta::WantedHeight);
+        const double storedW = hasWantedProps
+                                   ? img.property(ImageMeta::WantedWidth)
+                                         .toDouble()
+                                   : 0;
+        const double storedH = hasWantedProps
+                                   ? img.property(ImageMeta::WantedHeight)
+                                         .toDouble()
+                                   : 0;
+        const bool hasWanted = hasWantedProps && boundedPair(storedW, storedH);
+        double wantedW = hasWanted ? storedW : img.width();
+        double wantedH = hasWanted ? storedH : img.height();
         if (wantedW <= 0 || wantedH <= 0) {
           const QString file = resolveAssetFile(img.name());
           if (!file.isEmpty()) {
             const QSize size = QImageReader(file).size();
-            if (size.isValid()) {
+            // Same pre-decode bounds as decodeBoundedImage(): the
+            // header alone must not be able to claim a size that
+            // fitting would then trust.
+            if (size.isValid() && size.width() >= 1 &&
+                size.height() >= 1 &&
+                size.width() <= RichDocument::kMaxImageDimension &&
+                size.height() <= RichDocument::kMaxImageDimension &&
+                qint64(size.width()) * size.height() <= kMaxImagePixels) {
               if (wantedW <= 0)
                 wantedW = size.width();
               if (wantedH <= 0)
@@ -684,13 +705,16 @@ void WritingPage::fitLargeImages() {
             }
           }
         }
-        if (wantedW <= 0 || wantedH <= 0)
+        if (!boundedPair(wantedW, wantedH))
           continue;
         double targetW = wantedW, targetH = wantedH;
         const bool needStore = fit && wantedW > available;
         if (!needStore) {
-          if (!hasWanted)
+          if (!hasWantedProps)
             continue;
+          // Valid wanted sizes are dropped once the image fits
+          // again; invalid ones (rejected above as a pair) are
+          // dropped too so they never persist into a save.
           img.clearProperty(ImageMeta::WantedWidth);
           img.clearProperty(ImageMeta::WantedHeight);
         } else {
@@ -703,7 +727,8 @@ void WritingPage::fitLargeImages() {
         const bool geometryChanged =
             std::abs(img.width() - targetW) > 0.01 ||
             std::abs(img.height() - targetH) > 0.01;
-        const bool propsChanged = needStore != hasWanted;
+        const bool propsChanged =
+            (needStore && !hasWanted) || (!needStore && hasWantedProps);
         if (!geometryChanged && !propsChanged)
           continue;
         img.setWidth(targetW);

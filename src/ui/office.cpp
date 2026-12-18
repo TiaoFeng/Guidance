@@ -516,7 +516,8 @@ void Office::sync() {
                     .value("fontSize",
                            QFontInfo(QApplication::font()).pointSizeF())
                     .toDouble()));
-    styles->setCurrentIndex(c.blockFormat().headingLevel());
+    styles->setCurrentIndex(qBound(
+        0, c.blockFormat().headingLevel(), qMax(0, styles->count() - 1)));
     for (auto *a : alignments->actions())
       a->setChecked(
           page->alignment().testFlag(Qt::AlignmentFlag(a->data().toInt())));

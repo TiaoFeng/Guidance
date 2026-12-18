@@ -587,6 +587,164 @@ private slots:
 
 
 
+  void richMetadataExtremeValuesAreRejected() {
+    // Every bound read() enforces, in one document: out-of-range
+    // block fields discard their whole entry; malformed run
+    // fields discard only their run; an out-of-range wanted
+    // display size is dropped without discarding the image run.
+    // Valid neighbours in the same document must still apply.
+    const QString img =
+        QStringLiteral("<p><img src=\"assets/ok.png\" width=\"100\" "
+                       "height=\"80\"></p>");
+    const QString html =
+        QStringLiteral("<p>alpha</p><p>beta</p><p>gamma</p><p>delta</p>"
+                       "<p>eps</p><p>zeta</p><p>eta</p><p>theta</p>") +
+        img + img + img + img +
+        QStringLiteral("<p>iota</p><p>kappa</p>");
+    QJsonObject valid;
+    valid["block"] = 5;
+    valid["heading"] = 3;
+    valid["quote"] = 2;
+    valid["task"] = int(QTextBlockFormat::MarkerType::Unchecked);
+    valid["code"] = QStringLiteral("cpp");
+    QJsonArray blocks;
+    const auto oneRun = [](const QJsonArray &run) {
+      QJsonArray runs;
+      runs.append(run);
+      return runs;
+    };
+    // 0: heading 2e9 -- whole entry discarded (its valid inline
+    // run must not apply either).
+    blocks.append(QJsonObject{{"block", 0},
+                              {"heading", 2000000000},
+                              {"inline", oneRun(QJsonArray{0, 2})}});
+    // 1: heading 1e9.
+    blocks.append(QJsonObject{{"block", 1}, {"heading", 1e9}});
+    // 2: quote 1e9.
+    blocks.append(QJsonObject{{"block", 2}, {"quote", 1e9}});
+    // 3: task 999 (not a MarkerType).
+    blocks.append(QJsonObject{{"block", 3}, {"task", 999}});
+    // 4: code language breaking out of the fence.
+    blocks.append(QJsonObject{
+        {"block", 4}, {"code", QStringLiteral("cp`p\nx")}});
+    // 5: fully valid block fields.
+    blocks.append(valid);
+    // 6: inline run with point size 1e308 -- run skipped.
+    {
+      QJsonArray run{0, 3, true, QStringLiteral("Courier New"), 1e308};
+      blocks.append(QJsonObject{
+          {"block", 6}, {"inline", oneRun(run)}});
+    }
+    // 7: valid inline run.
+    {
+      QJsonArray run{0, 5, true, QStringLiteral("Courier New"), 12.5};
+      blocks.append(QJsonObject{
+          {"block", 7}, {"inline", oneRun(run)}});
+    }
+    // 8: image run with rotation 1e308 -- run skipped.
+    {
+      QJsonArray run{0, QStringLiteral("assets/ok.png"), 1e308};
+      blocks.append(QJsonObject{{"block", 8}, {"images", oneRun(run)}});
+    }
+    // 9: image run whose original escapes assets/ -- run skipped.
+    {
+      QJsonArray run{0, QStringLiteral("../evil.png"), 0.0};
+      blocks.append(QJsonObject{{"block", 9}, {"images", oneRun(run)}});
+    }
+    // 10: valid original/rotation, wanted width 1e308 -- wanted
+    // pair dropped, the rest of the run applies.
+    {
+      QJsonArray run{0, QStringLiteral("assets/ok.png"), 45.0, 1e308, 80.0};
+      blocks.append(QJsonObject{{"block", 10}, {"images", oneRun(run)}});
+    }
+    // 11: valid wanted pair.
+    {
+      QJsonArray run{0, QStringLiteral("assets/ok.png"), 0.0, 200.0, 100.0};
+      blocks.append(QJsonObject{{"block", 11}, {"images", oneRun(run)}});
+    }
+    // 12: font queue over the length cap -- run skipped.
+    {
+      QJsonArray queue;
+      for (int i = 0; i < RichDocument::kMaxFontQueueLength + 1; ++i)
+        queue.append(QStringLiteral("F"));
+      QJsonArray run{0, 4, queue, QStringLiteral("")};
+      blocks.append(
+          QJsonObject{{"block", 12}, {"fontQueues", oneRun(run)}});
+    }
+    // 13: valid font queue run.
+    {
+      QJsonArray run{0, 5, QJsonArray{QStringLiteral("Serif")},
+                     QStringLiteral("Sans")};
+      blocks.append(
+          QJsonObject{{"block", 13}, {"fontQueues", oneRun(run)}});
+    }
+    const QString rich =
+        html + QStringLiteral("\n<!--Guidance:") +
+        QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    QTextDocument doc;
+    int skipped = -1;
+    QVERIFY(RichDocument::read(&doc, rich, &skipped));
+    // 5 bad block entries + point-size run + 2 bad image runs +
+    // oversized font queue.
+    QCOMPARE(skipped, 9);
+    for (int n = 0; n < 5; ++n) {
+      QCOMPARE(doc.findBlockByNumber(n).blockFormat().headingLevel(), 0);
+      QVERIFY(!Markdown::code(doc.findBlockByNumber(n)));
+    }
+    // Block 0's inline run died with its entry.
+    QVERIFY(!charFormatAt(&doc, doc.findBlockByNumber(0).position())
+                 .fontFixedPitch());
+    // The valid block applies fully.
+    const auto zeta = doc.findBlockByNumber(5);
+    QCOMPARE(zeta.blockFormat().headingLevel(), 3);
+    QCOMPARE(zeta.blockFormat().intProperty(QTextFormat::BlockQuoteLevel),
+             2);
+    QCOMPARE(zeta.blockFormat().marker(),
+             QTextBlockFormat::MarkerType::Unchecked);
+    QVERIFY(Markdown::code(zeta));
+    // Point-size run skipped; its neighbour applied.
+    QVERIFY(!charFormatAt(&doc, doc.findBlockByNumber(6).position())
+                 .fontFixedPitch());
+    const auto etaFormat =
+        charFormatAt(&doc, doc.findBlockByNumber(7).position());
+    QVERIFY(etaFormat.fontFixedPitch());
+    QCOMPARE(etaFormat.property(InlineMeta::PointSize).toDouble(), 12.5);
+    // Image runs: 8 and 9 carry nothing; 10 keeps original and
+    // rotation but no wanted size; 11 keeps the wanted pair.
+    const auto imageFormatAt = [&doc](int blockNumber) {
+      for (auto it = doc.findBlockByNumber(blockNumber).begin();
+           !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (format.isImageFormat())
+          return format;
+      }
+      return QTextCharFormat();
+    };
+    QVERIFY(!imageFormatAt(8).hasProperty(ImageMeta::Rotation));
+    QVERIFY(!imageFormatAt(8).hasProperty(ImageMeta::Original));
+    QVERIFY(!imageFormatAt(9).hasProperty(ImageMeta::Original));
+    QCOMPARE(imageFormatAt(10).property(ImageMeta::Original).toString(),
+             QStringLiteral("assets/ok.png"));
+    QCOMPARE(imageFormatAt(10).property(ImageMeta::Rotation).toDouble(),
+             45.0);
+    QVERIFY(!imageFormatAt(10).hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!imageFormatAt(10).hasProperty(ImageMeta::WantedHeight));
+    QCOMPARE(imageFormatAt(11).property(ImageMeta::WantedWidth).toDouble(),
+             200.0);
+    QCOMPARE(imageFormatAt(11).property(ImageMeta::WantedHeight).toDouble(),
+             100.0);
+    // Font queues: oversized skipped, valid applied.
+    QVERIFY(!charFormatAt(&doc, doc.findBlockByNumber(12).position())
+                 .hasProperty(FontMeta::Queue));
+    QCOMPARE(charFormatAt(&doc, doc.findBlockByNumber(13).position())
+                 .property(FontMeta::Queue)
+                 .toStringList(),
+             QStringList{QStringLiteral("Serif")});
+  }
+
+
+
   void malformedTableMetadataDoesNotCrash() {
     // Two tables but a short, partly malformed sizes comment: fewer
     // widths than columns, non-array entries and wild numbers. The
