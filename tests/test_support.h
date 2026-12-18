@@ -74,10 +74,20 @@ inline QTextCharFormat charFormatAt(QTextDocument *doc, int position) {
 inline bool createSymlinkFile(const QString &target, const QString &linkPath,
                        bool directory = false) {
 #if defined(Q_OS_WIN)
-  return CreateSymbolicLinkW(
-             reinterpret_cast<const wchar_t *>(linkPath.utf16()),
-             reinterpret_cast<const wchar_t *>(target.utf16()),
-             directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) != 0;
+  const DWORD flags = directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+  // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE (0x2) lets
+  // Developer Mode users create links without elevation; defined
+  // locally so older SDK headers without the macro still build.
+  // Fall back to the plain flags when that bit is rejected.
+  constexpr DWORD kAllowUnprivilegedCreate = 0x2;
+  const wchar_t *linkWide =
+      reinterpret_cast<const wchar_t *>(linkPath.utf16());
+  const wchar_t *targetWide =
+      reinterpret_cast<const wchar_t *>(target.utf16());
+  if (CreateSymbolicLinkW(linkWide, targetWide,
+                          flags | kAllowUnprivilegedCreate) != 0)
+    return true;
+  return CreateSymbolicLinkW(linkWide, targetWide, flags) != 0;
 #else
   Q_UNUSED(directory);
   return QFile::link(target, linkPath);
