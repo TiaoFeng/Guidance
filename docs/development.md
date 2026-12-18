@@ -154,7 +154,11 @@ ctest --test-dir build --output-on-failure
   `libgl1`/`libegl1` 不够：缺 `GL/gl.h`、`GL/glx.h` 与
   `libGL.so`/`libGLX.so`/`libOpenGL.so` 符号链接，configure 会报
   `Qt6Gui` 找不到；`Qt6GuiPrivate` 的 `FindXKB` 则需要
-  `xkbcommon/xkbcommon.h` 与 `libxkbcommon.so`。
+  `xkbcommon/xkbcommon.h` 与 `libxkbcommon.so`。发布打包时
+  `linuxdeploy-plugin-qt` 会部署 xcb 平台插件 `libqxcb.so` 并解析其
+  依赖，因此还显式安装 `libxkbcommon-x11-0` 及 `libxcb-cursor0`、
+  `libxcb-icccm4` 等 xcb 运行库；offscreen 测试不会加载 xcb 插件，
+  缺少这些库只会在发布打包阶段暴露。
 
 发布产物（`release.yml` 的 `build` job 在标签/手动触发时生成；
 打包逻辑在 `packaging/package-windows.ps1` /
