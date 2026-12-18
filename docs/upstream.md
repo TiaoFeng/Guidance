@@ -4,18 +4,13 @@
 `upstream` 指向 serial2007/Guidance。本地开发线为
 `test/alpha`；`main` 仅作 `origin/main` 的本地镜像。
 
-## 当前分叉状态（第三阶段开始时，`test/alpha` @ `37a6618`）
+## 当前分叉状态
 
-- 共同祖先：`4da0176`（Initial commit），双方此后无共同提交。
-- 提交计数：`test/alpha` 独有 52 个提交，`upstream/main` 独有
-  5 个提交（`553c507`、`db80be7`、`677d3c2`、`50f4b44`、
-  `0d7e407`）。
-- 树差异：120 个文件不同；以 `test/alpha` 相对
-  `upstream/main` 计约 +10.5k / −67k 行。差异的主体是上游新增
-  的功能文件（见下），而非对同一文件的逐行修改。
-- 结构：第三阶段已把本地源码整理为 `src/{app,core,storage,ui}`
+- 共同祖先为 `4da0176`（Initial commit），双方此后无共同提交。
+- 结构：本地源码整理为 `src/{app,core,storage,ui}`
   与 `guidance_core` 库分层；上游仍以根目录头文件/源文件组织，
-  并保留了自己的 `mdstore`/`entryarchive`/`imagefiles` 存储实现。
+  并保留自己的 `mdstore`/`entryarchive`/`imagefiles` 存储实现。
+- 两边差异面较大且各自独立演进，直接合并的冲突成本很高。
 
 ## 主要差异面
 
@@ -34,7 +29,7 @@
 
 - 安全边界：素材路径约束、图片解码上限、导出校验、粘贴
   `data:` 图片策略、索引备份与损坏恢复、词条文件防护，
-  以及 `tests/` 下 101 个回归测试槽（已拆为 `guidance_tests`）。
+  以及 `tests/` 下的回归测试套件。
 - 存储：`DiaryStore`（`src/storage/diary_store.*`）与
   `assetrefs` 引用管理；上游对应实现为 `mdstore`/`entryarchive`。
 - 模块分层与 `guidance_core` 共享库、vendor 高亮器钩子

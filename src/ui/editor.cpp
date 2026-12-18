@@ -39,7 +39,7 @@ void Editor::refreshSourceHighlightFormats() {
     codeFont.setPointSizeF(size);
     source->setFont(codeFont);
     source->document()->setDefaultFont(codeFont);
-    MarkdownHighlighter::refreshTextFormats(qMax(1, qRound(size)));
+    GuidanceMarkdownHighlighter::refreshTextFormats(qMax(1, qRound(size)));
     source->highlighter()->rehighlight();
   }
 

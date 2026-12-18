@@ -73,15 +73,17 @@ Windows 本地参考（MSVC 2022 + Ninja，已验证）：
 cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUIDANCE_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="C:/Qt/6.10.3/msvc2022_64;<conda ICU prefix>" && cmake --build build'
 ```
 
-测试入口为 `guidance_tests`，`ctest` 名称同为 `guidance_tests`。
-`-functions` 会枚举全部套件的测试槽（全部 101 个，与拆分前
- `security_tests` 的集合一致）；`-o file,txt` 为每个套件写单独
- 日志（`file.<SuiteName>.txt`）。`test_main.cpp` 统一设置临时
- QSettings 路径，并断言 `:/icons` 与 `:/media` 资源存在。
+测试入口为 `guidance_tests`，`ctest` 名称同为 `guidance_tests`；
+`test_main.cpp` 统一设置临时 `QSettings` 路径，并断言 `:/icons`
+与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
+枚举全部测试槽（当前 101 个），`-o file,txt` 为每个套件写单独
+日志（`file.<SuiteName>.txt`）。运行 `guidance_tests` 需要 Qt 与
+ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
+`0xC0000135`（DLL 未找到）退出。
 
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
-非 Unix 平台跳过。本地基线为 101 个槽中 94 通过、7 跳过
+非 Unix 平台跳过。当前基线为 101 个槽中 94 通过、7 跳过
 （另含每套件 `initTestCase`/`cleanupTestCase`）。
 
 ## 分支模型
@@ -89,9 +91,6 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 - `main`：上游镜像，不直接开发、不合入（保持原样）。
 - `test/alpha`：开发线。日常工作在它拉出的工作分支上进行，
   完成后合回 `test/alpha` 并删除工作分支。
-- `refactor/phase3-modular`：第三阶段（模块化、测试拆分、CI、
-  仓库卫生）工作分支，自 `test/alpha`（`37a6618`）拉出，
-  验收后合回 `test/alpha`，不合入 `main`、不重写历史。
 - 提交规范：`type(scope): summary`（英文小写类型），单个提交
   保持可编译、测试通过；重构类提交保持行为不变。
 - 外部远程：`origin`（本仓库分叉）与 `upstream`
@@ -106,81 +105,108 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
   缓存 `installed`），Release 构建，`-DGUIDANCE_BUILD_TESTS=ON`，
   `ctest --output-on-failure`；运行时配置 Qt/ICU 的 `PATH`、
   `QT_PLUGIN_PATH` 与 `QT_QPA_PLATFORM=offscreen`。
-- Linux（可选）：`ubuntu-latest` + Qt 6.10.3（aqtinstall）+
-  `libicu-dev` + `fonts-dejavu-core`，offscreen 运行。当前设为
-  `continue-on-error`（best-effort），待首次成功运行记录后再
-  改为必过；改动前请先查看最近的 Actions 运行结果。
+- Linux（必过）：`ubuntu-latest` + Qt 6.10.3（aqtinstall）+
+  `libicu-dev`、`fonts-dejavu-core`、`ninja-build`、OpenGL/EGL
+  开发包（`libgl-dev`、`libglx-dev`、`libopengl-dev`、`libegl-dev`）
+  与 `libxkbcommon-dev` 等系统依赖，Ninja 构建，offscreen 运行。
+  Qt6Gui 的 `WrapOpenGL` 依赖 `find_package(OpenGL)`，仅运行时
+  `libgl1`/`libegl1` 不够：缺 `GL/gl.h`、`GL/glx.h` 与
+  `libGL.so`/`libGLX.so`/`libOpenGL.so` 符号链接，configure 会报
+  `Qt6Gui` 找不到；`Qt6GuiPrivate` 的 `FindXKB` 则需要
+  `xkbcommon/xkbcommon.h` 与 `libxkbcommon.so`。
 
-CI 尚未在 GitHub 上实际运行过（本分支未推送）；本地以同一
-组命令（Release + tests + ctest）复现。
+配置要点：
+
+- Windows runner 自带 vcpkg 于 `C:\vcpkg`，导出的是
+  `VCPKG_INSTALLATION_ROOT` 而非 `VCPKG_ROOT`；workflow 在
+  Windows 作业级 `env` 显式设置 `VCPKG_ROOT: C:\vcpkg`
+  （与缓存路径 `C:\vcpkg\installed` 一致）。
+- Qt 6.10 起 Linux 桌面架构名为 `linux_gcc_64`，但 aqtinstall
+  仍解压到 `<outputdir>/<version>/gcc_64`（见其 `metadata.py`
+  的 `get_arch_dir_name`）；因此 `aqt install-qt` 传
+  `linux_gcc_64`，而 `CMAKE_PREFIX_PATH` / `PATH` /
+  `QT_PLUGIN_PATH` 使用 `gcc_64`。aqt 版本过低会报
+  `packages ['qt_base'] were not found`。Windows 架构参数
+  `win64_msvc2022_64` 不变，但 aqt 解压目录是
+  `<version>\msvc2022_64`（`get_arch_dir_name` 去掉 `win64_` 前缀，
+  Qt ≥ 6.8 的布局），所以 `CMAKE_PREFIX_PATH` / `PATH` /
+  `QT_PLUGIN_PATH` 必须用 `msvc2022_64`；workflow 在 Windows 的
+  `Resolve Qt root` 步骤把它一次性导出为 `QT_INSTALL_DIR`，其余
+  步骤只引用该变量，目录名只出现一处。
+- Windows 测试步骤额外设置两个环境变量：`QT_QPA_FONTDIR=C:\Windows\Fonts`
+  与 `QT_FORCE_STDERR_LOGGING=1`。Windows 的 offscreen 插件使用
+  `QFreeTypeFontDatabase`，只扫描 `QT_QPA_FONTDIR` 或 `<Qt>/lib/fonts`；
+  aqt 安装的 Qt 不含字体，不指定时 `QFontInfo::pixelSize()` 返回 -1，
+  等宽/CJK 间距用例无法测量而失败。Qt 6.10 的 `QPlainTestLogger`
+  在 Windows 上默认把结果写到 `OutputDebugStringA`，只有强制
+  stderr 日志后 `ctest --output-on-failure` 才能看到 `PASS/FAIL`。
+- 两个作业的 `QT_ROOT` 都在 checkout 后的 `Resolve Qt root`
+  步骤中由 `RUNNER_TEMP` 计算并经 `GITHUB_ENV` 导出：`runner`
+  上下文在作业级 `env` 不可用，写在那里会导致整个 workflow
+  被 GitHub 拒绝（`Unrecognized named-value: 'runner'`）。缓存
+  路径直接使用步骤级 `${{ runner.temp }}`（与 `QT_ROOT` 指向
+  同一目录）。因为 `GITHUB_ENV` 的写入对步骤级 `env:` 的表达式
+  不可见，Windows 的 `QT_PLUGIN_PATH` 在 `Test` 步骤的脚本内
+  基于 `QT_INSTALL_DIR` 设置，而不是写在步骤级 `env:` 里。
+- 依赖缓存用 `actions/cache/restore@v5` + `actions/cache/save@v5`
+  拆成两步，而不是单个 `actions/cache@v5`：后者的上传发生在作业
+  结束的 post 阶段，且只在作业成功时执行，任何 configure/build/test
+  失败都会丢掉刚下载的 Qt 或刚编译的 ICU，重跑又要从头开始。
+  现在安装步骤紧跟一个 save 步骤，条件都是
+  `steps.<id>.outputs.cache-matched-key == ''`（未命中才安装、才保存）；
+  save 步骤设 `continue-on-error: true`，避免多个分支同时冷启动时
+  “Cache already exists” 把作业判失败。缓存 key 固定为
+  `qt-<version>-<platform>-<arch>-vN` 与 `vcpkg-icu-x64-windows-vN`，
+  不带 `restore-keys`：key 已包含版本、平台与架构，近似命中只可能
+  是主动失效的（可能损坏的）旧内容，或版本升级后不该静默复用的
+  内容；需要强制刷新时把 `vN` 加一。
+- action 版本：`actions/checkout@v6`、`actions/cache@v5`
+  （当前各主版本均运行于 node24；v4 系是 node20，会被强制升级
+  运行并产生弃用警告）。
+
+`.github/workflows/lint.yml`（必过）：`ubuntu-latest` 上运行
+`raven-actions/actionlint`（actionlint 固定 1.7.12，启用
+shellcheck、关闭 pyflakes）。独立成文件是因为无效的
+`ci.yml` 会被整份拒绝，写在其内部的 lint 作业同样不会运行。
+本地推送前可安装 `actionlint`（`winget install --id
+rhysd.actionlint -e`，新开终端生效）后在仓库根目录直接执行
+`actionlint`；Windows 本地无 shellcheck 时会跳过 bash 片段检查。
 
 ## vendored 代码规则
 
 `third_party/qmarkdowntextedit` 只允许保留
 `PATCHES.md` 记录的最小钩子（高亮器虚函数与创建工厂）。
 任何新的本地改动必须同时更新 `PATCHES.md`；升级 vendored
-版本时按其中步骤重放。应用侧的 CJK 间距等行为放在
-`src/ui/guidance_highlighter.*`，不要再写回 vendored 目录。
+版本时按其中步骤重放。应用侧行为放在
+`src/ui/guidance_highlighter.*`，不要再写回 vendored 目录：
+CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
+经 `GuidanceMarkdownHighlighter::refreshTextFormats()`
+在 vendored `initTextFormats()` 之后回填格式表。
 
-## 旧本地分支审计（第三阶段 3.11）
+## 构建警告基线
 
-审计基点 `test/alpha`（`37a6618`）。方法：`git branch
---merged/--no-merged`、`git rev-list` 祖先关系、
-`git log --cherry-pick --right-only` patch 等价检查，及逐
-提交主题与 `test/alpha` 后续重写提交的对照。
+全新 Release 构建（MSVC `/W4`）当前输出 9 条警告、0 错误，
+均为既有存量（头文件实现与 vendored 上游代码中同名变量），
+不属于新增代码。基线清单：
 
-| 分支 | tip | merge-base | 独有提交 | cherry-pick 后仍独有 | 结论 |
-| --- | --- | --- | --- | --- | --- |
-| feat/cjk-monospace | b28e191 | df38c5b | 3 | 0 | 已覆盖，删除 |
-| feat/upstream-medium-picks | 9516c02 | 6f55c9c | 3 | 0 | 已覆盖，删除 |
-| fix/SEC-fixes | 3f99021 | 4da0176 | 4 | 0 | 已覆盖，删除 |
-| fix/alpha-followups | 57949c6 | 57949c6 | 0 | 0 | 已合并（祖先），删除 |
-| fix/phase2-followups | c1c8cc4 | 57949c6 | 9 | 0 | 已覆盖，删除 |
-| fix/security-clean | 7b57565 | 4da0176 | 12 | 8 | 见下，存档后删除分支 |
-| fix/upstream-small-picks | f23a68a | 8443b31 | 9 | 0 | 已覆盖，删除 |
+- `src/ui/editor.cpp:328` C4458 `scale` 隐藏成员；
+- `src/ui/office.cpp:344` C4458 `data` 隐藏成员，
+  `:1254/:1261` C4189 `mergeCells`/`splitCells` 未使用局部
+  变量（表格合并/拆分 QAction 就地创建，指针未保存）；
+- `src/ui/writing_page.cpp:1013/:1018` C4458 `data` 隐藏成员；
+- `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
+  C4456 `i` 隐藏先前局部声明；
+- `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
+  C4456 `pos` 隐藏先前局部声明。
 
-`fix/security-clean` 的 12 个提交中 4 个与 `test/alpha` patch
-等价；其余 8 个是同一批安全修复的早期版本，已被
-`test/alpha` 的后续提交以重写形式覆盖（对照：`b3ee958`
-元数据校验与图片解码上限、`de90203` 下载/外部 URL/文档路径
-限制、`81d9b83` 备份恢复与构建/设置加固、`50250fe` 粘贴远程
-图片拦截、`02b501c` JSON 权限与词条覆盖防护，以及持续增长
-的回归测试）。为保险，删除分支前已为其 tip 建立本地存档
-tag `archive/2026-fix-security-clean`（指向 `7b57565`，未
-推送）；确认无遗留工作后可删除该 tag。
-
-保留：`test/alpha`、`main`、`origin/main`、
-`origin/test/alpha`、`upstream/main` 及工作分支
-`refactor/phase3-modular`；远程分支不删除。
-
-## 第三阶段验收记录
-
-- 全新构建目录（Release、`GUIDANCE_BUILD_TESTS=ON`，Ninja +
-  MSVC 2022 + Qt 6.10.3）构建成功；`ctest --output-on-failure`
-  全绿。`guidance_tests` 需要 Qt 与 ICU 的 `bin` 在 `PATH`
-  （或经部署的目录）中——CI 与本地验证均已按此设置；缺失时
-  进程以 `0xC0000135`（DLL 未找到）退出。
-- 测试覆盖：拆分前后 `-functions` 集合一致（101 个槽位）；
-  本地结果 94 通过、7 跳过（环境性，含 Windows 符号链接与
-  Unix 权限用例），无新失败。`test_main` 断言
-  `:/icons`/`:/media` 资源已链入两个可执行文件。
-- 手工检查项的自动化对应：代码块 CJK 间距/缩放/撤销与
-  源码-排版切换（`test_mono_undo`）、表格过宽自适应与拖动列
-  边界（`test_search_tables`）、图片插入/粘贴/导出与素材清理
-  （`test_editor`/`test_assets_export`/`test_core`）、词条
-  保存/备份/损坏恢复/重建/未跟踪保护
-  （`test_storage_recovery`）、源码模式查找替换与状态栏
-  （`test_search_tables`）。本轮未做真实 GUI 人工冒烟（无头
-  环境且避免触碰用户真实数据目录），建议合并前在本机按
-  README 快速过一遍上述清单。
-- CI：`.github/workflows/ci.yml` 已提交；Windows 作业为
-  必过门槛，Linux 作业为 best-effort，尚待首次在 GitHub
-  Actions 上实际运行后记录结果（本分支按要求未推送）。
+新增代码不得增加该清单；清理存量警告时同步更新本节。CI
+与本地一致，不使用 `/WX`。
 
 ## 仓库卫生
 
-- `.gitignore` 覆盖 `build/`、`.vs/`、`CMakeUserPresets.json`、
-  `diary.corrupt-*.json`、`*.before-*.json`、本地数据目录与
-  MSVC 构建产物；`.gitattributes` 标记二进制资源。
+- `.gitignore` 覆盖 `build/`、`.vs/`、`.vscode/`、
+  `CMakeUserPresets.json`、`diary.corrupt-*.json`、
+  `*.before-*.json`、本地数据目录与 MSVC 构建产物；
+  `.gitattributes` 标记二进制资源。
 - 已确认无构建产物、备份或临时文件被跟踪
   （`git ls-files` 检查）。用户数据（如 `~/.Guidance`）不进仓库。

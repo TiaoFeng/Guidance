@@ -7,6 +7,35 @@
 #include <QTextCharFormat>
 #include <QTextDocument>
 
+GuidanceMarkdownHighlighter::GuidanceMarkdownHighlighter(
+    QTextDocument *parent)
+    : MarkdownHighlighter(parent) {
+  // The base constructor ran initTextFormats() with the default
+  // size (12); apply the Guidance code sizes on top of it.
+  applyGuidanceCodeFormats(12);
+}
+
+void GuidanceMarkdownHighlighter::refreshTextFormats(int defaultFontSize) {
+  MarkdownHighlighter::refreshTextFormats(defaultFontSize);
+  applyGuidanceCodeFormats(defaultFontSize);
+}
+
+// Code formats use the synced default size, not the system font's
+// own point size, so source view matches the rich view's code size
+// at every zoom level. (Moved out of the vendored initTextFormats;
+// see PATCHES.md.)
+void GuidanceMarkdownHighlighter::applyGuidanceCodeFormats(
+    int defaultFontSize) {
+  const HighlighterState states[] = {
+      CodeBlock,         InlineCodeBlock, Table,       CodeKeyWord,
+      CodeString,        CodeComment,     CodeType,    CodeOther,
+      CodeNumLiteral,    CodeBuiltIn};
+  for (const HighlighterState state : states) {
+    _formats[state].setFontPointSize(defaultFontSize);
+    _formats[state].setFontFixedPitch(true);
+  }
+}
+
 // Runtime CJK monospace spacing for source-mode code ranges: wide
 // clusters (CJK/fullwidth/emoji presentation) inside this block's
 // code ranges (fenced/indented code blocks and inline code spans)

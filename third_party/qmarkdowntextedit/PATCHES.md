@@ -18,8 +18,7 @@ additions on top of it.
    The real implementation lives in the application:
    `GuidanceMarkdownHighlighter` in `src/ui/guidance_highlighter.cpp`
    overrides the hook to add runtime CJK monospace letter spacing in
-   source mode (wide clusters on two monospace cells). It was moved
-   out of this file in phase 3; behaviour is unchanged.
+   source mode (wide clusters on two monospace cells).
 
 3. `qmarkdowntextedit.h` / `qmarkdowntextedit.cpp` —
    `QMarkdownTextEdit::createHighlighter(QTextDocument *)` is a new
@@ -37,21 +36,37 @@ additions on top of it.
    in source mode (covered by the mono tests in
    `tests/test_mono_undo.cpp`).
 
-Everything else in this directory is unmodified upstream code. In
-particular there are no remaining font-setting patches: code fonts
-are resolved by `MonoMetrics::codeFontFor` in
-`src/core/preferences.h` and applied from application code.
+4. Code-format font sizes (application-side, no vendored change):
+   Guidance source view uses the synced default size + fixed pitch
+   for the code formats (`CodeBlock`, `InlineCodeBlock`, `Table`,
+   `CodeKeyWord`, `CodeString`, `CodeComment`, `CodeType`,
+   `CodeOther`, `CodeNumLiteral`, `CodeBuiltIn`) so it matches the
+   rich view at every zoom level. This used to be patched directly
+   into vendored `initTextFormats()` (9 sites); it now lives in
+   `GuidanceMarkdownHighlighter::applyGuidanceCodeFormats()` in
+   `src/ui/guidance_highlighter.cpp`, applied from the subclass
+   constructor (default size 12, mirroring the base constructor's
+   `initTextFormats()` call) and from the hiding
+   `GuidanceMarkdownHighlighter::refreshTextFormats()` override,
+   which the editor calls instead of the base one. The vendored
+   `initTextFormats()` is back to its upstream shape.
+
+Everything else in this directory is unmodified upstream code.
+`grep -rn "Guidance" third_party/qmarkdowntextedit` finds every
+remaining touch point (the three hooks above).
 
 ## Upgrading / replaying the patch
 
 1. Replace this directory with the new upstream snapshot (keep
    `LICENSE`).
 2. Re-apply the three hooks above — they are small and each is
-   marked with a `Guidance hook` / `Guidance addition` comment, so
+   marked with a `Guidance hook` comment, so
    `grep -rn "Guidance" third_party/qmarkdowntextedit` finds every
-   touch point.
+   touch point. Item 4 needs no vendored change; just keep calling
+   `GuidanceMarkdownHighlighter::refreshTextFormats()` from the
+   editor.
 3. Update the pinned commit hash in the top-level `CMakeLists.txt`.
 4. Build with tests on and run `ctest --output-on-failure`; the
    source-mode spacing/zoom/undo tests (`monoSourceMode*`,
    `monoEditorLoadZoomRestabilises`, `monoCodeBlockSpacing*`) are the
-   regression barrier for the hook.
+   regression barrier for the hooks and the code-format sizes.

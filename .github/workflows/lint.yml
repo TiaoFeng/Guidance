@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Lint
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflows:
+    name: Workflow lint (actionlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+
+      # Kept in its own workflow file: an invalid ci.yml is rejected as a
+      # whole by GitHub, so a lint job inside it would never run.
+      - name: actionlint
+        uses: raven-actions/actionlint@v2
+        with:
+          version: 1.7.12        # pin to avoid drift on "latest"
+          shellcheck: true       # lint bash snippets inside run:
+          pyflakes: false        # no Python scripts in this repo
+          fail-on-error: true
