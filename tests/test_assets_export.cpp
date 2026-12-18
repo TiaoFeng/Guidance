@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include <QPrinter>
 #include <QtTest>
 
 class AssetsExportTests : public QObject {
@@ -352,6 +353,118 @@ private slots:
     QVERIFY(!embedded.contains(
         QStringLiteral("src=\"assets/a&amp;b.png\"")));
     QVERIFY(!embedded.contains(QStringLiteral("src=\"assets/photo.jpg\"")));
+  }
+
+
+
+  void prepareOutputDocumentStripsRestoresAndPrints() {
+    // The shared output preparation (export/print/preview):
+    // invalid, oversized, undecodable and non-asset images are
+    // removed and counted, valid assets are pre-resolved into
+    // the clone, runtime mono spacing is stripped, and table /
+    // image sizes come back at their stored originals. Printing
+    // the clone to PDF produces a file from exactly that set.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    const QString secretPath = QDir(dir.path()).filePath("secret.png");
+    QVERIFY(image.save(secretPath, "PNG"));
+    {
+      QFile big(QDir(dir.path()).filePath("assets/big.png"));
+      QVERIFY(big.open(QIODevice::WriteOnly));
+      QVERIFY(big.write("x") > 0);
+      QVERIFY(big.resize(kMaxImageBytes + 1));
+      big.close();
+    }
+    {
+      QFile bad(QDir(dir.path()).filePath("assets/bad.png"));
+      QVERIFY(bad.open(QIODevice::WriteOnly));
+      QVERIFY(bad.write("not really a png") > 0);
+      bad.close();
+    }
+
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    cursor.insertText(QStringLiteral("text "));
+    {
+      QTextCharFormat mono;
+      mono.setProperty(MonoMeta::CjkSpacing, true);
+      mono.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+      mono.setFontLetterSpacing(2.0);
+      cursor.insertText(QStringLiteral("mono"), mono);
+    }
+    auto addImage = [&cursor](const QString &name, double w = 0,
+                              double h = 0, bool wanted = false) {
+      QTextImageFormat format;
+      format.setName(name);
+      if (w > 0)
+        format.setWidth(w);
+      if (h > 0)
+        format.setHeight(h);
+      if (wanted) {
+        format.setProperty(ImageMeta::WantedWidth, 300.0);
+        format.setProperty(ImageMeta::WantedHeight, 200.0);
+      }
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    };
+    addImage(QStringLiteral("assets/ok.png"), 50, 40, true);
+    addImage(secretPath);
+    addImage(QStringLiteral("assets/big.png"));
+    addImage(QStringLiteral("assets/bad.png"));
+    cursor.insertTable(2, 2);
+    auto *table = Markdown::tables(&doc).at(0);
+    Markdown::setOriginalConstraints(
+        table, Markdown::constraintsFromWidths({800, 600}, 2));
+    Markdown::applyConstraints(
+        table, Markdown::constraintsFromWidths({100, 90}, 2));
+    QVERIFY(Markdown::hasMonoSpacing(&doc));
+
+    int removed = -1;
+    auto cleaned = prepareOutputDocument(&doc, &removed);
+    QVERIFY(cleaned);
+    QCOMPARE(removed, 3);
+    QVERIFY(!Markdown::hasMonoSpacing(cleaned.get()));
+    int images = 0;
+    for (auto b = cleaned->begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        const auto img = format.toImageFormat();
+        QCOMPARE(img.name(), QStringLiteral("assets/ok.png"));
+        // Display-fitted size restored to the stored original.
+        QCOMPARE(img.width(), 300.0);
+        QCOMPARE(img.height(), 200.0);
+        QVERIFY(!img.hasProperty(ImageMeta::WantedWidth));
+      }
+    QCOMPARE(images, 1);
+    QCOMPARE(Markdown::widths(Markdown::tables(cleaned.get()).at(0)),
+             QList<int>({800, 600}));
+    // The valid asset was pre-resolved into the clone.
+    QVERIFY(cleaned->resource(QTextDocument::ImageResource,
+                              QUrl(QStringLiteral("assets/ok.png")))
+                .isValid());
+    // The source document is untouched by preparation.
+    QVERIFY(Markdown::hasMonoSpacing(&doc));
+
+    // Printing the prepared clone (the print/preview path)
+    // generates a PDF from the validated set only.
+    const QString pdfPath =
+        QDir(dir.path()).filePath(QStringLiteral("out.pdf"));
+    QPrinter printer;
+    printer.setOutputFormat(QPrinter::PdfFormat);
+    printer.setOutputFileName(pdfPath);
+    cleaned->print(&printer);
+    QVERIFY(printer.printerState() != QPrinter::Error);
+    QVERIFY(QFileInfo::exists(pdfPath));
+    QVERIFY(QFileInfo(pdfPath).size() > 0);
   }
 
 

@@ -6,6 +6,7 @@
 #include <QSet>
 #include <QTextDocument>
 #include <QUrl>
+#include <memory>
 
 class QImageReader;
 
@@ -19,7 +20,9 @@ QString storeImageAsset(const QImage &image);
 // target (after resolving any symlink) is not directly inside the
 // canonical assets directory -- a string-prefix check alone would
 // happily read through a link planted inside assets/ to anywhere on
-// disk. Missing directories/files simply yield {}.
+// disk. Missing directories/files simply yield {}. The final target
+// after resolving links must itself exist as a regular file (not a
+// link), so a dangling symlink is rejected on every platform.
 QString resolveAssetFile(const QString &name);
 
 inline constexpr int kMaxImageBytes = 32 * 1024 * 1024;
@@ -53,6 +56,19 @@ bool decodeBoundedImageFile(const QString &path, bool allowSvg,
 // dangling reference either. Returns how many fragments were
 // removed so the caller can report them.
 int stripImagesFailingExportValidation(QTextDocument *doc);
+
+// The one output-document preparation every output path shares
+// (all exports, printing, print preview): clone the document,
+// strip images failing export validation (pre-resolving the
+// valid ones into the clone's resource cache), strip the runtime
+// CJK spacing, and restore the stored table widths and image
+// sizes over their display-fitted values. The clone therefore
+// carries no derived display state and cannot pull an image from
+// outside the validated assets through a printer or writer.
+// Returns the cleaned clone; *removed (when given) receives how
+// many image fragments failed validation and were removed.
+std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
+                                                     int *removed = nullptr);
 
 // MIME type of a validated asset file, from the image plugin's
 // format name with a magic-byte fallback. Never assumed PNG:

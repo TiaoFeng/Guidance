@@ -261,6 +261,95 @@ private slots:
              QStringLiteral("fresh"));
   }
 
+  void extremeHeadingMetadataThroughEditorAndClipboard() {
+    // heading = 2e9 in stored metadata must be rejected at the
+    // document boundary: load/render and the outline rebuild stay
+    // safe, and even a programmatically forced out-of-range level
+    // is clamped before the outline allocates its indent string.
+    QJsonArray blocks;
+    blocks.append(QJsonObject{{"block", 0}, {"heading", 2000000000}});
+    blocks.append(QJsonObject{{"block", 1}, {"heading", 2}});
+    const QString rich =
+        QStringLiteral("<p>evil</p><p>good</p>\n<!--Guidance:") +
+        QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
+        QStringLiteral("-->");
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QStringLiteral("evil\ngood\n"), rich);
+    auto *doc = editor.activeDocument();
+    QVERIFY(doc);
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().headingLevel(), 2);
+
+    // Force an out-of-range level onto a block and let the
+    // debounced outline rebuild run: the indent must come out at
+    // the level-6 width, not an allocation sized by the raw value.
+    {
+      auto *page = static_cast<WritingPage *>(
+          editor.findChild<QTextEdit *>());
+      QVERIFY(page);
+      QTextCursor cursor(page->document());
+      cursor.setPosition(doc->findBlockByNumber(0).position());
+      QTextBlockFormat format;
+      format.setHeadingLevel(2000000000);
+      cursor.setBlockFormat(format);
+    }
+    QTest::qWait(300);
+    bool sawEvil = false;
+    for (auto *outline : editor.findChildren<QListWidget *>()) {
+      for (int i = 0; i < outline->count(); ++i) {
+        const QString text = outline->item(i)->text();
+        if (!text.contains(QStringLiteral("evil")))
+          continue;
+        sawEvil = true;
+        QCOMPARE(text.count(QChar(0x3000)),
+                 2 * (RichDocument::kMaxHeadingLevel - 1));
+        QVERIFY(text.size() < 64);
+      }
+    }
+    QVERIFY(sawEvil);
+
+    // The clipboard rich path goes through the same read() gate.
+    WritingPage page;
+    page.resize(900, 600);
+    QMimeData mime;
+    mime.setData(QStringLiteral("application/x-guidance-rich"),
+                 rich.toUtf8());
+    QVERIFY(page.insertGuidanceRich(&mime));
+    QVERIFY(page.toPlainText().contains(QStringLiteral("evil")));
+    for (auto b = page.document()->begin(); b.isValid(); b = b.next())
+      QVERIFY(b.blockFormat().headingLevel() >= 0 &&
+              b.blockFormat().headingLevel() <=
+                  RichDocument::kMaxHeadingLevel);
+  }
+
+
+
+  void imageFittingIgnoresExtremeWantedSize() {
+    // A wanted display size of 1e308 (crafted metadata) must not
+    // be trusted by fitLargeImages(): the image keeps its real
+    // size and the bogus properties are dropped.
+    WritingPage page;
+    page.resize(320, 400);
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/ok.png"));
+    format.setWidth(100);
+    format.setHeight(100);
+    format.setProperty(ImageMeta::WantedWidth, 1e308);
+    format.setProperty(ImageMeta::WantedHeight, 1e308);
+    QTextCursor cursor(page.document());
+    cursor.insertImage(format);
+    page.fitLargeImages();
+    const auto fitted =
+        charFormatAt(page.document(), 0).toImageFormat();
+    QCOMPARE(fitted.name(), QStringLiteral("assets/ok.png"));
+    QCOMPARE(fitted.width(), 100.0);
+    QCOMPARE(fitted.height(), 100.0);
+    QVERIFY(!fitted.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!fitted.hasProperty(ImageMeta::WantedHeight));
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }

@@ -439,9 +439,12 @@ private slots:
     QVERIFY(resolveAssetFile(QStringLiteral("assets/missing.png")).isEmpty());
     const QString brokenLink = QDir(dir.path()).filePath("assets/broken.png");
     if (createSymlinkFile(QDir(dir.path()).filePath("assets/absent.png"),
-                          brokenLink))
+                          brokenLink)) {
       QVERIFY(resolveAssetFile(QStringLiteral("assets/broken.png"))
                   .isEmpty());
+      QVERIFY(saveEmbeddedImageSource(QStringLiteral("assets/broken.png"))
+                  .isEmpty());
+    }
     QFile::remove(brokenLink);
     // assets is a regular file, not a directory.
     QVERIFY(QDir(dir.path()).rmdir("assets"));
@@ -522,6 +525,58 @@ private slots:
     QVERIFY(!doc.loadResource(QTextDocument::ImageResource,
                               QUrl(QStringLiteral("assets/ok.png")))
                  .isValid());
+  }
+
+
+
+  void storeImageAssetRejectsSymlinkedAssetsDirectory() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("outside"));
+    if (!createSymlinkFile(QDir(dir.path()).filePath("outside"),
+                           QDir(dir.path()).filePath("assets"), true))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(QDir(dir.path()).filePath("assets")).isSymLink());
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QCOMPARE(storeImageAsset(image), QString());
+    // Nothing was written through the link.
+    QVERIFY(QDir(QDir(dir.path()).filePath("outside"))
+                .entryList(QStringList() << "*.png", QDir::Files)
+                .isEmpty());
+  }
+
+
+
+  void storeImageAssetRejectsSymlinkTarget() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    const QString stored = storeImageAsset(image);
+    QVERIFY(!stored.isEmpty());
+    const QString target = QDir(dir.path()).filePath(stored);
+    QVERIFY(QFileInfo(target).isFile());
+    // Replace the stored file with a symlink to an outside file:
+    // the name must no longer be trusted or returned.
+    QVERIFY(QFile::remove(target));
+    const QString outside = QDir(dir.path()).filePath("outside.png");
+    {
+      QFile file(outside);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      QVERIFY(file.write("outside-bytes") > 0);
+    }
+    if (!createSymlinkFile(outside, target))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(target).isSymLink());
+    QCOMPARE(storeImageAsset(image), QString());
+    QFile after(outside);
+    QVERIFY(after.open(QIODevice::ReadOnly));
+    QCOMPARE(after.readAll(), QByteArrayLiteral("outside-bytes"));
   }
 
 };

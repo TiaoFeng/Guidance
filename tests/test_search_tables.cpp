@@ -540,6 +540,11 @@ private slots:
       QVERIFY(trigger(QStringLiteral("删行")));
       QCOMPARE(widthsNow(), QList<int>({100, 200, 300}));
     }
+    // The insert/delete cycles are real user edits: their
+    // debounced edited() must be pending (deliver it through the
+    // synchronous flush instead of depending on the 120 ms timer
+    // firing inside this synchronous loop).
+    QVERIFY(editor.flushPendingEdits());
     QVERIFY(!edited.isEmpty());
     QVERIFY(Markdown::write(doc).contains(
         QStringLiteral("[5,100,200,300]")));
@@ -743,6 +748,245 @@ private slots:
     QVERIFY(edited.isEmpty());
     QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
              QList<int>({wideAvailable, wideAvailable}));
+
+    // Height changes move the derived scroll-past-end margin, and
+    // combined width+height changes refit the tables: none of it
+    // may add an undo step, dirty the document, or fire edited().
+    editor.resize(500, 400);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+
+    editor.resize(1200, 900);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+  }
+
+
+
+  void imageFittingDoesNotDirtyUndoOrEditedAndSavesOriginalSize() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage wide(1600, 800, QImage::Format_ARGB32);
+    wide.fill(Qt::green);
+    QVERIFY(wide.save(QDir(dir.path()).filePath("assets/wide.png"), "PNG"));
+
+    Editor editor;
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    editor.load(QStringLiteral("![x|1600x800](assets/wide.png)\n"),
+                QString());
+    QCoreApplication::processEvents();
+    const auto imageFormat = [doc] {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const auto format = it.fragment().charFormat();
+          if (format.isImageFormat())
+            return format.toImageFormat();
+        }
+      return QTextImageFormat();
+    };
+    // The 1600px image is fitted to the narrower window on load,
+    // with its original size remembered in the wanted properties.
+    QVERIFY(qRound(doc->textWidth()) < 1600);
+    QCOMPARE(qRound(imageFormat().width()),
+             qRound(doc->textWidth()));
+    QCOMPARE(imageFormat().property(ImageMeta::WantedWidth).toDouble(),
+             1600.0);
+    QCOMPARE(imageFormat().property(ImageMeta::WantedHeight).toDouble(),
+             800.0);
+    const int stepsAfterLoad = doc->availableUndoSteps();
+    const bool modifiedAfterLoad = doc->isModified();
+    const double displayAtWide = imageFormat().width();
+    edited.clear();
+
+    // Narrowing (both dimensions) refits the display only: no
+    // undo step, no dirty mark, no edited() callback.
+    editor.resize(500, 400);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+    QVERIFY(imageFormat().width() < displayAtWide);
+    const double displayAtNarrow = imageFormat().width();
+
+    // Widening past the original size restores it exactly.
+    editor.resize(2800, 900);
+    QCoreApplication::processEvents();
+    QCOMPARE(qRound(imageFormat().width()), 1600);
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+
+    // Back at a narrow width the live document stays fitted, but
+    // both serializers write the original size, and writing does
+    // not disturb the live display state.
+    editor.resize(500, 400);
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), displayAtNarrow);
+    const QString markdown = Markdown::write(doc);
+    QVERIFY(markdown.contains(QStringLiteral("|1600x800]")));
+    const QString rich = RichDocument::write(doc);
+    QVERIFY(rich.contains(QStringLiteral("width=\"1600\"")));
+    QVERIFY(rich.contains(QStringLiteral("height=\"800\"")));
+    QCOMPARE(imageFormat().width(), displayAtNarrow);
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+  }
+
+
+
+  void tableDialogChoicePreservesStoredWidthsWhenUnchanged() {
+    // A fitted (display-compressed) table whose dialog is
+    // confirmed without changes must keep its stored original
+    // widths byte-for-byte and gain no undo step; real changes
+    // build on the stored widths, never the fitted ones.
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                   "<!--guidance-tables:[[5,800,600]]-->\n");
+    QCOMPARE(Markdown::tables(&doc).size(), 1);
+    auto *table = Markdown::tables(&doc).at(0);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({800, 600}));
+    // Markdown::read lays out from the sizes comment but leaves
+    // original-constraint adoption to the page's fitting pass;
+    // record the originals the way that pass does, then simulate
+    // the fitted display state.
+    Markdown::setOriginalConstraints(
+        table, Markdown::constraintsFromWidths({800, 600}, 2));
+    Markdown::applyConstraints(
+        table, Markdown::constraintsFromWidths({100, 90}, 2));
+    QCOMPARE(Markdown::widths(table), QList<int>({100, 90}));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({800, 600}));
+    const int stepsBefore = doc.availableUndoSteps();
+
+    QTextCursor cursor(&doc);
+    // Unchanged choice (the dialog opens on stored widths):
+    QVERIFY(!Formatting::applyTableChoice(cursor, table, 2, 2, 800, 5,
+                                          0, 800, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({800, 600}));
+    QCOMPARE(Markdown::widths(table), QList<int>({100, 90}));
+    QCOMPARE(doc.availableUndoSteps(), stepsBefore);
+
+    // Uniform width change: every column takes the new width as
+    // its stored original.
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 2, 400, 5,
+                                         0, 800, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 400}));
+
+    // Current-column-only change touches only that column.
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 2, 400, 5,
+                                         1, 250, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 250}));
+
+    // Padding-only change is a real change but keeps the widths.
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 2, 400, 9,
+                                         1, 250, 30));
+    QCOMPARE(table->format().cellPadding(), 9.0);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 250}));
+
+    // Adding a column pads with the uniform width on the stored
+    // scale; dropping it again truncates to the surviving columns.
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 3, 400, 9,
+                                         1, 250, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 250, 400}));
+    QVERIFY(Formatting::applyTableChoice(cursor, table, 2, 2, 400, 9,
+                                         1, 250, 30));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 250}));
+
+    // Mixed fixed/auto tables: an unchanged confirm must not
+    // rewrite the auto column to the uniform width (or fill it
+    // when a concrete current-column width is merely being
+    // shown). The override applies only when the current-column
+    // value actually differs from its stored width.
+    {
+      QTextDocument mixed;
+      Markdown::read(&mixed,
+                     "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                     "<!--guidance-tables:[[5,800,0]]-->\n");
+      auto *mtable = Markdown::tables(&mixed).at(0);
+      Markdown::setOriginalConstraints(
+          mtable, Markdown::constraintsFromWidths({800, 0}, 2));
+      QTextCursor mcursor(&mixed);
+      // Cursor column is the auto column, shown as 0.
+      QVERIFY(!Formatting::applyTableChoice(mcursor, mtable, 2, 2, 800,
+                                            5, 1, 0, 100));
+      QCOMPARE(Markdown::storedWidths(mtable), QList<int>({800, 0}));
+      // Actually changing the current column does apply.
+      QVERIFY(Formatting::applyTableChoice(mcursor, mtable, 2, 2, 800,
+                                           5, 1, 300, 100));
+      QCOMPARE(Markdown::storedWidths(mtable), QList<int>({800, 300}));
+    }
+    {
+      QTextDocument mixed;
+      Markdown::read(&mixed,
+                     "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                     "<!--guidance-tables:[[5,0,600]]-->\n");
+      auto *mtable = Markdown::tables(&mixed).at(0);
+      Markdown::setOriginalConstraints(
+          mtable, Markdown::constraintsFromWidths({0, 600}, 2));
+      QTextCursor mcursor(&mixed);
+      // Uniform spin shows auto (0), current column shows its
+      // stored 600: confirming unchanged must not concretize the
+      // auto column to the fallback width.
+      QVERIFY(!Formatting::applyTableChoice(mcursor, mtable, 2, 2, 0, 5,
+                                            1, 600, 100));
+      QCOMPARE(Markdown::storedWidths(mtable), QList<int>({0, 600}));
+      // Changing only the uniform width now wins over the
+      // untouched current column.
+      QVERIFY(Formatting::applyTableChoice(mcursor, mtable, 2, 2, 250,
+                                           5, 1, 600, 100));
+      QCOMPARE(Markdown::storedWidths(mtable), QList<int>({250, 250}));
+    }
+
+    // The same guarantee inside a live fitted Editor document:
+    // an unchanged choice changes nothing at all.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *edoc = richDocumentOf(editor);
+    QVERIFY(edoc);
+    const int wideAvailable = qRound(edoc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                               "<!--guidance-tables:[[5,%1,%1]]-->\n")
+                    .arg(wideAvailable),
+                QString());
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    auto *etable = Markdown::tables(edoc).at(0);
+    QVERIFY(etable);
+    QCOMPARE(Markdown::storedWidths(etable),
+             QList<int>({wideAvailable, wideAvailable}));
+    QVERIFY(Markdown::widths(etable).at(0) < wideAvailable);
+    const int editorSteps = edoc->availableUndoSteps();
+    QTextCursor ecursor(etable->cellAt(0, 0).firstCursorPosition());
+    QVERIFY(!Formatting::applyTableChoice(
+        ecursor, etable, 2, 2, wideAvailable, 5, 0, wideAvailable, 30));
+    QCOMPARE(Markdown::storedWidths(etable),
+             QList<int>({wideAvailable, wideAvailable}));
+    QCOMPARE(edoc->availableUndoSteps(), editorSteps);
   }
 
 

@@ -631,6 +631,69 @@ void Formatting::picture(QImage image, QTextCursor target) {
     page->setTextCursor(target);
   }
 
+bool Formatting::applyTableChoice(QTextCursor &cursor, QTextTable *table,
+                                  int rows, int columns, int uniformWidth,
+                                  int padding, int currentColumn,
+                                  int currentWidth, int autoColumnWidth) {
+    if (!table)
+      return false;
+    // Everything is computed from the stored original widths:
+    // the display widths may be compressed by fitting, and
+    // writing those back would permanently shrink the table.
+    const QList<int> stored = Markdown::storedWidths(table);
+    QList<int> widths = stored;
+    const bool uniform = uniformWidth != widths.value(0) || widths.isEmpty();
+    if (uniform)
+      widths.fill(uniformWidth, columns);
+    while (widths.size() < columns)
+      widths << uniformWidth;
+    // The current-column override applies only when the user
+    // actually changed it away from the stored width. In
+    // particular an unchanged dialog (uniform untouched, current
+    // column still showing its stored width) must not rewrite
+    // mixed fixed/auto tables: with stored {800, 0} and the
+    // cursor in the auto column, applying widths[current] =
+    // uniformWidth here would turn the auto column into a fixed
+    // 800 on a no-op confirm.
+    if (currentWidth >= 0 && currentColumn >= 0 &&
+        currentColumn < columns &&
+        currentWidth != stored.value(currentColumn)) {
+      if (currentWidth > 0 && currentWidth != uniformWidth) {
+        for (int &w : widths)
+          if (!w)
+            w = autoColumnWidth;
+        widths[currentColumn] = currentWidth;
+      } else {
+        widths[currentColumn] = uniformWidth;
+      }
+    }
+    // Effective widths at the target column count, for the
+    // changed comparison; constraintsFromWidths reads the list
+    // the same way below (widths is already padded to the target
+    // count above, so this only truncates overshoot).
+    QList<int> effective = widths;
+    effective.resize(columns);
+    const QList<int> storedEffective =
+        QList<int>(stored).mid(0, qMin(stored.size(), columns));
+    const bool changed = rows != table->rows() ||
+                         columns != table->columns() ||
+                         padding != qRound(table->format().cellPadding()) ||
+                         effective != storedEffective ||
+                         (columns == table->columns() &&
+                          effective.size() != stored.size());
+    if (!changed)
+      return false;
+    cursor.beginEditBlock();
+    table->resize(rows, columns);
+    // Dialog widths are user edits, so they become the stored
+    // originals before the table is laid out with them.
+    Markdown::setOriginalConstraints(
+        table, Markdown::constraintsFromWidths(widths, table->columns()));
+    Markdown::layoutTable(table, widths, padding);
+    cursor.endEditBlock();
+    return true;
+  }
+
 void Formatting::table() {
     auto cursor = page->textCursor();
     if (Markdown::code(cursor.block()))
@@ -643,7 +706,11 @@ void Formatting::table() {
     auto *columns = number(1, 50, table ? table->columns() : 3);
     auto *padding =
         number(0, 60, table ? qRound(table->format().cellPadding()) : 5, " px");
-    auto widths = table ? Markdown::widths(table) : QList<int>();
+    // The dialog opens on the stored original widths: the
+    // display widths may currently be fitted narrower, and
+    // showing (let alone re-committing) those would shrink the
+    // table's originals.
+    auto widths = table ? Markdown::storedWidths(table) : QList<int>();
     auto *width = number(0, 4000, widths.value(0), " px");
     width->setSpecialValueText("自适应");
     form->addRow("行数（含表头）", rows);
@@ -669,33 +736,32 @@ void Formatting::table() {
                               QMessageBox::Yes | QMessageBox::No,
                               QMessageBox::No) != QMessageBox::Yes)
       return;
-    cursor.beginEditBlock();
-    if (!table)
+    if (table) {
+      // Existing table: applyTableChoice no-ops (no undo step)
+      // when the dialog was confirmed unchanged.
+      const int autoColumnWidth =
+          qMax(30, page->viewport()->width() /
+                       qMax(1, columns->value()));
+      if (!applyTableChoice(cursor, table, rows->value(),
+                            columns->value(), width->value(),
+                            padding->value(), current,
+                            single ? single->value() : -1, autoColumnWidth)) {
+        // Unchanged confirm: nothing was edited, but focus should
+        // still return to the page like the changed path below.
+        page->setFocus();
+        return;
+      }
+    } else {
+      cursor.beginEditBlock();
       table = cursor.insertTable(rows->value(), columns->value());
-    else
-      table->resize(rows->value(), columns->value());
-    bool uniform = width->value() != widths.value(0) || widths.isEmpty();
-    if (uniform)
       widths.fill(width->value(), columns->value());
-    while (widths.size() < columns->value())
-      widths << width->value();
-    if (single && current < columns->value() &&
-        (!uniform ||
-         single->value() != Markdown::widths(table).value(current))) {
-      if (single->value() > 0 && single->value() != width->value()) {
-        for (int &w : widths)
-          if (!w)
-            w = qMax(30, page->viewport()->width() / columns->value());
-        widths[current] = single->value();
-      } else
-        widths[current] = width->value();
+      // Dialog widths are user edits, so they become the stored
+      // originals before the table is laid out with them.
+      Markdown::setOriginalConstraints(
+          table, Markdown::constraintsFromWidths(widths, table->columns()));
+      Markdown::layoutTable(table, widths, padding->value());
+      cursor.endEditBlock();
     }
-    // Dialog widths are user edits, so they become the stored
-    // originals before the table is laid out with them.
-    Markdown::setOriginalConstraints(
-        table, Markdown::constraintsFromWidths(widths, table->columns()));
-    Markdown::layoutTable(table, widths, padding->value());
-    cursor.endEditBlock();
     page->setTextCursor(table->cellAt(0, 0).firstCursorPosition());
     page->setFocus();
   }

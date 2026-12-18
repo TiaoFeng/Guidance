@@ -1,5 +1,6 @@
 #pragma once
 #include "monometrics.h"
+#include <cmath>
 #include <QList>
 #include <QSet>
 #include <QString>
@@ -76,6 +77,31 @@ void applyConstraints(QTextTable *table,
 // Restore every table's original widths on the given document
 // (a clone, before serializing or exporting it).
 void restoreTableWidths(QTextDocument *doc);
+// The one shared bound for an image size that may be stored,
+// restored or fitted: finite, each dimension within the decode
+// bound, and the pixel product within the decode pixel ceiling.
+// Rich metadata reading, size restoration and display fitting
+// all use storedImageSizeWithinBounds() so a size accepted in
+// one place is never rejected in another (16384x16384 metadata
+// would otherwise pass a dimension-only check and then be
+// refused by the fitter).
+inline constexpr double kMaxStoredImageDimension = 16384.0;
+inline constexpr double kMaxStoredImagePixels = 50'000'000.0;
+inline bool storedImageSizeWithinBounds(double width, double height) {
+  return std::isfinite(width) && std::isfinite(height) && width >= 1 &&
+         height >= 1 && width <= kMaxStoredImageDimension &&
+         height <= kMaxStoredImageDimension &&
+         width * height <= kMaxStoredImagePixels;
+}
+// Restore every image's original size on the given document
+// (a clone, before serializing or exporting it): images carrying
+// the derived WantedWidth/WantedHeight display-fit properties go
+// back to those dimensions and the properties are cleared, the
+// same rule restoreTableWidths applies to tables. Images whose
+// wanted pair is missing or malformed keep their current size;
+// the properties are cleared either way so derived display state
+// never reaches a saved or exported document.
+void restoreImageSizes(QTextDocument *doc);
 void layoutTable(QTextTable *table, const QList<int> &widths,
                         int padding);
 QList<int> widths(QTextTable *table);

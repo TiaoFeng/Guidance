@@ -776,6 +776,198 @@ private slots:
     QVERIFY(preferences().value(keyB).isNull());
   }
 
+  void nestedEntryPathsAreRejected() {
+    // Entry files live in a single level under entries/; nested
+    // references are refused on both save and load, so a planted
+    // entries/sub symlink can never steer reads or writes.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    {
+      DiaryStore store(dir.path());
+      QTreeWidget tree;
+      auto *root = tree.invisibleRootItem();
+      auto *item = DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+                                           QStringLiteral("body-a"));
+      item->setData(0, EntryFile,
+                    QStringLiteral("entries/sub/deep.json"));
+      item->setData(0, EntryTitle, QStringLiteral("Alpha"));
+      DiaryStore::SaveStats stats;
+      QString error;
+      QVERIFY2(!store.save(root, &stats, &error), "nested save must fail");
+      QVERIFY(!error.isEmpty());
+      QVERIFY(!QFile::exists(
+          QDir(dir.path()).filePath("entries/sub/deep.json")));
+    }
+    {
+      // A hand-crafted index pointing at a nested (valid) entry
+      // file must not load either.
+      QVERIFY(QDir(dir.path()).mkpath("entries/sub"));
+      QVERIFY(writeEntryFile(dir.path(), "sub/deep.json",
+                             QStringLiteral("deep")));
+      const QJsonObject index{
+          {"format", 2},
+          {"about",
+           QJsonArray{QJsonObject{{"title", QStringLiteral("Deep")},
+                                  {"file",
+                                   QStringLiteral("entries/sub/deep.json")},
+                                  {"children", QJsonArray()}}}}};
+      QString writeError;
+      QVERIFY2(writeJson(QDir(dir.path()).filePath("diary.json"), index,
+                         &writeError),
+               qPrintable(writeError));
+      DiaryStore fresh(dir.path());
+      QTreeWidget tree;
+      QString failure;
+      QVERIFY(!fresh.loadIndexFile(tree.invisibleRootItem(), &failure));
+      QVERIFY(failure.contains(QStringLiteral("嵌套")));
+    }
+  }
+
+
+
+  void symlinkedStoragePathsAreRejected() {
+    // One valid saved diary as the control, then each symlinked
+    // variant of its on-disk layout must be refused without
+    // following or writing through the link.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    DiaryStore::createEntry(root, QStringLiteral("Alpha"),
+                            QStringLiteral("body-a"));
+    DiaryStore::SaveStats stats;
+    QString error;
+    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    const QString indexPath = store.indexPath();
+    const QString entriesDir = QDir(dir.path()).filePath("entries");
+    const QString entryFile = QDir(entriesDir).filePath("Alpha.json");
+    QVERIFY(QFileInfo(entryFile).isFile());
+
+    // (a) Symlinked index: load refuses, backup refuses.
+    const QString realIndex = QDir(dir.path()).filePath("real.json");
+    QVERIFY(QFile::rename(indexPath, realIndex));
+    if (!createSymlinkFile(realIndex, indexPath))
+      QSKIP("cannot create symlinks on this platform");
+    QVERIFY(QFileInfo(indexPath).isSymLink());
+    {
+      DiaryStore fresh(dir.path());
+      QTreeWidget freshTree;
+      QString failure;
+      QVERIFY(!fresh.loadIndexFile(freshTree.invisibleRootItem(), &failure));
+      QVERIFY(failure.contains(QStringLiteral("符号链接")));
+      QVERIFY(!fresh.backupIndex());
+    }
+    QVERIFY(QFile::remove(indexPath));
+    QVERIFY(QFile::rename(realIndex, indexPath));
+
+    // (b) Symlinked entry file: load (decodeFiles) refuses.
+    const QString outsideEntry = QDir(dir.path()).filePath("outside.json");
+    QVERIFY(writeEntryFile(dir.path(), "outside.json",
+                           QStringLiteral("outside"), {}));
+    // writeEntryFile put it under entries/; move it out, then link
+    // the real entry path to it.
+    const QString movedEntry = QDir(entriesDir).filePath("outside.json");
+    QVERIFY(QFile::rename(movedEntry, outsideEntry));
+    QVERIFY(QFile::remove(entryFile));
+    if (!createSymlinkFile(outsideEntry, entryFile))
+      QSKIP("cannot create symlinks on this platform");
+    {
+      DiaryStore fresh(dir.path());
+      QTreeWidget freshTree;
+      QString failure;
+      QVERIFY(!fresh.loadIndexFile(freshTree.invisibleRootItem(), &failure));
+      QVERIFY(failure.contains(QStringLiteral("符号链接")));
+    }
+    QVERIFY(QFile::remove(entryFile));
+
+    // (c) Symlinked entries directory: save refuses and writes
+    // nothing outside; rebuild refuses too.
+    QTemporaryDir outsideDir;
+    QVERIFY(outsideDir.isValid());
+    QVERIFY(QDir(entriesDir).removeRecursively());
+    if (!createSymlinkFile(outsideDir.path(), entriesDir, true))
+      QSKIP("cannot create symlinks on this platform");
+    {
+      DiaryStore fresh(dir.path());
+      QTreeWidget freshTree;
+      DiaryStore::createEntry(freshTree.invisibleRootItem(),
+                              QStringLiteral("Beta"),
+                              QStringLiteral("body-b"));
+      QVERIFY(!fresh.save(freshTree.invisibleRootItem(), &stats, &error));
+      QVERIFY(QDir(outsideDir.path())
+                  .entryList(QStringList() << "*.json", QDir::Files)
+                  .isEmpty());
+      QVERIFY(!fresh.rebuildFromEntries(freshTree.invisibleRootItem()));
+    }
+    QVERIFY(QFile::remove(entriesDir));
+
+    // (d) Rebuild with a symlinked entry file among real ones fails
+    // outright; without the link the normal rebuild succeeds.
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    QVERIFY(writeEntryFile(dir.path(), "one.json",
+                           QStringLiteral("one")));
+    QVERIFY(writeEntryFile(dir.path(), "two.json",
+                           QStringLiteral("two")));
+    if (!createSymlinkFile(outsideEntry,
+                           QDir(entriesDir).filePath("link.json")))
+      QSKIP("cannot create symlinks on this platform");
+    {
+      DiaryStore fresh(dir.path());
+      QTreeWidget freshTree;
+      QVERIFY(!fresh.rebuildFromEntries(freshTree.invisibleRootItem()));
+      QVERIFY(QFile::remove(QDir(entriesDir).filePath("link.json")));
+      QVERIFY(fresh.rebuildFromEntries(freshTree.invisibleRootItem()));
+      QCOMPARE(freshTree.invisibleRootItem()->childCount(), 2);
+    }
+
+    // (e) The data directory itself may be a symlink (user-chosen
+    // location): saving a brand-new entry there must work, while
+    // a symlinked entries/ inside it is still refused.
+    QTemporaryDir realDir;
+    QTemporaryDir linkParent;
+    QVERIFY(realDir.isValid());
+    QVERIFY(linkParent.isValid());
+    const QString dataLink =
+        QDir(linkParent.path()).filePath("data-link");
+    if (!createSymlinkFile(realDir.path(), dataLink, true))
+      QSKIP("cannot create symlinks on this platform");
+    {
+      DiaryStore linked(dataLink);
+      QTreeWidget linkedTree;
+      DiaryStore::createEntry(linkedTree.invisibleRootItem(),
+                              QStringLiteral("Linked"),
+                              QStringLiteral("body-linked"));
+      QVERIFY2(linked.save(linkedTree.invisibleRootItem(), &stats, &error),
+               qPrintable(error));
+      QVERIFY(QFileInfo(QDir(realDir.path())
+                            .filePath("entries/Linked.json"))
+                  .isFile());
+      DiaryStore fresh(realDir.path());
+      QTreeWidget freshTree;
+      QVERIFY2(fresh.loadIndexFile(freshTree.invisibleRootItem(), &error),
+               qPrintable(error));
+      QCOMPARE(freshTree.invisibleRootItem()->childCount(), 1);
+    }
+    {
+      const QString realEntries =
+          QDir(realDir.path()).filePath("entries");
+      QVERIFY(QDir(realEntries).removeRecursively());
+      QTemporaryDir outside2;
+      QVERIFY(outside2.isValid());
+      QVERIFY(createSymlinkFile(outside2.path(), realEntries, true));
+      DiaryStore linked(dataLink);
+      QTreeWidget blockedTree;
+      DiaryStore::createEntry(blockedTree.invisibleRootItem(),
+                              QStringLiteral("Blocked"),
+                              QStringLiteral("body-blocked"));
+      QVERIFY(!linked.save(blockedTree.invisibleRootItem(), &stats, &error));
+      QVERIFY(QDir(outside2.path())
+                  .entryList(QStringList() << "*.json", QDir::Files)
+                  .isEmpty());
+    }
+  }
+
 };
 
 QObject *createStorageRecoveryTests() { return new StorageRecoveryTests; }

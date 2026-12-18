@@ -494,7 +494,7 @@ void WritingPage::applyMonoSpacingBlocks(bool force) {
     auto *doc = document();
     if (applyingDerivedState || !doc)
       return;
-    applyingDerivedState = true;
+    DerivedStateGuard guard(this);
     QList<int> processed;
     QList<MonoChange> changes;
     const bool full =
@@ -552,7 +552,6 @@ void WritingPage::applyMonoSpacingBlocks(bool force) {
     monoTrackingValid = true;
     monoKnownBlockCount = doc->blockCount();
     monoSawContentsChange = false;
-    applyingDerivedState = false;
     viewport()->update();
   }
 
@@ -620,12 +619,12 @@ void WritingPage::setSideLayout(int maxWidth, int minMargin) {
     updateSideMargins();
     // Viewport-width sync is derived state, like in resizeEvent:
     // it must not leave an undo step or a dirty mark behind.
-    const bool wasApplyingDerivedState = applyingDerivedState;
-    applyingDerivedState = true;
-    applyWithoutUndo(document(), [&] {
-      document()->setTextWidth(viewport()->width());
-    });
-    applyingDerivedState = wasApplyingDerivedState;
+    {
+      DerivedStateGuard guard(this);
+      applyWithoutUndo(document(), [&] {
+        document()->setTextWidth(viewport()->width());
+      });
+    }
     fitLargeImages();
     fitTablesToWidth();
     scheduleMonoApply();
@@ -661,22 +660,38 @@ void WritingPage::fitLargeImages() {
         if (!cf.isImageFormat())
           continue;
         auto img = cf.toImageFormat();
-        const bool hasWanted =
+        // Dimensions from metadata, HTML width/height attributes
+        // or an image header are untrusted magnitudes (1e308, a
+        // header claiming 100000x100000): only a finite pair
+        // within the decode bounds may drive fitting or be stored
+        // back as the wanted size. Anything else skips this image.
+        const auto boundedPair = [](double w, double h) {
+          return Markdown::storedImageSizeWithinBounds(w, h);
+        };
+        const bool hasWantedProps =
             img.hasProperty(ImageMeta::WantedWidth) &&
-            img.hasProperty(ImageMeta::WantedHeight) &&
-            img.property(ImageMeta::WantedWidth).toDouble() > 0 &&
-            img.property(ImageMeta::WantedHeight).toDouble() > 0;
-        double wantedW = hasWanted
-                             ? img.property(ImageMeta::WantedWidth).toDouble()
-                             : (img.width() > 0 ? img.width() : 0);
-        double wantedH = hasWanted
-                             ? img.property(ImageMeta::WantedHeight).toDouble()
-                             : (img.height() > 0 ? img.height() : 0);
+            img.hasProperty(ImageMeta::WantedHeight);
+        const double storedW = hasWantedProps
+                                   ? img.property(ImageMeta::WantedWidth)
+                                         .toDouble()
+                                   : 0;
+        const double storedH = hasWantedProps
+                                   ? img.property(ImageMeta::WantedHeight)
+                                         .toDouble()
+                                   : 0;
+        const bool hasWanted = hasWantedProps && boundedPair(storedW, storedH);
+        double wantedW = hasWanted ? storedW : img.width();
+        double wantedH = hasWanted ? storedH : img.height();
         if (wantedW <= 0 || wantedH <= 0) {
           const QString file = resolveAssetFile(img.name());
           if (!file.isEmpty()) {
             const QSize size = QImageReader(file).size();
-            if (size.isValid()) {
+            // Same pre-decode bounds as decodeBoundedImage(): the
+            // header alone must not be able to claim a size that
+            // fitting would then trust.
+            if (size.isValid() &&
+                Markdown::storedImageSizeWithinBounds(size.width(),
+                                                      size.height())) {
               if (wantedW <= 0)
                 wantedW = size.width();
               if (wantedH <= 0)
@@ -684,13 +699,16 @@ void WritingPage::fitLargeImages() {
             }
           }
         }
-        if (wantedW <= 0 || wantedH <= 0)
+        if (!boundedPair(wantedW, wantedH))
           continue;
         double targetW = wantedW, targetH = wantedH;
         const bool needStore = fit && wantedW > available;
         if (!needStore) {
-          if (!hasWanted)
+          if (!hasWantedProps)
             continue;
+          // Valid wanted sizes are dropped once the image fits
+          // again; invalid ones (rejected above as a pair) are
+          // dropped too so they never persist into a save.
           img.clearProperty(ImageMeta::WantedWidth);
           img.clearProperty(ImageMeta::WantedHeight);
         } else {
@@ -703,7 +721,8 @@ void WritingPage::fitLargeImages() {
         const bool geometryChanged =
             std::abs(img.width() - targetW) > 0.01 ||
             std::abs(img.height() - targetH) > 0.01;
-        const bool propsChanged = needStore != hasWanted;
+        const bool propsChanged =
+            (needStore && !hasWanted) || (!needStore && hasWantedProps);
         if (!geometryChanged && !propsChanged)
           continue;
         img.setWidth(targetW);
@@ -713,15 +732,23 @@ void WritingPage::fitLargeImages() {
     }
     if (changes.isEmpty())
       return;
+    // Automatic fitting is display-derived state (the wanted
+    // properties remember the original size): it must not leave
+    // an undo step, a dirty mark, or an edited() callback behind.
+    // A manual resize by the user goes through its own edit block
+    // in resizeImageTo() and stays undoable.
     fittingImages = true;
-    QTextCursor edit(doc);
-    edit.beginEditBlock();
-    for (const auto &change : changes) {
-      edit.setPosition(change.from);
-      edit.setPosition(change.to, QTextCursor::KeepAnchor);
-      edit.setCharFormat(change.format);
-    }
-    edit.endEditBlock();
+    DerivedStateGuard guard(this);
+    applyWithoutUndo(doc, [&] {
+      QTextCursor edit(doc);
+      edit.beginEditBlock();
+      for (const auto &change : changes) {
+        edit.setPosition(change.from);
+        edit.setPosition(change.to, QTextCursor::KeepAnchor);
+        edit.setCharFormat(change.format);
+      }
+      edit.endEditBlock();
+    });
     fittingImages = false;
     viewport()->update();
   }
@@ -735,7 +762,7 @@ void WritingPage::fitTablesToWidth() {
     const int available = qRound(doc->textWidth());
     if (available <= 0)
       return;
-    applyingDerivedState = true;
+    DerivedStateGuard guard(this);
     applyWithoutUndo(doc, [&] {
       for (auto *table : Markdown::tables(doc)) {
         QList<QTextLength> original = Markdown::originalConstraints(table);
@@ -761,7 +788,6 @@ void WritingPage::fitTablesToWidth() {
           Markdown::applyConstraints(table, desired);
       }
     });
-    applyingDerivedState = false;
     viewport()->update();
   }
 
@@ -809,6 +835,7 @@ void WritingPage::copyRich() {
     // does it again for its own clone).
     Markdown::stripMonoSpacing(copy.get());
     Markdown::restoreTableWidths(copy.get());
+    Markdown::restoreImageSizes(copy.get());
     {
       QTextCursor whole(copy.get());
       whole.setPosition(0);
@@ -1250,8 +1277,14 @@ void WritingPage::updateScrollPastEnd() {
     if (qAbs(format.bottomMargin() - extra) <= 0.5)
       return;
     format.setBottomMargin(extra);
+    // The extra scroll room is derived view state: writing the
+    // root frame format must not leave a GroupFormatChange undo
+    // step, a dirty mark, or an edited() callback behind.
     adjustingScrollMargin = true;
-    document()->rootFrame()->setFrameFormat(format);
+    DerivedStateGuard guard(this);
+    applyWithoutUndo(document(), [&] {
+      document()->rootFrame()->setFrameFormat(format);
+    });
     adjustingScrollMargin = false;
   }
 
@@ -1265,14 +1298,14 @@ void WritingPage::resizeEvent(QResizeEvent *event) {
     // margins/base/sync segment as derived state. A nested
     // resizeEvent triggered from inside it sees the flag already
     // set and restores it on the way out.
-    const bool wasApplyingDerivedState = applyingDerivedState;
-    applyingDerivedState = true;
-    applyWithoutUndo(document(), [&] {
-      updateSideMargins();
-      QTextEdit::resizeEvent(event);
-      document()->setTextWidth(viewport()->width());
-    });
-    applyingDerivedState = wasApplyingDerivedState;
+    {
+      DerivedStateGuard guard(this);
+      applyWithoutUndo(document(), [&] {
+        updateSideMargins();
+        QTextEdit::resizeEvent(event);
+        document()->setTextWidth(viewport()->width());
+      });
+    }
     fitLargeImages();
     fitTablesToWidth();
     scheduleMonoApply();

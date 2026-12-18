@@ -20,10 +20,41 @@ QString storeImageAsset(const QImage &image) {
       QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() +
       ".png";
   QDir dir(dataDirectory());
+  const QString assetsPath = dir.filePath("assets");
+  // Never write through a planted assets/ link: the directory
+  // itself must be a real directory inside the data directory,
+  // before and after creation.
+  const QFileInfo assetsBefore(assetsPath);
+  if (assetsBefore.isSymLink() ||
+      (assetsBefore.exists() && !assetsBefore.isDir()))
+    return {};
   if (!dir.mkpath("assets"))
     return {};
-  if (!dir.exists(name)) {
-    QSaveFile file(dir.filePath(name));
+  const QFileInfo assetsInfo(assetsPath);
+  if (assetsInfo.isSymLink() || !assetsInfo.isDir())
+    return {};
+  const QString canonicalData =
+      normalizedPathSeparators(QFileInfo(dataDirectory()).canonicalFilePath());
+  const QString canonicalAssets =
+      normalizedPathSeparators(assetsInfo.canonicalFilePath());
+  QString dataPrefix = canonicalData;
+  while (dataPrefix.size() > 1 && dataPrefix.endsWith(QChar('/')))
+    dataPrefix.chop(1);
+  if (!dataPrefix.endsWith(QChar('/')))
+    dataPrefix += QChar('/');
+  if (canonicalData.isEmpty() || canonicalAssets.isEmpty() ||
+      !canonicalAssets.startsWith(dataPrefix))
+    return {};
+  const QString targetPath = dir.filePath(name);
+  const QFileInfo targetInfo(targetPath);
+  // A pre-existing entry under the content-hash name is trusted
+  // only as a plain regular file: a symlink (dangling or not)
+  // must neither be followed nor reported as a stored asset.
+  if (targetInfo.isSymLink() ||
+      (targetInfo.exists() && !targetInfo.isFile()))
+    return {};
+  if (!targetInfo.exists()) {
+    QSaveFile file(targetPath);
     if (!file.open(QIODevice::WriteOnly) ||
         !file.setPermissions(QFileDevice::ReadOwner |
                              QFileDevice::WriteOwner) ||
@@ -49,8 +80,10 @@ QString resolveAssetFile(const QString &name) {
       normalizedPathSeparators(assetsInfo.canonicalFilePath());
   const QString canonicalFile =
       normalizedPathSeparators(info.canonicalFilePath());
+  const QFileInfo targetInfo(canonicalFile);
   if (canonicalAssets.isEmpty() || canonicalFile.isEmpty() ||
-      QFileInfo(canonicalFile).absolutePath() != canonicalAssets)
+      targetInfo.isSymLink() || !targetInfo.isFile() ||
+      normalizedPathSeparators(targetInfo.absolutePath()) != canonicalAssets)
     return {};
   return absolute;
 }
@@ -64,12 +97,9 @@ bool decodeBoundedImage(QImageReader &reader, bool allowSvg,
   if (!allowSvg && (format == "svg" || format == "svgz"))
     return false;
   const QSize size = reader.size();
-  if (size.isValid()) {
-    const qint64 pixels = qint64(size.width()) * size.height();
-    if (pixels < 1 || pixels > kMaxImagePixels || size.width() > 16384 ||
-        size.height() > 16384)
-      return false;
-  }
+  if (size.isValid() &&
+      !Markdown::storedImageSizeWithinBounds(size.width(), size.height()))
+    return false;
   image = reader.read();
   return !image.isNull();
 }
@@ -147,6 +177,26 @@ int stripImagesFailingExportValidation(QTextDocument *doc) {
     cursor.removeSelectedText();
   }
   return invalid.size();
+}
+
+std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
+                                                     int *removed) {
+  if (!doc) {
+    if (removed)
+      *removed = 0;
+    return nullptr;
+  }
+  std::unique_ptr<QTextDocument> cleaned(doc->clone());
+  const int stripped = stripImagesFailingExportValidation(cleaned.get());
+  // Runtime CJK spacing and display fitting (tables and images)
+  // are derived view state: output carries the clean document at
+  // the stored sizes, exactly like a saved entry.
+  Markdown::stripMonoSpacing(cleaned.get());
+  Markdown::restoreTableWidths(cleaned.get());
+  Markdown::restoreImageSizes(cleaned.get());
+  if (removed)
+    *removed = stripped;
+  return cleaned;
 }
 
 QString mimeTypeForImageFile(const QString &path) {

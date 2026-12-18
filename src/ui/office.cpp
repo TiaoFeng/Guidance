@@ -296,6 +296,39 @@ void Office::openFile() {
     }
   }
 
+bool Office::cleanedOutputDocument(std::unique_ptr<QTextDocument> *out,
+                                   const QString &verb) {
+    if (!out)
+      return false;
+    out->reset();
+    auto *doc = page ? page->document() : nullptr;
+    if (!doc)
+      return false;
+    // Every output path goes through the same cleaned clone
+    // (prepareOutputDocument): images are pre-resolved into its
+    // resource cache and validated, so no path can leak a local/
+    // remote image reference, follow a symlink out of assets/, or
+    // embed an oversized/undecodable file -- html/md serialization,
+    // PDF/ODT writing and printing alike. Prompt on the actual
+    // removed fragment count.
+    int removed = 0;
+    *out = prepareOutputDocument(doc, &removed);
+    if (removed > 0 &&
+        QMessageBox::question(
+            this, verb + QStringLiteral("图片"),
+            QString("有 %1 张图片无法%2（不在素材目录中、经符号"
+                    "链接指向外部、过大或无法解码），%2时将被移除。"
+                    "继续？")
+                .arg(removed)
+                .arg(verb),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+            QMessageBox::Yes) {
+      out->reset();
+      return false;
+    }
+    return true;
+  }
+
 void Office::exportFile(QString type) {
     auto name = QFileDialog::getSaveFileName(this, "导出当前词条",
                                              "日记." + type, "*." + type);
@@ -303,30 +336,8 @@ void Office::exportFile(QString type) {
       return;
     if (!name.endsWith("." + type, Qt::CaseInsensitive))
       name += "." + type;
-    auto *doc = page->document();
-    // Every export format goes through a clone whose images are
-    // pre-resolved and validated, so no path can leak a local/
-    // remote image reference, follow a symlink out of assets/, or
-    // embed an oversized/undecodable file (html/md serialization,
-    // PDF printing and ODT writing alike). Prompt on the actual
-    // removed fragment count.
-    std::unique_ptr<QTextDocument> cleaned(doc->clone());
-    const int removed = stripImagesFailingExportValidation(cleaned.get());
-    // Runtime CJK spacing is display-only derived state; exports
-    // (HTML/Markdown/PDF/ODT alike) carry the clean document.
-    Markdown::stripMonoSpacing(cleaned.get());
-    // Table fitting is display-only too: exports carry the original
-    // stored column widths, not the fitted display widths.
-    Markdown::restoreTableWidths(cleaned.get());
-    if (removed > 0 &&
-        QMessageBox::question(
-            this, "导出图片",
-            QString("有 %1 张图片无法导出（不在素材目录中、经符号"
-                    "链接指向外部、过大或无法解码），导出时将被移除。"
-                    "继续？")
-                .arg(removed),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
-            QMessageBox::Yes)
+    std::unique_ptr<QTextDocument> cleaned;
+    if (!cleanedOutputDocument(&cleaned, QStringLiteral("导出")))
       return;
     if (type == "pdf") {
       QPrinter pdf(QPrinter::HighResolution);
@@ -516,7 +527,8 @@ void Office::sync() {
                     .value("fontSize",
                            QFontInfo(QApplication::font()).pointSizeF())
                     .toDouble()));
-    styles->setCurrentIndex(c.blockFormat().headingLevel());
+    styles->setCurrentIndex(qBound(
+        0, c.blockFormat().headingLevel(), qMax(0, styles->count() - 1)));
     for (auto *a : alignments->actions())
       a->setChecked(
           page->alignment().testFlag(Qt::AlignmentFlag(a->data().toInt())));
@@ -750,13 +762,24 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
                     [this] { QPageSetupDialog(&printer, this).exec(); });
     standard->addSeparator();
     standardAction(file, "打印…", "document-print", [this] {
-      if (QPrintDialog(&printer, this).exec() == QDialog::Accepted)
-        page->print(&printer);
+      if (QPrintDialog(&printer, this).exec() != QDialog::Accepted)
+        return;
+      // Print the cleaned clone, never the live page: no runtime
+      // spacing, no fitted display sizes, no unvalidated assets.
+      std::unique_ptr<QTextDocument> cleaned;
+      if (!cleanedOutputDocument(&cleaned, QStringLiteral("打印")))
+        return;
+      cleaned->print(&printer);
     })->setShortcut(QKeySequence::Print);
     standardAction(file, "打印预览", "document-print-preview", [this] {
+      std::unique_ptr<QTextDocument> cleaned;
+      if (!cleanedOutputDocument(&cleaned, QStringLiteral("打印")))
+        return;
       QPrintPreviewDialog preview(&printer, this);
-      connect(&preview, &QPrintPreviewDialog::paintRequested, page,
-              &QTextEdit::print);
+      connect(&preview, &QPrintPreviewDialog::paintRequested, this,
+              [&cleaned](QPrinter *previewPrinter) {
+                cleaned->print(previewPrinter);
+              });
       preview.exec();
     });
     auto *locationMenu = file->addMenu("数据保存位置");

@@ -38,6 +38,21 @@ class WritingPage : public QTextEdit {
   // up to date so a keystroke in one code block does not rescan the
   // whole document.
   bool applyingDerivedState = false;
+  // RAII derived-state scope: entering sets the flag, leaving
+  // restores the previous value, so nested derived passes (mono
+  // spacing, table/image fitting, scroll margin) compose without
+  // leaking the flag or stomping an outer scope's state.
+  struct DerivedStateGuard {
+    explicit DerivedStateGuard(WritingPage *owner)
+        : owner(owner), was(owner->applyingDerivedState) {
+      owner->applyingDerivedState = true;
+    }
+    ~DerivedStateGuard() { owner->applyingDerivedState = was; }
+    DerivedStateGuard(const DerivedStateGuard &) = delete;
+    DerivedStateGuard &operator=(const DerivedStateGuard &) = delete;
+    WritingPage *owner;
+    bool was;
+  };
   bool monoApplyPending = false;
   QHash<int, quint64> monoBlockSignatures;
   // Range invalidation on top of the signature cache: a
