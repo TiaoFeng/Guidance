@@ -306,7 +306,7 @@ void Office::openFile() {
     else {
       GuidanceDocument doc;
       doc.setBaseUrl(page->document()->baseUrl());
-      Markdown::read(&doc, content);
+      Markdown::read(&doc, content, page->palette().mid());
       page->textCursor().insertFragment(QTextDocumentFragment(&doc));
     }
   }

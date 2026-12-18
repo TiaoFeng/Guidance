@@ -172,7 +172,12 @@ QString encodeMarkdownImageDestination(const QString &name);
 // for '<', '>' or control characters.
 QString decodeMarkdownImageName(const QString &name);
 
-void read(QTextDocument *doc, QString source);
+// Parse Markdown into doc. Tables are laid out with
+// borderBrush (the UI passes its palette midtone so a table
+// loaded in the editor matches one later edited or dragged;
+// headless/test callers get the plain gray default).
+void read(QTextDocument *doc, QString source,
+          const QBrush &borderBrush = QBrush(Qt::gray));
 
 QString span(const QTextFragment &frag);
 

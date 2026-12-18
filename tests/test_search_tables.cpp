@@ -1182,6 +1182,13 @@ private slots:
                 QString());
     auto *table = Markdown::tables(doc).at(0);
     QVERIFY(table);
+    // Loaded through the editor, the table carries the page
+    // palette's midtone border brush (not the headless default).
+    auto *page =
+        static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    QCOMPARE(table->format().borderBrush().color(),
+             page->palette().mid().color());
     QCOMPARE(Markdown::storedWidths(table),
              QList<int>({4000, 4000, 4000}));
     const QList<int> display = Markdown::widths(table);

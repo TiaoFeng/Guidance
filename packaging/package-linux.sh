@@ -26,6 +26,20 @@
 # next to it.
 set -euo pipefail
 
+# Make a path absolute against the caller's working directory.
+# Every path argument goes through this before the script ever
+# cds into the output directory for linuxdeploy, so relative
+# paths from the usage examples above (build/Guidance, dist, ...)
+# keep resolving to the files the caller meant. Nonexistent
+# paths (tools/stage roots) become lexical absolute paths, which
+# mkdir -p and the later steps can create and use as-is.
+to_absolute_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$PWD" "$1" ;;
+  esac
+}
+
 executable=""
 qt_prefix=""
 output_dir="dist"
@@ -60,12 +74,21 @@ if [ -z "$stage_root" ]; then
   stage_root="$(mktemp -d)"
 fi
 
+# Absolutize every path argument now, while $PWD is still the
+# caller's directory (the linuxdeploy subshell cds elsewhere).
+executable="$(to_absolute_path "$executable")"
+qt_prefix="$(to_absolute_path "$qt_prefix")"
+output_dir="$(to_absolute_path "$output_dir")"
+tools_dir="$(to_absolute_path "$tools_dir")"
+stage_root="$(to_absolute_path "$stage_root")"
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 workspace="$(dirname "$script_dir")"
 
 if [ -z "$version" ]; then
-  version="${GITHUB_REF_NAME:-}"
-  if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+  if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+    version="${GITHUB_REF_NAME:-}"
+  elif [ -n "${GITHUB_SHA:-}" ]; then
     version="dev-${GITHUB_SHA:0:7}"
   fi
 fi
@@ -73,6 +96,16 @@ if [ -z "$version" ]; then
   echo "Could not determine version (pass --version or set GITHUB_REF_NAME/GITHUB_SHA)" >&2
   exit 2
 fi
+# The version becomes part of file and directory names
+# (Guidance-<version>-linux-x86_64...). Git tags may contain
+# '/', which would turn those into nested paths and break
+# artifact matching, so only safe filename characters pass.
+case "$version" in
+  *[!A-Za-z0-9._-]*)
+    echo "Invalid version '$version': only [A-Za-z0-9._-] are allowed (no path separators)" >&2
+    exit 2
+    ;;
+esac
 
 desktop_file="$workspace/packaging/Guidance.desktop"
 icon_file="$workspace/packaging/guidance.png"
@@ -84,10 +117,6 @@ for required in "$executable" "$desktop_file" "$icon_file" "$qt_prefix/bin/qmake
 done
 
 mkdir -p "$tools_dir"
-case "$output_dir" in
-  /*) ;;
-  *) output_dir="$PWD/$output_dir" ;;
-esac
 mkdir -p "$output_dir"
 
 curl -fsSL -o "$tools_dir/linuxdeploy-x86_64.AppImage" \
