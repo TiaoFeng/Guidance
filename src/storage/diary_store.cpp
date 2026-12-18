@@ -320,18 +320,32 @@ QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
     if (written)
       written->insert(rel);
     const QString absolute = QDir(dataDir_).filePath(rel);
-    // Re-validate the destination at write time: the relative
-    // path must stay lexically inside entries/, the resolved
-    // path must stay inside the real entries directory, and an
-    // existing target (or parent) must not be a symlink -- a
-    // planted link must never be followed or overwritten through.
+    // Re-validate the destination at write time. Entry files are
+    // always a single level under entries/ (allocateEntryRelPath
+    // never nests), so anything deeper is rejected outright --
+    // a planted entries/sub symlink then has no path to hide
+    // behind. The canonical parent must be the canonical entries
+    // directory itself: comparing canonical forms (both sides
+    // exist by now) keeps this working when the data directory
+    // itself is a user-chosen symlink path, where a lexical
+    // containment check on a not-yet-existing target would fail
+    // spuriously. An existing target (or parent) must not be a
+    // symlink -- a planted link must never be followed or
+    // overwritten through.
     const QString cleanRel = QDir::cleanPath(rel);
     const QString entriesDir = QDir(dataDir_).filePath("entries");
     const QFileInfo targetInfo(absolute);
+    const QString canonicalEntries = normalizedPathSeparators(
+        QFileInfo(entriesDir).canonicalFilePath());
+    const QString canonicalParent = normalizedPathSeparators(
+        QFileInfo(targetInfo.absolutePath()).canonicalFilePath());
+    const bool parentIsEntries =
+        !canonicalEntries.isEmpty() && canonicalParent == canonicalEntries;
     if (!cleanRel.startsWith(QStringLiteral("entries/")) ||
         cleanRel.size() <= QStringLiteral("entries/").size() ||
-        !pathInsideDirectory(entriesDir, absolute) ||
-        targetInfo.isSymLink() ||
+        cleanRel.mid(QStringLiteral("entries/").size())
+            .contains(QChar('/')) ||
+        !parentIsEntries || targetInfo.isSymLink() ||
         (targetInfo.exists() && !targetInfo.isFile()) ||
         QFileInfo(targetInfo.absolutePath()).isSymLink())
       return fail(QStringLiteral("词条文件路径非法或为符号链接，已拒绝写入：\n") +
@@ -399,6 +413,11 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
       if (rel.isEmpty() || QDir::isAbsolutePath(rel) || rel == ".." ||
           rel.startsWith("../") || !rel.startsWith(QStringLiteral("entries/")))
         return fail(QStringLiteral("索引引用了词条目录外的文件：%1").arg(rel));
+      // Entry files are a single level under entries/; a nested
+      // reference would let a planted entries/sub symlink steer
+      // reads outside, so refuse it like any other bad path.
+      if (rel.mid(QStringLiteral("entries/").size()).contains(QChar('/')))
+        return fail(QStringLiteral("索引引用了嵌套词条文件：%1").arg(rel));
       const QString absolute = QDir(dir).filePath(rel);
       if (!pathInsideDirectory(dir, absolute))
         return fail(QStringLiteral("词条文件路径越界：%1").arg(rel));
