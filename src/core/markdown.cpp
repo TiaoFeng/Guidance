@@ -637,7 +637,21 @@ QString write(QTextDocument *doc) {
     QTextCursor c(copy.get());
     QString prefix = QChar(0xe000);
     const auto raw = doc->toRawText();
-    while (raw.contains(prefix))
+    // The placeholder prefix must occur neither in the raw
+    // document text nor in any replacement text (image alt text
+    // and asset names are user-controlled): replacements are
+    // substituted back one token at a time, so a token pattern
+    // inside an earlier replacement would otherwise be rewritten
+    // when its turn in the substitution loop comes.
+    auto conflicts = [&raw, &replacements](const QString &candidate) {
+      if (raw.contains(candidate))
+        return true;
+      for (const auto &replacement : replacements)
+        if (replacement.text.contains(candidate))
+          return true;
+      return false;
+    };
+    while (conflicts(prefix))
       prefix += QChar(0xe001);
     auto token = [&](int i) {
       return prefix + QString::number(i) + QChar(0xe002);

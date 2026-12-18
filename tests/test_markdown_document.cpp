@@ -1197,6 +1197,61 @@ private slots:
     QVERIFY(charFormatAt(&restored, 0).hasProperty(FontMeta::Queue));
   }
 
+
+  void markdownWritePlaceholderTokensDoNotCollideWithReplacements() {
+    // Token-shaped private-use sequences in the raw text and in
+    // an image's alt text must survive write() verbatim: the
+    // placeholder prefix is chosen to occur in neither, so the
+    // sequential token substitution cannot rewrite replacement
+    // text that merely looks like a later token.
+    const auto tokenPattern = [](int index) {
+      return QString(QChar(0xe000)) + QString::number(index) +
+             QChar(0xe002);
+    };
+    const QString rawPattern = tokenPattern(0);
+    const QString altPattern = tokenPattern(1);
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    cursor.insertText(QStringLiteral("pre") + rawPattern +
+                      QStringLiteral("post "));
+    QTextImageFormat image;
+    image.setName(QStringLiteral("assets/ok.png"));
+    image.setProperty(QTextFormat::ImageAltText, altPattern);
+    image.setWidth(10);
+    cursor.insertImage(image);
+    QTextCharFormat colored;
+    colored.setForeground(QColor(Qt::red));
+    cursor.insertText(QStringLiteral(" colored"), colored);
+
+    const QString written = Markdown::write(&doc);
+    QVERIFY(written.contains(QStringLiteral("pre") + rawPattern +
+                             QStringLiteral("post")));
+    QVERIFY2(written.contains(QStringLiteral("![") + altPattern +
+                               QStringLiteral("|10](assets/ok.png)")),
+             qPrintable(written));
+    QCOMPARE(written.count(rawPattern), 1);
+    QCOMPARE(written.count(altPattern), 1);
+    QVERIFY(written.contains(QStringLiteral("color:")));
+
+    QTextDocument restored;
+    Markdown::read(&restored, written);
+    QVERIFY(restored.toPlainText().contains(rawPattern));
+    int images = 0;
+    for (auto b = restored.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+        QVERIFY(format.toImageFormat().stringProperty(
+                    QTextFormat::ImageAltText)
+                    .contains(altPattern));
+      }
+    QCOMPARE(images, 1);
+  }
+
 };
 
 QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }
