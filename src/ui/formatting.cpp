@@ -647,9 +647,17 @@ bool Formatting::applyTableChoice(QTextCursor &cursor, QTextTable *table,
       widths.fill(uniformWidth, columns);
     while (widths.size() < columns)
       widths << uniformWidth;
+    // The current-column override applies only when the user
+    // actually changed it away from the stored width. In
+    // particular an unchanged dialog (uniform untouched, current
+    // column still showing its stored width) must not rewrite
+    // mixed fixed/auto tables: with stored {800, 0} and the
+    // cursor in the auto column, applying widths[current] =
+    // uniformWidth here would turn the auto column into a fixed
+    // 800 on a no-op confirm.
     if (currentWidth >= 0 && currentColumn >= 0 &&
         currentColumn < columns &&
-        (!uniform || currentWidth != stored.value(currentColumn))) {
+        currentWidth != stored.value(currentColumn)) {
       if (currentWidth > 0 && currentWidth != uniformWidth) {
         for (int &w : widths)
           if (!w)

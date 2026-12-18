@@ -908,6 +908,51 @@ private slots:
                                          1, 250, 30));
     QCOMPARE(Markdown::storedWidths(table), QList<int>({400, 250}));
 
+    // Mixed fixed/auto tables: an unchanged confirm must not
+    // rewrite the auto column to the uniform width (or fill it
+    // when a concrete current-column width is merely being
+    // shown). The override applies only when the current-column
+    // value actually differs from its stored width.
+    {
+      QTextDocument mixed;
+      Markdown::read(&mixed,
+                     "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                     "<!--guidance-tables:[[5,800,0]]-->\n");
+      auto *mtable = Markdown::tables(&mixed).at(0);
+      Markdown::setOriginalConstraints(
+          mtable, Markdown::constraintsFromWidths({800, 0}, 2));
+      QTextCursor mcursor(&mixed);
+      // Cursor column is the auto column, shown as 0.
+      QVERIFY(!Formatting::applyTableChoice(mcursor, mtable, 2, 2, 800,
+                                            5, 1, 0, 100));
+      QCOMPARE(Markdown::storedWidths(mtable), QList<int>({800, 0}));
+      // Actually changing the current column does apply.
+      QVERIFY(Formatting::applyTableChoice(mcursor, mtable, 2, 2, 800,
+                                           5, 1, 300, 100));
+      QCOMPARE(Markdown::storedWidths(mtable), QList<int>({800, 300}));
+    }
+    {
+      QTextDocument mixed;
+      Markdown::read(&mixed,
+                     "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                     "<!--guidance-tables:[[5,0,600]]-->\n");
+      auto *mtable = Markdown::tables(&mixed).at(0);
+      Markdown::setOriginalConstraints(
+          mtable, Markdown::constraintsFromWidths({0, 600}, 2));
+      QTextCursor mcursor(&mixed);
+      // Uniform spin shows auto (0), current column shows its
+      // stored 600: confirming unchanged must not concretize the
+      // auto column to the fallback width.
+      QVERIFY(!Formatting::applyTableChoice(mcursor, mtable, 2, 2, 0, 5,
+                                            1, 600, 100));
+      QCOMPARE(Markdown::storedWidths(mtable), QList<int>({0, 600}));
+      // Changing only the uniform width now wins over the
+      // untouched current column.
+      QVERIFY(Formatting::applyTableChoice(mcursor, mtable, 2, 2, 250,
+                                           5, 1, 600, 100));
+      QCOMPARE(Markdown::storedWidths(mtable), QList<int>({250, 250}));
+    }
+
     // The same guarantee inside a live fitted Editor document:
     // an unchanged choice changes nothing at all.
     QTemporaryDir dir;
