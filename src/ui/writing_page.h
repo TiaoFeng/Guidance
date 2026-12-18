@@ -9,6 +9,7 @@
 #include <QSet>
 #include <QSizeF>
 #include <QTextBlock>
+#include <QTextBlockFormat>
 #include <QTextCharFormat>
 #include <QTextEdit>
 #include <QTextImageFormat>
@@ -163,6 +164,11 @@ class WritingPage : public QTextEdit {
   // cached signatures unhashed); otherwise a full pass skips
   // blocks whose signature is unchanged since the last pass.
   void applyMonoSpacingBlocks(bool force);
+  // Block-format changes the image-paragraph normalization would
+  // make right now: line height 100% plus the marker for blocks
+  // holding an image, and the standard body/heading height restored
+  // for blocks this pass normalized before whose image is gone.
+  QList<QPair<int, QTextBlockFormat>> imageParagraphChanges() const;
 
 public:
   std::function<void(QImage)> insertPicture;
@@ -182,6 +188,12 @@ public:
   // Force a full recompute of the runtime CJK spacing (load, font,
   // size, zoom and view switches call this from Editor).
   void applyMonoSpacing();
+  // Normalize the line height of every image paragraph (and restore
+  // blocks normalized before whose image was removed) as derived
+  // state: no undo step, no dirty mark, no edited() callback. Runs on
+  // load from Editor::render and on every runtime edit through the
+  // queued derived pass; idempotent.
+  void normalizeImageParagraphs();
   // Recompute the derived list gutter (QTextDocument::indentWidth) from the
   // current list items, marker fonts and numbering. Derived view state: no
   // undo step, no dirty mark, no edited() callback. Called by the runtime

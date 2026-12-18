@@ -678,11 +678,24 @@ void Editor::spaceParagraphs() {
       QTextCursor cursor(b);
       auto format = b.blockFormat();
       format.setTopMargin(0);
-      format.setLineHeight(format.headingLevel() ? 130 : 155,
-                           QTextBlockFormat::ProportionalHeight);
+      if (!Markdown::code(b)) {
+        if (Markdown::hasImage(b)) {
+          // The 155% body leading does not belong on an image line;
+          // the marker lets the derived pass restore the body height
+          // once the image is gone.
+          format.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+          format.setProperty(BlockMeta::ImageLineHeight, true);
+        } else {
+          format.setLineHeight(format.headingLevel() ? 130 : 155,
+                               QTextBlockFormat::ProportionalHeight);
+          format.clearProperty(BlockMeta::ImageLineHeight);
+        }
+      }
       format.setBottomMargin(b.textList() ? 2 : 10);
-      if (Markdown::code(b))
+      if (Markdown::code(b)) {
         codeAppearance(format);
+        format.clearProperty(BlockMeta::ImageLineHeight);
+      }
       cursor.setBlockFormat(format);
     }
     edit.endEditBlock();
@@ -792,6 +805,9 @@ void Editor::render() {
     if (RichDocument::read(doc, html)) {
       normalizeHeadings();
       normalizeCodeBlocks();
+      // Old Rich documents may still carry the 155% body line height
+      // on image paragraphs; normalize it like the Markdown path.
+      page->normalizeImageParagraphs();
       applyDefaultScriptFonts();
     } else {
       if (html.isEmpty() || markdown.contains("```") || markdown.contains('`') ||
@@ -813,6 +829,7 @@ void Editor::render() {
       spaceParagraphs();
       normalizeHeadings();
       normalizeCodeBlocks();
+      page->normalizeImageParagraphs();
       applyDefaultScriptFonts();
     }
     const double zoomFactor = (logicalBase + zoomSteps) / logicalBase;

@@ -2201,7 +2201,14 @@ private slots:
     // top areas are not resize handles.
     rect = imageDisplayRect(&page, 0);
     auto hoverShape = [&](const QPoint &p) {
-      QTest::mouseMove(page.viewport(), p);
+      // Send the move directly: QTest::mouseMove drives the real OS
+      // cursor, so a window that is not under it never sees the hover
+      // and keeps its previous shape.
+      QMouseEvent move(QEvent::MouseMove, QPointF(p),
+                       QPointF(page.viewport()->mapToGlobal(p)), Qt::NoButton,
+                       Qt::NoButton, Qt::NoModifier,
+                       QPointingDevice::primaryPointingDevice());
+      QCoreApplication::sendEvent(page.viewport(), &move);
       QCoreApplication::processEvents();
       return page.viewport()->cursor().shape();
     };
@@ -3162,6 +3169,326 @@ private slots:
         }
       }
     QVERIFY(sawDistinctCells);
+  }
+
+  void imageParagraphLineHeightNormalizedOnLoad() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(80, 40, QImage::Format_ARGB32);
+    pixels.fill(Qt::blue);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QStringList edits;
+    editor.edited = [&edits](const QString &, const QString &) {
+      edits << QStringLiteral("edit");
+    };
+    QCoreApplication::processEvents();
+    editor.load(
+        QStringLiteral("before\n\n![pic|80x40](assets/pic.png)\n\nafter\n"),
+        QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    const int imagePos = imagePositionIn(doc);
+    QVERIFY(imagePos >= 0);
+    const QTextBlock imageBlock = doc->findBlock(imagePos);
+    QCOMPARE(imageBlock.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(imageBlock.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(imageBlock.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    bool sawBody = false;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (b.text() != QStringLiteral("before") &&
+          b.text() != QStringLiteral("after"))
+        continue;
+      sawBody = true;
+      QCOMPARE(b.blockFormat().lineHeight(), 155.0);
+      QCOMPARE(b.blockFormat().lineHeightType(),
+               QTextBlockFormat::ProportionalHeight);
+      QVERIFY(!b.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    }
+    QVERIFY(sawBody);
+    // Normalization is derived state: it never serializes itself back.
+    QTest::qWait(200);
+    QVERIFY(edits.isEmpty());
+
+    // An old Rich document that saved a 155% image paragraph is
+    // normalized on load too.
+    QTextDocument oldDoc;
+    oldDoc.setDefaultFont(doc->defaultFont());
+    {
+      QTextCursor c(&oldDoc);
+      c.insertText(QStringLiteral("text"));
+      c.insertBlock();
+      QTextImageFormat image;
+      image.setName(QStringLiteral("assets/pic.png"));
+      image.setWidth(80);
+      image.setHeight(40);
+      c.insertImage(image);
+      auto format = c.blockFormat();
+      format.setLineHeight(155, QTextBlockFormat::ProportionalHeight);
+      c.setBlockFormat(format);
+      QCOMPARE(c.blockFormat().lineHeight(), 155.0);
+    }
+    const QString oldRich = RichDocument::write(&oldDoc);
+    editor.load(QString(), oldRich);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    const int richImagePos = imagePositionIn(doc);
+    QVERIFY(richImagePos >= 0);
+    const QTextBlock richImageBlock = doc->findBlock(richImagePos);
+    QCOMPARE(richImageBlock.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(richImageBlock.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(richImageBlock.blockFormat().hasProperty(
+        BlockMeta::ImageLineHeight));
+  }
+
+  void pictureInsertionNormalizesImageParagraphFormat() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(80, 40, QImage::Format_ARGB32);
+    image.fill(Qt::magenta);
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    Formatting formatting(&page);
+    auto insertPicture = [&](const QTextCursor &where = QTextCursor()) {
+      if (!where.isNull())
+        page.setTextCursor(where);
+      scheduleAcceptNextDialog();
+      formatting.picture(image);
+      QCoreApplication::processEvents();
+    };
+
+    // Standalone insertion: the image paragraph is 100%, the writable
+    // paragraph created below it is a standard 155% body paragraph.
+    const int baseSteps = doc->availableUndoSteps();
+    QTextCursor start(doc);
+    start.setPosition(0);
+    insertPicture(start);
+    QCOMPARE(imageCount(doc), 1);
+    QTextBlock imageBlock = doc->findBlock(imagePositionIn(doc));
+    QVERIFY(imageBlock.isValid());
+    QCOMPARE(imageBlock.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(imageBlock.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(imageBlock.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    QTextBlock below = imageBlock.next();
+    QVERIFY(below.isValid());
+    QCOMPARE(below.blockFormat().lineHeight(), 155.0);
+    QCOMPARE(below.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(!below.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    // The whole insertion is one undo step: one undo removes the image
+    // and the paragraph created below it.
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 0);
+    QCOMPARE(doc->blockCount(), 1);
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+    doc->redo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 1);
+
+    // Appending after a text line starts the image on its own paragraph
+    // instead of sharing (and inflating) the text block.
+    doc->clear();
+    QTextCursor text(doc);
+    text.insertText(QStringLiteral("hello"));
+    insertPicture(text);
+    QCOMPARE(doc->blockCount(), 3);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("hello"));
+    QCOMPARE(imagePositionIn(doc), doc->findBlockByNumber(1).position());
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().lineHeight(), 100.0);
+    QCOMPARE(doc->findBlockByNumber(2).blockFormat().lineHeight(), 155.0);
+
+    // Inline insertion in the middle of text stays in the same block.
+    doc->clear();
+    QTextCursor inlineText(doc);
+    inlineText.insertText(QStringLiteral("hello world"));
+    inlineText.setPosition(5);
+    insertPicture(inlineText);
+    QCOMPARE(doc->blockCount(), 1);
+    QCOMPARE(imageCount(doc), 1);
+    QVERIFY(doc->begin().text().contains(
+        QChar(QChar::ObjectReplacementCharacter)));
+
+    // Editing an existing image keeps the block structure and leaves
+    // the image paragraph normalized.
+    const int editPos = imagePositionIn(doc);
+    QTextCursor selection(doc);
+    selection.setPosition(editPos);
+    selection.setPosition(editPos + 1, QTextCursor::KeepAnchor);
+    const int blocksBefore = doc->blockCount();
+    scheduleAcceptNextDialog();
+    formatting.picture(image, selection);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), blocksBefore);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->findBlock(editPos).blockFormat().lineHeight(), 100.0);
+  }
+
+  void imageRemovalRestoresBodyLineHeightAsDerivedState() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(80, 40, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkGreen);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/pic.png"));
+    format.setWidth(80);
+    format.setHeight(40);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    // Old saved body line height on the image paragraph.
+    auto old = insert.blockFormat();
+    old.setLineHeight(155, QTextBlockFormat::ProportionalHeight);
+    insert.setBlockFormat(old);
+    QCoreApplication::processEvents();
+    QTextBlock block = doc->begin();
+    QCOMPARE(block.blockFormat().lineHeight(), 100.0);
+    QVERIFY(block.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    const int steps = doc->availableUndoSteps();
+    const bool modified = doc->isModified();
+    page.normalizeImageParagraphs();
+    QCOMPARE(doc->availableUndoSteps(), steps);
+    QCOMPARE(doc->isModified(), modified);
+
+    // Deleting the image restores the standard body height; the
+    // restoration adds no undo step of its own.
+    QTextCursor remove(doc);
+    remove.setPosition(0);
+    remove.setPosition(1, QTextCursor::KeepAnchor);
+    remove.removeSelectedText();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 0);
+    block = doc->begin();
+    QCOMPARE(block.blockFormat().lineHeight(), 155.0);
+    QCOMPARE(block.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(!block.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    QCOMPARE(doc->availableUndoSteps(), steps + 1);
+
+    // Undo brings back the image and its normalized height, redo drops
+    // them again; neither adds a derived undo step.
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 100.0);
+    QCOMPARE(doc->availableUndoSteps(), steps);
+    doc->redo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 0);
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 155.0);
+    QCOMPARE(doc->availableUndoSteps(), steps + 1);
+
+    // A heading that held an image returns to the heading height.
+    doc->clear();
+    QTextCursor heading(doc);
+    heading.insertImage(format);
+    auto headingFormat = heading.blockFormat();
+    headingFormat.setHeadingLevel(2);
+    heading.setBlockFormat(headingFormat);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 100.0);
+    QTextCursor removeHeading(doc);
+    removeHeading.setPosition(0);
+    removeHeading.setPosition(1, QTextCursor::KeepAnchor);
+    removeHeading.removeSelectedText();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 130.0);
+    QVERIFY(!doc->begin().blockFormat().hasProperty(
+        BlockMeta::ImageLineHeight));
+  }
+
+  void imageParagraphHeightMatchesDisplayedImage() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(200, 100, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkCyan);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/pic.png"));
+    format.setWidth(200);
+    format.setHeight(100);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    insert.insertBlock();
+    insert.insertText(QStringLiteral("below"));
+    QCoreApplication::processEvents();
+    QTextBlock block = doc->begin();
+    QCOMPARE(block.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(block.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(block.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    {
+      // Same bottom margin as a body paragraph, kept by the pass.
+      QTextCursor marginCursor(block);
+      auto marginFormat = block.blockFormat();
+      marginFormat.setBottomMargin(10);
+      marginCursor.setBlockFormat(marginFormat);
+    }
+    QCoreApplication::processEvents();
+    block = doc->begin();
+    QCOMPARE(block.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(block.blockFormat().bottomMargin(), 10.0);
+    auto *layout = doc->documentLayout();
+    const QRectF imageBox = layout->blockBoundingRect(block);
+    const qreal height = imageBox.height();
+    // The image line box is the image itself (plus at most the block
+    // margin), not a proportional multiple of it.
+    QVERIFY2(height >= 100.0, qPrintable(QString::number(height)));
+    QVERIFY2(height <= 100.0 + 10.0 + 2.0,
+             qPrintable(QString::number(height)));
+    QVERIFY2(height < 130.0, qPrintable(QString::number(height)));
+    QCOMPARE(imageDisplayRect(&page, 0).size(), QSize(200, 100));
+
+    // The following paragraph starts right after the image, not after
+    // an extra 55% of the image height (155% proportional leading).
+    QTextBlock below = block.next();
+    QVERIFY(below.isValid());
+    const QRectF belowBox = layout->blockBoundingRect(below);
+    const qreal gap = belowBox.top() - (imageBox.top() + 100.0);
+    QVERIFY2(gap >= 0.0 && gap <= 12.0,
+             qPrintable(QStringLiteral("image-to-text gap %1").arg(gap)));
+
+    // The normalization is idempotent derived state.
+    const int steps = doc->availableUndoSteps();
+    page.normalizeImageParagraphs();
+    QCOMPARE(doc->availableUndoSteps(), steps);
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 100.0);
   }
 
 };

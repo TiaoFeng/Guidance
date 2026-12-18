@@ -44,6 +44,17 @@ namespace TableMeta {
 constexpr int OriginalConstraints = QTextFormat::UserProperty + 90;
 }
 
+// Runtime markers on block formats produced by the editor's derived
+// passes. They are never serialized: a saved document carries only the
+// user's own block formats, and the passes re-derive the rest on load.
+namespace BlockMeta {
+// The block's line height was normalized by the image-paragraph pass
+// (100% proportional while the block holds an image). When the image
+// goes away only a block carrying this marker returns to the standard
+// body/heading line height; a user's own line height is never touched.
+constexpr int ImageLineHeight = QTextFormat::UserProperty + 91;
+}
+
 // Only plain files directly under assets/ are trusted image references.
 // Anything absolute, parent-traversing or nested is rejected at the
 // document boundary so a crafted file cannot point the editor at
@@ -53,6 +64,15 @@ QString safeAssetRelativePath(const QString &name);
 namespace Markdown {
 bool code(const QTextBlock &b);
 bool special(const QTextCharFormat &f);
+// True when the block contains at least one image fragment.
+bool hasImage(const QTextBlock &block);
+// Line-height normalization for paragraphs holding images: such a
+// paragraph gets a 100% proportional line height (the 155% body leading
+// would inflate the image line box). A block that was normalized before
+// and no longer contains an image returns to the standard body (155%)
+// or heading (130%) height. Alignment, indents and margins are
+// preserved; code blocks are left alone.
+QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &block);
 // Paragraph format used for ordinary body paragraphs and when leaving a
 // special block style (code) restores the standard paragraph spacing.
 inline QTextBlockFormat standardParagraphFormat(const QTextDocument *doc) {
@@ -241,7 +261,7 @@ QString write(QTextDocument *doc);
 // from logical to display sizes (1.0 when unzoomed).
 namespace ZoomMeta {
 // Keep clear of InlineMeta/ImageMeta/FontMeta (+50..72), MonoMeta::CjkSpacing
-// (+80) and TableMeta (+90).
+// (+80), TableMeta (+90) and BlockMeta (+91).
 constexpr int PointSize = QTextFormat::UserProperty + 100;
 constexpr int ImageWidth = QTextFormat::UserProperty + 101;
 constexpr int ImageHeight = QTextFormat::UserProperty + 102;

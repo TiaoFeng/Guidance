@@ -726,20 +726,33 @@ void WritingPage::applyMonoSpacingBlocks(bool force) {
     DerivedStateGuard guard(this);
     QList<int> processed;
     QList<MonoChange> changes;
+    QList<QPair<int, QTextBlockFormat>> blockChanges;
     const bool full =
         force || monoFullScanNeeded || !monoTrackingValid;
     for (auto b = doc->begin(); b.isValid(); b = b.next()) {
       const int number = b.blockNumber();
+      // Image-paragraph line heights ride along with the blocks this
+      // pass already handles: a dirty block in range-tracking mode,
+      // every block on a full pass. The scan is therefore bounded by
+      // the edited range, never the whole document per keystroke.
+      const auto appendImageChange = [&blockChanges](const QTextBlock &block) {
+        const QTextBlockFormat imageFormat =
+            Markdown::normalizedImageParagraphFormat(block);
+        if (imageFormat != block.blockFormat())
+          blockChanges.append({block.position(), imageFormat});
+      };
       if (!full) {
         // Trusted range: blocks outside the dirty set keep their
         // cached signature and are not even re-hashed.
         if (!monoDirtyBlocks.contains(number) &&
             monoBlockSignatures.contains(number))
           continue;
+        appendImageChange(b);
         processed.append(number);
         changes.append(monoChangesForBlock(b));
         continue;
       }
+      appendImageChange(b);
       if (!force) {
         const quint64 signature = monoBlockSignature(b);
         const auto known = monoBlockSignatures.find(number);
@@ -750,7 +763,7 @@ void WritingPage::applyMonoSpacingBlocks(bool force) {
       processed.append(number);
       changes.append(monoChangesForBlock(b));
     }
-    if (!changes.isEmpty()) {
+    if (!changes.isEmpty() || !blockChanges.isEmpty()) {
       applyWithoutUndo(doc, [&] {
         QTextCursor edit(doc);
         edit.beginEditBlock();
@@ -758,6 +771,10 @@ void WritingPage::applyMonoSpacingBlocks(bool force) {
           edit.setPosition(change.from);
           edit.setPosition(change.to, QTextCursor::KeepAnchor);
           edit.setCharFormat(change.format);
+        }
+        for (const auto &change : blockChanges) {
+          edit.setPosition(change.first);
+          edit.setBlockFormat(change.second);
         }
         edit.endEditBlock();
       });
@@ -843,6 +860,43 @@ WritingPage::WritingPage() {
   }
 
 void WritingPage::applyMonoSpacing() { applyMonoSpacingBlocks(true); }
+
+QList<QPair<int, QTextBlockFormat>>
+WritingPage::imageParagraphChanges() const {
+  QList<QPair<int, QTextBlockFormat>> changes;
+  auto *doc = document();
+  if (!doc)
+    return changes;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    const QTextBlockFormat format =
+        Markdown::normalizedImageParagraphFormat(b);
+    if (format != b.blockFormat())
+      changes.append({b.position(), format});
+  }
+  return changes;
+}
+
+void WritingPage::normalizeImageParagraphs() {
+  if (applyingDerivedState)
+    return;
+  auto *doc = document();
+  if (!doc)
+    return;
+  const auto changes = imageParagraphChanges();
+  if (changes.isEmpty())
+    return;
+  DerivedStateGuard guard(this);
+  applyWithoutUndo(doc, [&] {
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (const auto &change : changes) {
+      edit.setPosition(change.first);
+      edit.setBlockFormat(change.second);
+    }
+    edit.endEditBlock();
+  });
+  viewport()->update();
+}
 
 void WritingPage::applyListLayout() {
   auto *doc = document();
@@ -1195,7 +1249,10 @@ bool WritingPage::insertParagraphAfterImage(int imagePos) {
   QTextCursor c(block);
   c.movePosition(QTextCursor::EndOfBlock);
   c.beginEditBlock();
-  c.insertBlock();
+  // The new paragraph is ordinary writable body text: it must not
+  // inherit the image paragraph's 100% line height.
+  c.insertBlock(Markdown::standardParagraphFormat(document()),
+                QTextCharFormat());
   c.endEditBlock();
   setTextCursor(c);
   selectedImage = -1;

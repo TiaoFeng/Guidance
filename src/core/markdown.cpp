@@ -34,6 +34,31 @@ bool special(const QTextCharFormat &f) {
          f.objectType() != QTextFormat::NoObject;
 }
 
+bool hasImage(const QTextBlock &b) {
+  if (!b.isValid())
+    return false;
+  for (auto it = b.begin(); !it.atEnd(); ++it)
+    if (it.fragment().charFormat().isImageFormat())
+      return true;
+  return false;
+}
+
+QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &b) {
+  QTextBlockFormat format = b.blockFormat();
+  if (!b.isValid() || code(b))
+    return format;
+  const bool marked = format.hasProperty(BlockMeta::ImageLineHeight);
+  if (hasImage(b)) {
+    format.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+    format.setProperty(BlockMeta::ImageLineHeight, true);
+  } else if (marked) {
+    format.setLineHeight(format.headingLevel() ? 130 : 155,
+                         QTextBlockFormat::ProportionalHeight);
+    format.clearProperty(BlockMeta::ImageLineHeight);
+  }
+  return format;
+}
+
 qreal listIndentWidth(const QTextDocument *doc) {
   constexpr qreal kDefaultIndentWidth = 40.0;
   constexpr qreal kMarkerPadding = 4.0;

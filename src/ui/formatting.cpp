@@ -133,6 +133,19 @@ void setMarkerFromFontConfig(QTextCharFormat &marker, const QTextBlock &b,
 WritingPage *writingPageOf(QTextEdit *page) {
   return dynamic_cast<WritingPage *>(page);
 }
+
+// Text a reader can see, ignoring image object characters: a paragraph
+// holding only an image does not need to be split before another image.
+bool blockHasVisibleText(const QTextBlock &block) {
+  for (auto it = block.begin(); !it.atEnd(); ++it) {
+    const auto fragment = it.fragment();
+    if (fragment.charFormat().isImageFormat())
+      continue;
+    if (!fragment.text().trimmed().isEmpty())
+      return true;
+  }
+  return false;
+}
 } // namespace
 
 QSpinBox *Formatting::number(int low, int high, int value, QString suffix) {
@@ -915,14 +928,29 @@ void Formatting::picture(QImage image, QTextCursor target) {
     target.beginEditBlock();
     format.clearProperty(ZoomMeta::NaturalImage);
     ZoomMeta::setDisplayImageSize(format, w->value(), h->value(), factor);
+    const bool atBlockEnd = !editing && target.atBlockEnd();
+    // Appending an image after a text line would put both in the same
+    // paragraph: give the image its own paragraph first so the text
+    // keeps its formatting and the image gets an uninflated line box.
+    if (atBlockEnd && blockHasVisibleText(target.block()))
+      target.insertBlock(Markdown::standardParagraphFormat(page->document()),
+                         QTextCharFormat());
     target.insertImage(format);
+    // The image paragraph must not keep the 155% body line height; the
+    // marker lets the derived pass restore the body height once the
+    // image is gone.
+    auto imageParagraph = target.blockFormat();
+    imageParagraph.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+    imageParagraph.setProperty(BlockMeta::ImageLineHeight, true);
+    target.setBlockFormat(imageParagraph);
     // A newly inserted image at the end of a block (standalone/empty
     // paragraph, or appended to trailing text) gets a paragraph after
     // it so the caret is already in a writable line below the image.
     // Inline insertion before existing text stays inline; editing an
     // existing image keeps the block structure untouched.
-    if (!editing && target.atBlockEnd())
-      target.insertBlock();
+    if (atBlockEnd)
+      target.insertBlock(Markdown::standardParagraphFormat(page->document()),
+                         QTextCharFormat());
     target.endEditBlock();
     page->setTextCursor(target);
   }
