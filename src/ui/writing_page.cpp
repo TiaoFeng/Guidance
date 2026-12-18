@@ -320,16 +320,10 @@ void WritingPage::resizeTableTo(const QPoint &pos) {
   }
 
 QSizeF WritingPage::imageLogicalSize(const QTextImageFormat &format) {
-  if (format.hasProperty(ImageMeta::WantedWidth) &&
-      format.hasProperty(ImageMeta::WantedHeight)) {
-    const double wantedW =
-        format.property(ImageMeta::WantedWidth).toDouble();
-    const double wantedH =
-        format.property(ImageMeta::WantedHeight).toDouble();
-    if (Markdown::storedImageSizeWithinBounds(wantedW, wantedH))
-      return QSizeF(wantedW, wantedH);
-  }
-  return QSizeF(qMax(0.0, format.width()), qMax(0.0, format.height()));
+  const double w = ZoomMeta::baseImageWidth(format);
+  const double h = ZoomMeta::baseImageHeight(format);
+  return QSizeF(std::isfinite(w) ? qMax(0.0, w) : 0.0,
+                std::isfinite(h) ? qMax(0.0, h) : 0.0);
 }
 
 QPointF WritingPage::imageLogicalDelta(const QPointF &displayDelta,
@@ -339,7 +333,9 @@ QPointF WritingPage::imageLogicalDelta(const QPointF &displayDelta,
   return displayDelta / zoomFactor;
 }
 
-qreal WritingPage::imageZoomFactor() const { return 1.0; }
+qreal WritingPage::imageZoomFactor() const {
+  return ZoomMeta::factor(document());
+}
 
 QTextImageFormat WritingPage::imageFormatForLogicalSize(
     const QTextImageFormat &base, const QSizeF &logicalSize,
@@ -350,6 +346,9 @@ QTextImageFormat WritingPage::imageFormatForLogicalSize(
   if (logical.isEmpty())
     return base;
   QTextImageFormat format = base;
+  format.clearProperty(ZoomMeta::NaturalImage);
+  ZoomMeta::setDisplayImageSize(format, logical.width(), logical.height(),
+                                zoomFactor);
   const double displayW = logical.width() * zoomFactor;
   const double displayH = logical.height() * zoomFactor;
   const bool needStore = fitEnabled && availableDisplayWidth > 0 &&
@@ -361,8 +360,6 @@ QTextImageFormat WritingPage::imageFormatForLogicalSize(
     format.setProperty(ImageMeta::WantedWidth, logical.width());
     format.setProperty(ImageMeta::WantedHeight, logical.height());
   } else {
-    format.setWidth(displayW);
-    format.setHeight(displayH);
     format.clearProperty(ImageMeta::WantedWidth);
     format.clearProperty(ImageMeta::WantedHeight);
   }
@@ -918,14 +915,18 @@ void WritingPage::fitLargeImages() {
     if (!doc || doc->textWidth() <= 1)
       return;
     const bool fit = preferences().value("fitLargeImages", true).toBool();
-    const qreal zoom = imageZoomFactor();
+    const double factor = ZoomMeta::factor(doc);
+    const bool zoomed = qAbs(factor - 1.0) > 1e-6;
     struct Change {
       int from, to;
       QTextCharFormat format;
     };
     QList<Change> changes;
     for (auto b = doc->begin(); b.isValid(); b = b.next()) {
-      const int available = imageAvailableWidth(b);
+      const int available = qMax(
+          40, qRound(doc->textWidth() - b.blockFormat().leftMargin() -
+                     b.blockFormat().rightMargin() -
+                     qMax(0.0, b.blockFormat().textIndent())));
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         auto frag = it.fragment();
         auto cf = frag.charFormat();
@@ -936,59 +937,93 @@ void WritingPage::fitLargeImages() {
         // or an image header are untrusted magnitudes (1e308, a
         // header claiming 100000x100000): only a finite pair
         // within the decode bounds may drive fitting or be stored
-        // back as the wanted size. Anything else skips this image.
+        // back as the wanted size. Anything else clears malformed
+        // derived properties and skips this image.
         const auto boundedPair = [](double w, double h) {
           return Markdown::storedImageSizeWithinBounds(w, h);
         };
         const bool hasWantedProps =
-            img.hasProperty(ImageMeta::WantedWidth) &&
+            img.hasProperty(ImageMeta::WantedWidth) ||
             img.hasProperty(ImageMeta::WantedHeight);
-        const double storedW = hasWantedProps
-                                   ? img.property(ImageMeta::WantedWidth)
-                                         .toDouble()
-                                   : 0;
-        const double storedH = hasWantedProps
-                                   ? img.property(ImageMeta::WantedHeight)
-                                         .toDouble()
-                                   : 0;
-        const bool hasWanted = hasWantedProps && boundedPair(storedW, storedH);
-        const QSizeF logical = resolvedImageLogicalSize(img, QRect());
-        const double wantedW = logical.width();
-        const double wantedH = logical.height();
-        if (!boundedPair(wantedW, wantedH))
+        const bool natural = ZoomMeta::isNaturalImage(img);
+        const bool hasZoomProps =
+            img.hasProperty(ZoomMeta::ImageWidth) ||
+            img.hasProperty(ZoomMeta::ImageHeight) || natural;
+        double storedW = 0, storedH = 0;
+        const bool hasWanted =
+            ZoomMeta::validWantedSize(img, storedW, storedH);
+        double wantedW =
+            hasWanted ? storedW : ZoomMeta::baseImageWidth(img);
+        double wantedH =
+            hasWanted ? storedH : ZoomMeta::baseImageHeight(img);
+        if (wantedW <= 0 || wantedH <= 0) {
+          const QString file = resolveAssetFile(img.name());
+          if (!file.isEmpty()) {
+            const QSize size = QImageReader(file).size();
+            // Same pre-decode bounds as decodeBoundedImage(): the
+            // header alone must not be able to claim a size that
+            // fitting would then trust.
+            if (size.isValid() &&
+                Markdown::storedImageSizeWithinBounds(size.width(),
+                                                      size.height())) {
+              if (wantedW <= 0 && wantedH > 0 && size.height() > 0)
+                wantedW = wantedH * size.width() / size.height();
+              if (wantedH <= 0 && wantedW > 0 && size.width() > 0)
+                wantedH = wantedW * size.height() / size.width();
+              if (wantedW <= 0)
+                wantedW = size.width();
+              if (wantedH <= 0)
+                wantedH = size.height();
+            }
+          }
+        }
+        if (!boundedPair(wantedW, wantedH)) {
+          if (hasWantedProps || hasZoomProps) {
+            auto cleaned = img;
+            cleaned.clearProperty(ImageMeta::WantedWidth);
+            cleaned.clearProperty(ImageMeta::WantedHeight);
+            cleaned.clearProperty(ZoomMeta::ImageWidth);
+            cleaned.clearProperty(ZoomMeta::ImageHeight);
+            cleaned.clearProperty(ZoomMeta::NaturalImage);
+            if (cleaned != img)
+              changes.append(
+                  {frag.position(), frag.position() + frag.length(), cleaned});
+          }
           continue;
-        // Logical size stays zoom-independent; display layout and the
-        // available width are in display pixels.
-        const double displayW = wantedW * zoom;
-        const double displayH = wantedH * zoom;
+        }
+        const double displayW = wantedW * factor;
+        const double displayH = wantedH * factor;
         double targetW = displayW, targetH = displayH;
-        const bool needStore =
-            fit && available > 0 && displayW > double(available) + 0.01;
+        const bool needStore = fit && displayW > available;
         if (!needStore) {
-          if (!hasWantedProps)
+          // Unzoomed images without fitted or zoom metadata were
+          // already left untouched by the historical fitting pass
+          // (natural images keep their unspecified size).
+          if (!hasWantedProps && !hasZoomProps && !zoomed)
             continue;
-          // Valid wanted sizes are dropped once the image fits
-          // again; invalid ones (rejected above as a pair) are
-          // dropped too so they never persist into a save.
-          img.clearProperty(ImageMeta::WantedWidth);
-          img.clearProperty(ImageMeta::WantedHeight);
         } else {
           const double scale = double(available) / displayW;
           targetW = available;
           targetH = qMax(1.0, std::round(displayH * scale));
-          img.setProperty(ImageMeta::WantedWidth, wantedW);
-          img.setProperty(ImageMeta::WantedHeight, wantedH);
         }
-        const bool geometryChanged =
-            std::abs(img.width() - targetW) > 0.01 ||
-            std::abs(img.height() - targetH) > 0.01;
-        const bool propsChanged =
-            (needStore && !hasWanted) || (!needStore && hasWantedProps);
-        if (!geometryChanged && !propsChanged)
+        auto desired = img;
+        if (needStore) {
+          desired.setProperty(ImageMeta::WantedWidth, wantedW);
+          desired.setProperty(ImageMeta::WantedHeight, wantedH);
+        } else {
+          desired.clearProperty(ImageMeta::WantedWidth);
+          desired.clearProperty(ImageMeta::WantedHeight);
+        }
+        desired.clearProperty(ZoomMeta::NaturalImage);
+        ZoomMeta::setDisplayImageSize(desired, wantedW, wantedH, factor);
+        if (zoomed && natural)
+          desired.setProperty(ZoomMeta::NaturalImage, true);
+        desired.setWidth(targetW);
+        desired.setHeight(targetH);
+        if (desired == img)
           continue;
-        img.setWidth(targetW);
-        img.setHeight(targetH);
-        changes.append({frag.position(), frag.position() + frag.length(), img});
+        changes.append({frag.position(), frag.position() + frag.length(),
+                        desired});
       }
     }
     if (changes.isEmpty())
@@ -1194,6 +1229,117 @@ void WritingPage::clearImageSelection() {
     }
   }
 
+void WritingPage::normalizeInsertedZoom(int from, int to) {
+    if (to <= from)
+      return;
+    auto *doc = document();
+    if (!doc)
+      return;
+    const double factor = ZoomMeta::factor(doc);
+    if (qAbs(factor - 1.0) <= 1e-6)
+      return;
+    struct FragmentChange {
+      int from, to;
+      QTextCharFormat format;
+    };
+    struct BlockChange {
+      int position;
+      QTextCharFormat format;
+    };
+    QList<FragmentChange> fragments;
+    QList<BlockChange> blocks;
+    const auto scaleImage = [&](QTextCharFormat &f) {
+      auto img = f.toImageFormat();
+      if (img.hasProperty(ZoomMeta::ImageWidth) ||
+          img.hasProperty(ZoomMeta::ImageHeight) ||
+          img.property(ZoomMeta::NaturalImage).toBool())
+        return;
+      double w = img.width();
+      double h = img.height();
+      bool natural = false;
+      if (!(std::isfinite(w) && w > 0 && w <= Markdown::kMaxStoredImageDimension))
+        w = 0;
+      if (!(std::isfinite(h) && h > 0 && h <= Markdown::kMaxStoredImageDimension))
+        h = 0;
+      if (w <= 0 && h <= 0) {
+        const QString file = resolveAssetFile(img.name());
+        if (!file.isEmpty()) {
+          const QSize size = QImageReader(file).size();
+          if (size.isValid() &&
+              Markdown::storedImageSizeWithinBounds(size.width(),
+                                                    size.height())) {
+            w = size.width();
+            h = size.height();
+            natural = true;
+          }
+        }
+      }
+      if (w <= 0 && h <= 0)
+        return;
+      if (w > 0 && h > 0 && !Markdown::storedImageSizeWithinBounds(w, h))
+        return;
+      ZoomMeta::setDisplayImageSize(img, w, h, factor);
+      if (natural)
+        img.setProperty(ZoomMeta::NaturalImage, true);
+      img.clearProperty(ImageMeta::WantedWidth);
+      img.clearProperty(ImageMeta::WantedHeight);
+      f = img;
+    };
+    for (auto b = doc->findBlock(from); b.isValid() && b.position() < to;
+         b = b.next()) {
+      const int blockEnd = b.position() + b.length() - 1;
+      if (b.position() >= from && blockEnd <= to) {
+        auto bcf = b.charFormat();
+        if (!bcf.isImageFormat() && !bcf.hasProperty(ZoomMeta::PointSize) &&
+            bcf.fontPointSize() > 0) {
+          auto nf = bcf;
+          ZoomMeta::setDisplayPointSize(nf, bcf.fontPointSize(), factor);
+          if (nf != bcf)
+            blocks.append({b.position(), nf});
+        }
+      }
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto frag = it.fragment();
+        const int a = qMax(from, frag.position());
+        const int z = qMin(to, frag.position() + frag.length());
+        if (a >= z)
+          continue;
+        auto cf = frag.charFormat();
+        if (cf.isImageFormat()) {
+          // Images are object characters; only scale a full fragment
+          // (an image cannot be split meaningfully).
+          if (a != frag.position() || z != frag.position() + frag.length())
+            continue;
+          auto nf = cf;
+          scaleImage(nf);
+          if (nf != cf)
+            fragments.append({frag.position(), frag.position() + frag.length(),
+                              nf});
+        } else if (!cf.hasProperty(ZoomMeta::PointSize) &&
+                   cf.fontPointSize() > 0) {
+          auto nf = cf;
+          ZoomMeta::setDisplayPointSize(nf, cf.fontPointSize(), factor);
+          if (nf != cf)
+            fragments.append({a, z, nf});
+        }
+      }
+    }
+    if (fragments.isEmpty() && blocks.isEmpty())
+      return;
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (const auto &change : fragments) {
+      edit.setPosition(change.from);
+      edit.setPosition(change.to, QTextCursor::KeepAnchor);
+      edit.setCharFormat(change.format);
+    }
+    for (const auto &change : blocks) {
+      edit.setPosition(change.position);
+      edit.setBlockCharFormat(change.format);
+    }
+    edit.endEditBlock();
+  }
+
 void WritingPage::copyPlain() {
     auto c = textCursor();
     if (!c.hasSelection())
@@ -1209,6 +1355,7 @@ void WritingPage::copyRich() {
     auto *mime = new QMimeData;
     mime->setText(c.selectedText().replace(QChar::ParagraphSeparator, '\n'));
     std::unique_ptr<QTextDocument> copy(document()->clone());
+    copy->setProperty("guidanceZoomFactor", ZoomMeta::factor(document()));
     QTextCursor trim(copy.get());
     const int start = c.selectionStart(), end = c.selectionEnd(),
               len = end - start;
@@ -1233,6 +1380,7 @@ void WritingPage::copyRich() {
     Markdown::stripDerivedFontFamilies(copy.get());
     Markdown::restoreTableWidths(copy.get());
     Markdown::restoreImageSizes(copy.get());
+    Markdown::stripZoomState(copy.get());
     {
       QTextCursor whole(copy.get());
       whole.setPosition(0);
@@ -1255,6 +1403,7 @@ bool WritingPage::pasteHtml(const QString &html) {
     QString normalized = normalizeClipboardHtml(html);
     if (preferences().value("copyPastedImages", true).toBool())
       normalized = localizeEmbeddedImagesInHtml(normalized);
+    c.beginEditBlock();
     c.insertHtml(normalized);
     const int endPos = c.position();
     const auto removed = Markdown::stripInvalidImages(document());
@@ -1262,7 +1411,10 @@ bool WritingPage::pasteHtml(const QString &html) {
     for (int pos : removed)
       if (pos >= startPos && pos < endPos)
         ++shift;
-    c.setPosition(qMax(startPos, endPos - shift));
+    const int insertedEnd = qMax(startPos, endPos - shift);
+    normalizeInsertedZoom(startPos, insertedEnd);
+    c.setPosition(insertedEnd);
+    c.endEditBlock();
     setTextCursor(c);
     if (shift > 0 && droppedPasteImages)
       droppedPasteImages(shift);
@@ -1283,7 +1435,12 @@ bool WritingPage::insertGuidanceRich(const QMimeData *mime) {
                        mime->data("application/x-guidance-rich"))))
       return false;
     QTextCursor c = textCursor();
+    const int startPos = c.hasSelection() ? c.selectionStart() : c.position();
+    c.beginEditBlock();
     c.insertFragment(QTextDocumentFragment(&temp));
+    const int endPos = c.position();
+    normalizeInsertedZoom(startPos, endPos);
+    c.endEditBlock();
     setTextCursor(c);
     return true;
   }
@@ -1327,6 +1484,9 @@ QString WritingPage::normalizeClipboardHtml(QString html) const {
         R"(font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(px|pt|em|rem|%))",
         QRegularExpression::CaseInsensitiveOption);
     double baseSize = document()->defaultFont().pointSizeF();
+    const double factor = ZoomMeta::factor(document());
+    if (factor > 0.01)
+      baseSize /= factor;
     if (baseSize <= 0)
       baseSize = 11.0;
     QString result;

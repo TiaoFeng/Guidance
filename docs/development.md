@@ -95,7 +95,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言
 `:/icons` 与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
-枚举全部测试槽（当前 143 个），`-o file,txt` 为每个套件写单独
+枚举全部测试槽（当前 148 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。运行 `guidance_tests` 需要 Qt 与
 ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
@@ -103,7 +103,7 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 143 个槽中 133 通过、10 跳过
+当前基线为 148 个槽中 138 通过、10 跳过
 （另含每套件 `initTestCase`/`cleanupTestCase`）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
@@ -277,9 +277,9 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 均为既有存量（头文件实现与 vendored 上游代码中同名变量），
 不属于新增代码。基线清单：
 
-- `src/ui/editor.cpp:414` C4458 `scale` 隐藏成员；
-- `src/ui/office.cpp:388` C4458 `data` 隐藏成员；
-- `src/ui/writing_page.cpp:1142/:1147` C4458 `data` 隐藏成员；
+- `src/ui/editor.cpp:693` C4458 `scale` 隐藏成员；
+- `src/ui/office.cpp:532` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1633/:1638` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`

@@ -345,9 +345,10 @@ void Office::changeFont(bool changeSize) {
       preferences().setValue("recentFonts", recent.mid(0, 10));
       fillFonts();
     }
+    const double factor = ZoomMeta::factor(page->document());
     auto update = [=](QTextCharFormat &f) {
       if (changeSize) {
-        f.setFontPointSize(points);
+        ZoomMeta::setDisplayPointSize(f, points, factor);
         f.clearProperty(QTextFormat::FontSizeAdjustment);
       } else {
         f.setFontFamilies({name});
@@ -368,7 +369,7 @@ void Office::changeFont(bool changeSize) {
         QTextCursor markerCursor(block);
         auto marker = markerCursor.blockCharFormat();
         if (changeSize) {
-          marker.setFontPointSize(points);
+          ZoomMeta::setDisplayPointSize(marker, points, factor);
           marker.clearProperty(QTextFormat::FontSizeAdjustment);
         } else {
           marker.setFontFamilies({name});
@@ -439,14 +440,36 @@ void Office::openFile() {
     if (suffix == "txt")
       page->insertPlainText(content);
     else if (suffix.startsWith("htm")) {
-      page->insertHtml(content);
-      Markdown::stripInvalidImages(page->document());
+      QTextCursor insert = page->textCursor();
+      const int startPos =
+          insert.hasSelection() ? insert.selectionStart() : insert.position();
+      insert.beginEditBlock();
+      insert.insertHtml(content);
+      const int endPos = insert.position();
+      const auto removed = Markdown::stripInvalidImages(page->document());
+      int shift = 0;
+      for (int pos : removed)
+        if (pos >= startPos && pos < endPos)
+          ++shift;
+      const int insertedEnd = qMax(startPos, endPos - shift);
+      if (auto *writing = dynamic_cast<WritingPage *>(page))
+        writing->normalizeInsertedZoom(startPos, insertedEnd);
+      insert.setPosition(insertedEnd);
+      insert.endEditBlock();
     }
     else {
       GuidanceDocument doc;
       doc.setBaseUrl(page->document()->baseUrl());
       Markdown::read(&doc, content, page->palette().mid());
-      page->textCursor().insertFragment(QTextDocumentFragment(&doc));
+      QTextCursor insert = page->textCursor();
+      const int startPos =
+          insert.hasSelection() ? insert.selectionStart() : insert.position();
+      insert.beginEditBlock();
+      insert.insertFragment(QTextDocumentFragment(&doc));
+      const int endPos = insert.position();
+      if (auto *writing = dynamic_cast<WritingPage *>(page))
+        writing->normalizeInsertedZoom(startPos, endPos);
+      insert.endEditBlock();
     }
   }
 
@@ -673,14 +696,16 @@ void Office::sync() {
       family->lineEdit()->setCursorPosition(0);
       family->lineEdit()->deselect();
     }
-    if (!size->hasFocus())
+    if (!size->hasFocus()) {
+      const double logicalSize = ZoomMeta::basePointSize(f);
       size->setCurrentText(QString::number(
-          f.fontPointSize() > 0
-              ? f.fontPointSize()
+          logicalSize > 0
+              ? logicalSize
               : preferences()
                     .value("fontSize",
                            QFontInfo(QApplication::font()).pointSizeF())
                     .toDouble()));
+    }
     styles->setCurrentIndex(qBound(
         0, c.blockFormat().headingLevel(), qMax(0, styles->count() - 1)));
     for (auto *a : alignments->actions())
@@ -1376,29 +1401,32 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
         }
         return next;
       };
-      double fallback = page->document()->defaultFont().pointSizeF();
+      const double factor = ZoomMeta::factor(page->document());
+      const double fallbackPoints = page->document()->defaultFont().pointSizeF();
+      double fallback = fallbackPoints > 0 ? fallbackPoints / factor : 0.0;
       if (fallback <= 0)
         fallback = preferences().value("fontSize", 11.0).toDouble();
       auto c = page->textCursor();
       if (c.hasSelection()) {
         formatting->changeSelection([&](QTextCharFormat &f) {
-          const double current =
-              f.fontPointSize() > 0 ? f.fontPointSize() : fallback;
-          f.setFontPointSize(nextFor(current, up));
+          const double base = ZoomMeta::basePointSize(f);
+          const double current = base > 0 ? base : fallback;
+          ZoomMeta::setDisplayPointSize(f, nextFor(current, up), factor);
           f.clearProperty(QTextFormat::FontSizeAdjustment);
         });
       } else if (!Markdown::code(c.block())) {
         QTextCharFormat f = c.charFormat();
-        const double current = f.fontPointSize() > 0 ? f.fontPointSize() : fallback;
+        const double base = ZoomMeta::basePointSize(f);
+        const double current = base > 0 ? base : fallback;
         const double next = nextFor(current, up);
-        f.setFontPointSize(next);
+        ZoomMeta::setDisplayPointSize(f, next, factor);
         f.clearProperty(QTextFormat::FontSizeAdjustment);
         page->mergeCurrentCharFormat(f);
         const QTextBlock block = c.block();
         if (block.isValid() && block.textList()) {
           QTextCursor markerCursor(block);
           auto marker = markerCursor.blockCharFormat();
-          marker.setFontPointSize(next);
+          ZoomMeta::setDisplayPointSize(marker, next, factor);
           marker.clearProperty(QTextFormat::FontSizeAdjustment);
           markerCursor.setBlockCharFormat(marker);
           if (auto *wp = dynamic_cast<WritingPage *>(page))

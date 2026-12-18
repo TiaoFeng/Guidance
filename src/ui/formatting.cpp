@@ -71,6 +71,11 @@ void syncMarkerFontFromCharFormat(QTextCharFormat &marker,
       marker.setFontPointSize(after.fontPointSize());
     else
       marker.clearProperty(QTextFormat::FontPointSize);
+    if (after.hasProperty(ZoomMeta::PointSize))
+      marker.setProperty(ZoomMeta::PointSize,
+                         after.property(ZoomMeta::PointSize));
+    else
+      marker.clearProperty(ZoomMeta::PointSize);
     if (after.hasProperty(QTextFormat::FontSizeAdjustment))
       marker.setProperty(QTextFormat::FontSizeAdjustment,
                          after.property(QTextFormat::FontSizeAdjustment));
@@ -94,7 +99,8 @@ bool listMarkerASCII(const QTextBlock &b) {
 
 void setMarkerFromFontConfig(QTextCharFormat &marker, const QTextBlock &b,
                              const QStringList &primary,
-                             const QString &english, double points) {
+                             const QString &english, double points,
+                             double zoomFactor) {
   if (!primary.isEmpty() || !english.isEmpty()) {
     marker.setProperty(FontMeta::Queue, primary);
     marker.setProperty(FontMeta::English, english);
@@ -115,10 +121,11 @@ void setMarkerFromFontConfig(QTextCharFormat &marker, const QTextBlock &b,
     marker.clearProperty(FontMeta::AutoFamily);
   }
   if (points > 0) {
-    marker.setFontPointSize(points);
+    ZoomMeta::setDisplayPointSize(marker, points, zoomFactor);
     marker.clearProperty(QTextFormat::FontSizeAdjustment);
   } else {
     marker.clearProperty(QTextFormat::FontPointSize);
+    marker.clearProperty(ZoomMeta::PointSize);
     marker.clearProperty(QTextFormat::FontSizeAdjustment);
   }
 }
@@ -326,6 +333,7 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
     QList<Change> changes;
     QList<QPair<int, QTextCharFormat>> markerChanges;
     auto *doc = page->document();
+    const double factor = ZoomMeta::factor(doc);
     const int start = original.selectionStart(), end = original.selectionEnd();
     for (auto b = doc->findBlock(start); b.isValid() && b.position() < end;
          b = b.next()) {
@@ -360,7 +368,7 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
               f.clearProperty(QTextFormat::FontFamilies);
           }
           if (points > 0) {
-            f.setFontPointSize(points);
+            ZoomMeta::setDisplayPointSize(f, points, factor);
             f.clearProperty(QTextFormat::FontSizeAdjustment);
           }
           f.clearProperty(FontMeta::AutoFamily);
@@ -378,7 +386,7 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
       }
       if (blockTouched && b.textList()) {
         auto marker = QTextCursor(b).blockCharFormat();
-        setMarkerFromFontConfig(marker, b, primary, english, points);
+        setMarkerFromFontConfig(marker, b, primary, english, points, factor);
         markerChanges.append({b.position(), marker});
       }
     }
@@ -442,8 +450,11 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
         preferences()
             .value("fontSize", QFontInfo(QApplication::font()).pointSizeF())
             .toDouble();
-    if (selected && currentFormat.fontPointSize() > 0)
-      initialSize = currentFormat.fontPointSize();
+    if (selected) {
+      const double logicalSize = ZoomMeta::basePointSize(currentFormat);
+      if (logicalSize > 0)
+        initialSize = logicalSize;
+    }
 
     QDialog dialog(page);
     dialog.setWindowTitle("字体选项");
@@ -770,18 +781,40 @@ void Formatting::picture(QImage image, QTextCursor target) {
     auto rotatedAspect = [&](double degrees) {
       return rotatedImageAspect(originalImage.size(), degrees);
     };
+    const double factor = ZoomMeta::factor(page->document());
+    const bool zoomed = factor > 0.01 && qAbs(factor - 1.0) > 1e-6;
     double aspect = rotatedAspect(angle->value());
-    int initial =
-        format.width() > 0
-            ? qRound(format.width())
-            : qMin(originalImage.width(),
-                   qMax(100, page->viewport()->width() - 12));
+    int initial;
+    if (editing && zoomed) {
+      // Dialog values are logical dimensions: the live fragment holds
+      // display-scaled dimensions.
+      const double logical = format.width() > 0
+                                 ? format.width() / factor
+                                 : ZoomMeta::baseImageWidth(format);
+      initial = logical > 0
+                    ? qRound(logical)
+                    : qMin(originalImage.width(),
+                           qMax(100, qRound((page->viewport()->width() - 12) /
+                                            factor)));
+    } else {
+      initial =
+          format.width() > 0
+              ? qRound(format.width())
+              : qMin(originalImage.width(),
+                     qMax(100, page->viewport()->width() - 12));
+    }
     auto *w = number(1, 8192, initial, " px");
-    auto *h = number(1, 8192,
-                     format.height() > 0
-                         ? qRound(format.height())
-                         : qRound(initial / aspect),
-                     " px");
+    double initialHeight = aspect > 0 ? initial / aspect : 1.0;
+    if (editing && zoomed) {
+      const double logicalH = format.height() > 0
+                                  ? format.height() / factor
+                                  : ZoomMeta::baseImageHeight(format);
+      if (logicalH > 0)
+        initialHeight = logicalH;
+    } else if (format.height() > 0) {
+      initialHeight = format.height();
+    }
+    auto *h = number(1, 8192, qRound(initialHeight), " px");
     auto *ratio = new QCheckBox("保持宽高比");
     ratio->setChecked(true);
     auto *restoreAspect = new QPushButton("恢复长宽比");
@@ -877,11 +910,11 @@ void Formatting::picture(QImage image, QTextCursor target) {
       format.clearProperty(ImageMeta::Rotation);
     }
     format.setProperty(QTextFormat::ImageAltText, alt->text());
-    format.setWidth(w->value());
-    format.setHeight(h->value());
     format.clearProperty(ImageMeta::WantedWidth);
     format.clearProperty(ImageMeta::WantedHeight);
     target.beginEditBlock();
+    format.clearProperty(ZoomMeta::NaturalImage);
+    ZoomMeta::setDisplayImageSize(format, w->value(), h->value(), factor);
     target.insertImage(format);
     // A newly inserted image at the end of a block (standalone/empty
     // paragraph, or appended to trailing text) gets a paragraph after

@@ -229,6 +229,7 @@ QString write(QTextDocument *doc) {
     }
   }
   std::unique_ptr<QTextDocument> htmlDoc(doc->clone());
+  htmlDoc->setProperty("guidanceZoomFactor", ZoomMeta::factor(doc));
   for (const auto &cleanup : cleanups) {
     QTextCursor fc(htmlDoc.get());
     fc.setPosition(cleanup.from);
@@ -246,6 +247,7 @@ QString write(QTextDocument *doc) {
   // the same restore-and-clear treatment.
   Markdown::restoreTableWidths(htmlDoc.get());
   Markdown::restoreImageSizes(htmlDoc.get());
+  Markdown::stripZoomState(htmlDoc.get());
   // Write-side mirror of decodeGuidanceMetadata()'s cap: the
   // stored tail must never exceed what read() will accept.
   // Metadata is optional per block, so an over-cap document

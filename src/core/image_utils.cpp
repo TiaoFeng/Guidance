@@ -209,6 +209,7 @@ std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
     return nullptr;
   }
   std::unique_ptr<QTextDocument> cleaned(doc->clone());
+  cleaned->setProperty("guidanceZoomFactor", ZoomMeta::factor(doc));
   const int stripped = stripImagesFailingExportValidation(cleaned.get());
   // Runtime CJK spacing and display fitting (tables and images)
   // are derived view state: output carries the clean document at
@@ -217,6 +218,7 @@ std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
   Markdown::stripDerivedFontFamilies(cleaned.get());
   Markdown::restoreTableWidths(cleaned.get());
   Markdown::restoreImageSizes(cleaned.get());
+  Markdown::stripZoomState(cleaned.get());
   // List gutter geometry is derived display state too; recompute it for the
   // cleaned clone (its marker fonts may differ from the live document) so
   // print/PDF output keeps markers inside the content margin as well.

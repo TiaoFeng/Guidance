@@ -207,14 +207,13 @@ public:
   //   display fitting is active, otherwise its width/height. This is
   //   what resize edits and what serializers write back.
   // - display size: format.width()/height(), the pixels Qt lays out
-  //   (already capped by fitLargeImages, and with a future document
-  //   zoom multiplied by the zoom factor).
+  //   (capped by fitLargeImages and multiplied by the document zoom
+  //   factor from ZoomMeta).
   //
-  // imageZoomFactor() is the display-per-logical zoom hook (1.0 here).
-  // Zoom integration: return the document zoom factor from it; compare
-  // logical*zoom against display width, and divide mouse/display deltas
-  // and display space by the factor. imageFormatForLogicalSize() takes
-  // the factor explicitly so both fit and resize can share it.
+  // imageZoomFactor() returns the document display-per-logical zoom
+  // factor; logical*zoom is compared against the display width, and
+  // mouse/display deltas are divided by the factor. imageFormatForLogicalSize()
+  // takes the factor explicitly so both fit and resize share the same rule.
   static QSizeF imageLogicalSize(const QTextImageFormat &format);
   static QPointF imageLogicalDelta(const QPointF &displayDelta,
                                    qreal zoomFactor = 1.0);
@@ -246,6 +245,11 @@ public:
   // data: image localization and invalid-image stripping all happen
   // here so no caller can bypass cleanup with a crafted fragment.
   bool pasteHtml(const QString &html);
+  // Display scale explicit formats/images in a freshly inserted
+  // range while the document is zoomed: inserted content is logical
+  // (clipboard/file/Markdown) and must store its logical base while
+  // displaying scaled. No-op at 100% zoom.
+  void normalizeInsertedZoom(int from, int to);
   bool insertGuidanceRich(const QMimeData *mime);
   void pasteRich();
   void pastePlain();

@@ -13,6 +13,61 @@
 #include <QtWidgets>
 #include <qmarkdowntextedit.h>
 #include <climits>
+#include <cmath>
+
+namespace {
+struct ViewAnchor {
+  bool valid = false;
+  int position = 0;
+  int top = 0;
+};
+
+template <typename View>
+ViewAnchor captureViewAnchor(View *view) {
+  ViewAnchor anchor;
+  if (!view || !view->viewport() || !view->viewport()->isVisible())
+    return anchor;
+  const QTextCursor cursor = view->cursorForPosition(QPoint(2, 2));
+  anchor.valid = true;
+  anchor.position = cursor.position();
+  anchor.top = view->cursorRect(cursor).top();
+  return anchor;
+}
+
+template <typename View>
+void restoreViewAnchor(View *view, const ViewAnchor &anchor) {
+  if (!anchor.valid || !view || !view->document())
+    return;
+  auto *bar = view->verticalScrollBar();
+  if (!bar)
+    return;
+  const int maxPosition = qMax(0, view->document()->characterCount() - 1);
+  QTextCursor cursor(view->document());
+  cursor.setPosition(qBound(0, anchor.position, maxPosition));
+  const int top = view->cursorRect(cursor).top();
+  if (top != anchor.top)
+    bar->setValue(bar->value() + (top - anchor.top));
+}
+
+bool resolveNaturalImageSize(const QTextImageFormat &img, double &width,
+                             double &height) {
+  const QString file = resolveAssetFile(img.name());
+  if (file.isEmpty())
+    return false;
+  const QSize size = QImageReader(file).size();
+  if (!size.isValid() ||
+      !Markdown::storedImageSizeWithinBounds(size.width(), size.height()))
+    return false;
+  width = size.width();
+  height = size.height();
+  return true;
+}
+
+bool validZoomDim(double value) {
+  return std::isfinite(value) && value > 0 &&
+         value <= Markdown::kMaxStoredImageDimension;
+}
+} // namespace
 
 int &Editor::cursorFlashDefault() {
     static int value = QApplication::cursorFlashTime();
@@ -28,6 +83,8 @@ void Editor::refreshSourceHighlightFormats() {
     // the line-number area (which measures this font) in step.
     double size = page->document()->defaultFont().pointSizeF();
     if (size <= 0)
+      size = baseSize;
+    if (size <= 0)
       size = source->font().pointSizeF();
     if (size <= 0)
       size = source->document()->defaultFont().pointSizeF();
@@ -39,7 +96,7 @@ void Editor::refreshSourceHighlightFormats() {
     codeFont.setPointSizeF(size);
     source->setFont(codeFont);
     source->document()->setDefaultFont(codeFont);
-    GuidanceMarkdownHighlighter::refreshTextFormats(qMax(1, qRound(size)));
+    GuidanceMarkdownHighlighter::refreshTextFormats(size);
     source->highlighter()->rehighlight();
   }
 
@@ -170,17 +227,223 @@ void Editor::customizeMarginPresets() {
     applyMarginPreset();
   }
 
+void Editor::applyDocumentZoom(double factor) {
+    auto *doc = page->document();
+    if (!doc)
+      return;
+    if (!std::isfinite(factor) || factor <= 0.01)
+      factor = 1.0;
+    const double oldFactor = ZoomMeta::factor(doc);
+    const bool targetUnzoomed = qAbs(factor - 1.0) <= 1e-6;
+    const bool sourceUnzoomed = qAbs(oldFactor - 1.0) <= 1e-6;
+    if (targetUnzoomed && sourceUnzoomed && !ZoomMeta::hasZoomState(doc))
+      return;
+    QScopedValueRollback<bool> loadingGuard(loading, true);
+    applyWithoutUndo(doc, [&] {
+      QFont font = doc->defaultFont();
+      const double displaySize = font.pointSizeF();
+      const double logicalBase =
+          displaySize > 0 ? displaySize / oldFactor : baseSize;
+      if (logicalBase > 0)
+        font.setPointSizeF(logicalBase * factor);
+      doc->setDefaultFont(font);
+      ZoomMeta::setDocumentZoomFactor(doc, factor);
+
+      struct FragmentChange {
+        int from, to;
+        QTextCharFormat format;
+      };
+      struct BlockChange {
+        int position;
+        QTextCharFormat format;
+      };
+      QList<FragmentChange> fragments;
+      QList<BlockChange> blocks;
+      const auto scaleTextFormat = [&](QTextCharFormat &f) {
+        if (f.fontPointSize() <= 0 && !f.hasProperty(ZoomMeta::PointSize))
+          return;
+        const double logical = ZoomMeta::basePointSize(f);
+        if (logical > 0)
+          ZoomMeta::setDisplayPointSize(f, logical, factor);
+        else {
+          f.clearProperty(QTextFormat::FontPointSize);
+          f.clearProperty(ZoomMeta::PointSize);
+        }
+      };
+      const auto scaleImageFormat = [&](QTextCharFormat &nf) {
+        auto img = nf.toImageFormat();
+        const bool hasZoomMeta =
+            img.hasProperty(ZoomMeta::ImageWidth) ||
+            img.hasProperty(ZoomMeta::ImageHeight) ||
+            img.property(ZoomMeta::NaturalImage).toBool();
+        const bool natural = img.property(ZoomMeta::NaturalImage).toBool();
+        double wantedW = 0, wantedH = 0;
+        const bool hasWanted =
+            ZoomMeta::validWantedSize(img, wantedW, wantedH);
+        if (targetUnzoomed) {
+          if (!hasZoomMeta && sourceUnzoomed)
+            return;
+          double logicalW = 0, logicalH = 0;
+          bool restore = false;
+          if (hasWanted) {
+            logicalW = wantedW;
+            logicalH = wantedH;
+            restore = true;
+          } else if (natural) {
+            logicalW = 0;
+            logicalH = 0;
+            restore = true;
+          } else if (img.hasProperty(ZoomMeta::ImageWidth) ||
+                     img.hasProperty(ZoomMeta::ImageHeight)) {
+            logicalW = img.property(ZoomMeta::ImageWidth).toDouble();
+            logicalH = img.property(ZoomMeta::ImageHeight).toDouble();
+            if (!validZoomDim(logicalW))
+              logicalW = 0;
+            if (!validZoomDim(logicalH))
+              logicalH = 0;
+            if (logicalW > 0 && logicalH > 0 &&
+                !Markdown::storedImageSizeWithinBounds(logicalW, logicalH)) {
+              logicalW = 0;
+              logicalH = 0;
+            }
+            restore = logicalW > 0 || logicalH > 0;
+          } else if (!sourceUnzoomed) {
+            // Unmarked display dimensions from before the zoom
+            // metadata existed: divide the old factor back out.
+            const double dw = img.width(), dh = img.height();
+            logicalW = validZoomDim(dw) ? dw / oldFactor : 0;
+            logicalH = validZoomDim(dh) ? dh / oldFactor : 0;
+            restore = logicalW > 0 || logicalH > 0;
+          }
+          if (restore) {
+            if (logicalW > 0)
+              img.setWidth(logicalW);
+            else
+              img.clearProperty(QTextFormat::ImageWidth);
+            if (logicalH > 0)
+              img.setHeight(logicalH);
+            else
+              img.clearProperty(QTextFormat::ImageHeight);
+          }
+          img.clearProperty(ImageMeta::WantedWidth);
+          img.clearProperty(ImageMeta::WantedHeight);
+          img.clearProperty(ZoomMeta::ImageWidth);
+          img.clearProperty(ZoomMeta::ImageHeight);
+          img.clearProperty(ZoomMeta::NaturalImage);
+          nf = img;
+          return;
+        }
+
+        double logicalW = 0, logicalH = 0;
+        if (hasWanted) {
+          logicalW = wantedW;
+          logicalH = wantedH;
+        } else if (img.hasProperty(ZoomMeta::ImageWidth) ||
+                   img.hasProperty(ZoomMeta::ImageHeight)) {
+          logicalW = img.property(ZoomMeta::ImageWidth).toDouble();
+          logicalH = img.property(ZoomMeta::ImageHeight).toDouble();
+        } else {
+          logicalW = img.width();
+          logicalH = img.height();
+        }
+        if (!validZoomDim(logicalW))
+          logicalW = 0;
+        if (!validZoomDim(logicalH))
+          logicalH = 0;
+        if (logicalW > 0 && logicalH > 0 &&
+            !Markdown::storedImageSizeWithinBounds(logicalW, logicalH)) {
+          logicalW = 0;
+          logicalH = 0;
+        }
+        bool makeNatural = natural;
+        if (logicalW <= 0 && logicalH <= 0 && !makeNatural) {
+          double intrinsicW = 0, intrinsicH = 0;
+          if (resolveNaturalImageSize(img, intrinsicW, intrinsicH)) {
+            logicalW = intrinsicW;
+            logicalH = intrinsicH;
+            makeNatural = true;
+          }
+        }
+        if (logicalW <= 0 && logicalH <= 0) {
+          // Cannot derive an intrinsic size (missing file): leave
+          // the format untouched but drop stale derived markers.
+          if (hasZoomMeta) {
+            img.clearProperty(ZoomMeta::ImageWidth);
+            img.clearProperty(ZoomMeta::ImageHeight);
+            img.clearProperty(ZoomMeta::NaturalImage);
+            nf = img;
+          }
+          return;
+        }
+        if (makeNatural) {
+          img.setWidth(logicalW * factor);
+          img.setHeight(logicalH * factor);
+          img.setProperty(ZoomMeta::ImageWidth, logicalW);
+          img.setProperty(ZoomMeta::ImageHeight, logicalH);
+          img.setProperty(ZoomMeta::NaturalImage, true);
+        } else {
+          ZoomMeta::setDisplayImageSize(img, logicalW, logicalH, factor);
+          img.clearProperty(ZoomMeta::NaturalImage);
+        }
+        nf = img;
+      };
+
+      for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+        auto bcf = b.charFormat();
+        if (!bcf.isImageFormat()) {
+          auto nf = bcf;
+          scaleTextFormat(nf);
+          if (nf != bcf)
+            blocks.append({b.position(), nf});
+        }
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const auto frag = it.fragment();
+          auto cf = frag.charFormat();
+          auto nf = cf;
+          if (cf.isImageFormat())
+            scaleImageFormat(nf);
+          else
+            scaleTextFormat(nf);
+          if (nf != cf)
+            fragments.append({frag.position(), frag.position() + frag.length(),
+                              nf});
+        }
+      }
+      if (!fragments.isEmpty() || !blocks.isEmpty()) {
+        QTextCursor edit(doc);
+        edit.beginEditBlock();
+        for (const auto &change : fragments) {
+          edit.setPosition(change.from);
+          edit.setPosition(change.to, QTextCursor::KeepAnchor);
+          edit.setCharFormat(change.format);
+        }
+        for (const auto &change : blocks) {
+          edit.setPosition(change.position);
+          edit.setBlockCharFormat(change.format);
+        }
+        edit.endEditBlock();
+      }
+    });
+  }
+
 void Editor::zoom(int steps) {
     int next = qBound(qMin(0, 6 - qRound(baseSize)), steps, 32);
+    const quint64 revision = ++zoomRevision;
+    const bool richVisible = pages->currentWidget() == page;
+    const bool sourceVisible = pages->currentWidget() == source;
+    const ViewAnchor richAnchor =
+        richVisible ? captureViewAnchor(page) : ViewAnchor{};
+    const ViewAnchor sourceAnchor =
+        sourceVisible ? captureViewAnchor(source) : ViewAnchor{};
     QScopedValueRollback<bool> guard(loading, true);
-    auto font = page->document()->defaultFont();
-    font.setPointSizeF(baseSize + next);
-    page->document()->setDefaultFont(font);
-    source->QPlainTextEdit::zoomIn(next - zoomSteps);
+    const double base = qMax(0.1, baseSize);
+    const double factor = (base + next) / base;
+    applyDocumentZoom(factor);
     zoomSteps = next;
     preferences().setValue("zoom", next);
     refreshSourceHighlightFormats();
     applyCursorOptions();
+    page->fitLargeImages();
     page->applyMonoSpacing();
     // Recompute the derived list gutter for the new default font size too;
     // applyMonoSpacing already includes it, this is the explicit hook for
@@ -188,6 +451,17 @@ void Editor::zoom(int steps) {
     page->applyListLayout();
     scale->setText(QString::number(qRound(100 * (baseSize + next) / baseSize)) +
                    "%");
+    restoreViewAnchor(page, richAnchor);
+    restoreViewAnchor(source, sourceAnchor);
+    QTimer::singleShot(0, this, [this, revision, richVisible, sourceVisible,
+                                 richAnchor, sourceAnchor] {
+      if (revision != zoomRevision)
+        return;
+      if (richVisible && pages->currentWidget() == page)
+        restoreViewAnchor(page, richAnchor);
+      if (sourceVisible && pages->currentWidget() == source)
+        restoreViewAnchor(source, sourceAnchor);
+    });
   }
 
 std::pair<QStringList, QString> Editor::defaultScriptFonts() const {
@@ -362,6 +636,10 @@ void Editor::applyDefaultScriptFonts() {
 
 void Editor::applyGlobal() {
     QScopedValueRollback<bool> guard(loading, true);
+    // Put the live document back at logical sizes before replacing the
+    // default font, so explicit fragment/block sizes and zoom metadata
+    // stay at their logical bases and the new zoom is applied once.
+    applyDocumentZoom(1.0);
     QFont font = QApplication::font();
     QStringList queue = preferences().value("fontQueue").toStringList();
     if (queue.isEmpty() && preferences().contains("font"))
@@ -373,9 +651,10 @@ void Editor::applyGlobal() {
                         .value("fontSize", QFontInfo(font).pointSizeF())
                         .toDouble(),
                200.0);
+    font.setPointSizeF(baseSize);
     page->document()->setDefaultFont(font);
-    zoom(preferences().value("zoom", 0).toInt());
     applyDefaultScriptFonts();
+    zoom(preferences().value("zoom", 0).toInt());
   }
 
 QIcon Editor::icon(const QString &path) const {
@@ -412,15 +691,20 @@ void Editor::spaceParagraphs() {
 
 double Editor::headingSize(int level) const {
     static const double scale[] = {2.0, 1.6, 1.35, 1.2, 1.1, 1.0};
-    double body = page->document()->defaultFont().pointSizeF();
+    auto *doc = page->document();
+    const double factor = ZoomMeta::factor(doc);
+    double body = doc->defaultFont().pointSizeF();
+    if (factor > 0.01)
+      body /= factor;
     if (body <= 0)
-      body = QFontInfo(page->font()).pointSizeF();
+      body = baseSize > 0 ? baseSize : QFontInfo(page->font()).pointSizeF();
     return level > 0 ? body * scale[qBound(1, level, 6) - 1] : body;
   }
 
 void Editor::normalizeHeadings() {
     bool changed = false;
     auto *doc = page->document();
+    const double factor = ZoomMeta::factor(doc);
     QTextCursor edit(doc);
     edit.beginEditBlock();
     for (auto b = doc->begin(); b.isValid(); b = b.next()) {
@@ -433,8 +717,8 @@ void Editor::normalizeHeadings() {
         if (!f.hasProperty(QTextFormat::FontSizeAdjustment))
           continue;
         f.clearProperty(QTextFormat::FontSizeAdjustment);
-        if (f.fontPointSize() <= 0)
-          f.setFontPointSize(headingSize(level));
+        if (f.fontPointSize() <= 0 && !f.hasProperty(ZoomMeta::PointSize))
+          ZoomMeta::setDisplayPointSize(f, headingSize(level), factor);
         QTextCursor fc(doc);
         fc.setPosition(frag.position());
         fc.setPosition(frag.position() + frag.length(), QTextCursor::KeepAnchor);
@@ -490,38 +774,49 @@ void Editor::goToHeading(QListWidgetItem *item) {
   }
 
 void Editor::render() {
-    if (RichDocument::read(page->document(), html)) {
+    auto *doc = page->document();
+    ++zoomRevision;
+    wheelDelta = 0;
+    QScopedValueRollback<bool> loadingGuard(loading, true);
+    // Parse/import at the logical base size, then re-apply the current
+    // document zoom once below. This keeps stored explicit sizes (and
+    // Markdown-imported code sizes) logical on disk and prevents a
+    // zoomed default font from being baked into them as a second zoom.
+    QFont baseFont = doc->defaultFont();
+    const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+    baseFont.setPointSizeF(logicalBase);
+    doc->setDefaultFont(baseFont);
+    // Parsing below replaces the document content (and any format
+    // mirror), so only the document property needs resetting here.
+    doc->setProperty("guidanceZoomFactor", 1.0);
+    if (RichDocument::read(doc, html)) {
       normalizeHeadings();
       normalizeCodeBlocks();
       applyDefaultScriptFonts();
-      page->fitLargeImages();
-      page->fitTablesToWidth();
-      page->applyMonoSpacing();
-      page->applyListLayout();
-      page->updateScrollPastEnd();
-      updateContext();
-      updateOutline();
-      return;
+    } else {
+      if (html.isEmpty() || markdown.contains("```") || markdown.contains('`') ||
+          markdown.contains("<!--guidance-tables:") ||
+          markdown.contains("<span ") || markdown.contains("![") ||
+          markdown.contains("- [") || markdown.contains("> "))
+        Markdown::read(doc, markdown, page->palette().mid());
+      else {
+        // Qt exports a previous view's zoom as a body font size.
+        // Inherit the logical base size instead, leaving explicit
+        // inline formatting intact to be scaled by the zoom pass.
+        static const QRegularExpression bodySize("<body\\b[^>]*>");
+        QString content = html;
+        page->setHtml(content.replace(bodySize, "<body>"));
+        // Same boundary as Markdown::read/RichDocument::read: HTML stored by
+        // older versions may reference images outside assets/.
+        Markdown::stripInvalidImages(doc);
+      }
+      spaceParagraphs();
+      normalizeHeadings();
+      normalizeCodeBlocks();
+      applyDefaultScriptFonts();
     }
-    if (html.isEmpty() || markdown.contains("```") || markdown.contains('`') ||
-        markdown.contains("<!--guidance-tables:") ||
-        markdown.contains("<span ") || markdown.contains("![") ||
-        markdown.contains("- [") || markdown.contains("> "))
-      Markdown::read(page->document(), markdown, page->palette().mid());
-    else {
-      // Qt exports the view's zoom as a body font size. Inherit the current
-      // view size instead, leaving explicit inline formatting intact.
-      static const QRegularExpression bodySize("<body\\b[^>]*>");
-      QString content = html;
-      page->setHtml(content.replace(bodySize, "<body>"));
-      // Same boundary as Markdown::read/RichDocument::read: HTML stored by
-      // older versions may reference images outside assets/.
-      Markdown::stripInvalidImages(page->document());
-    }
-    spaceParagraphs();
-    normalizeHeadings();
-    normalizeCodeBlocks();
-    applyDefaultScriptFonts();
+    const double zoomFactor = (logicalBase + zoomSteps) / logicalBase;
+    applyDocumentZoom(zoomFactor);
     page->fitLargeImages();
     page->fitTablesToWidth();
     page->applyMonoSpacing();
@@ -537,6 +832,8 @@ void Editor::showSource(bool raw) {
     // for rendering. Flushing here also stops the debounce timer,
     // so it can never fire against the newly shown page.
     flushPendingEdits();
+    ++zoomRevision;
+    wheelDelta = 0;
     QScopedValueRollback<bool> guard(loading, true);
     office->updateSourceModeActions(raw);
     tools->setEnabled(!raw);
@@ -869,10 +1166,10 @@ void Editor::rememberInlineBase(QTextCharFormat &f) {
     f.setProperty(InlineMeta::FamilySet, hasFamily);
     f.setProperty(InlineMeta::Family,
                   hasFamily ? f.fontFamilies().toStringList().value(0) : QString());
-    f.setProperty(InlineMeta::PointSize, f.fontPointSize());
+    f.setProperty(InlineMeta::PointSize, ZoomMeta::basePointSize(f));
   }
 
-bool Editor::restoreInlineBase(QTextCharFormat &f) {
+bool Editor::restoreInlineBase(QTextCharFormat &f, double zoomFactor) {
     if (!f.hasProperty(InlineMeta::FamilySet))
       return false;
     if (f.property(InlineMeta::FamilySet).toBool()) {
@@ -885,10 +1182,7 @@ bool Editor::restoreInlineBase(QTextCharFormat &f) {
       f.clearProperty(QTextFormat::FontFamilies);
     }
     const double size = f.property(InlineMeta::PointSize).toDouble();
-    if (size > 0)
-      f.setFontPointSize(size);
-    else
-      f.clearProperty(QTextFormat::FontPointSize);
+    ZoomMeta::setDisplayPointSize(f, size, zoomFactor);
     f.clearProperty(InlineMeta::FamilySet);
     f.clearProperty(InlineMeta::Family);
     f.clearProperty(InlineMeta::PointSize);
@@ -900,6 +1194,7 @@ void Editor::setInlineCode(bool enable) {
     if (Markdown::code(original.block()))
       return;
     auto *doc = page->document();
+    const double zoomFactor = ZoomMeta::factor(doc);
     int start = original.selectionStart(), end = original.selectionEnd();
     const QString fixedFamily =
         QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
@@ -963,7 +1258,7 @@ void Editor::setInlineCode(bool enable) {
           return;
         auto f = original.charFormat();
         f.clearProperty(QTextFormat::FontFixedPitch);
-        if (!restoreInlineBase(f)) {
+        if (!restoreInlineBase(f, zoomFactor)) {
           QTextCharFormat neighbor;
           if (nearestNeighbor(b, original.position(), original.position(),
                               neighbor)) {
@@ -972,6 +1267,7 @@ void Editor::setInlineCode(bool enable) {
           } else {
             f.clearProperty(QTextFormat::FontFamilies);
             f.clearProperty(QTextFormat::FontPointSize);
+            f.clearProperty(ZoomMeta::PointSize);
           }
         }
         QTextCursor c = original;
@@ -1010,7 +1306,7 @@ void Editor::setInlineCode(bool enable) {
           if (!f.fontFixedPitch())
             continue;
           f.clearProperty(QTextFormat::FontFixedPitch);
-          if (!restoreInlineBase(f)) {
+          if (!restoreInlineBase(f, zoomFactor)) {
             QTextCharFormat neighbor;
             if (nearestNeighbor(b, from, to, neighbor)) {
               f = neighbor;
@@ -1019,10 +1315,13 @@ void Editor::setInlineCode(bool enable) {
               f.clearProperty(QTextFormat::FontFamilies);
               int level = b.blockFormat().headingLevel();
               if (level > 0) {
-                f.setFontPointSize(headingSize(level));
+                f.clearProperty(QTextFormat::FontSizeAdjustment);
+                ZoomMeta::setDisplayPointSize(f, headingSize(level),
+                                              zoomFactor);
                 f.setFontWeight(QFont::Bold);
               } else {
                 f.clearProperty(QTextFormat::FontPointSize);
+                f.clearProperty(ZoomMeta::PointSize);
               }
             }
           }
@@ -1173,6 +1472,7 @@ void Editor::syncTools() {
 void Editor::heading(int level) {
     auto original = page->textCursor();
     auto c = original;
+    const double zoomFactor = ZoomMeta::factor(page->document());
     c.beginEditBlock();
     QTextBlockFormat block;
     block.setHeadingLevel(level);
@@ -1183,7 +1483,7 @@ void Editor::heading(int level) {
     const double preset = headingSize(level);
     auto presetFormat = [&] {
       QTextCharFormat f;
-      f.setFontPointSize(preset);
+      ZoomMeta::setDisplayPointSize(f, preset, zoomFactor);
       f.setFontWeight(level ? QFont::Bold : QFont::Normal);
       return f;
     };
@@ -1201,7 +1501,7 @@ void Editor::heading(int level) {
           continue;
         auto f = frag.charFormat();
         f.clearProperty(QTextFormat::FontSizeAdjustment);
-        f.setFontPointSize(preset);
+        ZoomMeta::setDisplayPointSize(f, preset, zoomFactor);
         f.setFontWeight(level ? QFont::Bold : QFont::Normal);
         QTextCursor fc(doc);
         fc.setPosition(from);
@@ -1296,17 +1596,24 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
         return true;
       }
     }
-    if (event->type() == QEvent::Wheel) {
+    if ((object == page || object == page->viewport() ||
+         object == source || object == source->viewport()) &&
+        event->type() == QEvent::Wheel) {
       auto *wheel = static_cast<QWheelEvent *>(event);
       if (wheel->modifiers().testFlag(Qt::ControlModifier)) {
-        wheelDelta += wheel->angleDelta().y();
-        if (int count = wheelDelta / 120) {
+        int delta = wheel->angleDelta().y();
+        if (delta == 0)
+          delta = wheel->pixelDelta().y();
+        wheelDelta += delta;
+        const int count = wheelDelta / 120;
+        wheelDelta %= 120;
+        if (count != 0)
           zoom(zoomSteps + count);
-          wheelDelta %= 120;
-        }
         wheel->accept();
         return true;
       }
+      // An ordinary wheel cancels any partial Ctrl+wheel notch.
+      wheelDelta = 0;
     }
     if (object == page->viewport() &&
         event->type() == QEvent::MouseButtonRelease) {
@@ -1681,6 +1988,8 @@ void Editor::load(const QString &body, const QString &rich) {
     // The outgoing entry's last keystrokes must reach its edited()
     // consumer before its documents are overwritten.
     flushPendingEdits();
+    ++zoomRevision;
+    wheelDelta = 0;
     page->clearImageSelection();
     loading = true;
     markdown = body;
