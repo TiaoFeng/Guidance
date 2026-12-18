@@ -84,6 +84,67 @@ inline bool createSymlinkFile(const QString &target, const QString &linkPath,
 #endif
 }
 
+// CI and opt-in local runs require symlink coverage: a missing
+// capability becomes a failure instead of a silent QSKIP.
+inline bool requireSymlinkTests() {
+  return qEnvironmentVariableIsSet("GUIDANCE_REQUIRE_SYMLINK_TESTS");
+}
+
+#define SYMLINK_STRICT_FAIL()                                              \
+  do {                                                                     \
+    if (requireSymlinkTests())                                             \
+      QFAIL("strict mode requires symbolic links; run tests elevated or "  \
+            "enable Developer Mode");                                      \
+  } while (false)
+
+#define CREATE_SYMLINK_OR_SKIP(target, linkPath, directory)                \
+  do {                                                                     \
+    if (createSymlinkFile((target), (linkPath), (directory)))              \
+      break;                                                               \
+    SYMLINK_STRICT_FAIL();                                                 \
+    QSKIP("cannot create symlinks on this platform");                      \
+  } while (false)
+
+// Remove the link itself, never its target. Windows needs
+// RemoveDirectoryW for directory symlinks; QFile::remove() only
+// handles file links there.
+inline bool removeSymlink(const QString &path, bool directory = false) {
+#if defined(Q_OS_WIN)
+  const QString nativePath = QDir::toNativeSeparators(path);
+  const auto *wide = reinterpret_cast<const wchar_t *>(nativePath.utf16());
+  return directory ? RemoveDirectoryW(wide) != 0 : DeleteFileW(wide) != 0;
+#else
+  Q_UNUSED(directory);
+  return QFile::remove(path);
+#endif
+}
+
+// Declared after the owning QTemporaryDir so the link is removed first.
+struct SymlinkCleanup {
+  QString path;
+  bool directory = false;
+
+  SymlinkCleanup() = default;
+  SymlinkCleanup(const QString &linkPath, bool isDirectory)
+      : path(linkPath), directory(isDirectory) {}
+  SymlinkCleanup(const SymlinkCleanup &) = delete;
+  SymlinkCleanup &operator=(const SymlinkCleanup &) = delete;
+
+  ~SymlinkCleanup() {
+    if (!path.isEmpty())
+      removeSymlink(path, directory);
+  }
+
+  bool removeNow() {
+    if (path.isEmpty())
+      return true;
+    if (!removeSymlink(path, directory))
+      return false;
+    path.clear();
+    return true;
+  }
+};
+
 // Restores dataDirectory() on scope exit (tests point it at a temp dir).
 struct RestoreDir {
   explicit RestoreDir(QString value) : saved(std::move(value)) {}

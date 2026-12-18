@@ -47,6 +47,9 @@ tests/
   test_naming.cpp             # 词条命名与分配
 third_party/qmarkdowntextedit/
   PATCHES.md                  # vendored 本地补丁清单与升级重放步骤
+packaging/
+  Guidance.desktop            # Linux 桌面入口（AppImage 集成）
+  guidance.png                # 应用图标（AppImage 集成）
 ```
 
 `guidance_core` 静态库编译 `core`/`storage`/`ui` 与 vendored
@@ -87,6 +90,20 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 当前基线为 115 个槽中 105 通过、10 跳过
 （另含每套件 `initTestCase`/`cleanupTestCase`）。
 
+符号链接用例默认在无权限环境中跳过。CI 设置
+`GUIDANCE_REQUIRE_SYMLINK_TESTS=1`，此时创建失败会直接 `QFAIL`，
+不再静默跳过。Windows 本地需要完整覆盖符号链接用例时，先用普通
+权限编译，再以管理员身份打开终端并只运行测试：
+
+```powershell
+$env:GUIDANCE_REQUIRE_SYMLINK_TESTS = "1"
+ctest --test-dir build --output-on-failure
+```
+
+不要以管理员身份运行 CMake 构建、编辑器或长期开发终端。若终端
+没有管理员权限，严格模式会在创建符号链接处明确失败并提示所需
+权限。
+
 ## 分支模型
 
 - `main`：上游镜像，不直接开发、不合入（保持原样）。
@@ -97,9 +114,25 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 - 外部远程：`origin`（本仓库分叉）与 `upstream`
   （serial2007/Guidance），策略见 `docs/upstream.md`。
 
-## CI
+## CI 与发布
 
-`.github/workflows/ci.yml`：
+工作流按职责拆分：
+
+- `.github/workflows/build.yml`：唯一承载 Windows/Linux 环境准备、
+  缓存、Release 构建与测试的可复用工作流（`on: workflow_call`），
+  输入 `package: boolean`（默认 `false`）控制是否追加打包与 artifact
+  上传，Windows/Linux 配置细节全部只维护这一份。
+- `.github/workflows/ci.yml`：分支 push（`branches: ["**"]`，不匹配标签）
+  与 PR 的验证入口，调用 `build.yml` 且 `package: false`。
+- `.github/workflows/release.yml`：`v*` 标签 push 与手动
+  `workflow_dispatch` 的发布入口，调用 `build.yml` 且
+  `package: true`。仅当 ref 为 `refs/tags/v*` 且为标签 push 或手动勾选
+  `publish` 时运行 `publish` job（`permissions: contents: write`）：
+  下载 artifacts、生成 `SHA256SUMS.txt`，再用 `gh release view/upload/create`
+  幂等创建或更新 Release；标签含 `-` 时自动加 `--prerelease`。
+  手动在分支上触发不会发布，只上传 artifacts 便于先验证打包。
+
+平台细节（均在 `build.yml`）：
 
 - Windows（必过）：`windows-latest` + MSVC + Qt 6.10.3
   （aqtinstall，缓存安装目录）+ ICU（vcpkg `icu:x64-windows`，
@@ -115,6 +148,27 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
   `libGL.so`/`libGLX.so`/`libOpenGL.so` 符号链接，configure 会报
   `Qt6Gui` 找不到；`Qt6GuiPrivate` 的 `FindXKB` 则需要
   `xkbcommon/xkbcommon.h` 与 `libxkbcommon.so`。
+
+发布产物（`release.yml` 的 `build` job 在标签/手动触发时生成）：
+
+- Windows：`Guidance-<version>-windows-x64.zip`。在干净的暂存目录中
+  复制 `Guidance.exe`，重新运行 `windeployqt --release --no-translations`
+  （不打包 `build/Release` 里的测试程序与 PDB），再复制 vcpkg 的
+  `icu*.dll` 与 Visual Studio 的 `Microsoft.VC143.CRT` 运行库。
+- Linux：`Guidance-<version>-linux-x86_64.AppImage` 与
+  `Guidance-<version>-linux-x86_64.tar.gz`（AppDir 归档，含 `AppRun`）。
+  使用固定版本并校验 SHA-256 的 `linuxdeploy`
+  （`1-alpha-20251107-1`）与 `linuxdeploy-plugin-qt`
+  （`1-alpha-20250213-1`），设置 `APPIMAGE_EXTRACT_AND_RUN=1` 使其在
+  runner 上无需 FUSE 运行；`EXTRA_QT_MODULES=svg;` 与
+  `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于 offscreen 冒烟
+  测试，`AppRun` 超时退出码 124 视为启动成功）。Qt 6.10 预编译包面向
+  Ubuntu 22.04+，`ubuntu-latest` 构建出的包最低 glibc 随 runner 版本
+  变化；需要兼容更旧发行版时把 Linux 作业固定到较旧的 runner。
+- `<version>` 在标签触发时为标签名（如 `v1.0.0`），手动在分支触发时
+  为 `dev-<短提交>`。
+- 发布包未签名：Windows 可能出现 SmartScreen 提示，AppImage 也未附带
+  GPG 签名。
 
 配置要点：
 
@@ -160,15 +214,21 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
   `qt-<version>-<platform>-<arch>-vN` 与 `vcpkg-icu-x64-windows-vN`，
   不带 `restore-keys`：key 已包含版本、平台与架构，近似命中只可能
   是主动失效的（可能损坏的）旧内容，或版本升级后不该静默复用的
-  内容；需要强制刷新时把 `vN` 加一。
-- action 版本：`actions/checkout@v6`、`actions/cache@v5`
+  内容；需要强制刷新时把 `vN` 加一。`build.yml` 被 CI 与 Release
+  共用，因此两条线的缓存 key 也共用。
+- action 版本：`actions/checkout@v6`、`actions/cache@v5`、
+  `actions/upload-artifact@v7`、`actions/download-artifact@v8`
   （当前各主版本均运行于 node24；v4 系是 node20，会被强制升级
   运行并产生弃用警告）。
+- 快速验证发布流程：在分支上手动运行 `Release` workflow 且不勾选
+  `publish`，或向 `origin` 推送 `v*` 标签（标签应打在 `test/alpha`
+  的提交上，不触碰 `main`/`upstream`）。本地如已安装 `actionlint`
+  可先检查全部 workflow；`lint.yml` 仍会在 CI 中复核。
 
 `.github/workflows/lint.yml`（必过）：`ubuntu-latest` 上运行
 `raven-actions/actionlint`（actionlint 固定 1.7.12，启用
-shellcheck、关闭 pyflakes）。独立成文件是因为无效的
-`ci.yml` 会被整份拒绝，写在其内部的 lint 作业同样不会运行。
+shellcheck、关闭 pyflakes），检查全部工作流文件。独立成文件是因为
+无效的工作流会被整份拒绝，写在其内部的 lint 作业同样不会运行。
 本地推送前可安装 `actionlint`（`winget install --id
 rhysd.actionlint -e`，新开终端生效）后在仓库根目录直接执行
 `actionlint`；Windows 本地无 shellcheck 时会跳过 bash 片段检查。

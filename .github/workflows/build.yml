@@ -1,0 +1,340 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Build
+
+# Reusable build shared by CI (branches/PRs, no packaging) and Release
+# (v* tags / manual dispatch, packaging enabled).
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: Build and upload platform release packages
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows (MSVC, Release)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # QT_ROOT is resolved in a step below: the runner context is not
+      # available in job-level env.
+      # windows-latest ships vcpkg at C:\vcpkg and exports
+      # VCPKG_INSTALLATION_ROOT; VCPKG_ROOT itself is not set.
+      VCPKG_ROOT: C:\vcpkg
+      QT_VERSION: "6.10.3"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Resolve Qt root
+        shell: pwsh
+        run: |
+          echo "QT_ROOT=$env:RUNNER_TEMP\Qt" >> $env:GITHUB_ENV
+          # aqt extracts the arch argument win64_msvc2022_64 into
+          # <version>\msvc2022_64: its get_arch_dir_name() strips the
+          # "win64_" prefix. Keep the directory name in this single place.
+          echo "QT_INSTALL_DIR=$env:RUNNER_TEMP\Qt\$env:QT_VERSION\msvc2022_64" >> $env:GITHUB_ENV
+
+      # Restore and save are separate steps on purpose: actions/cache only
+      # uploads in its post step after the whole job succeeds, so a failing
+      # build or test would throw away a fresh download/compile and every
+      # rerun would start from scratch. Saving right after the install step
+      # keeps the expensive artefacts cached even when later steps fail.
+      # No restore-keys: the key already pins version, platform and arch, so
+      # any near-miss is either a deliberately invalidated (possibly broken)
+      # payload or one that a version bump must not silently reuse.
+      - name: Restore Qt ${{ env.QT_VERSION }} (aqtinstall)
+        id: qt-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}\Qt
+          key: qt-${{ env.QT_VERSION }}-windows-msvc2022_64-v2
+
+      - name: Install Qt via aqtinstall
+        if: steps.qt-cache.outputs.cache-matched-key == ''
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade aqtinstall
+          aqt install-qt windows desktop $env:QT_VERSION win64_msvc2022_64 --outputdir $env:QT_ROOT
+
+      - name: Save Qt ${{ env.QT_VERSION }} (aqtinstall)
+        if: steps.qt-cache.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v5
+        # Two branches may cold-start at once and race for the same key; the
+        # loser gets "Cache already exists", which must not fail the job.
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}\Qt
+          key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+      - name: Restore ICU (vcpkg)
+        id: icu-cache
+        uses: actions/cache/restore@v5
+        with:
+          # Matches VCPKG_ROOT at job level (windows-latest ships vcpkg at
+          # C:\vcpkg and exports VCPKG_INSTALLATION_ROOT instead).
+          path: C:\vcpkg\installed
+          key: vcpkg-icu-x64-windows-v2
+
+      - name: Install ICU via vcpkg
+        if: steps.icu-cache.outputs.cache-matched-key == ''
+        shell: pwsh
+        run: |
+          & $env:VCPKG_ROOT\vcpkg install icu:x64-windows
+
+      - name: Save ICU (vcpkg)
+        if: steps.icu-cache.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: C:\vcpkg\installed
+          key: ${{ steps.icu-cache.outputs.cache-primary-key }}
+
+      - name: Configure (Release, tests on)
+        shell: pwsh
+        run: |
+          $icu = "$env:VCPKG_ROOT\installed\x64-windows"
+          cmake -S . -B build -DGUIDANCE_BUILD_TESTS=ON "-DCMAKE_PREFIX_PATH=$env:QT_INSTALL_DIR;$icu"
+
+      - name: Build (Release)
+        shell: pwsh
+        run: cmake --build build --config Release
+
+      - name: Test (offscreen)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          # The Windows offscreen plugin uses QFreeTypeFontDatabase, which
+          # only scans QT_QPA_FONTDIR or <Qt>/lib/fonts. The aqt install
+          # ships no fonts, so QFontInfo::pixelSize() would be -1 and the
+          # mono-spacing tests could not measure anything.
+          QT_QPA_FONTDIR: C:\Windows\Fonts
+          # Fail instead of silently skipping symlink coverage.
+          GUIDANCE_REQUIRE_SYMLINK_TESTS: "1"
+          # Qt 6.10's plain test logger sends output to OutputDebugStringA
+          # on Windows unless stderr logging is forced, which would hide
+          # every PASS/FAIL line from ctest.
+          QT_FORCE_STDERR_LOGGING: "1"
+        run: |
+          # Set here rather than in step-level env: values written to
+          # GITHUB_ENV are not visible to step-level `env:` expressions.
+          $env:QT_PLUGIN_PATH = "$env:QT_INSTALL_DIR\plugins"
+          $icuBin = "$env:VCPKG_ROOT\installed\x64-windows\bin"
+          $env:PATH = "$env:QT_INSTALL_DIR\bin;$icuBin;$env:PATH"
+          ctest --test-dir build -C Release --output-on-failure
+
+      # Packaging runs windeployqt again on a clean staging copy instead of
+      # zipping build/Release, which also contains the test binary and PDBs.
+      # windeployqt does not deploy ICU or the MSVC CRT, so both are copied
+      # explicitly from the vcpkg and Visual Studio redistributable trees.
+      - name: Package (portable ZIP)
+        if: ${{ inputs.package }}
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $stage = Join-Path $env:RUNNER_TEMP "Guidance-$version-windows-x64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item "build\Release\Guidance.exe" (Join-Path $stage "Guidance.exe")
+
+          $windeployqt = Join-Path $env:QT_INSTALL_DIR "bin\windeployqt.exe"
+          & $windeployqt --release --no-translations (Join-Path $stage "Guidance.exe")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $icuBin = Join-Path $env:VCPKG_ROOT "installed\x64-windows\bin"
+          $icuDlls = @(Get-ChildItem -Path $icuBin -Filter "icu*.dll" -File)
+          if ($icuDlls.Count -eq 0) { throw "ICU runtime DLLs not found in $icuBin" }
+          $icuDlls | Copy-Item -Destination $stage
+
+          $vswhere = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found: $vswhere" }
+          $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsRoot) { throw "Visual Studio C++ tools not found" }
+          $crtDir = Get-ChildItem (Join-Path $vsRoot "VC\Redist\MSVC") -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName "x64\Microsoft.VC143.CRT" } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if (-not $crtDir) { throw "MSVC runtime redistributable directory not found under $vsRoot" }
+          Copy-Item (Join-Path $crtDir "*.dll") -Destination $stage
+
+          $dist = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          $zip = Join-Path $dist "Guidance-$version-windows-x64.zip"
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+          $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { throw "7-Zip not found: $sevenZip" }
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & $sevenZip a -tzip $zip "Guidance-$version-windows-x64" | Out-Host
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          Write-Host "Packaged $zip"
+
+      - name: Upload Windows package
+        if: ${{ inputs.package }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-windows
+          path: dist/Guidance-*-windows-x64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux (GCC, Release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # QT_ROOT is resolved in a step below: the runner context is not
+      # available in job-level env.
+      QT_VERSION: "6.10.3"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Resolve Qt root
+        run: echo "QT_ROOT=$RUNNER_TEMP/Qt" >> "$GITHUB_ENV"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # Qt6Gui's WrapOpenGL needs FindOpenGL's libs and headers; the
+          # runtime libgl1/libegl1 alone provide neither GL/*.h nor the
+          # unversioned .so symlinks (libGL.so, libGLX.so, libOpenGL.so).
+          # Qt6GuiPrivate's FindXKB needs xkbcommon/xkbcommon.h and
+          # libxkbcommon.so from libxkbcommon-dev.
+          sudo apt-get install -y libicu-dev fonts-dejavu-core ninja-build \
+            libgl1 libegl1 libgl-dev libglx-dev libopengl-dev libegl-dev \
+            libxkbcommon0 libxkbcommon-dev libdbus-1-3
+
+      # Restore and save are split for the same reason as in the Windows
+      # job: actions/cache's post step only uploads when the whole job
+      # succeeds, so a later configure/build/test failure would discard the
+      # download. Save immediately after installing instead.
+      - name: Restore Qt ${{ env.QT_VERSION }} (aqtinstall)
+        id: qt-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-${{ env.QT_VERSION }}-linux-gcc_64-v2
+
+      - name: Install Qt via aqtinstall
+        if: steps.qt-cache.outputs.cache-matched-key == ''
+        run: |
+          python3 -m pip install --upgrade aqtinstall
+          # Qt 6.10+ names the Linux desktop arch "linux_gcc_64"; aqt still
+          # installs it under the "gcc_64" directory.
+          aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 --outputdir "$QT_ROOT"
+
+      - name: Save Qt ${{ env.QT_VERSION }} (aqtinstall)
+        if: steps.qt-cache.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+      - name: Configure (Release, tests on)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUIDANCE_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="$QT_ROOT/$QT_VERSION/gcc_64"
+
+      - name: Build (Release)
+        run: |
+          cmake --build build
+
+      - name: Test (offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_PLUGIN_PATH: ${{ runner.temp }}/Qt/${{ env.QT_VERSION }}/gcc_64/plugins
+        run: |
+          export PATH="$QT_ROOT/$QT_VERSION/gcc_64/bin:$PATH"
+          ctest --test-dir build --output-on-failure
+
+      # linuxdeploy and its Qt plugin are pinned by release + SHA-256.
+      # APPIMAGE_EXTRACT_AND_RUN lets the tools (and any AppImage they run,
+      # such as appimagetool) execute without FUSE on the runner. The Qt
+      # plugin deploys the xcb platform plugin by default; the offscreen
+      # plugin is added only so the bundled AppRun can be smoke-tested
+      # headlessly. The Qt 6.10 prebuilt binaries target Ubuntu 22.04+, so
+      # the package's minimum glibc follows ubuntu-latest.
+      - name: Package (AppImage + tar.gz)
+        if: ${{ inputs.package }}
+        shell: bash
+        env:
+          QT_PREFIX: ${{ runner.temp }}/Qt/${{ env.QT_VERSION }}/gcc_64
+        run: |
+          set -euo pipefail
+          version="$GITHUB_REF_NAME"
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            version="dev-${GITHUB_SHA:0:7}"
+          fi
+          workspace="$GITHUB_WORKSPACE"
+          tools="$RUNNER_TEMP/linuxdeploy-tools"
+          mkdir -p "$tools" dist
+          curl -fsSL -o "$tools/linuxdeploy-x86_64.AppImage" \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage"
+          printf '%s  %s\n' "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d" "$tools/linuxdeploy-x86_64.AppImage" | sha256sum -c -
+          curl -fsSL -o "$tools/linuxdeploy-plugin-qt-x86_64.AppImage" \
+            "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-x86_64.AppImage"
+          printf '%s  %s\n' "15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724" "$tools/linuxdeploy-plugin-qt-x86_64.AppImage" | sha256sum -c -
+          chmod +x "$tools/linuxdeploy-x86_64.AppImage" "$tools/linuxdeploy-plugin-qt-x86_64.AppImage"
+
+          appdir="$RUNNER_TEMP/Guidance-${version}-linux-x86_64"
+          rm -rf "$appdir"
+          mkdir -p "$appdir"
+
+          export QMAKE="$QT_PREFIX/bin/qmake"
+          export PATH="$QT_PREFIX/bin:$PATH"
+          export LD_LIBRARY_PATH="$QT_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export EXTRA_QT_MODULES="svg;"
+          export EXTRA_PLATFORM_PLUGINS="libqoffscreen.so;"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export VERSION="$version"
+
+          (cd dist && "$tools/linuxdeploy-x86_64.AppImage" \
+            --appdir "$appdir" \
+            --executable "$workspace/build/Guidance" \
+            --desktop-file "$workspace/packaging/Guidance.desktop" \
+            --icon-file "$workspace/packaging/guidance.png" \
+            --plugin qt \
+            --output appimage)
+
+          shopt -s nullglob
+          appimages=(dist/*.AppImage)
+          if [ "${#appimages[@]}" -ne 1 ]; then
+            echo "Expected exactly one AppImage, found: ${appimages[*]}" >&2
+            ls -la dist >&2
+            exit 1
+          fi
+          mv "${appimages[0]}" "dist/Guidance-${version}-linux-x86_64.AppImage"
+
+          tar -czf "dist/Guidance-${version}-linux-x86_64.tar.gz" \
+            -C "$RUNNER_TEMP" "Guidance-${version}-linux-x86_64"
+
+          # Smoke test the bundled AppRun without a display: creating the
+          # window and entering the event loop should keep it running until
+          # timeout terminates it (exit code 124).
+          smoke_log="$RUNNER_TEMP/guidance-smoke.log"
+          set +e
+          timeout 5 env QT_QPA_PLATFORM=offscreen "$appdir/AppRun" >"$smoke_log" 2>&1
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then
+            cat "$smoke_log" >&2
+            exit 1
+          fi
+          ls -lh dist
+
+      - name: Upload Linux packages
+        if: ${{ inputs.package }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-linux
+          path: |
+            dist/Guidance-*-linux-x86_64.AppImage
+            dist/Guidance-*-linux-x86_64.tar.gz
+          if-no-files-found: error
