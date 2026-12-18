@@ -148,6 +148,18 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
   同一目录）。因为 `GITHUB_ENV` 的写入对步骤级 `env:` 的表达式
   不可见，Windows 的 `QT_PLUGIN_PATH` 在 `Test` 步骤的脚本内
   基于 `QT_INSTALL_DIR` 设置，而不是写在步骤级 `env:` 里。
+- 依赖缓存用 `actions/cache/restore@v5` + `actions/cache/save@v5`
+  拆成两步，而不是单个 `actions/cache@v5`：后者的上传发生在作业
+  结束的 post 阶段，且只在作业成功时执行，任何 configure/build/test
+  失败都会丢掉刚下载的 Qt 或刚编译的 ICU，重跑又要从头开始。
+  现在安装步骤紧跟一个 save 步骤，条件都是
+  `steps.<id>.outputs.cache-matched-key == ''`（未命中才安装、才保存）；
+  save 步骤设 `continue-on-error: true`，避免多个分支同时冷启动时
+  “Cache already exists” 把作业判失败。缓存 key 固定为
+  `qt-<version>-<platform>-<arch>-vN` 与 `vcpkg-icu-x64-windows-vN`，
+  不带 `restore-keys`：key 已包含版本、平台与架构，近似命中只可能
+  是主动失效的（可能损坏的）旧内容，或版本升级后不该静默复用的
+  内容；需要强制刷新时把 `vN` 加一。
 - action 版本：`actions/checkout@v6`、`actions/cache@v5`
   （当前各主版本均运行于 node24；v4 系是 node20，会被强制升级
   运行并产生弃用警告）。
