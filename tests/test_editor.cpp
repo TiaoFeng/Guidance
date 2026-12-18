@@ -59,6 +59,47 @@ void dragMouse(QWidget *viewport, const QPoint &from, const QPoint &to,
   QCoreApplication::processEvents();
 }
 
+// Hover shape for a point: send the move directly, because
+// QTest::mouseMove drives the real OS cursor and a window that is not
+// under it never sees the hover.
+Qt::CursorShape hoverCursorShape(QWidget *viewport, const QPoint &p) {
+  QMouseEvent move(QEvent::MouseMove, QPointF(p),
+                   QPointF(viewport->mapToGlobal(p)), Qt::NoButton,
+                   Qt::NoButton, Qt::NoModifier,
+                   QPointingDevice::primaryPointingDevice());
+  QCoreApplication::sendEvent(viewport, &move);
+  QCoreApplication::processEvents();
+  return viewport->cursor().shape();
+}
+
+bool isResizeShape(Qt::CursorShape shape) {
+  return shape == Qt::SizeHorCursor || shape == Qt::SizeVerCursor ||
+         shape == Qt::SizeFDiagCursor || shape == Qt::SizeBDiagCursor;
+}
+
+// Bounding box of the solid red test image as actually painted in
+// the viewport: independent of the widget's own geometry math.
+QRect paintedRedRect(QWidget *viewport) {
+  QImage shot(viewport->size(), QImage::Format_ARGB32);
+  shot.fill(Qt::white);
+  viewport->render(&shot);
+  int minX = shot.width(), minY = shot.height(), maxX = -1, maxY = -1;
+  for (int y = 0; y < shot.height(); ++y) {
+    for (int x = 0; x < shot.width(); ++x) {
+      const QColor color = shot.pixelColor(x, y);
+      if (color.red() > 180 && color.green() < 90 && color.blue() < 90) {
+        minX = qMin(minX, x);
+        minY = qMin(minY, y);
+        maxX = qMax(maxX, x);
+        maxY = qMax(maxY, y);
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY)
+    return {};
+  return QRect(minX, minY, maxX - minX + 1, maxY - minY + 1);
+}
+
 void scheduleAcceptNextDialog() {
   auto *timer = new QTimer;
   timer->setInterval(5);
@@ -2186,6 +2227,20 @@ private slots:
     QCOMPARE(resized.height(), 100.0);
     QCOMPARE(doc->availableUndoSteps(), baseSteps);
 
+    // A vertical-dominant corner drag follows the vertical delta and
+    // still keeps the aspect ratio.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), rect.bottomRight(),
+              rect.bottomRight() + QPoint(10, 50), 2);
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 300.0);
+    QCOMPARE(resized.height(), 150.0);
+    QVERIFY(qAbs(resized.width() / resized.height() - 2.0) < 0.001);
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), originalTopLeft);
+    doc->undo();
+    QCoreApplication::processEvents();
+
     // Minimum size stays 16.
     rect = imageDisplayRect(&page, 0);
     dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
@@ -2201,16 +2256,7 @@ private slots:
     // top areas are not resize handles.
     rect = imageDisplayRect(&page, 0);
     auto hoverShape = [&](const QPoint &p) {
-      // Send the move directly: QTest::mouseMove drives the real OS
-      // cursor, so a window that is not under it never sees the hover
-      // and keeps its previous shape.
-      QMouseEvent move(QEvent::MouseMove, QPointF(p),
-                       QPointF(page.viewport()->mapToGlobal(p)), Qt::NoButton,
-                       Qt::NoButton, Qt::NoModifier,
-                       QPointingDevice::primaryPointingDevice());
-      QCoreApplication::sendEvent(page.viewport(), &move);
-      QCoreApplication::processEvents();
-      return page.viewport()->cursor().shape();
+      return hoverCursorShape(page.viewport(), p);
     };
     QCOMPARE(hoverShape(QPoint(rect.right(), rect.center().y())),
              Qt::SizeHorCursor);
@@ -2218,9 +2264,16 @@ private slots:
              Qt::SizeVerCursor);
     QCOMPARE(hoverShape(rect.bottomRight()), Qt::SizeFDiagCursor);
     const auto notResize = [](Qt::CursorShape shape) {
-      return shape != Qt::SizeHorCursor && shape != Qt::SizeVerCursor &&
-             shape != Qt::SizeFDiagCursor && shape != Qt::SizeBDiagCursor;
+      return !isResizeShape(shape);
     };
+    // Hits are centered on the painted handles, not the whole edge.
+    QCOMPARE(hoverShape(QPoint(rect.right(), rect.center().y()) + QPoint(0, 5)),
+             Qt::SizeHorCursor);
+    QCOMPARE(hoverShape(QPoint(rect.center().x(), rect.bottom()) + QPoint(5, 0)),
+             Qt::SizeVerCursor);
+    QCOMPARE(hoverShape(rect.bottomRight() + QPoint(-4, -4)),
+             Qt::SizeFDiagCursor);
+    QVERIFY(notResize(hoverShape(QPoint(rect.right(), rect.top() + 10))));
     QVERIFY(notResize(hoverShape(QPoint(rect.left(), rect.center().y()))));
     QVERIFY(notResize(hoverShape(QPoint(rect.center().x(), rect.top()))));
     QVERIFY(notResize(hoverShape(rect.topLeft())));
@@ -2266,80 +2319,228 @@ private slots:
     setup.setBlockFormat(blockFormat);
     QTextImageFormat format;
     format.setName(QStringLiteral("assets/pic.png"));
-    format.setWidth(300);
-    format.setHeight(100);
-    format.setProperty(QTextFormat::ImageAltText, QStringLiteral("pic"));
+    format.setWidth(800);
+    format.setHeight(400);
+    format.setProperty(QTextFormat::ImageAltText, QStringLiteral("wide"));
     setup.insertImage(format);
     page.setFitLargeImages(true);
     QCoreApplication::processEvents();
     const int available = qMax(
         40, qRound(doc->textWidth() - 250));
     QVERIFY(available < 600);
-    QCOMPARE(imageDisplayRect(&page, 0).width(), 300);
-
-    QRect rect = imageDisplayRect(&page, 0);
-    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
-              QPoint(rect.right() + 300, rect.center().y()), 2);
-    auto fitted = charFormatAt(doc, 0).toImageFormat();
-    QCOMPARE(fitted.property(ImageMeta::WantedWidth).toDouble(), 600.0);
-    QCOMPARE(fitted.property(ImageMeta::WantedHeight).toDouble(), 100.0);
+    auto current = [&] { return charFormatAt(doc, 0).toImageFormat(); };
+    auto fitted = current();
+    QCOMPARE(fitted.property(ImageMeta::WantedWidth).toDouble(), 800.0);
+    QCOMPARE(fitted.property(ImageMeta::WantedHeight).toDouble(), 400.0);
     QCOMPARE(qRound(fitted.width()), available);
-    QCOMPARE(qRound(fitted.height()),
-             qRound(100.0 * available / 600.0));
-    QVERIFY(Markdown::write(doc).contains(QStringLiteral("|600x100]")));
+    const int fittedHeight = qRound(fitted.height());
+    QVERIFY(fittedHeight > 0);
+    QRect rect = imageDisplayRect(&page, 0);
+    QCOMPARE(rect.width(), available);
+    QCOMPARE(rect.height(), fittedHeight);
+    const QPoint topLeft = rect.topLeft();
+
+    // Shrinking a fitted image follows the pointer at once: the drag
+    // starts from the visible size, not from the hidden 800px target.
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() - 50, rect.center().y()), 2);
+    auto shrunk = current();
+    QCOMPARE(qRound(shrunk.width()), available - 50);
+    QCOMPARE(qRound(shrunk.height()), fittedHeight);
+    QVERIFY(!shrunk.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!shrunk.hasProperty(ImageMeta::WantedHeight));
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), topLeft);
     doc->undo();
     QCoreApplication::processEvents();
-    auto restored = charFormatAt(doc, 0).toImageFormat();
-    QCOMPARE(restored.width(), 300.0);
-    QCOMPARE(restored.height(), 100.0);
-    QVERIFY(!restored.hasProperty(ImageMeta::WantedWidth));
-    QVERIFY(!restored.hasProperty(ImageMeta::WantedHeight));
+    auto restored = current();
+    QCOMPARE(restored.property(ImageMeta::WantedWidth).toDouble(), 800.0);
+    QCOMPARE(restored.property(ImageMeta::WantedHeight).toDouble(), 400.0);
+    QCOMPARE(qRound(restored.width()), available);
 
-    // Fit disabled: the exact chosen size remains even beyond the
-    // available width.
+    // Growing past the available width stops at the visible ceiling
+    // and commits exactly that visible size: no hidden larger target
+    // is stored for a later jump.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() + 300, rect.center().y()), 2);
+    auto capped = current();
+    QCOMPARE(qRound(capped.width()), available);
+    QVERIFY(!capped.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!capped.hasProperty(ImageMeta::WantedHeight));
+    // Shrinking from the cap also moves immediately.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() - 50, rect.center().y()), 2);
+    QCOMPARE(qRound(current().width()), available - 50);
+    doc->undo();
+    QCoreApplication::processEvents();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(qRound(current().width()), available);
+
+    // Fit disabled: exact 1:1 size beyond the available width.
     page.setFitLargeImages(false);
     QCoreApplication::processEvents();
     rect = imageDisplayRect(&page, 0);
+    const int unclamped = qRound(current().width());
+    QVERIFY(unclamped > available);
     dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
-              QPoint(rect.right() + 300, rect.center().y()), 2);
-    auto exact = charFormatAt(doc, 0).toImageFormat();
-    QCOMPARE(exact.width(), 600.0);
-    QCOMPARE(exact.height(), 100.0);
+              QPoint(rect.right() + 100, rect.center().y()), 2);
+    auto exact = current();
+    QCOMPARE(qRound(exact.width()), unclamped + 100);
+    QCOMPARE(qRound(exact.height()), 400);
     QVERIFY(!exact.hasProperty(ImageMeta::WantedWidth));
     QVERIFY(!exact.hasProperty(ImageMeta::WantedHeight));
-    QVERIFY(Markdown::write(doc).contains(QStringLiteral("|600x100]")));
+    QVERIFY(Markdown::write(doc).contains(QStringLiteral("|%1x400]")
+                                             .arg(unclamped + 100)));
 
-    // A fitted image resizes from its stored logical size, not from
-    // the capped display width.
+    // Zoom factor: display deltas stay 1:1 while the stored logical
+    // size is the display size divided by the factor.
     doc->clear();
-    page.setFitLargeImages(true);
-    QTextCursor wideSetup(doc);
-    wideSetup.setBlockFormat(blockFormat);
-    QTextImageFormat wideFormat;
-    wideFormat.setName(QStringLiteral("assets/pic.png"));
-    wideFormat.setWidth(800);
-    wideFormat.setHeight(400);
-    wideFormat.setProperty(QTextFormat::ImageAltText, QStringLiteral("wide"));
-    wideSetup.insertImage(wideFormat);
-    page.setFitLargeImages(true);
+    page.setFitLargeImages(false);
+    QTextCursor zoomSetup(doc);
+    QTextImageFormat zoomFormat;
+    zoomFormat.setName(QStringLiteral("assets/pic.png"));
+    zoomFormat.setWidth(200);
+    zoomFormat.setHeight(100);
+    zoomSetup.insertImage(zoomFormat);
+    doc->setProperty("guidanceZoomFactor", 2.0);
     QCoreApplication::processEvents();
-    auto fittedWide = charFormatAt(doc, 0).toImageFormat();
-    QCOMPARE(fittedWide.property(ImageMeta::WantedWidth).toDouble(), 800.0);
-    QCOMPARE(fittedWide.property(ImageMeta::WantedHeight).toDouble(), 400.0);
-    QCOMPARE(qRound(fittedWide.width()), available);
     rect = imageDisplayRect(&page, 0);
-    QCOMPARE(rect.width(), available);
+    QCOMPARE(rect.size(), QSize(200, 100));
     dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
-              QPoint(rect.right() + 50, rect.center().y()), 2);
-    auto resizedWide = charFormatAt(doc, 0).toImageFormat();
-    QCOMPARE(resizedWide.property(ImageMeta::WantedWidth).toDouble(), 850.0);
-    QCOMPARE(resizedWide.property(ImageMeta::WantedHeight).toDouble(), 400.0);
-    QCOMPARE(qRound(resizedWide.width()), available);
-    doc->undo();
+              QPoint(rect.right() + 40, rect.center().y()), 2);
+    auto zoomed = current();
+    QCOMPARE(qRound(zoomed.width()), 240);
+    QCOMPARE(qRound(zoomed.height()), 100);
+    QCOMPARE(qRound(zoomed.property(ZoomMeta::ImageWidth).toDouble()), 120);
+    QCOMPARE(qRound(zoomed.property(ZoomMeta::ImageHeight).toDouble()), 50);
+  }
+
+  void imageRectMatchesPaintedImageNotLineBox() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage tiny(24, 18, QImage::Format_ARGB32);
+    tiny.fill(Qt::red);
+    QVERIFY(tiny.save(QDir(dir.path()).filePath("assets/small.png"), "PNG"));
+    QImage zoomPixels(96, 72, QImage::Format_ARGB32);
+    zoomPixels.fill(Qt::red);
+    QVERIFY(zoomPixels.save(QDir(dir.path()).filePath("assets/zoom.png"), "PNG"));
+    const QVariant savedFit = preferences().value("fitLargeImages", true);
+    struct FitRestore {
+      QVariant value;
+      ~FitRestore() {
+        preferences().setValue("fitLargeImages", value);
+        preferences().sync();
+      }
+    } fitGuard{savedFit};
+
+    WritingPage page;
+    page.resize(700, 400);
+    page.show();
     QCoreApplication::processEvents();
-    auto undoneWide = charFormatAt(doc, 0).toImageFormat();
-    QCOMPARE(undoneWide.property(ImageMeta::WantedWidth).toDouble(), 800.0);
-    QCOMPARE(undoneWide.property(ImageMeta::WantedHeight).toDouble(), 400.0);
+    QTextDocument *doc = page.document();
+    QTextCursor c(doc);
+    QTextCharFormat textFormat;
+    textFormat.setFontPointSize(36);
+    c.setCharFormat(textFormat);
+    c.insertText(QStringLiteral("Ag"));
+    const int imagePos = c.position();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/small.png"));
+    format.setWidth(24);
+    format.setHeight(18);
+    c.insertImage(format);
+    c.insertText(QStringLiteral("gj"));
+    QCoreApplication::processEvents();
+
+    // The 36pt text makes the line box much taller than the small
+    // inline image; the image sits on the baseline, not the line top.
+    const QRect painted = paintedRedRect(page.viewport());
+    QCOMPARE(painted.size(), QSize(24, 18));
+    QTextCursor at(doc);
+    at.setPosition(imagePos);
+    const QRect lineRect = page.cursorRect(at);
+    QVERIFY(lineRect.height() > painted.height() + 16);
+    QVERIFY(painted.top() > lineRect.top());
+    QVERIFY(painted.bottom() < lineRect.bottom());
+
+    // Handles are exactly the three painted ones, around the image.
+    QCOMPARE(hoverCursorShape(page.viewport(),
+                              QPoint(painted.center().x(), painted.bottom())),
+             Qt::SizeVerCursor);
+    QCOMPARE(hoverCursorShape(page.viewport(),
+                              QPoint(painted.right(), painted.center().y())),
+             Qt::SizeHorCursor);
+    QCOMPARE(hoverCursorShape(page.viewport(), painted.bottomRight()),
+             Qt::SizeFDiagCursor);
+    QVERIFY(!isResizeShape(hoverCursorShape(
+        page.viewport(), QPoint(painted.center().x(), lineRect.bottom()))));
+    QVERIFY(!isResizeShape(hoverCursorShape(
+        page.viewport(), QPoint(painted.center().x(), lineRect.top()))));
+
+    // A click high in the line box is text, not the image: the old
+    // whole-line rect would have selected the image there.
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(painted.center().x(), lineRect.top() + 2));
+    QCoreApplication::processEvents();
+    QVERIFY(!page.textCursor().hasSelection());
+
+    // Right handle: only the width follows the pointer.
+    const QRect before = paintedRedRect(page.viewport());
+    const QPoint rightCenter(before.right(), before.center().y());
+    dragMouse(page.viewport(), rightCenter, rightCenter + QPoint(20, 0), 2);
+    auto parkCaret = [&] {
+      QTextCursor away(doc);
+      away.setPosition(qMax(0, doc->characterCount() - 1));
+      page.setTextCursor(away);
+      page.clearImageSelection();
+      QCoreApplication::processEvents();
+    };
+    parkCaret();
+    auto resized = charFormatAt(doc, imagePos).toImageFormat();
+    QCOMPARE(qRound(resized.width()), 44);
+    QCOMPARE(qRound(resized.height()), 18);
+    QCOMPARE(paintedRedRect(page.viewport()).topLeft(), painted.topLeft());
+
+    // Zoomed standalone image: handles sit on the displayed edges and
+    // the stored logical size is the display size divided by zoom.
+    doc->clear();
+    page.setFitLargeImages(false);
+    QTextCursor zoomSetup(doc);
+    QTextImageFormat zoomFormat;
+    zoomFormat.setName(QStringLiteral("assets/zoom.png"));
+    zoomFormat.setWidth(96);
+    zoomFormat.setHeight(72);
+    zoomSetup.insertImage(zoomFormat);
+    doc->setProperty("guidanceZoomFactor", 2.0);
+    QCoreApplication::processEvents();
+    parkCaret();
+    const QRect zoomPainted = paintedRedRect(page.viewport());
+    QCOMPARE(zoomPainted.size(), QSize(96, 72));
+    QCOMPARE(hoverCursorShape(page.viewport(),
+                              QPoint(zoomPainted.right(),
+                                     zoomPainted.center().y())),
+             Qt::SizeHorCursor);
+    QCOMPARE(hoverCursorShape(page.viewport(),
+                              QPoint(zoomPainted.center().x(),
+                                     zoomPainted.bottom())),
+             Qt::SizeVerCursor);
+    QCOMPARE(hoverCursorShape(page.viewport(), zoomPainted.bottomRight()),
+             Qt::SizeFDiagCursor);
+    dragMouse(page.viewport(),
+              QPoint(zoomPainted.right(), zoomPainted.center().y()),
+              QPoint(zoomPainted.right() + 30, zoomPainted.center().y()), 2);
+    page.clearImageSelection();
+    QCoreApplication::processEvents();
+    auto zoomResized = charFormatAt(doc, 0).toImageFormat();
+    QCOMPARE(qRound(zoomResized.width()), 126);
+    QCOMPARE(qRound(zoomResized.height()), 72);
+    QCOMPARE(qRound(zoomResized.property(ZoomMeta::ImageWidth).toDouble()), 63);
+    QCOMPARE(qRound(zoomResized.property(ZoomMeta::ImageHeight).toDouble()), 36);
   }
 
   void pictureInsertionAddsParagraphBelowAtEnd() {
@@ -3423,6 +3624,7 @@ private slots:
     QVERIFY(!doc->begin().blockFormat().hasProperty(
         BlockMeta::ImageLineHeight));
   }
+
 
   void imageParagraphHeightMatchesDisplayedImage() {
     QTemporaryDir dir;

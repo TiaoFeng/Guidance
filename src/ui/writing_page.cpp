@@ -8,6 +8,7 @@
 #include "preferences.h"
 #include "undohistory.h"
 #include <QSvgRenderer>
+#include <QTextLayout>
 #include <QtWidgets>
 #include <climits>
 #include <cmath>
@@ -133,15 +134,101 @@ bool WritingPage::imageRectFor(int imagePos, QRect *rect) const {
     b.setPosition(imagePos + 1);
     QTextCursor test = a;
     test.setPosition(imagePos + 1, QTextCursor::KeepAnchor);
-    if (!test.charFormat().isImageFormat())
+    const QTextCharFormat charFormat = test.charFormat();
+    if (!charFormat.isImageFormat())
       return false;
+    const QTextImageFormat image = charFormat.toImageFormat();
     const QRect r1 = cursorRect(a);
     const QRect r2 = cursorRect(b);
-    const int width = qMax(1, r2.left() - r1.left());
-    const int height = qMax(1, qMax(r1.height(), r2.height()));
+    // The format carries the size Qt actually lays out (fit and zoom
+    // already applied); the resource size is the fallback for images
+    // whose format has no explicit dimensions. Only when neither
+    // knows a size do we read it off the cursor geometry.
+    QSizeF display = imageDisplaySize(image);
+    if (!(display.width() > 0))
+      display.setWidth(qMax(1, r2.left() - r1.left()));
+    if (!(display.height() > 0))
+      display.setHeight(qMax(1, qMax(r1.height(), r2.height())));
+    const int width = qMax(1, qRound(display.width()));
+    const int height = qMax(1, qRound(display.height()));
+    // Inline images sit on the line baseline, so a line box made tall
+    // by surrounding text extends below a small image rather than
+    // around it. Use the line containing the image to find the
+    // baseline; the image's own ascent is its full height.
+    int top = r1.top();
+    const QTextBlock block = document()->findBlock(imagePos);
+    if (block.isValid() && block.layout()) {
+      const int offset = imagePos - block.position();
+      const QTextLayout *layout = block.layout();
+      for (int i = 0; i < layout->lineCount(); ++i) {
+        const QTextLine line = layout->lineAt(i);
+        if (offset < line.textStart() ||
+            offset >= line.textStart() + line.textLength())
+          continue;
+        top = r1.top() + qMax(0, qRound(line.ascent() - display.height()));
+        break;
+      }
+    }
     if (rect)
-      *rect = QRect(r1.left(), r1.top(), width, height);
+      *rect = QRect(r1.left(), top, width, height);
     return true;
+  }
+
+QSizeF WritingPage::imageDisplaySize(const QTextImageFormat &format) const {
+    double width = format.width();
+    double height = format.height();
+    const bool hasWidth = std::isfinite(width) && width > 0;
+    const bool hasHeight = std::isfinite(height) && height > 0;
+    if (hasWidth && hasHeight)
+      return QSizeF(width, height);
+    QSizeF natural;
+    auto *doc = document();
+    if (doc) {
+      QVariant resource =
+          doc->resource(QTextDocument::ImageResource, QUrl(format.name()));
+      if (!resource.isValid() && doc->baseUrl().isValid())
+        resource = doc->resource(QTextDocument::ImageResource,
+                                 doc->baseUrl().resolved(QUrl(format.name())));
+      if (resource.isValid()) {
+        const QImage image = resource.value<QImage>();
+        if (!image.isNull())
+          natural = image.deviceIndependentSize();
+        else {
+          const QPixmap pixmap = resource.value<QPixmap>();
+          if (!pixmap.isNull() && pixmap.devicePixelRatio() > 0)
+            natural = QSizeF(pixmap.size()) / pixmap.devicePixelRatio();
+        }
+      }
+    }
+    if (natural.isEmpty()) {
+      const QString file = resolveAssetFile(format.name());
+      if (!file.isEmpty()) {
+        const QSize header = QImageReader(file).size();
+        if (header.isValid() &&
+            Markdown::storedImageSizeWithinBounds(header.width(),
+                                                  header.height()))
+          natural = QSizeF(header);
+      }
+    }
+    if (natural.width() > 0 && natural.height() > 0) {
+      if (hasWidth && !hasHeight)
+        height = width * natural.height() / natural.width();
+      else if (hasHeight && !hasWidth)
+        width = height * natural.width() / natural.height();
+    }
+    if (!hasWidth && !hasHeight) {
+      width = natural.width();
+      height = natural.height();
+    }
+    const bool validWidth = std::isfinite(width) && width > 0;
+    const bool validHeight = std::isfinite(height) && height > 0;
+    if (!validWidth && !validHeight)
+      return {};
+    // Display geometry only, but it feeds QRect int arithmetic: keep
+    // a crafted format's magnitude from overflowing coordinates.
+    constexpr double kMaxDisplayDimension = 1.0e6;
+    return QSizeF(validWidth ? qMin(width, kMaxDisplayDimension) : 0.0,
+                  validHeight ? qMin(height, kMaxDisplayDimension) : 0.0);
   }
 
 bool WritingPage::imageAt(const QPoint &pos, int *imagePos, QRect *rect) const {
@@ -163,30 +250,36 @@ bool WritingPage::imageAt(const QPoint &pos, int *imagePos, QRect *rect) const {
 
 bool WritingPage::nearImageHandle(const QRect &r, const QPoint &p, int &handle) {
     const int t = 8;
-    if (!r.adjusted(-t, -t, t, t).contains(p))
+    // The three handles paintEvent draws, as (center, handle) pairs.
+    // Only the right edge, bottom edge and bottom-right corner can
+    // resize: exposing left/top handles would move the opposite edge
+    // and contradict the drag direction. Hits are boxes around each
+    // center, and overlapping boxes (small images) resolve to the
+    // nearest center so a bottom drag never turns into a corner drag.
+    const struct {
+      QPoint center;
+      int handle;
+    } handles[] = {
+        {QPoint(r.right(), r.center().y()), 2},
+        {QPoint(r.center().x(), r.bottom()), 8},
+        {r.bottomRight(), 2 | 8},
+    };
+    int best = 0;
+    int bestDistance = INT_MAX;
+    for (const auto &candidate : handles) {
+      const QPoint delta = p - candidate.center;
+      if (qAbs(delta.x()) > t || qAbs(delta.y()) > t)
+        continue;
+      const int distance = delta.x() * delta.x() + delta.y() * delta.y();
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = candidate.handle;
+      }
+    }
+    if (best == 0)
       return false;
-    // Inline images are anchored at their top-left. Only the right
-    // edge, bottom edge and bottom-right corner can resize: exposing
-    // left/top handles would move the opposite edge and contradict
-    // the drag direction.
-    const int midX = r.left() + r.width() / 2;
-    const int midY = r.top() + r.height() / 2;
-    const bool rightNear = p.x() >= midX && qAbs(p.x() - r.right()) <= t;
-    const bool bottomNear = p.y() >= midY && qAbs(p.y() - r.bottom()) <= t;
-    const int bottomLeftCut = r.left() + qMin(t, r.width() / 4);
-    if (rightNear && bottomNear && p.x() >= r.left() && p.y() >= r.top()) {
-      handle = 2 | 8;
-      return true;
-    }
-    if (rightNear && p.y() >= r.top() && p.y() <= r.bottom()) {
-      handle = 2;
-      return true;
-    }
-    if (bottomNear && p.x() >= bottomLeftCut && p.x() <= r.right()) {
-      handle = 8;
-      return true;
-    }
-    return false;
+    handle = best;
+    return true;
   }
 
 bool WritingPage::tableBoundaryAt(const QPoint &pos, QTextTable **tableOut,
@@ -376,42 +469,9 @@ int WritingPage::imageAvailableWidth(const QTextBlock &block) const {
                          qMax(0.0, format.textIndent())));
 }
 
-QSizeF WritingPage::resolvedImageLogicalSize(
-    const QTextImageFormat &format, const QRect &displayRect) const {
-  QSizeF size = imageLogicalSize(format);
-  if (!std::isfinite(size.width()) || !std::isfinite(size.height()))
-    return {};
-  if (size.width() <= 0 || size.height() <= 0) {
-    const QString file = resolveAssetFile(format.name());
-    if (!file.isEmpty()) {
-      const QSize header = QImageReader(file).size();
-      // Same pre-decode bounds the fitter trusts; a bogus header cannot
-      // seed a resize base.
-      if (header.isValid() &&
-          Markdown::storedImageSizeWithinBounds(header.width(),
-                                                header.height())) {
-        if (size.width() <= 0)
-          size.setWidth(header.width());
-        if (size.height() <= 0)
-          size.setHeight(header.height());
-      }
-    }
-  }
-  if ((size.width() <= 0 || size.height() <= 0) &&
-      !displayRect.isEmpty()) {
-    const qreal zoom = imageZoomFactor();
-    const double scale = std::isfinite(zoom) && zoom > 0 ? zoom : 1.0;
-    if (size.width() <= 0)
-      size.setWidth(qMax(1.0, displayRect.width() / scale));
-    if (size.height() <= 0)
-      size.setHeight(qMax(1.0, displayRect.height() / scale));
-  }
-  return size;
-}
-
 void WritingPage::resizeImageTo(const QPoint &pos) {
   if (dragMode != ImageResize || dragImagePos < 0 ||
-      dragStartRect.width() < 1)
+      dragStartDisplaySize.width() < 1 || dragStartDisplaySize.height() < 1)
     return;
   if (dragHandle == 0)
     return;
@@ -420,58 +480,77 @@ void WritingPage::resizeImageTo(const QPoint &pos) {
   selected.setPosition(dragImagePos + 1, QTextCursor::KeepAnchor);
   if (!selected.charFormat().isImageFormat())
     return;
-  const qreal zoom = imageZoomFactor();
-  const QPointF logicalDelta = imageLogicalDelta(
-      QPointF(pos.x() - dragStartPos.x(), pos.y() - dragStartPos.y()),
-      zoom);
-  const QSizeF base = dragStartLogicalSize;
-  if (base.width() <= 0 || base.height() <= 0)
-    return;
-  double newW = base.width(), newH = base.height();
+  const qreal zoom =
+      std::isfinite(dragStartZoom) && dragStartZoom > 0 ? dragStartZoom : 1.0;
+  const QPoint delta = pos - dragStartPos;
   // Top-left anchored handles only: right (2), bottom (8), corner (2|8).
   const bool right = dragHandle & 2;
   const bool bottom = dragHandle & 8;
+  if (!right && !bottom)
+    return;
+  // Work from the display size captured at press, not from the stored
+  // logical size: when fitting caps a wide image, the stored size is
+  // larger than anything visible and would make the first pixels of
+  // the drag do nothing.
+  const double baseW = dragStartDisplaySize.width();
+  const double baseH = dragStartDisplaySize.height();
+  const double baseLogicalW = baseW / zoom;
+  const double baseLogicalH = baseH / zoom;
   const double minSize = kMinResizeImageSize;
   const double maxDim = kMaxResizeImageSize;
   const double maxPixels = Markdown::kMaxStoredImagePixels;
-  if (right && bottom) {
-    const double aspect = base.height() / base.width();
-    const double minW = qMax(minSize, minSize / aspect);
-    const double maxW = qMin(
-        maxDim, qMin(maxDim / aspect, std::sqrt(maxPixels / aspect)));
-    newW = qBound(minW, base.width() + logicalDelta.x(),
-                  qMax(minW, maxW));
-    newH = newW * aspect;
-  } else if (right) {
-    const double maxW =
-        qMin(maxDim, maxPixels / qMax(minSize, base.height()));
-    newW = qBound(minSize, base.width() + logicalDelta.x(),
-                  qMax(minSize, maxW));
-    newH = base.height();
-  } else if (bottom) {
-    const double maxH =
-        qMin(maxDim, maxPixels / qMax(minSize, base.width()));
-    newH = qBound(minSize, base.height() + logicalDelta.y(),
-                  qMax(minSize, maxH));
-    newW = base.width();
-  } else {
-    return;
-  }
   const bool fitEnabled =
       preferences().value("fitLargeImages", true).toBool();
   const int available = imageAvailableWidth(selected.block());
-  QTextImageFormat format = imageFormatForLogicalSize(
-      dragStartImageFormat, QSizeF(newW, newH), available, fitEnabled, zoom);
-  if (format == selected.charFormat()) {
-    dragLastLogicalSize = QSizeF(newW, newH);
-    return;
+  double newW = baseW, newH = baseH;
+  if (right && bottom) {
+    // Keep the displayed aspect ratio, following whichever axis the
+    // pointer moved more (in relative terms).
+    double scale = 1.0;
+    if (qAbs(delta.x()) * baseH >= qAbs(delta.y()) * baseW)
+      scale = (baseW + delta.x()) / baseW;
+    else
+      scale = (baseH + delta.y()) / baseH;
+    double minScale = qMax(minSize / baseLogicalW, minSize / baseLogicalH);
+    double maxScale = qMin(maxDim / baseLogicalW, maxDim / baseLogicalH);
+    maxScale =
+        qMin(maxScale, std::sqrt(maxPixels / (baseLogicalW * baseLogicalH)));
+    if (fitEnabled && available > 0)
+      maxScale = qMin(maxScale, double(available) / baseW);
+    minScale = qMin(minScale, maxScale);
+    scale = qBound(minScale, scale, qMax(minScale, maxScale));
+    newW = baseW * scale;
+    newH = baseH * scale;
+  } else if (right) {
+    const double logicalH = qBound(minSize, baseLogicalH, maxDim);
+    const double maxLogicalW =
+        qMin(maxDim, maxPixels / qMax(minSize, logicalH));
+    const double logicalW = qBound(minSize, (baseW + delta.x()) / zoom,
+                                  qMax(minSize, maxLogicalW));
+    newW = logicalW * zoom;
+    if (fitEnabled && available > 0)
+      newW = qMin(newW, double(available));
+  } else {
+    const double logicalW = qBound(minSize, baseLogicalW, maxDim);
+    const double maxLogicalH =
+        qMin(maxDim, maxPixels / qMax(minSize, logicalW));
+    const double logicalH = qBound(minSize, (baseH + delta.y()) / zoom,
+                                  qMax(minSize, maxLogicalH));
+    newH = logicalH * zoom;
   }
+  // Under fit the visible width is the ceiling, and the logical size
+  // committed there is exactly the visible size: no hidden larger
+  // target is stored for later to jump back to.
+  const QSizeF logical(newW / zoom, newH / zoom);
+  QTextImageFormat format = imageFormatForLogicalSize(
+      dragStartImageFormat, logical, available, fitEnabled, zoom);
+  if (format == selected.charFormat())
+    return;
   if (!imageResizeEditOpen) {
     QTextCursor(document()).beginEditBlock();
     imageResizeEditOpen = true;
   }
   selected.setCharFormat(format);
-  dragLastLogicalSize = QSizeF(newW, newH);
   selectedImage = dragImagePos;
   viewport()->update();
 }
@@ -485,12 +564,12 @@ void WritingPage::finishImageResize() {
   dragImagePos = -1;
   dragHandle = 0;
   dragStartImageFormat = QTextImageFormat();
-  dragStartLogicalSize = QSizeF();
-  dragLastLogicalSize = QSizeF();
+  dragStartDisplaySize = QSizeF();
+  dragStartZoom = 1.0;
   viewport()->setCursor(Qt::IBeamCursor);
-  // Recompute derived display state after the gesture; WantedWidth/
-  // WantedHeight already hold the user's logical target when fitting
-  // is active, so this cannot clobber the chosen stored size.
+  // Recompute derived display state after the gesture; the logical
+  // size committed by the resize already matches the visible size, so
+  // this cannot clobber the chosen stored size.
   fitLargeImages();
   viewport()->update();
 }
@@ -515,8 +594,8 @@ void WritingPage::cancelImageDrag() {
   dragImagePos = -1;
   dragHandle = 0;
   dragStartImageFormat = QTextImageFormat();
-  dragStartLogicalSize = QSizeF();
-  dragLastLogicalSize = QSizeF();
+  dragStartDisplaySize = QSizeF();
+  dragStartZoom = 1.0;
   imageDropPos = -1;
   imageDropIndicator = QRect();
   viewport()->setCursor(Qt::IBeamCursor);
@@ -1805,19 +1884,20 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
         if (nearImageHandle(rect, pos, handle)) {
           const QTextImageFormat imageFormat =
               c.charFormat().toImageFormat();
-          QSizeF logical = boundedResizeImageSize(
-              resolvedImageLogicalSize(imageFormat, rect));
-          if (logical.isEmpty())
-            logical = QSizeF(qMax(16, rect.width()),
-                             qMax(16, rect.height()));
+          QSizeF display = imageDisplaySize(imageFormat);
+          if (!(display.width() > 0) || !(display.height() > 0))
+            display = QSizeF(rect.size());
           dragMode = ImageResize;
           dragImagePos = imagePos;
           dragHandle = handle;
           dragStartPos = pos;
           dragStartRect = rect;
           dragStartImageFormat = imageFormat;
-          dragStartLogicalSize = logical;
-          dragLastLogicalSize = logical;
+          // The drag base is what is on screen now (fit and zoom
+          // included); the stored logical size may be much larger.
+          dragStartDisplaySize =
+              QSizeF(qMax(1.0, display.width()), qMax(1.0, display.height()));
+          dragStartZoom = imageZoomFactor();
           imageResizeEditOpen = false;
           imageMoveCandidate = false;
           imageDropPos = -1;

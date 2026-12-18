@@ -29,14 +29,18 @@ class WritingPage : public QTextEdit {
   // - imageDropPos is the insertion position after the source image is
   //   removed; imageDropIndicator is the viewport-space caret line drawn
   //   while dragging.
-  // - resize works from the stored/logical size and keeps the whole
-  //   gesture in one undo block (imageResizeEditOpen).
+  // - resize works from the display size captured at press (already
+  //   fitted and zoomed) and keeps the whole gesture in one undo
+  //   block (imageResizeEditOpen).
   bool imageMoveCandidate = false;
   int imageDropPos = -1;
   QRect imageDropIndicator;
   QTextImageFormat dragStartImageFormat;
-  QSizeF dragStartLogicalSize;
-  QSizeF dragLastLogicalSize;
+  // Display size and zoom captured when a resize starts: mouse
+  // deltas are display pixels applied to this base, then divided by
+  // the zoom factor for the logical size actually stored.
+  QSizeF dragStartDisplaySize;
+  qreal dragStartZoom = 1.0;
   bool imageResizeEditOpen = false;
   QTextTable *dragTable = nullptr;
   int dragColumn = 0;
@@ -100,10 +104,14 @@ class WritingPage : public QTextEdit {
 
   bool imageRectFor(int imagePos, QRect *rect) const;
   bool imageAt(const QPoint &pos, int *imagePos, QRect *rect) const;
+  // Actual displayed size of an image: the format's current width/
+  // height (already fitted and zoomed), then the document image
+  // resource's device-independent size, preserving the natural
+  // aspect when only one dimension is set. Empty when nothing is
+  // known; the caller can still fall back to cursor geometry.
+  QSizeF imageDisplaySize(const QTextImageFormat &format) const;
   static bool nearImageHandle(const QRect &r, const QPoint &p, int &handle);
   int imageAvailableWidth(const QTextBlock &block) const;
-  QSizeF resolvedImageLogicalSize(const QTextImageFormat &format,
-                                  const QRect &displayRect) const;
   bool selectedImageCursor(QTextCursor *cursor = nullptr) const;
   void updateImageMoveTarget(const QPoint &pos);
   void moveImageTo(int fromPos, int toPos);
