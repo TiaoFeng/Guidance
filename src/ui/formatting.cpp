@@ -26,8 +26,6 @@ QDialogButtonBox *Formatting::buttons(QDialog &dialog, QFormLayout *form) {
     return box;
   }
 
-QString Formatting::saveAsset(const QImage &image) { return storeImageAsset(image); }
-
 Formatting::Formatting(QTextEdit *view) : page(view) {}
 
 void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) {

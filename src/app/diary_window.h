@@ -16,6 +16,12 @@ class Diary : public QMainWindow {
   Editor *text = new Editor;
   DiaryStore store;
   QLockFile lock;
+  // Debounce delays: autosave after an edit, and layout-state
+  // saves after toolbar moves (the mouse-release path waits a
+  // little longer for the drag to settle).
+  static constexpr int kAutosaveDelayMs = 350;
+  static constexpr int kLayoutSaveDelayMs = 120;
+  static constexpr int kLayoutSaveDelayAfterReleaseMs = 150;
   QTimer timer, layoutTimer;
   bool dirty = false;
   void changed();

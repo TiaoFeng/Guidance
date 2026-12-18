@@ -9,7 +9,7 @@
 
 void Diary::changed() {
     dirty = true;
-    timer.start(350);
+    timer.start(kAutosaveDelayMs);
   }
 
 bool Diary::save() {
@@ -159,7 +159,7 @@ bool Diary::eventFilter(QObject *watched, QEvent *event) {
         for (QWidget *p = widget; p && p != this; p = p->parentWidget()) {
           if (qobject_cast<QToolBar *>(p)) {
             if (isVisible())
-              layoutTimer.start(150);
+              layoutTimer.start(kLayoutSaveDelayAfterReleaseMs);
             break;
           }
         }
@@ -294,15 +294,15 @@ Diary::Diary(const QString &dir)
     for (auto *bar : text->toolbars()) {
       connect(bar, &QToolBar::topLevelChanged, this, [this] {
         if (isVisible())
-          layoutTimer.start(120);
+          layoutTimer.start(kLayoutSaveDelayMs);
       });
       connect(bar, &QToolBar::orientationChanged, this, [this] {
         if (isVisible())
-          layoutTimer.start(120);
+          layoutTimer.start(kLayoutSaveDelayMs);
       });
       connect(bar, &QToolBar::visibilityChanged, this, [this] {
         if (isVisible())
-          layoutTimer.start(120);
+          layoutTimer.start(kLayoutSaveDelayMs);
       });
     }
     qApp->installEventFilter(this);

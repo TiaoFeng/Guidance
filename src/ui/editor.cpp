@@ -1411,7 +1411,7 @@ Editor::Editor() {
             &Editor::syncTools);
     connect(page, &QTextEdit::cursorPositionChanged, this, &Editor::syncTools);
     serializeTimer.setSingleShot(true);
-    serializeTimer.setInterval(120);
+    serializeTimer.setInterval(kSerializeDebounceMs);
     connect(&serializeTimer, &QTimer::timeout, this,
             [this] { flushPendingEdits(); });
     connect(page, &QTextEdit::textChanged, this, [this] {
@@ -1437,7 +1437,7 @@ Editor::Editor() {
     connect(&outlineTimer, &QTimer::timeout, this, &Editor::updateOutline);
     connect(page->document(), &QTextDocument::contentsChanged, this, [this] {
       if (!loading)
-        outlineTimer.start(120);
+        outlineTimer.start(kOutlineDebounceMs);
     });
     connect(outline, &QListWidget::itemClicked, this,
             [this](QListWidgetItem *item) { goToHeading(item); });
