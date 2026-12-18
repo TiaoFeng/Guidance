@@ -20,6 +20,22 @@ constexpr int Queue = QTextFormat::UserProperty + 71;
 constexpr int English = QTextFormat::UserProperty + 72;
 }
 
+// Only plain files directly under assets/ are trusted image references.
+// Anything absolute, parent-traversing or nested is rejected at the
+// document boundary so a crafted file cannot point the editor at
+// arbitrary local paths.
+inline QString safeAssetRelativePath(const QString &name) {
+  if (name.isEmpty() || name.contains(QChar('\\')))
+    return {};
+  const QString clean = QDir::cleanPath(name);
+  if (!clean.startsWith(QStringLiteral("assets/")))
+    return {};
+  const QString rest = clean.mid(7);
+  if (rest.isEmpty() || rest.contains(QChar('/')))
+    return {};
+  return clean;
+}
+
 namespace Markdown {
 inline bool code(const QTextBlock &b) {
   return b.isValid() &&
@@ -79,6 +95,28 @@ inline QList<int> widths(QTextTable *table) {
     result << (w.type() == QTextLength::FixedLength ? qRound(w.rawValue()) : 0);
   return result;
 }
+// Remove image fragments whose name is not a plain assets/ file.
+// Returns the ascending positions that were removed.
+inline QList<int> stripInvalidImages(QTextDocument *doc) {
+  QList<int> invalid;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      const auto format = frag.charFormat();
+      if (!format.isImageFormat())
+        continue;
+      if (safeAssetRelativePath(format.toImageFormat().name()).isEmpty())
+        invalid << frag.position();
+    }
+  }
+  for (int i = invalid.size() - 1; i >= 0; --i) {
+    QTextCursor cursor(doc);
+    cursor.setPosition(invalid.at(i));
+    cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+    cursor.removeSelectedText();
+  }
+  return invalid;
+}
 inline void read(QTextDocument *doc, QString source) {
   // Table layout is an optional comment; the table itself stays ordinary GFM.
   static const QRegularExpression layout(
@@ -96,11 +134,18 @@ inline void read(QTextDocument *doc, QString source) {
   doc->setMarkdown(source);
   int n = 0;
   for (auto *table : tables(doc)) {
-    auto values = sizes.at(n++).toArray();
     QList<int> w;
-    for (int i = 1; i < values.size(); ++i)
-      w << qBound(0, values.at(i).toInt(), 4000);
-    layoutTable(table, w, qBound(0, values.at(0).toInt(5), 60));
+    int padding = 5;
+    if (n < sizes.size()) {
+      const auto values = sizes.at(n).toArray();
+      if (!values.isEmpty()) {
+        padding = qBound(0, values.at(0).toInt(5), 60);
+        for (int i = 1; i < values.size(); ++i)
+          w << qBound(0, values.at(i).toInt(), 4000);
+      }
+    }
+    ++n;
+    layoutTable(table, w, padding);
   }
   static const QRegularExpression dimensions(R"(\|(\d{1,5})(?:x(\d{1,5}))?$)");
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
@@ -129,6 +174,7 @@ inline void read(QTextDocument *doc, QString source) {
       c.setCharFormat(f);
     }
   }
+  stripInvalidImages(doc);
 }
 
 inline QString span(const QTextFragment &frag) {

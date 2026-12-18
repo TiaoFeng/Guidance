@@ -108,10 +108,19 @@ inline bool read(QTextDocument *doc, const QString &html) {
   int pos = html.lastIndexOf("\n<!--Guidance:");
   if (pos < 0)
     return false;
-  auto blocks =
-      QJsonDocument::fromJson(
-          QByteArray::fromBase64(html.mid(pos + 14).chopped(3).toLatin1()))
-          .array();
+  QString encoded = html.mid(pos + 14);
+  if (encoded.endsWith("-->"))
+    encoded.chop(3);
+  // Stored metadata is proportional to the number of fragments, but a
+  // crafted clipboard payload must not be able to force unbounded work.
+  if (encoded.size() > 32 * 1024 * 1024)
+    return false;
+  const auto decoded = QByteArray::fromBase64Encoding(
+      encoded.toLatin1(),
+      QByteArray::Base64Option::AbortOnBase64DecodingErrors);
+  if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok)
+    return false;
+  auto blocks = QJsonDocument::fromJson(decoded.decoded).array();
   doc->setHtml(html.left(pos));
   for (const auto &entry : blocks) {
     auto meta = entry.toObject();
@@ -134,11 +143,13 @@ inline bool read(QTextDocument *doc, const QString &html) {
     c.setBlockFormat(f);
     for (auto run : meta["inline"].toArray()) {
       const auto range = run.toArray();
-      int start = range.at(0).toInt(), length = range.at(1).toInt();
-      if (start < 0 || length < 1 || start >= b.length() - length)
+      if (range.size() < 2)
         continue;
-      c.setPosition(b.position() + start);
-      c.setPosition(c.position() + length, QTextCursor::KeepAnchor);
+      const qint64 start = range.at(0).toInt(), length = range.at(1).toInt();
+      if (start < 0 || length < 1 || start + length > b.length() - 1)
+        continue;
+      c.setPosition(b.position() + int(start));
+      c.setPosition(c.position() + int(length), QTextCursor::KeepAnchor);
       QTextCharFormat fixed;
       fixed.setFontFixedPitch(true);
       if (range.size() >= 5) {
@@ -150,10 +161,12 @@ inline bool read(QTextDocument *doc, const QString &html) {
     }
     for (auto run : meta["images"].toArray()) {
       const auto range = run.toArray();
-      int start = range.at(0).toInt();
-      if (start < 0 || start >= b.length() - 1)
+      if (range.size() < 3)
         continue;
-      c.setPosition(b.position() + start);
+      const qint64 start = range.at(0).toInt();
+      if (start < 0 || start > b.length() - 2)
+        continue;
+      c.setPosition(b.position() + int(start));
       c.setPosition(c.position() + 1, QTextCursor::KeepAnchor);
       auto imageFormat = c.charFormat();
       if (!imageFormat.isImageFormat())
@@ -168,11 +181,13 @@ inline bool read(QTextDocument *doc, const QString &html) {
     }
     for (auto run : meta["fontQueues"].toArray()) {
       const auto range = run.toArray();
-      int start = range.at(0).toInt(), length = range.at(1).toInt();
-      if (start < 0 || length < 1 || start >= b.length() - length)
+      if (range.size() < 4)
         continue;
-      c.setPosition(b.position() + start);
-      c.setPosition(c.position() + length, QTextCursor::KeepAnchor);
+      const qint64 start = range.at(0).toInt(), length = range.at(1).toInt();
+      if (start < 0 || length < 1 || start + length > b.length() - 1)
+        continue;
+      c.setPosition(b.position() + int(start));
+      c.setPosition(c.position() + int(length), QTextCursor::KeepAnchor);
       QTextCharFormat format;
       QStringList queue;
       for (const auto &value : range.at(2).toArray())
@@ -182,6 +197,7 @@ inline bool read(QTextDocument *doc, const QString &html) {
       c.mergeCharFormat(format);
     }
   }
+  Markdown::stripInvalidImages(doc);
   doc->clearUndoRedoStacks();
   return true;
 }

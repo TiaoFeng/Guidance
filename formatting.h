@@ -1,5 +1,12 @@
 #pragma once
 #include "markdown.h"
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QImageReader>
+#include <QJsonDocument>
+#include <QSaveFile>
+#include <QSet>
+#include <functional>
 
 inline QSettings &preferences() {
   static QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "Guidance",
@@ -29,6 +36,31 @@ inline QString dataDirForLocationKey(const QString &key) {
   return QDir(QDir::homePath()).filePath(".Guidance");
 }
 
+// Write a JSON object atomically with owner-only permissions
+// where the platform supports them. Permissions are restricted
+// after opening the QSaveFile target (setting them before open
+// does not reliably apply on Unix); failure there only warns and
+// never blocks the save (e.g. Windows relies on directory ACLs).
+inline bool writeJson(const QString &filePath, const QJsonObject &object,
+                      QString *error = nullptr) {
+  const QByteArray data = QJsonDocument(object).toJson();
+  QSaveFile file(filePath);
+  if (!file.open(QIODevice::WriteOnly)) {
+    if (error)
+      *error = file.errorString();
+    return false;
+  }
+  if (!file.setPermissions(QFileDevice::ReadOwner |
+                           QFileDevice::WriteOwner))
+    qWarning("Could not restrict permissions on %s", qPrintable(filePath));
+  if (file.write(data) != data.size() || !file.commit()) {
+    if (error)
+      *error = file.errorString();
+    return false;
+  }
+  return true;
+}
+
 inline void applyInterfaceStyle(const QString &key) {
   preferences().setValue("style", key);
   preferences().sync();
@@ -43,6 +75,265 @@ inline void applyInterfaceStyle(const QString &key) {
     }
   if (auto *style = QStyleFactory::create(match.isEmpty() ? target : match))
     QApplication::setStyle(style);
+}
+
+inline QString normalizedPathSeparators(QString path) {
+  return path.replace(QChar('\\'), QChar('/'));
+}
+
+// Canonical path when the target exists (resolves links), otherwise the
+// cleaned absolute path. Separators are normalized for prefix compares.
+inline QString containmentPath(const QString &path) {
+  const QFileInfo info(path);
+  QString result = info.canonicalFilePath();
+  if (result.isEmpty())
+    result = QDir::cleanPath(info.absoluteFilePath());
+  return normalizedPathSeparators(result);
+}
+
+inline bool pathInsideDirectory(const QString &dir, const QString &path) {
+  const QString root = containmentPath(dir);
+  const QString target = containmentPath(path);
+  return target == root || target.startsWith(root + QChar('/'));
+}
+
+// Resolve a document image reference to a file that must live directly
+// under <dataDirectory>/assets. Returns {} for anything else.
+inline QString resolveAssetFile(const QString &name) {
+  const QString rel = safeAssetRelativePath(name);
+  if (rel.isEmpty())
+    return {};
+  const QString absolute = QDir(dataDirectory()).filePath(rel);
+  if (!pathInsideDirectory(QDir(dataDirectory()).filePath("assets"), absolute) ||
+      !QFileInfo(absolute).isFile())
+    return {};
+  return absolute;
+}
+
+inline constexpr int kMaxImageBytes = 32 * 1024 * 1024;
+inline constexpr qint64 kMaxImagePixels = 50'000'000;
+// Upper bound on data: images decoded per HTML paste; excess images are
+// left for stripInvalidImages() to remove.
+inline constexpr int kMaxEmbeddedDataImagesPerPaste = 20;
+
+// Decode with pre-read size checks so crafted headers cannot force
+// unbounded allocations. The global QImageReader limit set in main()
+// is a second backstop.
+inline bool decodeBoundedImage(QImageReader &reader, bool allowSvg,
+                               QImage &image) {
+  reader.setAutoTransform(true);
+  if (reader.format() == "svg" && !allowSvg)
+    return false;
+  const QSize size = reader.size();
+  if (size.isValid()) {
+    const qint64 pixels = qint64(size.width()) * size.height();
+    if (pixels < 1 || pixels > kMaxImagePixels || size.width() > 16384 ||
+        size.height() > 16384)
+      return false;
+  }
+  image = reader.read();
+  return !image.isNull();
+}
+
+inline bool decodeBoundedImageData(const QByteArray &bytes, bool allowSvg,
+                                   QImage &image) {
+  if (bytes.isEmpty() || bytes.size() > kMaxImageBytes)
+    return false;
+  QBuffer buffer;
+  buffer.setData(bytes);
+  buffer.open(QIODevice::ReadOnly);
+  QImageReader reader(&buffer);
+  return decodeBoundedImage(reader, allowSvg, image);
+}
+
+inline bool decodeBoundedImageFile(const QString &path, bool allowSvg,
+                                   QImage &image) {
+  if (QFileInfo(path).size() > kMaxImageBytes)
+    return false;
+  QImageReader reader(path);
+  return decodeBoundedImage(reader, allowSvg, image);
+}
+
+// Document resource backstop: only plain files under
+// <dataDirectory>/assets may be loaded as images, within the
+// size/pixel/decode limits. Returning an invalid QVariant for
+// everything else (including data: URIs and local files outside
+// assets/) prevents QTextDocument's default data:/file fallback
+// from loading resources the document should never reference.
+class GuidanceDocument : public QTextDocument {
+public:
+  using QTextDocument::QTextDocument;
+  QVariant loadResource(int type, const QUrl &name) override {
+    if (type != QTextDocument::ImageResource)
+      return {};
+    const QUrl resolved = baseUrl().resolved(name);
+    QString localPath;
+    if (resolved.isLocalFile())
+      localPath = resolved.toLocalFile();
+    else if (name.isRelative() && name.scheme().isEmpty())
+      localPath = QDir(dataDirectory()).filePath(name.path());
+    else
+      return {};
+    const QString rel =
+        QDir(dataDirectory()).relativeFilePath(localPath);
+    const QString file = resolveAssetFile(rel);
+    if (file.isEmpty())
+      return {};
+    QImage image;
+    return decodeBoundedImageFile(file, false, image) ? QVariant(image)
+                                                     : QVariant();
+  }
+};
+
+inline bool isAllowedExternalUrl(const QUrl &url) {
+  if (!url.isValid())
+    return false;
+  const QString scheme = url.scheme();
+  if (scheme == "mailto")
+    return !url.path().isEmpty();
+  if (scheme != "http" && scheme != "https")
+    return false;
+  return !url.host().isEmpty() && url.userName().isEmpty() &&
+         url.password().isEmpty();
+}
+
+// Resolve a document hyperlink to an openable URL. Deliberately uses
+// plain QUrl parsing, not QUrl::fromUserInput(): its path/domain
+// guessing would turn relative link targets such as "notes/book.md"
+// or bare "www.example.com" into guessed http:// requests. Only
+// explicit http/https/mailto URLs pass isAllowedExternalUrl().
+inline QUrl allowedExternalUrlFromHref(const QString &href) {
+  const QUrl url(href.trimmed());
+  if (!isAllowedExternalUrl(url))
+    return {};
+  return url;
+}
+
+inline bool openExternalUrl(const QString &href) {
+  const QUrl url = allowedExternalUrlFromHref(href);
+  if (url.isEmpty()) {
+    qWarning("Refusing to open disallowed URL in link");
+    return false;
+  }
+  return QDesktopServices::openUrl(url);
+}
+
+inline QString entryBaseNameForTitle(const QString &title) {
+  QString name = title.trimmed();
+  name.remove(QRegularExpression(QStringLiteral("^关于\\s*")));
+  name.replace(QRegularExpression(QStringLiteral(R"([/\\:*?"<>|\x00-\x1f])")),
+               "_");
+  name.remove(QRegularExpression(QStringLiteral(R"(\.+$)")));
+  name = name.trimmed();
+  while (name.startsWith('.'))
+    name.remove(0, 1);
+  if (name.size() > 80)
+    name.truncate(80);
+  name = name.trimmed();
+  static const QSet<QString> reserved = [] {
+    QSet<QString> names = {"con", "prn", "aux", "nul"};
+    for (int i = 1; i <= 9; ++i) {
+      names.insert("com" + QString::number(i));
+      names.insert("lpt" + QString::number(i));
+    }
+    return names;
+  }();
+  // Windows reserves the stem before the first dot as well, so
+  // the underscore goes before that dot: con.txt -> con_.txt,
+  // nul.tar.gz -> nul_.tar.gz. Trailing spaces/dots on the stem
+  // itself are stripped first ("con .txt" is still reserved).
+  const int dot = name.indexOf('.');
+  QString stem = (dot < 0 ? name : name.left(dot)).trimmed();
+  while (stem.endsWith('.'))
+    stem.chop(1);
+  if (reserved.contains(stem.toLower())) {
+    name = stem + "_" + (dot < 0 ? QString() : name.mid(dot));
+  }
+  return name.isEmpty() ? QStringLiteral("未命名") : name;
+}
+
+// Tracked entry files that are no longer referenced. `tracked` keeps
+// the original case of the paths as loaded from disk; `used` holds
+// case-folded paths (as in allocateEntryRelPath), so membership is
+// tested case-insensitively. Files that were never tracked (e.g.
+// created after a restored backup) are never returned here.
+inline QSet<QString> staleTrackedEntryFiles(const QSet<QString> &tracked,
+                                            const QSet<QString> &used) {
+  QSet<QString> stale;
+  for (const QString &rel : tracked)
+    if (!used.contains(rel.toCaseFolded()))
+      stale.insert(rel);
+  return stale;
+}
+
+// `used` holds case-folded relative paths so allocation stays unique
+// on case-insensitive filesystems. `unavailable` is the set of files
+// already present on disk (also case-folded by the caller, though
+// this function folds defensively): a freshly restored backup must
+// never allocate over an untracked entry file that happens to share
+// the new title's base name. Callers keep storedFile reuse separate
+// from allocation, so loaded entries can still reuse their own file.
+inline QString allocateEntryRelPath(const QString &base,
+                                    const QSet<QString> &used,
+                                    const QSet<QString> &unavailable) {
+  QSet<QString> blocked;
+  blocked.reserve(unavailable.size());
+  for (const QString &rel : unavailable)
+    blocked.insert(rel.toCaseFolded());
+  for (int n = 1;; ++n) {
+    const QString stem = n == 1 ? base : base + "-" + QString::number(n);
+    const QString rel = QStringLiteral("entries/") + stem + ".json";
+    const QString folded = rel.toCaseFolded();
+    if (!used.contains(folded) && !blocked.contains(folded))
+      return rel;
+  }
+}
+inline QString allocateEntryRelPath(const QString &base,
+                                    const QSet<QString> &used) {
+  static const QSet<QString> none;
+  return allocateEntryRelPath(base, used, none);
+}
+
+struct RecoveryAttempt {
+  bool recovered = false;
+  bool preserved = false;
+};
+
+// Recovery must succeed before the corrupt index is moved aside, so a failed
+// backup load or rebuild leaves the original diary.json in place.
+inline RecoveryAttempt recoverThenPreserve(
+    const std::function<bool()> &recover,
+    const std::function<bool()> &preserve) {
+  if (!recover())
+    return {};
+  return {true, preserve()};
+}
+
+// Move an unreadable index file to diary.corrupt-<timestamp>.json. A missing
+// index is treated as already preserved. Returns false with `error` when the
+// rename fails so callers can abort instead of overwriting the original.
+inline bool moveCorruptIndexAside(const QString &dir, const QString &indexPath,
+                                  QString *preservedPath = nullptr,
+                                  QString *error = nullptr) {
+  if (preservedPath)
+    preservedPath->clear();
+  if (!QFile::exists(indexPath))
+    return true;
+  const QString stamp =
+      QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
+  QString dest = QDir(dir).filePath("diary.corrupt-" + stamp + ".json");
+  for (int n = 1; QFile::exists(dest); ++n)
+    dest = QDir(dir).filePath(
+        QStringLiteral("diary.corrupt-%1-%2.json").arg(stamp).arg(n));
+  QFile file(indexPath);
+  if (!file.rename(dest)) {
+    if (error)
+      *error = file.errorString();
+    return false;
+  }
+  if (preservedPath)
+    *preservedPath = dest;
+  return true;
 }
 
 class Formatting {
@@ -524,9 +815,8 @@ public:
       if (path.isEmpty())
         return false;
       QImageReader reader(path);
-      reader.setAutoTransform(true);
-      auto next = reader.read();
-      if (next.isNull()) {
+      QImage next;
+      if (!decodeBoundedImage(reader, true, next)) {
         QMessageBox::warning(page, "图片", reader.errorString());
         return false;
       }
@@ -537,14 +827,23 @@ public:
       return true;
     };
     if (editing) {
-      const QUrl base = page->document()->baseUrl();
-      originalImage = QImage(base.resolved(QUrl(originalName)).toLocalFile());
-      if (originalImage.isNull())
-        originalImage = QImage(base.resolved(QUrl(name)).toLocalFile());
+      QString assetPath = resolveAssetFile(originalName);
+      if (assetPath.isEmpty())
+        assetPath = resolveAssetFile(name);
+      if (!assetPath.isEmpty())
+        decodeBoundedImageFile(assetPath, true, originalImage);
+      if (originalImage.isNull()) {
+        QMessageBox::warning(page, "图片", "图片文件不在素材目录中，无法编辑。");
+        return;
+      }
       image = originalImage;
     } else {
       if (image.isNull() && !choose())
         return;
+      if (qint64(image.width()) * image.height() > kMaxImagePixels) {
+        QMessageBox::warning(page, "图片", "图片像素尺寸过大。");
+        return;
+      }
       originalImage = image;
     }
     QDialog dialog(page);
@@ -749,3 +1048,81 @@ public:
     page->setFocus();
   }
 };
+
+// Clipboard image sources are untrusted and must never trigger a
+// network request or a local-file read. Only an existing assets/
+// file or a strictly validated data:image/*;base64 URI (byte,
+// pixel and decode limits, no SVG) is stored; every other source
+// (http/https, protocol-relative, file://, relative paths ...) is
+// rejected here and left for stripInvalidImages() to remove.
+inline QString saveEmbeddedImageSource(const QString &source) {
+  const QString src = source.trimmed();
+  if (src.isEmpty())
+    return {};
+  const QString safe = safeAssetRelativePath(src);
+  if (!safe.isEmpty())
+    return resolveAssetFile(src).isEmpty() ? QString() : safe;
+  if (!src.startsWith("data:", Qt::CaseInsensitive))
+    return {};
+  const int comma = src.indexOf(',');
+  if (comma < 0)
+    return {};
+  const QString header = src.left(comma).toLower();
+  if (!header.startsWith("data:image/") || header.contains("svg") ||
+      !header.contains(";base64"))
+    return {};
+  const QString payload = src.mid(comma + 1);
+  if (payload.size() > kMaxImageBytes / 3 * 4 + 1024)
+    return {};
+  const auto decoded = QByteArray::fromBase64Encoding(
+      payload.toLatin1(),
+      QByteArray::Base64Option::AbortOnBase64DecodingErrors);
+  if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok)
+    return {};
+  QImage image;
+  if (!decodeBoundedImageData(decoded.decoded, false, image))
+    return {};
+  return Formatting::saveAsset(image);
+}
+
+// Rewrite acceptable data: <img> sources in clipboard HTML to
+// stored assets/ files. Other <img> tags are left untouched for
+// stripInvalidImages() after insertion. At most
+// kMaxEmbeddedDataImagesPerPaste data: images are decoded; any excess
+// images are stripped after insertion to bound decoding work.
+inline QString localizeEmbeddedImagesInHtml(const QString &html) {
+  static const QRegularExpression tagRe(
+      "<img\\b[^>]*>", QRegularExpression::CaseInsensitiveOption);
+  static const QRegularExpression srcRe(
+      "\\bsrc\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
+      QRegularExpression::CaseInsensitiveOption);
+  QString result;
+  int last = 0;
+  int attempts = 0;
+  auto it = tagRe.globalMatch(html);
+  while (it.hasNext() && attempts < kMaxEmbeddedDataImagesPerPaste) {
+    const auto match = it.next();
+    const QString tag = match.captured(0);
+    const auto srcMatch = srcRe.match(tag);
+    if (!srcMatch.hasMatch())
+      continue;
+    QString src = srcMatch.captured(1);
+    if (src.isEmpty())
+      src = srcMatch.captured(2);
+    if (src.isEmpty())
+      src = srcMatch.captured(3);
+    if (!src.trimmed().startsWith("data:", Qt::CaseInsensitive))
+      continue;
+    ++attempts;
+    const QString stored = saveEmbeddedImageSource(src);
+    if (stored.isEmpty())
+      continue;
+    QString newTag = tag;
+    newTag.replace(srcMatch.capturedStart(), srcMatch.capturedLength(),
+                   "src=\"" + stored + "\"");
+    result += html.mid(last, match.capturedStart() - last) + newTag;
+    last = match.capturedEnd();
+  }
+  result += html.mid(last);
+  return result;
+}

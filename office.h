@@ -1,6 +1,7 @@
 #pragma once
 #include "formatting.h"
 #include <QSvgRenderer>
+#include <memory>
 #include <QtPrintSupport>
 
 class ElidedLineEdit : public QLineEdit {
@@ -291,14 +292,21 @@ class Office : public QWidget {
       QMessageBox::warning(this, "读取失败", file.errorString());
       return;
     }
+    if (file.size() > 16 * 1024 * 1024) {
+      QMessageBox::warning(this, "读取失败", "文件过大（超过 16 MiB）。");
+      return;
+    }
     auto content = QString::fromUtf8(file.readAll());
     auto suffix = QFileInfo(file).suffix().toLower();
     if (suffix == "txt")
       page->insertPlainText(content);
-    else if (suffix.startsWith("htm"))
+    else if (suffix.startsWith("htm")) {
       page->insertHtml(content);
+      Markdown::stripInvalidImages(page->document());
+    }
     else {
-      QTextDocument doc;
+      GuidanceDocument doc;
+      doc.setBaseUrl(page->document()->baseUrl());
       Markdown::read(&doc, content);
       page->textCursor().insertFragment(QTextDocumentFragment(&doc));
     }
@@ -311,12 +319,26 @@ class Office : public QWidget {
     if (!name.endsWith("." + type, Qt::CaseInsensitive))
       name += "." + type;
     auto *doc = page->document();
+    // Every export format goes through a clone stripped of invalid
+    // images, so no path can leak a local/remote image reference or
+    // embed a non-assets file (html/md serialization, PDF printing
+    // and ODT writing alike). Prompt on the actual fragment count.
+    std::unique_ptr<QTextDocument> cleaned(doc->clone());
+    const auto removed = Markdown::stripInvalidImages(cleaned.get());
+    if (!removed.isEmpty() &&
+        QMessageBox::question(
+            this, "导出图片",
+            QString("有 %1 张图片不在素材目录中，导出时将被移除。继续？")
+                .arg(removed.size()),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+            QMessageBox::Yes)
+      return;
     if (type == "pdf") {
       QPrinter pdf(QPrinter::HighResolution);
       pdf.setOutputFormat(QPrinter::PdfFormat);
       pdf.setPageLayout(printer.pageLayout());
       pdf.setOutputFileName(name);
-      doc->print(&pdf);
+      cleaned->print(&pdf);
       if (pdf.printerState() == QPrinter::Error || !QFileInfo::exists(name))
         QMessageBox::warning(this, "导出失败", name);
       return;
@@ -327,21 +349,26 @@ class Office : public QWidget {
       QByteArray data;
       QBuffer buffer(&data);
       QTextDocumentWriter writer(&buffer, "ODF");
-      ok = writer.write(doc) && file.write(data) == data.size();
+      ok = writer.write(cleaned.get()) && file.write(data) == data.size();
     } else if (ok) {
-      QString result = type == "md"    ? Markdown::write(doc)
-                       : type == "txt" ? doc->toPlainText()
-                                       : doc->toHtml();
+      // Serialize only the cleaned clone so invalid image names
+      // (which may contain characters that HTML-escaping would mangle,
+      // e.g. '&' or spaces) never reach the output string at all.
+      QTextDocument *exportDoc = cleaned.get();
+      QString result = type == "md"    ? Markdown::write(exportDoc)
+                       : type == "txt" ? exportDoc->toPlainText()
+                                       : exportDoc->toHtml();
       if (type == "html") {
-        for (auto b = doc->begin(); b.isValid(); b = b.next())
+        for (auto b = exportDoc->begin(); b.isValid(); b = b.next())
           for (auto i = b.begin(); !i.atEnd(); ++i) {
             auto format = i.fragment().charFormat();
             if (!format.isImageFormat())
               continue;
             auto src = format.toImageFormat().name();
-            if (!src.startsWith("assets/"))
+            const QString file = resolveAssetFile(src);
+            if (file.isEmpty())
               continue;
-            QFile imageFile(doc->baseUrl().resolved(QUrl(src)).toLocalFile());
+            QFile imageFile(file);
             if (imageFile.open(QIODevice::ReadOnly))
               result.replace("src=\"" + src + "\"",
                              "src=\"data:image/png;base64," +
@@ -1201,7 +1228,9 @@ public:
       if (setFitLargeImages)
         setFitLargeImages(on);
     });
-    auto *copyPasted = view->addAction("粘贴图片复制到素材目录");
+    auto *copyPasted = view->addAction(
+        QStringLiteral("粘贴时保存内嵌图片到素材目录（不联网，最多 %1 张）")
+            .arg(kMaxEmbeddedDataImagesPerPaste));
     copyPasted->setCheckable(true);
     copyPasted->setChecked(preferences().value("copyPastedImages", true).toBool());
     connect(copyPasted, &QAction::toggled, this, [](bool on) {

@@ -2,10 +2,6 @@
 #include "document.h"
 #include "office.h"
 #include "undohistory.h"
-#include <QEventLoop>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QSvgRenderer>
 #include <climits>
 #include <QtWidgets>
@@ -270,6 +266,10 @@ class WritingPage : public QTextEdit {
 public:
   std::function<void(QImage)> insertPicture;
   WritingPage() {
+    // GuidanceDocument confines image loading to bounded assets/
+    // files; QTextEdit's own loadResource() override was fail-open
+    // because an empty QVariant fell back to the document loader.
+    setDocument(new GuidanceDocument(this));
     setFrameShape(QFrame::NoFrame);
     setBackgroundRole(QPalette::Base);
     setAutoFillBackground(true);
@@ -345,13 +345,15 @@ public:
                              ? img.property(ImageMeta::WantedHeight).toDouble()
                              : (img.height() > 0 ? img.height() : 0);
         if (wantedW <= 0 || wantedH <= 0) {
-          QImage source(
-              doc->baseUrl().resolved(QUrl(img.name())).toLocalFile());
-          if (!source.isNull()) {
-            if (wantedW <= 0)
-              wantedW = source.width();
-            if (wantedH <= 0)
-              wantedH = source.height();
+          const QString file = resolveAssetFile(img.name());
+          if (!file.isEmpty()) {
+            const QSize size = QImageReader(file).size();
+            if (size.isValid()) {
+              if (wantedW <= 0)
+                wantedW = size.width();
+              if (wantedH <= 0)
+                wantedH = size.height();
+            }
           }
         }
         if (wantedW <= 0 || wantedH <= 0)
@@ -401,106 +403,15 @@ public:
       viewport()->update();
     }
   }
-  QString copyImageSourceToAsset(const QString &source,
-                                 const QUrl &baseUrl = {}) {
-    const QString src = source.trimmed();
-    if (src.isEmpty())
-      return {};
-    if (src.startsWith("assets/"))
-      return src;
-    QImage image;
-    if (src.startsWith("data:", Qt::CaseInsensitive)) {
-      const int comma = src.indexOf(',');
-      if (comma < 0)
-        return {};
-      image = QImage::fromData(
-          QByteArray::fromBase64(src.mid(comma + 1).toLatin1()));
-    } else {
-      QUrl url(src);
-      if (src.startsWith("//")) {
-        const QString scheme = baseUrl.isValid() && !baseUrl.scheme().isEmpty()
-                                   ? baseUrl.scheme()
-                                   : QString("https");
-        url = QUrl(scheme + ":" + src);
-      } else if (url.isRelative() && baseUrl.isValid()) {
-        url = baseUrl.resolved(url);
-      }
-      if (url.isLocalFile()) {
-        image = QImage(url.toLocalFile());
-      } else if (QFile::exists(src)) {
-        image = QImage(src);
-      } else if (url.scheme() == "http" || url.scheme() == "https") {
-        QNetworkAccessManager manager;
-        QNetworkRequest request(url);
-        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-                             QNetworkRequest::NoLessSafeRedirectPolicy);
-        request.setHeader(QNetworkRequest::UserAgentHeader,
-                          "Mozilla/5.0 Guidance");
-        QNetworkReply *reply = manager.get(request);
-        QEventLoop loop;
-        QTimer timer;
-        timer.setSingleShot(true);
-        QObject::connect(reply, &QNetworkReply::finished, &loop,
-                         &QEventLoop::quit);
-        QObject::connect(&timer, &QTimer::timeout, reply,
-                         &QNetworkReply::abort);
-        timer.start(8000);
-        if (reply->isRunning())
-          loop.exec();
-        const QByteArray bytes = reply->readAll();
-        reply->deleteLater();
-        if (!bytes.isEmpty())
-          image = QImage::fromData(bytes);
-      }
-    }
-    if (image.isNull())
-      return {};
-    return Formatting::saveAsset(image);
+  // Clipboard image sources are untrusted: never fetch them. Only
+  // an existing assets/ file or a strictly validated data: image
+  // (see saveEmbeddedImageSource) is kept; remote, protocol-relative
+  // and file:// sources return empty and are stripped after insert.
+  QString copyImageSourceToAsset(const QString &source) {
+    return saveEmbeddedImageSource(source);
   }
   QString localizeHtmlImages(const QString &html) {
-    static const QRegularExpression tagRe(
-        "<img\\b[^>]*>", QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression srcRe(
-        "\\bsrc\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
-        QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression baseRe(
-        "<base\\b[^>]*\\bhref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
-        QRegularExpression::CaseInsensitiveOption);
-    QUrl baseUrl;
-    const auto baseMatch = baseRe.match(html);
-    if (baseMatch.hasMatch()) {
-      QString href = baseMatch.captured(1);
-      if (href.isEmpty())
-        href = baseMatch.captured(2);
-      if (href.isEmpty())
-        href = baseMatch.captured(3);
-      baseUrl = QUrl(href);
-    }
-    QString result;
-    int last = 0;
-    auto it = tagRe.globalMatch(html);
-    while (it.hasNext()) {
-      const auto match = it.next();
-      const QString tag = match.captured(0);
-      const auto srcMatch = srcRe.match(tag);
-      if (!srcMatch.hasMatch())
-        continue;
-      QString src = srcMatch.captured(1);
-      if (src.isEmpty())
-        src = srcMatch.captured(2);
-      if (src.isEmpty())
-        src = srcMatch.captured(3);
-      const QString stored = copyImageSourceToAsset(src, baseUrl);
-      if (stored.isEmpty())
-        continue;
-      QString newTag = tag;
-      newTag.replace(srcMatch.capturedStart(), srcMatch.capturedLength(),
-                     "src=\"" + stored + "\"");
-      result += html.mid(last, match.capturedStart() - last) + newTag;
-      last = match.capturedEnd();
-    }
-    result += html.mid(last);
-    return result;
+    return localizeEmbeddedImagesInHtml(html);
   }
   void copyPlain() {
     auto c = textCursor();
@@ -535,29 +446,57 @@ public:
                   RichDocument::write(copy.get()).toUtf8());
     QApplication::clipboard()->setMimeData(mime);
   }
+  // Unified HTML insertion entry point for paste, drag-and-drop
+  // and Shift+Insert: size limit, font-size normalization, bounded
+  // data: image localization and invalid-image stripping all happen
+  // here so no caller can bypass cleanup with a crafted fragment.
+  bool pasteHtml(const QString &html) {
+    if (html.size() > 16 * 1024 * 1024)
+      return false;
+    auto c = textCursor();
+    const int startPos = c.hasSelection() ? c.selectionStart() : c.position();
+    QString normalized = normalizeClipboardHtml(html);
+    if (preferences().value("copyPastedImages", true).toBool())
+      normalized = localizeHtmlImages(normalized);
+    c.insertHtml(normalized);
+    const int endPos = c.position();
+    const auto removed = Markdown::stripInvalidImages(document());
+    int shift = 0;
+    for (int pos : removed)
+      if (pos >= startPos && pos < endPos)
+        ++shift;
+    c.setPosition(qMax(startPos, endPos - shift));
+    setTextCursor(c);
+    return true;
+  }
+  bool insertGuidanceRich(const QMimeData *mime) {
+    if (!mime->hasFormat("application/x-guidance-rich") ||
+        mime->data("application/x-guidance-rich").size() > 64 * 1024 * 1024)
+      return false;
+    // GuidanceDocument confines loading during parsing; RichDocument
+    // additionally strips any invalid image fragments.
+    GuidanceDocument temp;
+    temp.setBaseUrl(document()->baseUrl());
+    if (!RichDocument::read(
+            &temp, QString::fromUtf8(
+                       mime->data("application/x-guidance-rich"))))
+      return false;
+    QTextCursor c = textCursor();
+    c.insertFragment(QTextDocumentFragment(&temp));
+    setTextCursor(c);
+    return true;
+  }
   void pasteRich() {
     auto *mime = QApplication::clipboard()->mimeData();
     if (!mime)
       return;
-    if (mime->hasFormat("application/x-guidance-rich")) {
-      QTextDocument temp;
-      temp.setBaseUrl(document()->baseUrl());
-      if (RichDocument::read(
-              &temp, QString::fromUtf8(
-                         mime->data("application/x-guidance-rich")))) {
-        QTextCursor c = textCursor();
-        c.insertFragment(QTextDocumentFragment(&temp));
-        setTextCursor(c);
-        return;
-      }
-    }
+    if (mime->hasFormat("application/x-guidance-rich") &&
+        mime->data("application/x-guidance-rich").size() > 64 * 1024 * 1024)
+      return;
+    if (insertGuidanceRich(mime))
+      return;
     if (mime->hasHtml()) {
-      auto c = textCursor();
-      QString html = normalizeClipboardHtml(mime->html());
-      if (preferences().value("copyPastedImages", true).toBool())
-        html = localizeHtmlImages(html);
-      c.insertHtml(html);
-      setTextCursor(c);
+      pasteHtml(mime->html());
       return;
     }
     if (mime->hasImage() || mime->hasUrls()) {
@@ -671,9 +610,8 @@ public:
       ic.setPosition(imagePos + 1, QTextCursor::KeepAnchor);
       if (ic.charFormat().isImageFormat()) {
         const QString name = ic.charFormat().toImageFormat().name();
-        const QString filePath =
-            document()->baseUrl().resolved(QUrl(name)).toLocalFile();
-        if (QFile::exists(filePath)) {
+        const QString filePath = resolveAssetFile(name);
+        if (!filePath.isEmpty()) {
           menu.addSeparator();
           menu.addAction("打开图片", this, [filePath] {
             QDesktopServices::openUrl(QUrl::fromLocalFile(filePath));
@@ -695,35 +633,39 @@ public:
            QTextEdit::canInsertFromMimeData(data);
   }
   void insertFromMimeData(const QMimeData *data) override {
-    const bool copyAssets =
-        preferences().value("copyPastedImages", true).toBool();
     if (data->hasImage()) {
-      insertPicture(qvariant_cast<QImage>(data->imageData()));
+      if (insertPicture)
+        insertPicture(qvariant_cast<QImage>(data->imageData()));
       return;
     }
     if (data->hasUrls()) {
       bool handled = false;
       for (auto url : data->urls())
         if (url.isLocalFile()) {
-          QImage image(url.toLocalFile());
-          if (!image.isNull()) {
-            if (copyAssets) {
-              insertPicture(image);
-            } else {
-              QTextCursor c = textCursor();
-              QTextImageFormat format;
-              format.setName(url.toLocalFile());
-              format.setWidth(image.width());
-              format.setHeight(image.height());
-              c.insertImage(format);
-              setTextCursor(c);
-              fitLargeImages();
-            }
+          QImage image;
+          decodeBoundedImageFile(url.toLocalFile(), true, image);
+          if (!image.isNull() && insertPicture) {
+            // Always store a copy under assets/: embedding the dropped
+            // file's absolute path would leak local paths into saved
+            // documents and exports, and display is asset-only now.
+            insertPicture(image);
             handled = true;
           }
         }
       if (handled)
         return;
+    }
+    if (insertGuidanceRich(data))
+      return;
+    if (data->hasHtml()) {
+      pasteHtml(data->html());
+      return;
+    }
+    if (data->hasText()) {
+      auto c = textCursor();
+      c.insertText(data->text());
+      setTextCursor(c);
+      return;
     }
     QTextEdit::insertFromMimeData(data);
   }
@@ -997,14 +939,18 @@ class Editor : public QFrame {
         qBound(0, preferences().value("editorMarginPreset", 0).toInt(), 2);
     static const int defaultWidths[3] = {0, 860, 680};
     static const int defaultMargins[3] = {16, 30, 40};
-    const int width = preferences()
-                          .value(QString("marginPreset%1Width").arg(index),
-                                 defaultWidths[index])
-                          .toInt();
-    const int margin = preferences()
-                           .value(QString("marginPreset%1Margin").arg(index),
-                                  defaultMargins[index])
-                           .toInt();
+    const int width =
+        qBound(0, preferences()
+                      .value(QString("marginPreset%1Width").arg(index),
+                             defaultWidths[index])
+                      .toInt(),
+               4000);
+    const int margin =
+        qBound(0, preferences()
+                      .value(QString("marginPreset%1Margin").arg(index),
+                             defaultMargins[index])
+                      .toInt(),
+               400);
     page->setSideLayout(width, margin);
   }
   void customizeMarginPresets() {
@@ -1176,9 +1122,11 @@ class Editor : public QFrame {
       queue << preferences().value("font").toString();
     if (!queue.isEmpty())
       font.setFamilies(queue);
-    baseSize = preferences()
-                   .value("fontSize", QFontInfo(font).pointSizeF())
-                   .toDouble();
+    baseSize =
+        qBound(5.0, preferences()
+                        .value("fontSize", QFontInfo(font).pointSizeF())
+                        .toDouble(),
+               200.0);
     page->document()->setDefaultFont(font);
     zoom(preferences().value("zoom", 0).toInt());
     applyDefaultScriptFonts();
@@ -1309,6 +1257,9 @@ private:
       static const QRegularExpression bodySize("<body\\b[^>]*>");
       QString content = html;
       page->setHtml(content.replace(bodySize, "<body>"));
+      // Same boundary as Markdown::read/RichDocument::read: HTML stored by
+      // older versions may reference images outside assets/.
+      Markdown::stripInvalidImages(page->document());
     }
     spaceParagraphs();
     normalizeHeadings();
@@ -2003,7 +1954,7 @@ private:
       auto *mouse = static_cast<QMouseEvent *>(event);
       auto href = page->anchorAt(mouse->position().toPoint());
       if (mouse->modifiers() & Qt::ControlModifier && !href.isEmpty()) {
-        QDesktopServices::openUrl(QUrl::fromUserInput(href));
+        openExternalUrl(href);
         return true;
       }
     }
@@ -2213,6 +2164,10 @@ public:
       html.clear();
       edited(markdown, html);
     });
+    // Route source-mode link clicks through the same scheme allowlist;
+    // having a receiver also suppresses the vendored openUrl fallback.
+    connect(source, &QMarkdownTextEdit::urlClicked, this,
+            [](const QString &url) { openExternalUrl(url); });
     connect(mode, &QToolButton::toggled, this, [this, mode](bool raw) {
       loading = true;
       tools->setEnabled(!raw);

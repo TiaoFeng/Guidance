@@ -1,0 +1,711 @@
+// Regression tests for security boundaries. All fixtures are synthetic.
+#include "document.h"
+#include "editor.h"
+#include "formatting.h"
+#include <QApplication>
+#include <QMimeData>
+#include <QTemporaryDir>
+#include <QtTest>
+
+class SecurityTests : public QObject {
+  Q_OBJECT
+private slots:
+  void malformedRichMetadataDoesNotCrash() {
+    QTextDocument doc;
+    const QJsonArray blocks = {
+        QJsonObject{{"block", 0}, {"inline", QJsonArray{QJsonArray{0}}},
+                    {"images", QJsonArray{QJsonArray{0, "assets/x.png"}}},
+                    {"fontQueues", QJsonArray{QJsonArray{0, 1}}}},
+        QJsonObject{{"block", 0},
+                    {"inline", QJsonArray{QJsonArray{-5, 999999999}}},
+                    {"images", QJsonArray{QJsonArray{99999, "a", 0.0}}},
+                    {"fontQueues",
+                     QJsonArray{QJsonArray{0, 999999999, QJsonArray{"X"},
+                                           ""}}}}};
+    const QString html =
+        "<p>hello</p>\n<!--Guidance:" +
+        QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
+        "-->";
+    QVERIFY(RichDocument::read(&doc, html));
+    QCOMPARE(doc.toPlainText().trimmed(), QStringLiteral("hello"));
+  }
+
+  void malformedTableSizesDoNotCrash() {
+    QTextDocument doc;
+    Markdown::read(&doc, "# T\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                         "<!--guidance-tables:[[]]-->\n");
+    QCOMPARE(Markdown::tables(&doc).size(), 1);
+
+    QTextDocument empty;
+    Markdown::read(&empty, "| A |\n|---|\n| 1 |\n\n"
+                           "<!--guidance-tables:[]-->\n");
+    QCOMPARE(Markdown::tables(&empty).size(), 1);
+  }
+
+  void nonAssetImagesAreStripped() {
+    QTextDocument doc;
+    Markdown::read(&doc, "![x](/etc/passwd.png)\n\n![y](assets/ok.png)\n\n"
+                         "![z](assets/../secret.png)\n");
+    int images = 0;
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        if (it.fragment().charFormat().isImageFormat())
+          ++images;
+    QCOMPARE(images, 1);
+  }
+
+  void invalidImageNamesAreStrippedFromDocument() {
+    // Names containing '&', spaces, parent traversal or absolute
+    // paths must not survive as image fragments, whatever entry
+    // point produced them (Markdown, HTML or programmatic insert).
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    const QStringList invalid = {
+        QStringLiteral("assets/a&b-desktop/secret.png"),
+        QStringLiteral("/home/user/secret image.png"),
+        QStringLiteral("assets/../secret.png"),
+        QStringLiteral("C:\\secret.png"),
+        QStringLiteral("assets/a b/../../secret.png")};
+    for (const QString &name : invalid) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    }
+    QTextImageFormat valid;
+    valid.setName(QStringLiteral("assets/ok.png"));
+    cursor.insertImage(valid);
+    const auto removed = Markdown::stripInvalidImages(&doc);
+    QCOMPARE(removed.size(), invalid.size());
+    int images = 0;
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    QCOMPARE(images, 1);
+  }
+
+  void exportCloneDropsInvalidImagePaths() {
+    // The export path clones the document and strips invalid images
+    // before serializing; neither Markdown nor HTML output may then
+    // contain the original local paths.
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    for (const QString &name :
+         {QStringLiteral("/srv/private/a&b.png"),
+          QStringLiteral("/srv/private/has space.png")}) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    }
+    QTextImageFormat valid;
+    valid.setName(QStringLiteral("assets/ok.png"));
+    cursor.insertImage(valid);
+
+    std::unique_ptr<QTextDocument> cleaned(doc.clone());
+    Markdown::stripInvalidImages(cleaned.get());
+    const QString markdown = Markdown::write(cleaned.get());
+    QVERIFY(!markdown.contains(QStringLiteral("/srv/private")));
+    QVERIFY(markdown.contains(QStringLiteral("assets/ok.png")));
+    const QString html = cleaned->toHtml();
+    QVERIFY(!html.contains(QStringLiteral("/srv/private")));
+    QVERIFY(!html.contains(QStringLiteral("a&amp;b")));
+  }
+
+  void externalUrlPolicy() {
+    QVERIFY(isAllowedExternalUrl(QUrl("https://example.com/")));
+    QVERIFY(isAllowedExternalUrl(QUrl("http://example.com/")));
+    QVERIFY(isAllowedExternalUrl(QUrl("mailto:a@example.com")));
+    QVERIFY(!isAllowedExternalUrl(QUrl("file:///etc/passwd")));
+    QVERIFY(!isAllowedExternalUrl(QUrl("javascript:alert(1)")));
+    QVERIFY(!isAllowedExternalUrl(QUrl("ms-word:foo")));
+    QVERIFY(!isAllowedExternalUrl(QUrl("https://user:pw@example.com/")));
+  }
+
+  void externalHrefResolutionRejectsRelativeTargets() {
+    // Document hrefs are parsed with plain QUrl, never
+    // QUrl::fromUserInput(), so relative paths and bare domains
+    // must not be guessed into http:// requests.
+    const QStringList rejected = {
+        QStringLiteral("notes/book.md"), QStringLiteral("foo/bar"),
+        QStringLiteral("www.example.com"), QStringLiteral("/absolute/path"),
+        QStringLiteral("//example.com/path"),
+        QStringLiteral("file:///etc/passwd"), QStringLiteral("")};
+    for (const QString &href : rejected)
+      QVERIFY2(allowedExternalUrlFromHref(href).isEmpty(),
+               qPrintable(href));
+    QCOMPARE(allowedExternalUrlFromHref("https://example.com/x"),
+             QUrl("https://example.com/x"));
+    QCOMPARE(allowedExternalUrlFromHref("http://example.com/"),
+             QUrl("http://example.com/"));
+    QCOMPARE(allowedExternalUrlFromHref("mailto:a@example.com"),
+             QUrl("mailto:a@example.com"));
+  }
+
+  void embeddedImageSourceRejectsRemoteAndLocalPaths() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    // No source may trigger a network request or a local read
+    // outside an existing assets/ file.
+    for (const QString &src :
+         {QStringLiteral("https://example.com/a.png"),
+          QStringLiteral("http://example.com/a.png"),
+          QStringLiteral("//example.com/a.png"),
+          QStringLiteral("file:///tmp/a.png"),
+          QStringLiteral("file:///etc/passwd.png"),
+          QStringLiteral("../secret.png"),
+          QStringLiteral("/etc/passwd.png"),
+          QStringLiteral("data:image/png,not-base64-header")}) {
+      QVERIFY2(saveEmbeddedImageSource(src).isEmpty(), qPrintable(src));
+    }
+    QFile existing(QDir(dir.path()).filePath("assets/existing.png"));
+    QVERIFY(existing.open(QIODevice::WriteOnly));
+    QVERIFY(existing.write("not really a png") > 0);
+    existing.close();
+    QCOMPARE(saveEmbeddedImageSource("assets/existing.png"),
+             QStringLiteral("assets/existing.png"));
+    QVERIFY(saveEmbeddedImageSource("assets/missing.png").isEmpty());
+  }
+
+  void embeddedImageSourceAcceptsValidDataImage() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage source(16, 16, QImage::Format_ARGB32);
+    source.fill(Qt::red);
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    QVERIFY(source.save(&buffer, "PNG"));
+    const QString dataUrl = QStringLiteral("data:image/png;base64,") +
+                            QString::fromLatin1(bytes.toBase64());
+    const QString stored = saveEmbeddedImageSource(dataUrl);
+    QVERIFY(!stored.isEmpty());
+    QVERIFY(stored.startsWith(QStringLiteral("assets/")));
+    QVERIFY(!resolveAssetFile(stored).isEmpty());
+  }
+
+  void embeddedImageSourceRejectsSvgOversizedAndInvalidBase64() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    const QByteArray svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" "
+        "height=\"4\"><rect width=\"4\" height=\"4\"/></svg>";
+    QVERIFY(saveEmbeddedImageSource(
+                QStringLiteral("data:image/svg+xml;base64,") +
+                QString::fromLatin1(svg.toBase64()))
+                .isEmpty());
+    QVERIFY(saveEmbeddedImageSource(
+                QStringLiteral("data:image/png;base64,!!!not-base64!!!"))
+                .isEmpty());
+    // Forged PNG header declaring 10000x10000 pixels (> pixel cap).
+    QByteArray png("\x89PNG\r\n\x1a\n", 8);
+    auto put32 = [&png](quint32 v) {
+      png.append(char(v >> 24));
+      png.append(char(v >> 16));
+      png.append(char(v >> 8));
+      png.append(char(v));
+    };
+    put32(13);
+    png.append("IHDR");
+    put32(10000);
+    put32(10000);
+    png.append(char(8));
+    png.append(char(6));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(QByteArray(4, '\0'));
+    QVERIFY(saveEmbeddedImageSource(
+                QStringLiteral("data:image/png;base64,") +
+                QString::fromLatin1(png.toBase64()))
+                .isEmpty());
+  }
+
+  void localizeEmbeddedImagesOnlyRewritesDataImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    auto dataUrlFor = [](const QColor &color) {
+      QImage image(8, 8, QImage::Format_ARGB32);
+      image.fill(color);
+      QByteArray bytes;
+      QBuffer buffer(&bytes);
+      buffer.open(QIODevice::WriteOnly);
+      if (!image.save(&buffer, "PNG"))
+        return QString();
+      return QStringLiteral("data:image/png;base64,") +
+             QString::fromLatin1(bytes.toBase64());
+    };
+    const QString valid = dataUrlFor(QColor(Qt::blue));
+    QVERIFY(!valid.isEmpty());
+    const QString html =
+        QStringLiteral("<p>x</p><img src=\"https://example.com/a.png\">"
+                       "<img src=\"%1\">"
+                       "<img src=\"file:///tmp/a.png\">")
+            .arg(valid);
+    const QString localized = localizeEmbeddedImagesInHtml(html);
+    // The data: image is stored; remote/file images are untouched
+    // here and are removed later by stripInvalidImages().
+    QVERIFY(!localized.contains(valid));
+    QVERIFY(localized.contains(QStringLiteral("src=\"assets/")));
+    QVERIFY(localized.contains(QStringLiteral("https://example.com/a.png")));
+    QVERIFY(localized.contains(QStringLiteral("file:///tmp/a.png")));
+    // The per-paste cap bounds decoding work for oversized HTML.
+    QString many;
+    for (int i = 0; i < kMaxEmbeddedDataImagesPerPaste + 1; ++i)
+      many += QStringLiteral("<img src=\"%1\">")
+                  .arg(dataUrlFor(QColor(i, i * 3, i * 7)));
+    const QString capped = localizeEmbeddedImagesInHtml(many);
+    QCOMPARE(capped.count(QStringLiteral("data:image/png;base64,")), 1);
+  }
+
+  void guidanceDocumentOnlyLoadsAssetImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage assetImage(12, 12, QImage::Format_ARGB32);
+    assetImage.fill(Qt::green);
+    QVERIFY(assetImage.save(QDir(dir.path()).filePath("assets/ok.png"),
+                            "PNG"));
+    QImage secretImage(12, 12, QImage::Format_ARGB32);
+    secretImage.fill(Qt::red);
+    QVERIFY(
+        secretImage.save(QDir(dir.path()).filePath("secret.png"), "PNG"));
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    QVERIFY(assetImage.save(&buffer, "PNG"));
+    const QString dataUrl = QStringLiteral("data:image/png;base64,") +
+                            QString::fromLatin1(bytes.toBase64());
+
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    const QVariant loaded = doc.loadResource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("assets/ok.png")));
+    QVERIFY(loaded.isValid());
+    QVERIFY(!loaded.value<QImage>().isNull());
+    QCOMPARE(loaded.value<QImage>().size(), QSize(12, 12));
+    // Outside assets/, however it is spelled, must not load.
+    for (const QUrl &url :
+         {QUrl(QStringLiteral("secret.png")),
+          QUrl(QStringLiteral("assets/../secret.png")),
+          QUrl::fromLocalFile(QDir(dir.path()).filePath("secret.png")),
+          QUrl(QStringLiteral("file:///tmp/secret.png")),
+          QUrl(QStringLiteral("https://example.com/a.png")),
+          QUrl(QStringLiteral("//example.com/a.png")), QUrl(dataUrl)}) {
+      QVERIFY2(!doc.loadResource(QTextDocument::ImageResource, url)
+                   .isValid(),
+               qPrintable(url.toString()));
+    }
+    // Non-image resources never load through this path.
+    QVERIFY(!doc.loadResource(QTextDocument::HtmlResource,
+                               QUrl(QStringLiteral("assets/ok.png")))
+                 .isValid());
+    // The public resource() path must not fall back to Qt's data:/file loader.
+    QVERIFY(doc.resource(QTextDocument::ImageResource,
+                         QUrl(QStringLiteral("assets/ok.png")))
+                .isValid());
+    for (const QUrl &url :
+         {QUrl(QStringLiteral("secret.png")),
+          QUrl::fromLocalFile(QDir(dir.path()).filePath("secret.png")),
+          QUrl(dataUrl)}) {
+      QVERIFY2(!doc.resource(QTextDocument::ImageResource, url).isValid(),
+               qPrintable(url.toString()));
+    }
+  }
+
+  void htmlRemoteAndFileImagesAreStrippedFromDocument() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::blue);
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    QVERIFY(image.save(&buffer, "PNG"));
+    const QString dataUrl = QStringLiteral("data:image/png;base64,") +
+                            QString::fromLatin1(bytes.toBase64());
+    const QString html =
+        QStringLiteral("<p>hi</p>"
+                       "<img src=\"https://example.com/a.png\">"
+                       "<img src=\"http://example.com/b.png\">"
+                       "<img src=\"//example.com/c.png\">"
+                       "<img src=\"file:///tmp/secret.png\">"
+                       "<img src=\"%1\">")
+            .arg(dataUrl);
+    auto imageCount = [](QTextDocument *document) {
+      int count = 0;
+      for (auto b = document->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            ++count;
+      return count;
+    };
+    // Raw insertion (no localization): every image is invalid,
+    // including the data: one, and all are stripped.
+    GuidanceDocument raw;
+    raw.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QTextCursor rawCursor(&raw);
+    rawCursor.insertHtml(html);
+    Markdown::stripInvalidImages(&raw);
+    QCOMPARE(imageCount(&raw), 0);
+    QVERIFY(raw.toPlainText().contains(QStringLiteral("hi")));
+    // Unified paste pipeline: localize data: first, then insert
+    // and strip. Only the localized assets/ image survives.
+    GuidanceDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(dir.path() + "/"));
+    QTextCursor cursor(&doc);
+    cursor.insertHtml(localizeEmbeddedImagesInHtml(html));
+    Markdown::stripInvalidImages(&doc);
+    QCOMPARE(imageCount(&doc), 1);
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (format.isImageFormat())
+          QVERIFY(format.toImageFormat()
+                      .name()
+                      .startsWith(QStringLiteral("assets/")));
+      }
+  }
+
+  void writingPageInsertFromMimeDataStripsDisallowedImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage good(8, 8, QImage::Format_ARGB32);
+    good.fill(Qt::green);
+    QVERIFY(good.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    QImage secret(8, 8, QImage::Format_ARGB32);
+    secret.fill(Qt::red);
+    QVERIFY(secret.save(QDir(dir.path()).filePath("secret.png"), "PNG"));
+
+    WritingPage page;
+    QVERIFY(dynamic_cast<GuidanceDocument *>(page.document()));
+    QMimeData mime;
+    mime.setHtml(QStringLiteral(
+        "<p>hello</p>"
+        "<img src=\"https://example.com/a.png\">"
+        "<img src=\"file:///tmp/secret.png\">"
+        "<img src=\"assets/../secret.png\">"
+        "<img src=\"assets/ok.png\">"));
+    page.insertFromMimeData(&mime);
+
+    int images = 0;
+    for (auto b = page.document()->begin(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    }
+    QCOMPARE(images, 1);
+    QVERIFY(page.toPlainText().contains(QStringLiteral("hello")));
+    QVERIFY(!page.document()
+                 ->resource(QTextDocument::ImageResource,
+                            QUrl::fromLocalFile(
+                                QDir(dir.path()).filePath("secret.png")))
+                 .isValid());
+  }
+
+  void recoveryPreservesIndexOnlyAfterSuccess() {
+    QStringList calls;
+    const auto failed = recoverThenPreserve(
+        [&] {
+          calls << QStringLiteral("recover");
+          return false;
+        },
+        [&] {
+          calls << QStringLiteral("preserve");
+          return true;
+        });
+    QVERIFY(!failed.recovered);
+    QVERIFY(!failed.preserved);
+    QCOMPARE(calls, QStringList{QStringLiteral("recover")});
+
+    calls.clear();
+    const auto succeeded = recoverThenPreserve(
+        [&] {
+          calls << QStringLiteral("recover");
+          return true;
+        },
+        [&] {
+          calls << QStringLiteral("preserve");
+          return true;
+        });
+    QVERIFY(succeeded.recovered);
+    QVERIFY(succeeded.preserved);
+    QCOMPARE(calls, QStringList({QStringLiteral("recover"),
+                                 QStringLiteral("preserve")}));
+
+    calls.clear();
+    const auto preserveFailed = recoverThenPreserve(
+        [&] {
+          calls << QStringLiteral("recover");
+          return true;
+        },
+        [&] {
+          calls << QStringLiteral("preserve");
+          return false;
+        });
+    QVERIFY(preserveFailed.recovered);
+    QVERIFY(!preserveFailed.preserved);
+    QCOMPARE(calls, QStringList({QStringLiteral("recover"),
+                                 QStringLiteral("preserve")}));
+  }
+
+  void moveCorruptIndexAsideKeepsContent() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString indexPath = QDir(dir.path()).filePath("diary.json");
+    QString dest = QStringLiteral("unchanged");
+    QVERIFY(moveCorruptIndexAside(dir.path(), indexPath, &dest));
+    QVERIFY(dest.isEmpty());
+
+    QFile original(indexPath);
+    QVERIFY(original.open(QIODevice::WriteOnly));
+    const QByteArray content = QByteArrayLiteral("{\"format\":2}");
+    QCOMPARE(original.write(content), qint64(content.size()));
+    original.close();
+
+    QString error;
+    QVERIFY2(moveCorruptIndexAside(dir.path(), indexPath, &dest, &error),
+             qPrintable(error));
+    QVERIFY(!QFile::exists(indexPath));
+    QVERIFY(dest.startsWith(QDir(dir.path()).filePath("diary.corrupt-")));
+    QVERIFY(dest.endsWith(QStringLiteral(".json")));
+    QFile preserved(dest);
+    QVERIFY(preserved.open(QIODevice::ReadOnly));
+    QCOMPARE(preserved.readAll(), content);
+    preserved.close();
+
+    dest = QStringLiteral("stale");
+    QVERIFY(moveCorruptIndexAside(dir.path(), indexPath, &dest));
+    QVERIFY(dest.isEmpty());
+  }
+
+  void trackedEntryCleanupOnlyRemovesTrackedStaleFiles() {
+    const QSet<QString> tracked{QStringLiteral("entries/A.json"),
+                                QStringLiteral("entries/B.json"),
+                                QStringLiteral("entries/c.json")};
+    // entries/E.json exists on disk but was never tracked (created
+    // after a restored backup): it is not part of `tracked`, so the
+    // cleanup rule can never select it for deletion.
+    const QSet<QString> used{QStringLiteral("entries/a.json")};
+    QCOMPARE(staleTrackedEntryFiles(tracked, used),
+             QSet<QString>({QStringLiteral("entries/B.json"),
+                            QStringLiteral("entries/c.json")}));
+    QCOMPARE(staleTrackedEntryFiles(tracked, {}), tracked);
+    QCOMPARE(staleTrackedEntryFiles(
+                 tracked,
+                 QSet<QString>{QStringLiteral("entries/a.json"),
+                               QStringLiteral("entries/b.json"),
+                               QStringLiteral("entries/c.json")}),
+             QSet<QString>());
+  }
+
+  void entryFilenames() {
+    QCOMPARE(entryBaseNameForTitle("关于 Foto"), QStringLiteral("Foto"));
+    QCOMPARE(entryBaseNameForTitle("关于 CON"), QStringLiteral("CON_"));
+    // The underscore rewrites the stem before the first dot, not
+    // the end of the name: con.txt_ would still be reserved.
+    QCOMPARE(entryBaseNameForTitle("关于 con.txt"),
+             QStringLiteral("con_.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 CON.txt"),
+             QStringLiteral("CON_.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 NUL.tar.gz"),
+             QStringLiteral("NUL_.tar.gz"));
+    QCOMPARE(entryBaseNameForTitle("关于 COM1"), QStringLiteral("COM1_"));
+    QCOMPARE(entryBaseNameForTitle("关于 lpt9.txt"),
+             QStringLiteral("lpt9_.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 aux.tar.gz"),
+             QStringLiteral("aux_.tar.gz"));
+    // Trailing dot/space titles are trimmed, then still reserved.
+    QCOMPARE(entryBaseNameForTitle("关于 con."), QStringLiteral("con_"));
+    QCOMPARE(entryBaseNameForTitle("关于 con "), QStringLiteral("con_"));
+    QCOMPARE(entryBaseNameForTitle("关于 con .txt"),
+             QStringLiteral("con_.txt"));
+    // Near-reserved names are untouched.
+    QCOMPARE(entryBaseNameForTitle("关于 console.txt"),
+             QStringLiteral("console.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 con2.txt"),
+             QStringLiteral("con2.txt"));
+    QCOMPARE(entryBaseNameForTitle("关于 com10"), QStringLiteral("com10"));
+    QSet<QString> used{QStringLiteral("entries/foto.json")};
+    QCOMPARE(allocateEntryRelPath("Foto", used),
+             QStringLiteral("entries/Foto-2.json"));
+  }
+
+  void allocateEntryRelPathAvoidsOnDiskUntrackedFiles() {
+    const QSet<QString> used;
+    // A file left on disk after a restored backup must not be
+    // overwritten by a newly allocated entry with the same base.
+    const QSet<QString> onDisk{QStringLiteral("entries/foto.json")};
+    QCOMPARE(allocateEntryRelPath("Foto", used, onDisk),
+             QStringLiteral("entries/Foto-2.json"));
+    // Case-insensitive filesystems: folding applies to the disk set
+    // even when the caller did not pre-fold it.
+    const QSet<QString> onDiskUpper{QStringLiteral("entries/FOTO.JSON")};
+    QCOMPARE(allocateEntryRelPath("Foto", used, onDiskUpper),
+             QStringLiteral("entries/Foto-2.json"));
+    // Both the in-memory used set and the disk set are avoided.
+    const QSet<QString> used2{QStringLiteral("entries/foto-2.json")};
+    QCOMPARE(allocateEntryRelPath("Foto", used2, onDisk),
+             QStringLiteral("entries/Foto-3.json"));
+  }
+
+  void writeJsonRestrictsPermissionsOnUnix() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString filePath = QDir(dir.path()).filePath("diary.json");
+    const QJsonObject object{{"format", 2}, {"about", QJsonArray()}};
+    QString error;
+    QVERIFY2(writeJson(filePath, object, &error), qPrintable(error));
+    QFile file(filePath);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QJsonDocument parsed = QJsonDocument::fromJson(file.readAll());
+    QVERIFY(parsed.isObject());
+    QCOMPARE(parsed.object()["format"].toInt(), 2);
+    file.close();
+#if defined(Q_OS_UNIX)
+    const auto permissions = QFileInfo(filePath).permissions();
+    QVERIFY(permissions & QFileDevice::ReadOwner);
+    QVERIFY(permissions & QFileDevice::WriteOwner);
+    const int groupOther = int(permissions &
+                               (QFileDevice::ReadGroup |
+                                QFileDevice::WriteGroup |
+                                QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                QFileDevice::WriteOther |
+                                QFileDevice::ExeOther));
+    QCOMPARE(groupOther, 0);
+#else
+    QSKIP("POSIX permission bits are not available on this platform");
+#endif
+  }
+
+  void writeJsonReportsErrors() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QString error;
+    QVERIFY(!writeJson(QDir(dir.path()).filePath("missing/out.json"),
+                       QJsonObject{{"format", 2}}, &error));
+    QVERIFY(!error.isEmpty());
+  }
+
+  void pathContainment() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(pathInsideDirectory(dir.path(), dir.filePath("a/b.txt")));
+    QVERIFY(!pathInsideDirectory(dir.path(), dir.filePath("../outside.txt")));
+    QVERIFY(!pathInsideDirectory(dir.path(), QStringLiteral("/etc/passwd")));
+    QCOMPARE(safeAssetRelativePath("assets/../secret.png"), QString());
+    QCOMPARE(safeAssetRelativePath("assets/ok.png"),
+             QStringLiteral("assets/ok.png"));
+    QCOMPARE(safeAssetRelativePath("/tmp/ok.png"), QString());
+  }
+
+  void boundedDecodeRejectsOversizedHeader() {
+    // Minimal PNG with a forged IHDR declaring 10000x10000 pixels.
+    QByteArray png("\x89PNG\r\n\x1a\n", 8);
+    auto put32 = [&png](quint32 v) {
+      png.append(char(v >> 24));
+      png.append(char(v >> 16));
+      png.append(char(v >> 8));
+      png.append(char(v));
+    };
+    put32(13);
+    png.append("IHDR");
+    put32(10000);
+    put32(10000);
+    png.append(char(8));
+    png.append(char(6));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(char(0));
+    png.append(QByteArray(4, '\0')); // CRC not reached before size check.
+    QImage image;
+    QVERIFY(!decodeBoundedImageData(png, false, image));
+  }
+
+  void boundedDecodeAcceptsValidPng() {
+    QImage source(16, 16, QImage::Format_ARGB32);
+    source.fill(Qt::red);
+    QBuffer buffer;
+    buffer.open(QIODevice::WriteOnly);
+    QVERIFY(source.save(&buffer, "PNG"));
+    QImage decoded;
+    QVERIFY(decodeBoundedImageData(buffer.data(), false, decoded));
+    QCOMPARE(decoded.size(), QSize(16, 16));
+  }
+};
+
+int main(int argc, char **argv) {
+  // Platform is chosen by the environment (offscreen on headless CI,
+  // native elsewhere); forcing offscreen here breaks when the plugin
+  // is not deployed next to the test binary.
+  QApplication app(argc, argv);
+  SecurityTests tests;
+  return QTest::qExec(&tests, argc, argv);
+}
+#include "security_tests.moc"
