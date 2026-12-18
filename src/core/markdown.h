@@ -1,6 +1,7 @@
 #pragma once
 #include "monometrics.h"
 #include <cmath>
+#include <QBrush>
 #include <QList>
 #include <QSet>
 #include <QString>
@@ -102,8 +103,13 @@ inline bool storedImageSizeWithinBounds(double width, double height) {
 // the properties are cleared either way so derived display state
 // never reaches a saved or exported document.
 void restoreImageSizes(QTextDocument *doc);
+// Lay out one table (header row, solid borders, cell padding,
+// column constraints). The border brush is supplied by the UI
+// caller from its palette; core reads no application palette,
+// so the default is a plain gray for headless/test use.
 void layoutTable(QTextTable *table, const QList<int> &widths,
-                        int padding);
+                        int padding,
+                        const QBrush &borderBrush = QBrush(Qt::gray));
 QList<int> widths(QTextTable *table);
 // Widths as they must be written back to storage: the original
 // widths when recorded for this column count (fixed columns at

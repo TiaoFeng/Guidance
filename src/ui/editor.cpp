@@ -1024,7 +1024,7 @@ void Editor::extraTools(QToolBar *bar) {
           if (page->document()->textWidth() > 1)
             widths = Markdown::fitTableWidths(
                 widths, qRound(page->document()->textWidth()));
-          Markdown::layoutTable(t, widths, padding);
+          Markdown::layoutTable(t, widths, padding, page->palette().mid());
         }
         c.endEditBlock();
         page->setFocus();

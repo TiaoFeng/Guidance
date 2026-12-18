@@ -1,10 +1,8 @@
 #include "preferences.h"
-#include <QApplication>
 #include <QFontDatabase>
 #include <QFontInfo>
 #include <QJsonDocument>
 #include <QSaveFile>
-#include <QStyleFactory>
 
 
 namespace MonoMetrics {
@@ -29,9 +27,8 @@ QFont codeFontFor(const QTextCharFormat &format,
     const double fixedSize =
         QFontInfo(QFontDatabase::systemFont(QFontDatabase::FixedFont))
             .pointSizeF();
-    font.setPointSizeF(fixedSize > 0 ? fixedSize
-                                     : QFontInfo(QApplication::font())
-                                           .pointSizeF());
+    if (fixedSize > 0)
+      font.setPointSizeF(fixedSize);
   }
   if (format.hasProperty(QTextFormat::FontWeight))
     font.setWeight(QFont::Weight(format.fontWeight()));
@@ -88,20 +85,4 @@ bool writeJson(const QString &filePath, const QJsonObject &object,
     return false;
   }
   return true;
-}
-
-void applyInterfaceStyle(const QString &key) {
-  preferences().setValue("style", key);
-  preferences().sync();
-  const QString target = key.isEmpty() ? systemStyleName() : key;
-  if (target.isEmpty())
-    return;
-  QString match;
-  for (const QString &candidate : QStyleFactory::keys())
-    if (candidate.compare(target, Qt::CaseInsensitive) == 0) {
-      match = candidate;
-      break;
-    }
-  if (auto *style = QStyleFactory::create(match.isEmpty() ? target : match))
-    QApplication::setStyle(style);
 }

@@ -14,6 +14,22 @@
 #include <QtWidgets>
 #include <memory>
 
+void applyInterfaceStyle(const QString &key) {
+    preferences().setValue("style", key);
+    preferences().sync();
+    const QString target = key.isEmpty() ? systemStyleName() : key;
+    if (target.isEmpty())
+      return;
+    QString match;
+    for (const QString &candidate : QStyleFactory::keys())
+      if (candidate.compare(target, Qt::CaseInsensitive) == 0) {
+        match = candidate;
+        break;
+      }
+    if (auto *style = QStyleFactory::create(match.isEmpty() ? target : match))
+      QApplication::setStyle(style);
+  }
+
 void ElidedLineEdit::paintEvent(QPaintEvent *event) {
     if (hasFocus()) {
       QLineEdit::paintEvent(event);

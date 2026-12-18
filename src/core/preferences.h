@@ -29,5 +29,6 @@ QString dataDirForLocationKey(const QString &key);
 bool writeJson(const QString &filePath, const QJsonObject &object,
                       QString *error = nullptr);
 
-void applyInterfaceStyle(const QString &key);
+// Interface-style selection is UI behavior and lives in
+// src/ui/office.cpp; core keeps only the preference storage.
 

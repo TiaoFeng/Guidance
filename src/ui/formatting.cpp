@@ -692,7 +692,9 @@ bool Formatting::applyTableChoice(QTextCursor &cursor, QTextTable *table,
     // originals before the table is laid out with them.
     Markdown::setOriginalConstraints(
         table, Markdown::constraintsFromWidths(widths, table->columns()));
-    Markdown::layoutTable(table, widths, padding);
+    // Static helper: no page widget, so the application palette.
+    Markdown::layoutTable(table, widths, padding,
+                          QApplication::palette().mid());
     cursor.endEditBlock();
     return true;
   }
@@ -762,7 +764,8 @@ void Formatting::table() {
       // originals before the table is laid out with them.
       Markdown::setOriginalConstraints(
           table, Markdown::constraintsFromWidths(widths, table->columns()));
-      Markdown::layoutTable(table, widths, padding->value());
+      Markdown::layoutTable(table, widths, padding->value(),
+                            page->palette().mid());
       cursor.endEditBlock();
     }
     page->setTextCursor(table->cellAt(0, 0).firstCursorPosition());

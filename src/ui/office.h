@@ -12,6 +12,12 @@
 class QTextEdit;
 class Formatting;
 
+// Apply the persisted interface style (empty key = the system
+// style recorded in systemStyleName()). UI-layer behavior:
+// defined in office.cpp so core never depends on QApplication
+// or QStyleFactory.
+void applyInterfaceStyle(const QString &key);
+
 
 class ElidedLineEdit : public QLineEdit {
 public:

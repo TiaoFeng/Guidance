@@ -1,5 +1,5 @@
 #include "undohistory.h"
-#include <QtWidgets>
+#include <QTextDocument>
 
 #define private public
 #include <QtGui/private/qtextdocument_p.h>
