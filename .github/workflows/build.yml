@@ -113,6 +113,8 @@ jobs:
           # ships no fonts, so QFontInfo::pixelSize() would be -1 and the
           # mono-spacing tests could not measure anything.
           QT_QPA_FONTDIR: C:\Windows\Fonts
+          # Fail instead of silently skipping symlink coverage.
+          GUIDANCE_REQUIRE_SYMLINK_TESTS: "1"
           # Qt 6.10's plain test logger sends output to OutputDebugStringA
           # on Windows unless stderr logging is forced, which would hide
           # every PASS/FAIL line from ctest.

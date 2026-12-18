@@ -90,6 +90,20 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 当前基线为 115 个槽中 105 通过、10 跳过
 （另含每套件 `initTestCase`/`cleanupTestCase`）。
 
+符号链接用例默认在无权限环境中跳过。CI 设置
+`GUIDANCE_REQUIRE_SYMLINK_TESTS=1`，此时创建失败会直接 `QFAIL`，
+不再静默跳过。Windows 本地需要完整覆盖符号链接用例时，先用普通
+权限编译，再以管理员身份打开终端并只运行测试：
+
+```powershell
+$env:GUIDANCE_REQUIRE_SYMLINK_TESTS = "1"
+ctest --test-dir build --output-on-failure
+```
+
+不要以管理员身份运行 CMake 构建、编辑器或长期开发终端。若终端
+没有管理员权限，严格模式会在创建符号链接处明确失败并提示所需
+权限。
+
 ## 分支模型
 
 - `main`：上游镜像，不直接开发、不合入（保持原样）。

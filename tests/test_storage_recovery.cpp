@@ -847,8 +847,7 @@ private slots:
     // (a) Symlinked index: load refuses, backup refuses.
     const QString realIndex = QDir(dir.path()).filePath("real.json");
     QVERIFY(QFile::rename(indexPath, realIndex));
-    if (!createSymlinkFile(realIndex, indexPath))
-      QSKIP("cannot create symlinks on this platform");
+    CREATE_SYMLINK_OR_SKIP(realIndex, indexPath, false);
     QVERIFY(QFileInfo(indexPath).isSymLink());
     {
       DiaryStore fresh(dir.path());
@@ -870,8 +869,7 @@ private slots:
     const QString movedEntry = QDir(entriesDir).filePath("outside.json");
     QVERIFY(QFile::rename(movedEntry, outsideEntry));
     QVERIFY(QFile::remove(entryFile));
-    if (!createSymlinkFile(outsideEntry, entryFile))
-      QSKIP("cannot create symlinks on this platform");
+    CREATE_SYMLINK_OR_SKIP(outsideEntry, entryFile, false);
     {
       DiaryStore fresh(dir.path());
       QTreeWidget freshTree;
@@ -886,8 +884,8 @@ private slots:
     QTemporaryDir outsideDir;
     QVERIFY(outsideDir.isValid());
     QVERIFY(QDir(entriesDir).removeRecursively());
-    if (!createSymlinkFile(outsideDir.path(), entriesDir, true))
-      QSKIP("cannot create symlinks on this platform");
+    CREATE_SYMLINK_OR_SKIP(outsideDir.path(), entriesDir, true);
+    SymlinkCleanup entriesCleanup(entriesDir, true);
     {
       DiaryStore fresh(dir.path());
       QTreeWidget freshTree;
@@ -900,7 +898,7 @@ private slots:
                   .isEmpty());
       QVERIFY(!fresh.rebuildFromEntries(freshTree.invisibleRootItem()));
     }
-    QVERIFY(QFile::remove(entriesDir));
+    QVERIFY(entriesCleanup.removeNow());
 
     // (d) Rebuild with a symlinked entry file among real ones fails
     // outright; without the link the normal rebuild succeeds.
@@ -909,9 +907,8 @@ private slots:
                            QStringLiteral("one")));
     QVERIFY(writeEntryFile(dir.path(), "two.json",
                            QStringLiteral("two")));
-    if (!createSymlinkFile(outsideEntry,
-                           QDir(entriesDir).filePath("link.json")))
-      QSKIP("cannot create symlinks on this platform");
+    CREATE_SYMLINK_OR_SKIP(outsideEntry,
+                           QDir(entriesDir).filePath("link.json"), false);
     {
       DiaryStore fresh(dir.path());
       QTreeWidget freshTree;
@@ -930,8 +927,8 @@ private slots:
     QVERIFY(linkParent.isValid());
     const QString dataLink =
         QDir(linkParent.path()).filePath("data-link");
-    if (!createSymlinkFile(realDir.path(), dataLink, true))
-      QSKIP("cannot create symlinks on this platform");
+    CREATE_SYMLINK_OR_SKIP(realDir.path(), dataLink, true);
+    SymlinkCleanup dataLinkCleanup(dataLink, true);
     {
       DiaryStore linked(dataLink);
       QTreeWidget linkedTree;
@@ -955,7 +952,8 @@ private slots:
       QVERIFY(QDir(realEntries).removeRecursively());
       QTemporaryDir outside2;
       QVERIFY(outside2.isValid());
-      QVERIFY(createSymlinkFile(outside2.path(), realEntries, true));
+      CREATE_SYMLINK_OR_SKIP(outside2.path(), realEntries, true);
+      SymlinkCleanup realEntriesCleanup(realEntries, true);
       DiaryStore linked(dataLink);
       QTreeWidget blockedTree;
       DiaryStore::createEntry(blockedTree.invisibleRootItem(),
@@ -965,7 +963,9 @@ private slots:
       QVERIFY(QDir(outside2.path())
                   .entryList(QStringList() << "*.json", QDir::Files)
                   .isEmpty());
+      QVERIFY(realEntriesCleanup.removeNow());
     }
+    QVERIFY(dataLinkCleanup.removeNow());
   }
 
 };

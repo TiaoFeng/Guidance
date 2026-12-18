@@ -104,9 +104,9 @@ private slots:
                             {"body", QStringLiteral("assets/victim.png")}};
     QString error;
     QVERIFY2(writeJson(target, entry, &error), qPrintable(error));
-    if (!createSymlinkFile(target,
-                           QDir(dir.path()).filePath("entries/link.json")))
-      QSKIP("cannot create symlinks on this platform");
+    CREATE_SYMLINK_OR_SKIP(target,
+                           QDir(dir.path()).filePath("entries/link.json"),
+                           false);
     QVERIFY(QFileInfo(QDir(dir.path()).filePath("entries/link.json"))
                 .isSymLink());
     QVERIFY(writeAssetFile(dir.path(), "victim.png"));
@@ -128,8 +128,7 @@ private slots:
     target.close();
     QVERIFY(QDir(dir.path()).mkpath("assets"));
     const QString linkPath = QDir(dir.path()).filePath("assets/link.png");
-    if (!createSymlinkFile(precious, linkPath))
-      QSKIP("cannot create symlinks on this platform");
+    CREATE_SYMLINK_OR_SKIP(precious, linkPath, false);
     QVERIFY(QFileInfo(linkPath).isSymLink());
     QVERIFY(writeEntryFile(dir.path(), "a.json", QString()));
     QVERIFY(writeAssetFile(dir.path(), "stale.png"));
@@ -254,6 +253,8 @@ private slots:
     }
     const QString linkPath = QDir(dir.path()).filePath("assets/link.png");
     const bool linked = createSymlinkFile(secretPath, linkPath);
+    if (!linked)
+      SYMLINK_STRICT_FAIL();
 
     QTextDocument doc;
     QTextCursor cursor(&doc);
@@ -640,9 +641,9 @@ private slots:
       QVERIFY(outside.open(QIODevice::WriteOnly));
       QVERIFY(outside.write("{}") > 0);
     }
-    if (!createSymlinkFile(target,
-                             QDir(dir.path()).filePath("entries/link.json")))
-      QSKIP("cannot create symlinks on this platform");
+    CREATE_SYMLINK_OR_SKIP(target,
+                           QDir(dir.path()).filePath("entries/link.json"),
+                           false);
     QVERIFY(writeAssetFile(dir.path(), "victim.png"));
     const QSet<QString> skip{QStringLiteral("entries/loaded.json")};
     QVERIFY(!removeUnreferencedAssets(dir.path(), {}, true, {}, skip));
