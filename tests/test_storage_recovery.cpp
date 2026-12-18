@@ -968,6 +968,58 @@ private slots:
     QVERIFY(dataLinkCleanup.removeNow());
   }
 
+
+  void diaryStoreRefusesOversizedEntryOnWrite() {
+    // Entry body of control characters: each one expands to a
+    // six-byte JSON escape, so the normalized entry passes the
+    // 64 MiB cap with a much smaller in-memory body. The save
+    // must refuse before anything reaches disk.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    DiaryStore::createEntry(
+        root, QStringLiteral("Huge"),
+        QString(12 * 1024 * 1024, QChar(0x01)));
+    QString error;
+    QVERIFY(!store.save(root, nullptr, &error));
+    QVERIFY2(error.contains(QStringLiteral("上限")), qPrintable(error));
+    QVERIFY(!QFile::exists(store.indexPath()));
+    QVERIFY(QDir(QDir(dir.path()).filePath("entries"))
+                .entryList(QStringList() << "*.json", QDir::Files)
+                .isEmpty());
+    QCOMPARE(store.cachedEntryCount(), 0);
+  }
+
+
+  void diaryStoreRefusesOversizedIndexOnWrite() {
+    // Index: 1000 entries sharing one long title string (shared
+    // QString data, so the items themselves stay cheap) put the
+    // serialized index itself over the cap while every single
+    // entry file stays far below it. The index must not be
+    // written at all.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    const QString longTitle(80000, QChar('t'));
+    // Plain items, not Entry: Entry derives a pronunciation key
+    // through ICU for every title, which is exactly the cost
+    // this fixture must avoid at 1000 x 80000 characters.
+    for (int i = 0; i < 1000; ++i) {
+      auto *item = new QTreeWidgetItem(root);
+      item->setText(0, longTitle);
+      item->setData(0, Body, QStringLiteral("body"));
+    }
+    QString error;
+    QVERIFY(!store.save(root, nullptr, &error));
+    QVERIFY2(error.contains(QStringLiteral("索引")), qPrintable(error));
+    QVERIFY2(error.contains(QStringLiteral("上限")), qPrintable(error));
+    QVERIFY(!QFile::exists(store.indexPath()));
+  }
+
 };
 
 QObject *createStorageRecoveryTests() { return new StorageRecoveryTests; }

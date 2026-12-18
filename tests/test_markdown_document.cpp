@@ -1150,6 +1150,53 @@ private slots:
     QVERIFY(doc.toPlainText().contains(QStringLiteral("1")));
   }
 
+
+  void richWriteKeepsMetadataWithinEncodedLimit() {
+    // 1300 blocks, each carrying a maximal font-queue run: the
+    // metadata JSON alone is well over the decoded budget the
+    // 32 MiB encoded cap allows. write() must trim trailing
+    // entries to fit instead of emitting a tail read() refuses.
+    constexpr int blockCount = 1300;
+    QString text;
+    for (int i = 0; i < blockCount; ++i)
+      text += QStringLiteral("x%1\n").arg(i);
+    QTextDocument doc;
+    doc.setPlainText(text);
+    const QString filler(200, QChar('B'));
+    for (auto b = doc.begin(); b.isValid(); b = b.next()) {
+      const int number = b.blockNumber();
+      QStringList queue;
+      queue << QStringLiteral("F%1").arg(number).rightJustified(200, QChar('A'));
+      for (int i = 1; i < 128; ++i)
+        queue << filler;
+      QTextCursor cursor(&doc);
+      cursor.setPosition(b.position());
+      cursor.setPosition(b.position() + qMax(0, b.length() - 1),
+                         QTextCursor::KeepAnchor);
+      QTextCharFormat format;
+      format.setProperty(FontMeta::Queue, queue);
+      format.setProperty(FontMeta::English, QString());
+      cursor.setCharFormat(format);
+    }
+    const QString rich = RichDocument::write(&doc);
+    const int tailPos = rich.lastIndexOf(QStringLiteral("\n<!--Guidance:"));
+    QVERIFY(tailPos >= 0);
+    const qsizetype encodedSize =
+        rich.size() - tailPos - 14 - 3;
+    QVERIFY(encodedSize <= kMaxGuidanceMetadataEncodedSize);
+    QJsonArray blocks;
+    QVERIFY(RichDocument::decodeGuidanceMetadata(rich, &blocks));
+    QVERIFY(!blocks.isEmpty());
+    QVERIFY(blocks.size() < blockCount);
+    QTextDocument restored;
+    int skipped = -1;
+    QVERIFY(RichDocument::read(&restored, rich, &skipped));
+    QCOMPARE(skipped, 0);
+    QCOMPARE(restored.blockCount(), doc.blockCount());
+    // The retained head still carries its font queue.
+    QVERIFY(charFormatAt(&restored, 0).hasProperty(FontMeta::Queue));
+  }
+
 };
 
 QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }

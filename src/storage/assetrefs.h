@@ -1,4 +1,5 @@
 #pragma once
+#include "size_limits.h"
 #include <QSet>
 #include <QStringList>
 
@@ -12,8 +13,8 @@
 // oversized, the caller must skip asset cleanup entirely rather than
 // delete assets whose references it merely failed to see.
 
-// Same per-entry size cap as the load paths in main.cpp.
-inline constexpr qint64 kMaxEntryJsonBytes = 64 * 1024 * 1024;
+// The per-entry size cap (kMaxEntryJsonBytes, from size_limits.h) is
+// the same one DiaryStore's load and save paths enforce.
 
 // Extract assets/ references from free text. The pattern stops at
 // whitespace and the delimiters that terminate a reference in HTML

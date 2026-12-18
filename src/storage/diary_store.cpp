@@ -86,7 +86,7 @@ bool DiaryStore::loadIndexFile(Item *parent, const QString &indexPath,
       return fail(entriesError);
     clearItems(parent);
     QFile file(indexPath);
-    if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
+    if (file.size() > kMaxIndexJsonBytes || !file.open(QIODevice::ReadOnly))
       return fail(QStringLiteral("无法读取索引文件（不存在、过大或不可读）"));
     const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
     const auto obj = doc.object();
@@ -154,6 +154,11 @@ bool DiaryStore::save(Item *root, SaveStats *stats,
     if (!ok)
       return false;
     const QJsonObject index{{"format", 2}, {"about", about}};
+    // Write-side mirror of the load cap: never produce an index
+    // the next start would refuse as oversized.
+    if (QJsonDocument(index).toJson().size() > kMaxIndexJsonBytes)
+      return fail(QStringLiteral("索引内容超过 %1 字节上限，已停止保存。")
+                      .arg(kMaxIndexJsonBytes));
     QString writeError;
     if (!writeJson(indexPath_, index, &writeError))
       return fail(indexPath_ + QStringLiteral("\n") + writeError);
@@ -182,7 +187,7 @@ bool DiaryStore::backupIndex(const QDateTime &now) {
       QDateTime latest = backupDateTime(backups.last());
       if (!latest.isValid())
         latest = QFileInfo(backups.last()).lastModified();
-      if (latest.isValid() && now < latest.addSecs(600))
+      if (latest.isValid() && now < latest.addSecs(kBackupIntervalSeconds))
         return true;
     }
     const QString stamp = now.toString("yyyyMMdd-HHmmss-zzz");
@@ -228,7 +233,7 @@ bool DiaryStore::rebuildFromEntries(Item *parent) {
         continue;
       const QString name = info.fileName();
       QFile file(entries.filePath(name));
-      if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
+      if (file.size() > kMaxEntryJsonBytes || !file.open(QIODevice::ReadOnly))
         continue;
       const QByteArray diskBytes = file.readAll();
       const QJsonDocument doc = QJsonDocument::fromJson(diskBytes);
@@ -283,7 +288,7 @@ QByteArray DiaryStore::entryHash(const QByteArray &normalized) {
 
 void DiaryStore::pruneBackups() const {
     const QStringList backups = sortedBackupFiles(dataDir_);
-    for (int i = 0; i + 5 < backups.size(); ++i)
+    for (int i = 0; i + kMaxRetainedBackups < backups.size(); ++i)
       QFile::remove(backups.at(i));
   }
 
@@ -362,6 +367,13 @@ QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
     // written before a later failure (or a failed index write)
     // stay cached and are skipped by the retry.
     const QByteArray normalized = normalizedEntryBytes(entry);
+    // Write-side mirror of the load cap in decodeFiles(): refuse
+    // here, before anything reaches disk, instead of writing a
+    // file the next load would reject as oversized.
+    if (normalized.size() > kMaxEntryJsonBytes)
+      return fail(QStringLiteral("词条「%1」内容超过 %2 字节上限，已停止保存。")
+                      .arg(title)
+                      .arg(kMaxEntryJsonBytes));
     const QByteArray hash = entryHash(normalized);
     const auto cached = entryHashCache_.find(rel);
     const QFileInfo onDisk(absolute);
@@ -427,7 +439,7 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
         return fail(QStringLiteral("词条文件是符号链接，已拒绝读取：%1")
                         .arg(rel));
       QFile file(absolute);
-      if (file.size() > 64 * 1024 * 1024 || !file.open(QIODevice::ReadOnly))
+      if (file.size() > kMaxEntryJsonBytes || !file.open(QIODevice::ReadOnly))
         return fail(QStringLiteral("词条文件缺失或无法读取：%1").arg(rel));
       const QByteArray diskBytes = file.readAll();
       const auto doc = QJsonDocument::fromJson(diskBytes);

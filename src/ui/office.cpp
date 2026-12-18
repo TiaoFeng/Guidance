@@ -3,6 +3,7 @@
 #include "entry_files.h"
 #include "formatting.h"
 #include "image_utils.h"
+#include "size_limits.h"
 #include "markdown.h"
 #include "monometrics.h"
 #include "path_utils.h"
@@ -276,7 +277,7 @@ void Office::openFile() {
       QMessageBox::warning(this, "读取失败", file.errorString());
       return;
     }
-    if (file.size() > 16 * 1024 * 1024) {
+    if (file.size() > kMaxOpenedDocumentBytes) {
       QMessageBox::warning(this, "读取失败", "文件过大（超过 16 MiB）。");
       return;
     }

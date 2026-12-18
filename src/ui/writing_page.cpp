@@ -1,6 +1,7 @@
 #include "writing_page.h"
 #include "document.h"
 #include "image_utils.h"
+#include "size_limits.h"
 #include "markdown.h"
 #include "monometrics.h"
 #include "path_utils.h"
@@ -891,7 +892,7 @@ void WritingPage::copyRich() {
   }
 
 bool WritingPage::pasteHtml(const QString &html) {
-    if (html.size() > 16 * 1024 * 1024) {
+    if (html.size() > kMaxPasteHtmlSize) {
       if (pasteTooLarge)
         pasteTooLarge();
       return false;
@@ -917,7 +918,8 @@ bool WritingPage::pasteHtml(const QString &html) {
 
 bool WritingPage::insertGuidanceRich(const QMimeData *mime) {
     if (!mime->hasFormat("application/x-guidance-rich") ||
-        mime->data("application/x-guidance-rich").size() > 64 * 1024 * 1024)
+        mime->data("application/x-guidance-rich").size() >
+        kMaxRichClipboardBytes)
       return false;
     // GuidanceDocument confines loading during parsing; RichDocument
     // additionally strips any invalid image fragments.
@@ -938,7 +940,8 @@ void WritingPage::pasteRich() {
     if (!mime)
       return;
     if (mime->hasFormat("application/x-guidance-rich") &&
-        mime->data("application/x-guidance-rich").size() > 64 * 1024 * 1024)
+        mime->data("application/x-guidance-rich").size() >
+        kMaxRichClipboardBytes)
       return;
     if (insertGuidanceRich(mime))
       return;

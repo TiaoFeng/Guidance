@@ -1,4 +1,5 @@
 #pragma once
+#include "size_limits.h"
 #include "markdown.h"
 #include <QJsonArray>
 #include <QJsonObject>
@@ -44,7 +45,8 @@ QString write(QTextDocument *doc);
 // Strictly decode the trailing Guidance metadata comment. Stored
 // metadata is proportional to the number of fragments, but a crafted
 // clipboard payload must not be able to force unbounded work, hence
-// the 32 MiB encoded-size cap and abort-on-error Base64. On success
+// the kMaxGuidanceMetadataEncodedSize cap and abort-on-error
+// Base64 (write() trims to the same cap). On success
 // *contentEnd (if given) is the index where the metadata starts, so
 // callers can recover the HTML portion via html.left(*contentEnd).
 bool decodeGuidanceMetadata(const QString &html, QJsonArray *blocks,
