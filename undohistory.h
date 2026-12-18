@@ -1,5 +1,6 @@
 #pragma once
 #include <QtWidgets>
+#include <functional>
 
 // QTextDocument does not expose its undo limit publicly. Trim the oldest
 // edit blocks from its internal undo stack so Ctrl+Z keeps only the
@@ -10,8 +11,7 @@
 #include <QtGui/private/qtextdocument_p.h>
 #undef private
 
-inline void trimUndoHistory(QTextDocument *doc, int undoLimit,
-                            int redoLimit = -1) {
+inline void trimUndoHistory(QTextDocument *doc, int undoLimit) {
   if (!doc || undoLimit <= 0)
     return;
   auto *priv = QTextDocumentPrivate::get(doc);
@@ -67,28 +67,45 @@ inline void trimUndoHistory(QTextDocument *doc, int undoLimit,
         priv->modifiedState = -1;
     }
   }
-  // Optional redo cap, disabled unless the caller asks for one.
-  if (redoLimit > 0 && priv->undoState < priv->undoStack.size()) {
-    int seen = 0;
-    int end = priv->undoState;
-    for (int i = priv->undoState; i < priv->undoStack.size();) {
-      const int next = stepEnd(i);
-      if (next <= i)
-        break;
-      if (seen == redoLimit) {
-        end = i;
-        break;
-      }
-      i = next;
-      end = i;
-      ++seen;
-    }
-    if (end < priv->undoStack.size()) {
-      priv->undoStack.resize(end);
-      if (priv->modifiedState > end)
-        priv->modifiedState = -1;
-      priv->emitUndoAvailable(priv->isUndoAvailable());
-      priv->emitRedoAvailable(priv->isRedoAvailable());
-    }
-  }
+}
+
+// Run derived (recomputed) formatting edits without touching the
+// undo stack, the redo tail, or the modified state. While `apply`
+// runs, recording is switched off at the source: clearing the
+// private undoEnabled flag makes Qt's appendUndoItem return
+// immediately, so no derived command is appended, no
+// undoCommandAdded fires (listeners such as the undo-history
+// trimmer therefore never see -- and cannot corrupt -- the stack
+// mid-apply), and an existing redo tail, custom undo items
+// included, is never truncated. Calling enableUndoRedo(false)
+// instead would clear both stacks and destroy those items, and
+// snapshot/restore around a live edit is unsafe for the same
+// truncation reason. The
+// saved-state marker and modified flag are restored exactly, undo/
+// redo availability is re-emitted for the restored state, and when
+// the derived edit flipped the modified flag mid-apply a final
+// modificationChanged reports the restored value so listeners do
+// not end on the intermediate dirty mark. `apply` must run its
+// own begin/endEditBlock if it groups commands; nesting is safe
+// (the previous enabled state is restored).
+inline void applyWithoutUndo(QTextDocument *doc,
+                             const std::function<void()> &apply) {
+  if (!doc || !apply)
+    return;
+  auto *priv = QTextDocumentPrivate::get(doc);
+  const bool savedEnabled = priv->undoEnabled;
+  const int savedModifiedState = priv->modifiedState;
+  const bool savedModified = priv->modified;
+  priv->undoEnabled = false;
+  apply();
+  const bool changedDuringApply = priv->modified != savedModified;
+  priv->undoEnabled = savedEnabled;
+  priv->modifiedState = savedModifiedState;
+  priv->modified = savedModified;
+  priv->emitUndoAvailable(priv->isUndoAvailable());
+  priv->emitRedoAvailable(priv->isRedoAvailable());
+  if (changedDuringApply)
+    QMetaObject::invokeMethod(doc, "modificationChanged",
+                              Qt::DirectConnection,
+                              Q_ARG(bool, savedModified));
 }

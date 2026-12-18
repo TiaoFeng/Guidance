@@ -607,31 +607,27 @@ public:
     return true;
   }
   // Copy the current index aside before it is overwritten; keep the
-  // newest five backups (lexicographic order matches the timestamp).
+  // newest five backups (ordered by timestamp, then collision suffix).
   bool backupIndex(const QString &dir) {
     if (!QFile::exists(path))
       return true;
     const QString stamp =
         QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
-    const QString dest =
-        QDir(dir).filePath("diary.before-" + stamp + ".json");
+    // Two saves in the same millisecond must not collide on (or
+    // fail because of) an existing backup name.
+    const QString dest = uniqueStampedPath(dir, QStringLiteral("diary.before-"),
+                                           stamp, QStringLiteral(".json"));
     if (!QFile::copy(path, dest))
       return false;
-    const QStringList backups =
-        QDir(dir).entryList({"diary.before-*.json"}, QDir::Files, QDir::Name);
+    // Prune oldest-first by (timestamp, collision suffix): plain
+    // name order would misrank same-millisecond "-1" backups.
+    const QStringList backups = sortedBackupFiles(dir);
     for (int i = 0; i + 5 < backups.size(); ++i)
-      QFile::remove(QDir(dir).filePath(backups.at(i)));
+      QFile::remove(backups.at(i));
     return true;
   }
   QString latestBackup(const QString &dir, const QSet<QString> &tried) {
-    const QStringList backups =
-        QDir(dir).entryList({"diary.before-*.json"}, QDir::Files, QDir::Name);
-    for (int i = backups.size() - 1; i >= 0; --i) {
-      const QString full = QDir(dir).filePath(backups.at(i));
-      if (!tried.contains(full))
-        return full;
-    }
-    return {};
+    return latestBackupFile(dir, tried);
   }
   // Move the unreadable index aside before any auto-save can overwrite
   // it. Callers invoke this only after a recovery path has fully
@@ -737,9 +733,14 @@ public:
                            ? QString()
                            : QStringLiteral("\n具体原因：") + loadFailure));
           QPushButton *restoreButton = nullptr;
-          if (!backup.isEmpty())
-            restoreButton =
-                box.addButton("恢复最近备份", QMessageBox::AcceptRole);
+          if (!backup.isEmpty()) {
+            const QString when = backupTimestampText(backup);
+            restoreButton = box.addButton(
+                when.isEmpty()
+                    ? QStringLiteral("恢复最近备份")
+                    : QStringLiteral("恢复最近备份（%1）").arg(when),
+                QMessageBox::AcceptRole);
+          }
           auto *rebuildButton =
               box.addButton("从词条文件重建", QMessageBox::AcceptRole);
           box.addButton("取消", QMessageBox::RejectRole);
@@ -769,6 +770,20 @@ public:
                                ? QString()
                                : QStringLiteral("原因：") + backupFailure +
                                      QStringLiteral("\n")));
+            } else {
+              // Entries created after this backup are not in its
+              // index: surface how many there are (they are kept,
+              // never deleted) instead of silently ignoring them.
+              const int untracked =
+                  countUntrackedEntryFiles(dir, trackedEntryFiles);
+              if (untracked > 0)
+                QMessageBox::information(
+                    this, "恢复备份",
+                    QStringLiteral("已从备份恢复索引。\n备份之后新建的 %1 "
+                                   "个词条文件未被该备份索引引用，它们不会"
+                                   "被删除；如需恢复它们，可在下次启动时"
+                                   "选择“从词条文件重建”。")
+                        .arg(untracked));
             }
           } else if (box.clickedButton() == rebuildButton) {
             // Same ordering as backup restore: rebuild fully first,

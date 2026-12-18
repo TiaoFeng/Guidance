@@ -43,7 +43,6 @@ inline constexpr double kMaxMeasurablePointSize = 400.0;
 struct Cluster {
   int start = 0;
   int length = 0;
-  char32_t codePoint = 0;
   bool wide = false;
 };
 
@@ -167,7 +166,7 @@ inline QList<Cluster> clusters(const QString &text) {
       wide = true;
     else if (sawEmojiPresentation && currentBase >= 0x2000)
       wide = true;
-    result.append(Cluster{start, pos - start, base, wide});
+    result.append(Cluster{start, pos - start, wide});
   }
   return result;
 }

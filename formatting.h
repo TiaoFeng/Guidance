@@ -1,12 +1,55 @@
 #pragma once
 #include "markdown.h"
+#include <QApplication>
 #include <QDateTime>
+#include <QFontDatabase>
 #include <QDesktopServices>
 #include <QImageReader>
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <QSet>
+#include <algorithm>
 #include <functional>
+
+// The effective code font for a fragment (its own families/size
+// when set, the document default size otherwise, the system fixed
+// family when it carries none). Lives here rather than in
+// monometrics.h so that header stays a pure, application-free
+// metrics module; reopening the MonoMetrics namespace keeps the
+// call sites (rich editor, source highlighter, tests) unchanged.
+namespace MonoMetrics {
+inline QFont codeFontFor(const QTextCharFormat &format,
+                         const QFont &defaultFont) {
+  QFont font = defaultFont;
+  const QStringList families =
+      format.property(QTextFormat::FontFamilies).toStringList();
+  if (!families.isEmpty()) {
+    font.setFamilies(families);
+  } else {
+    const QFont fixed =
+        QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (!fixed.families().isEmpty())
+      font.setFamilies(fixed.families());
+  }
+  font.setFixedPitch(true);
+  font.setStyleHint(QFont::Monospace);
+  if (format.fontPointSize() > 0) {
+    font.setPointSizeF(format.fontPointSize());
+  } else if (!(font.pointSizeF() > 0)) {
+    const double fixedSize =
+        QFontInfo(QFontDatabase::systemFont(QFontDatabase::FixedFont))
+            .pointSizeF();
+    font.setPointSizeF(fixedSize > 0 ? fixedSize
+                                     : QFontInfo(QApplication::font())
+                                           .pointSizeF());
+  }
+  if (format.hasProperty(QTextFormat::FontWeight))
+    font.setWeight(QFont::Weight(format.fontWeight()));
+  if (format.hasProperty(QTextFormat::FontItalic))
+    font.setItalic(format.fontItalic());
+  return font;
+}
+} // namespace MonoMetrics
 
 inline QSettings &preferences() {
   static QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "Guidance",
@@ -138,7 +181,10 @@ inline constexpr int kMaxEmbeddedDataImagesPerPaste = 20;
 inline bool decodeBoundedImage(QImageReader &reader, bool allowSvg,
                                QImage &image) {
   reader.setAutoTransform(true);
-  if (reader.format() == "svg" && !allowSvg)
+  // Compressed SVG variants report as "svgz", not "svg"; both are
+  // SVG to the plugin and must obey the same allowlist.
+  const QByteArray format = reader.format().toLower();
+  if (!allowSvg && (format == "svg" || format == "svgz"))
     return false;
   const QSize size = reader.size();
   if (size.isValid()) {
@@ -155,6 +201,13 @@ inline bool decodeBoundedImageData(const QByteArray &bytes, bool allowSvg,
                                    QImage &image) {
   if (bytes.isEmpty() || bytes.size() > kMaxImageBytes)
     return false;
+  // Belt and braces alongside the format check in
+  // decodeBoundedImage(): a gzip header is how a compressed SVG
+  // payload starts, whatever name or format a plugin reports.
+  if (!allowSvg && bytes.size() >= 2 &&
+      static_cast<uchar>(bytes.at(0)) == 0x1f &&
+      static_cast<uchar>(bytes.at(1)) == 0x8b)
+    return false;
   QBuffer buffer;
   buffer.setData(bytes);
   buffer.open(QIODevice::ReadOnly);
@@ -166,8 +219,148 @@ inline bool decodeBoundedImageFile(const QString &path, bool allowSvg,
                                    QImage &image) {
   if (QFileInfo(path).size() > kMaxImageBytes)
     return false;
+  if (!allowSvg) {
+    QFile file(path);
+    if (file.open(QIODevice::ReadOnly)) {
+      const QByteArray magic = file.read(2);
+      if (magic.size() == 2 && static_cast<uchar>(magic.at(0)) == 0x1f &&
+          static_cast<uchar>(magic.at(1)) == 0x8b)
+        return false;
+    }
+  }
   QImageReader reader(path);
   return decodeBoundedImage(reader, allowSvg, image);
+}
+
+// Pre-resolve every image fragment of an export clone before any
+// format writer (HTML, Markdown, PDF, ODT, plain text) sees it,
+// and remove the ones that cannot be exported safely: names that
+// are not plain assets/ files, asset files whose final target
+// leaves assets/ (symlinks included), oversized files, and files
+// that do not decode within the same bounds the document loader
+// applies. Checking only the name is not enough -- a clone handed
+// to a printer or ODF writer must never be able to pull an
+// outside-system file through a link planted in assets/, and an
+// undecodable or oversized asset must not reach any format as a
+// dangling reference either. Returns how many fragments were
+// removed so the caller can report them.
+inline int stripImagesFailingExportValidation(QTextDocument *doc) {
+  QList<int> invalid;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      const auto format = frag.charFormat();
+      if (!format.isImageFormat())
+        continue;
+      const QString name = format.toImageFormat().name();
+      const QString file = resolveAssetFile(name);
+      bool ok = !file.isEmpty();
+      if (ok) {
+        QImage image;
+        ok = decodeBoundedImageFile(file, false, image);
+        if (ok) {
+          // Pre-resolve into the clone's resource cache (under
+          // both the fragment name and its base-url resolution):
+          // PDF/ODT writers then use exactly the image validated
+          // here instead of re-reading the file from disk, which
+          // also closes the validate-then-load TOCTOU window.
+          const QUrl url(name);
+          doc->addResource(QTextDocument::ImageResource, url, image);
+          const QUrl resolved = doc->baseUrl().resolved(url);
+          if (resolved != url)
+            doc->addResource(QTextDocument::ImageResource, resolved, image);
+        }
+      }
+      if (!ok)
+        invalid << frag.position();
+    }
+  }
+  for (int i = invalid.size() - 1; i >= 0; --i) {
+    QTextCursor cursor(doc);
+    cursor.setPosition(invalid.at(i));
+    cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+    cursor.removeSelectedText();
+  }
+  return invalid.size();
+}
+
+// MIME type of a validated asset file, from the image plugin's
+// format name with a magic-byte fallback. Never assumed PNG:
+// assets written by older versions may be JPEG/GIF/etc.
+inline QString mimeTypeForImageFile(const QString &path) {
+  const QByteArray format = QImageReader(path).format().toLower();
+  if (format == "png")
+    return QStringLiteral("image/png");
+  if (format == "jpeg" || format == "jpg")
+    return QStringLiteral("image/jpeg");
+  if (format == "gif")
+    return QStringLiteral("image/gif");
+  if (format == "bmp")
+    return QStringLiteral("image/bmp");
+  if (format == "webp")
+    return QStringLiteral("image/webp");
+  if (format == "tif" || format == "tiff")
+    return QStringLiteral("image/tiff");
+  if (format == "svg" || format == "svgz")
+    return QStringLiteral("image/svg+xml");
+  QFile file(path);
+  if (file.open(QIODevice::ReadOnly)) {
+    const QByteArray magic = file.read(12);
+    if (magic.startsWith(QByteArray("\x89PNG\r\n\x1a\n", 8)))
+      return QStringLiteral("image/png");
+    if (magic.size() >= 2 && static_cast<uchar>(magic.at(0)) == 0xff &&
+        static_cast<uchar>(magic.at(1)) == 0xd8)
+      return QStringLiteral("image/jpeg");
+    if (magic.startsWith("GIF8"))
+      return QStringLiteral("image/gif");
+    if (magic.startsWith("BM"))
+      return QStringLiteral("image/bmp");
+    if (magic.startsWith("RIFF") && magic.size() >= 12 &&
+        magic.mid(8, 4) == "WEBP")
+      return QStringLiteral("image/webp");
+  }
+  return QStringLiteral("image/png");
+}
+
+// Embed every resolvable asset image of `doc` into serialized
+// HTML as a data: URI with the file's actual MIME type. The src
+// needle is matched in its HTML-escaped form first (Qt escapes
+// e.g. '&' in asset names to "&amp;" in attributes, which a raw
+// string replace would miss and leave a dangling relative path),
+// then in raw form. Unresolvable names are left alone (export
+// validation has already stripped those fragments).
+inline QString embedAssetImagesInHtml(const QString &html,
+                                        QTextDocument *doc) {
+  QString result = html;
+  QSet<QString> done;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto format = it.fragment().charFormat();
+      if (!format.isImageFormat())
+        continue;
+      const QString src = format.toImageFormat().name();
+      if (done.contains(src))
+        continue;
+      done.insert(src);
+      const QString file = resolveAssetFile(src);
+      if (file.isEmpty())
+        continue;
+      QFile imageFile(file);
+      if (!imageFile.open(QIODevice::ReadOnly))
+        continue;
+      const QString embedded =
+          QStringLiteral("src=\"data:%1;base64,%2\"")
+              .arg(mimeTypeForImageFile(file),
+                   QString::fromLatin1(imageFile.readAll().toBase64()));
+      const QString escapedNeedle =
+          QStringLiteral("src=\"%1\"").arg(src.toHtmlEscaped());
+      if (result.contains(escapedNeedle))
+        result.replace(escapedNeedle, embedded);
+      else
+        result.replace(QStringLiteral("src=\"%1\"").arg(src), embedded);
+    }
+  }
+  return result;
 }
 
 // Document resource backstop: only plain files under
@@ -282,6 +475,109 @@ inline QSet<QString> staleTrackedEntryFiles(const QSet<QString> &tracked,
   return stale;
 }
 
+// Entry files on disk that the tracked (loaded) set does not
+// reference, e.g. entries created after the backup a restored
+// index came from. Counted case-insensitively so recovery can
+// tell the user about them instead of silently ignoring them;
+// they are never deleted by tracked-only cleanup.
+inline int countUntrackedEntryFiles(const QString &dir,
+                                    const QSet<QString> &tracked) {
+  QSet<QString> folded;
+  for (const QString &rel : tracked)
+    folded.insert(QDir::cleanPath(rel).toCaseFolded());
+  int count = 0;
+  const QStringList names =
+      QDir(QDir(dir).filePath("entries")).entryList({"*.json"}, QDir::Files);
+  for (const QString &name : names)
+    if (!folded.contains(
+            (QStringLiteral("entries/") + name).toCaseFolded()))
+      ++count;
+  return count;
+}
+
+// First free <prefix><stamp>[-n]<suffix> path in dir: timestamped
+// backup/corrupt-index names stay unique even when two operations
+// land in the same millisecond (a plain QFile::copy/rename to an
+// existing destination would fail or overwrite instead).
+inline QString uniqueStampedPath(const QString &dir, const QString &prefix,
+                                 const QString &stamp,
+                                 const QString &suffix) {
+  QString dest = QDir(dir).filePath(prefix + stamp + suffix);
+  for (int n = 1; QFile::exists(dest); ++n)
+    dest = QDir(dir).filePath(
+        QStringLiteral("%1%2-%3%4").arg(prefix, stamp).arg(n).arg(suffix));
+  return dest;
+}
+
+// Backup files in dir, oldest first, ordered by (timestamp,
+// numeric collision suffix). Plain lexicographic order is wrong
+// here: '-' sorts before '.', so diary.before-<stamp>-1.json
+// would precede the plain <stamp>.json from the same millisecond
+// and "latest backup" / pruning would pick the older file.
+inline QStringList sortedBackupFiles(const QString &dir) {
+  static const QRegularExpression pattern(
+      QStringLiteral(R"(^diary\.before-(\d{8}-\d{6}-\d{3})(?:-(\d+))?\.json$)"));
+  struct Keyed {
+    QString stamp;
+    int suffix = 0;
+    QString path;
+  };
+  QList<Keyed> keyed;
+  const QStringList names =
+      QDir(dir).entryList({"diary.before-*.json"}, QDir::Files);
+  for (const QString &name : names) {
+    const auto match = pattern.match(name);
+    Keyed entry;
+    entry.path = QDir(dir).filePath(name);
+    if (match.hasMatch()) {
+      entry.stamp = match.captured(1);
+      entry.suffix = match.captured(2).toInt();
+    }
+    keyed << entry;
+  }
+  std::sort(keyed.begin(), keyed.end(), [](const Keyed &a, const Keyed &b) {
+    if (a.stamp != b.stamp)
+      return a.stamp < b.stamp;
+    if (a.suffix != b.suffix)
+      return a.suffix < b.suffix;
+    return a.path < b.path;
+  });
+  QStringList result;
+  for (const auto &entry : keyed)
+    result << entry.path;
+  return result;
+}
+
+// Newest backup not in `tried` (full paths), or empty.
+inline QString latestBackupFile(const QString &dir,
+                                const QSet<QString> &tried) {
+  const QStringList backups = sortedBackupFiles(dir);
+  for (int i = backups.size() - 1; i >= 0; --i)
+    if (!tried.contains(backups.at(i)))
+      return backups.at(i);
+  return {};
+}
+
+// Human-readable timestamp of a diary.before-<stamp>[-n].json
+// backup file, for showing in the recovery dialog. Empty when the
+// name does not carry a parseable stamp.
+inline QString backupTimestampText(const QString &backupPath) {
+  static const QRegularExpression pattern(
+      QStringLiteral(R"(^diary\.before-(\d{8})-(\d{6})-(\d{3})(?:-\d+)?\.json$)"));
+  const QRegularExpressionMatch match =
+      pattern.match(QFileInfo(backupPath).fileName());
+  if (!match.hasMatch())
+    return {};
+  const QString date = match.captured(1), time = match.captured(2);
+  const QDateTime stamp(
+      QDate(date.left(4).toInt(), date.mid(4, 2).toInt(), date.right(2).toInt()),
+      QTime(time.left(2).toInt(), time.mid(2, 2).toInt(), time.right(2).toInt(),
+            match.captured(3).toInt()));
+  if (!stamp.isValid())
+    return {};
+  return stamp.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
+}
+
 // `used` holds case-folded relative paths so allocation stays unique
 // on case-insensitive filesystems. `unavailable` is the set of files
 // already present on disk (also case-folded by the caller, though
@@ -337,10 +633,8 @@ inline bool moveCorruptIndexAside(const QString &dir, const QString &indexPath,
     return true;
   const QString stamp =
       QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
-  QString dest = QDir(dir).filePath("diary.corrupt-" + stamp + ".json");
-  for (int n = 1; QFile::exists(dest); ++n)
-    dest = QDir(dir).filePath(
-        QStringLiteral("diary.corrupt-%1-%2.json").arg(stamp).arg(n));
+  const QString dest = uniqueStampedPath(dir, QStringLiteral("diary.corrupt-"),
+                                         stamp, QStringLiteral(".json"));
   QFile file(indexPath);
   if (!file.rename(dest)) {
     if (error)
@@ -1058,6 +1352,10 @@ public:
       } else
         widths[current] = width->value();
     }
+    // Dialog widths are user edits, so they become the stored
+    // originals before the table is laid out with them.
+    Markdown::setOriginalConstraints(
+        table, Markdown::constraintsFromWidths(widths, table->columns()));
     Markdown::layoutTable(table, widths, padding->value());
     cursor.endEditBlock();
     page->setTextCursor(table->cellAt(0, 0).firstCursorPosition());

@@ -41,8 +41,9 @@
 #include <QHash>
 
 // Guidance: runtime CJK monospace spacing for source-mode code
-// ranges (see applyMonoSpacing below).
-#include "monometrics.h"
+// ranges (see applyMonoSpacing below). formatting.h carries
+// MonoMetrics::codeFontFor and includes monometrics.h itself.
+#include "formatting.h"
 
 // We enable QStringView with Qt 5.15.14
 // Note: QStringView::mid wasn't working correctly at least with 5.15.2
@@ -536,31 +537,8 @@ void MarkdownHighlighter::applyMonoSpacing(const QString &text) {
         return;
 
     const auto fontForFormat = [this](const QTextCharFormat &f) {
-        QFont font = document() ? document()->defaultFont() : QFont();
-        const QStringList families =
-            f.property(QTextFormat::FontFamilies).toStringList();
-        if (!families.isEmpty()) {
-            font.setFamilies(families);
-        } else {
-            const QFont fixed =
-                QFontDatabase::systemFont(QFontDatabase::FixedFont);
-            if (!fixed.families().isEmpty())
-                font.setFamilies(fixed.families());
-        }
-        font.setFixedPitch(true);
-        font.setStyleHint(QFont::Monospace);
-        if (f.fontPointSize() > 0) {
-            font.setPointSizeF(f.fontPointSize());
-        } else if (!(font.pointSizeF() > 0)) {
-            font.setPointSizeF(QFontInfo(QFontDatabase::systemFont(
-                                       QFontDatabase::FixedFont))
-                                   .pointSizeF());
-        }
-        if (f.hasProperty(QTextFormat::FontWeight))
-            font.setWeight(QFont::Weight(f.fontWeight()));
-        if (f.hasProperty(QTextFormat::FontItalic))
-            font.setItalic(f.fontItalic());
-        return font;
+        return MonoMetrics::codeFontFor(
+            f, document() ? document()->defaultFont() : QFont());
     };
 
     QHash<QString, MonoMetrics::Adjustment> cache;

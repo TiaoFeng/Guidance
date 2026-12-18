@@ -18,22 +18,26 @@ class WritingPage : public QTextEdit {
   QRect dragStartRect;
   QTextTable *dragTable = nullptr;
   int dragColumn = 0;
+  // Original-scale column widths at drag start, plus the
+  // original/display total ratio used to map the mouse delta
+  // (display pixels) onto original pixels while fitted.
   QList<int> dragStartWidths;
+  double dragWidthScale = 1.0;
   int maxContentWidth = 0;
   int minSideMargin = 16;
   bool fittingImages = false;
-  bool fittingTables = false;
   bool adjustingScrollMargin = false;
   QCursor marginArrow;
   bool marginDragging = false;
   int marginAnchorBlock = -1;
   bool marginCursorActive = false;
-  // Runtime CJK monospace spacing: while applying, document signals
-  // must not re-enter, and the Editor must not treat the derived
-  // format change as a user edit. Signatures remember which blocks
-  // were already brought up to date so a keystroke in one code block
-  // does not rescan the whole document.
-  bool applyingMonoSpacing = false;
+  // Derived formatting (runtime CJK monospace spacing, display-only
+  // table fitting): while applying, document signals must not
+  // re-enter, and the Editor must not treat the derived change as a
+  // user edit. Signatures remember which blocks were already brought
+  // up to date so a keystroke in one code block does not rescan the
+  // whole document.
+  bool applyingDerivedState = false;
   bool monoApplyPending = false;
   QHash<int, quint64> monoBlockSignatures;
 
@@ -216,6 +220,35 @@ class WritingPage : public QTextEdit {
     }
     return result;
   }
+  // Pixel widths a constraint list resolves to: fixed columns at
+  // their raw value, percentage columns against the fixed total
+  // when there is one (the layoutTable rule for mixed tables),
+  // otherwise against the table's own percentage width.
+  QList<int> resolvedWidths(QTextTable *table,
+                            const QList<QTextLength> &constraints) const {
+    if (constraints.size() != table->columns())
+      return tableColumnWidths(table);
+    qreal fixedSum = 0;
+    for (const auto &length : constraints)
+      if (length.type() == QTextLength::FixedLength)
+        fixedSum += length.rawValue();
+    qreal total = fixedSum;
+    if (total <= 0) {
+      const auto width = table->format().width();
+      total = width.type() == QTextLength::FixedLength
+                  ? width.rawValue()
+                  : document()->textWidth() * width.rawValue() / 100.0;
+      if (total <= 0)
+        total = qMax(1, viewport()->width());
+    }
+    QList<int> result;
+    for (const auto &length : constraints) {
+      result << (length.type() == QTextLength::FixedLength
+                     ? qRound(length.rawValue())
+                     : qRound(total * length.rawValue() / 100.0));
+    }
+    return result;
+  }
   void resizeTableTo(const QPoint &pos) {
     if (!dragTable || dragStartWidths.size() < dragTable->columns())
       return;
@@ -223,7 +256,11 @@ class WritingPage : public QTextEdit {
       return;
     const int total =
         dragStartWidths[dragColumn - 1] + dragStartWidths[dragColumn];
-    const int delta = pos.x() - dragStartPos.x();
+    // dragStartWidths are original-scale widths; map the display
+    // pixel delta onto that scale so dragging while fitted does
+    // not shrink the stored originals to display size.
+    const int delta =
+        qRound((pos.x() - dragStartPos.x()) * dragWidthScale);
     const int left = qBound(30, dragStartWidths[dragColumn - 1] + delta,
                             qMax(30, total - 30));
     QList<int> widths = dragStartWidths;
@@ -233,6 +270,11 @@ class WritingPage : public QTextEdit {
       widths[dragColumn - 1] = total - widths[dragColumn];
     QTextCursor edit(dragTable->firstCursorPosition());
     edit.beginEditBlock();
+    // The dragged widths become the stored originals; only the
+    // laid-out display widths are fitted to the window.
+    Markdown::setOriginalConstraints(
+        dragTable,
+        Markdown::constraintsFromWidths(widths, dragTable->columns()));
     if (document()->textWidth() > 1)
       widths = Markdown::fitTableWidths(
           widths, qRound(document()->textWidth()));
@@ -276,40 +318,6 @@ class WritingPage : public QTextEdit {
     viewport()->update();
   }
 
-  // Font a code fragment will actually be laid out with: its own
-  // families/point size when set, the document default size (zoom
-  // lives there) otherwise, and the system fixed font family when
-  // the fragment carries none (Markdown-loaded code blocks).
-  QFont resolveMonoFont(const QTextCharFormat &format) const {
-    QFont font = document()->defaultFont();
-    const QStringList families =
-        format.property(QTextFormat::FontFamilies).toStringList();
-    if (!families.isEmpty()) {
-      font.setFamilies(families);
-    } else {
-      const QFont fixed =
-          QFontDatabase::systemFont(QFontDatabase::FixedFont);
-      if (!fixed.families().isEmpty())
-        font.setFamilies(fixed.families());
-    }
-    font.setFixedPitch(true);
-    font.setStyleHint(QFont::Monospace);
-    if (format.fontPointSize() > 0) {
-      font.setPointSizeF(format.fontPointSize());
-    } else if (!(font.pointSizeF() > 0)) {
-      const double fixedSize = QFontInfo(QFontDatabase::systemFont(
-                                             QFontDatabase::FixedFont))
-                                   .pointSizeF();
-      font.setPointSizeF(fixedSize > 0 ? fixedSize
-                                       : QFontInfo(QApplication::font())
-                                             .pointSizeF());
-    }
-    if (format.hasProperty(QTextFormat::FontWeight))
-      font.setWeight(QFont::Weight(format.fontWeight()));
-    if (format.hasProperty(QTextFormat::FontItalic))
-      font.setItalic(format.fontItalic());
-    return font;
-  }
   static QTextCharFormat clearedMonoFormat(QTextCharFormat format) {
     format.clearProperty(QTextFormat::FontLetterSpacing);
     format.clearProperty(QTextFormat::FontLetterSpacingType);
@@ -375,7 +383,8 @@ class WritingPage : public QTextEdit {
                           clearedMonoFormat(cf)});
         continue;
       }
-      const QFont font = resolveMonoFont(cf);
+      const QFont font =
+          MonoMetrics::codeFontFor(cf, document()->defaultFont());
       const QString fontKey =
           font.families().join(QChar(0x1f)) +
           QLatin1Char('|') + QString::number(font.pointSizeF()) +
@@ -452,7 +461,7 @@ class WritingPage : public QTextEdit {
   // running now would nest inside Qt's own layout/edit handling
   // (contentsChanged, resize).
   void scheduleMonoApply() {
-    if (applyingMonoSpacing || monoApplyPending)
+    if (applyingDerivedState || monoApplyPending)
       return;
     monoApplyPending = true;
     QTimer::singleShot(0, this, [this] {
@@ -462,22 +471,19 @@ class WritingPage : public QTextEdit {
   }
   // Recompute derived spacing for code ranges. The format changes
   // are collected first; if there are none, nothing is touched.
-  // Otherwise the undo stack and modified state are snapshotted
-  // (the same QTextDocumentPrivate access undohistory.h uses),
-  // applied in one edit block, and then restored exactly: derived
-  // formatting must leave no undo step, no dirty mark, and no
-  // truncated redo tail, whether the trigger was load, zoom or a
-  // keystroke. setUndoRedoEnabled(false) would be the obvious
-  // public switch, but disabling undo clears both stacks in Qt.
-  // Text, cursor and selection never move (format-only edits on a
-  // side cursor). Re-entrant calls return immediately. With
-  // force=false, blocks whose signature is unchanged since the
+  // Otherwise they are applied in one edit block through
+  // applyWithoutUndo(): derived formatting leaves no undo step, no
+  // dirty mark, and no truncated redo tail (a custom undo item in
+  // the tail included), whether the trigger was load, zoom or a
+  // keystroke. Text, cursor and selection never move (format-only
+  // edits on a side cursor). Re-entrant calls return immediately.
+  // With force=false, blocks whose signature is unchanged since the
   // last pass are skipped.
   void applyMonoSpacingBlocks(bool force) {
     auto *doc = document();
-    if (applyingMonoSpacing || !doc)
+    if (applyingDerivedState || !doc)
       return;
-    applyingMonoSpacing = true;
+    applyingDerivedState = true;
     QList<int> processed;
     QList<MonoChange> changes;
     for (auto b = doc->begin(); b.isValid(); b = b.next()) {
@@ -492,25 +498,16 @@ class WritingPage : public QTextEdit {
       changes.append(monoChangesForBlock(b));
     }
     if (!changes.isEmpty()) {
-      auto *priv = QTextDocumentPrivate::get(doc);
-      const auto savedStack = priv->undoStack;
-      const int savedUndoState = priv->undoState;
-      const int savedModifiedState = priv->modifiedState;
-      const bool savedModified = priv->modified;
-      QTextCursor edit(doc);
-      edit.beginEditBlock();
-      for (const auto &change : changes) {
-        edit.setPosition(change.from);
-        edit.setPosition(change.to, QTextCursor::KeepAnchor);
-        edit.setCharFormat(change.format);
-      }
-      edit.endEditBlock();
-      priv->undoStack = savedStack;
-      priv->undoState = savedUndoState;
-      priv->modifiedState = savedModifiedState;
-      priv->modified = savedModified;
-      priv->emitUndoAvailable(priv->isUndoAvailable());
-      priv->emitRedoAvailable(priv->isRedoAvailable());
+      applyWithoutUndo(doc, [&] {
+        QTextCursor edit(doc);
+        edit.beginEditBlock();
+        for (const auto &change : changes) {
+          edit.setPosition(change.from);
+          edit.setPosition(change.to, QTextCursor::KeepAnchor);
+          edit.setCharFormat(change.format);
+        }
+        edit.endEditBlock();
+      });
     }
     for (int number : processed) {
       const auto block = doc->findBlockByNumber(number);
@@ -524,12 +521,19 @@ class WritingPage : public QTextEdit {
       else
         ++it;
     }
-    applyingMonoSpacing = false;
+    applyingDerivedState = false;
     viewport()->update();
   }
 
 public:
   std::function<void(QImage)> insertPicture;
+  // Reports how many images a paste dropped (over the per-paste
+  // localization cap, with localization turned off, or otherwise
+  // not storable under assets/); the Editor wires this to a status
+  // line notice, standalone pages leave it unset.
+  std::function<void(int)> droppedPasteImages;
+  // Reports a paste rejected wholesale for exceeding the size cap.
+  std::function<void()> pasteTooLarge;
   WritingPage() {
     // GuidanceDocument confines image loading to bounded assets/
     // files; QTextEdit's own loadResource() override was fail-open
@@ -574,12 +578,19 @@ public:
   // Force a full recompute of the runtime CJK spacing (load, font,
   // size, zoom and view switches call this from Editor).
   void applyMonoSpacing() { applyMonoSpacingBlocks(true); }
-  bool isApplyingMonoSpacing() const { return applyingMonoSpacing; }
+  bool isApplyingDerivedState() const { return applyingDerivedState; }
   void setSideLayout(int maxWidth, int minMargin) {
     maxContentWidth = qMax(0, maxWidth);
     minSideMargin = qMax(0, minMargin);
     updateSideMargins();
-    document()->setTextWidth(viewport()->width());
+    // Viewport-width sync is derived state, like in resizeEvent:
+    // it must not leave an undo step or a dirty mark behind.
+    const bool wasApplyingDerivedState = applyingDerivedState;
+    applyingDerivedState = true;
+    applyWithoutUndo(document(), [&] {
+      document()->setTextWidth(viewport()->width());
+    });
+    applyingDerivedState = wasApplyingDerivedState;
     fitLargeImages();
     fitTablesToWidth();
     scheduleMonoApply();
@@ -677,15 +688,20 @@ public:
     fittingImages = false;
     viewport()->update();
   }
-  // Shrink only tables whose resolved total width exceeds the
-  // document width (the percentage-resolution in
-  // tableColumnWidths() can overshoot by a rounding pixel per
-  // column, which is tolerated so percentage tables stay
-  // percentage tables). Fitting tables keep their proportions and
-  // the minimum readable column width; widening never expands
-  // columns back, so user widths are not rewritten casually.
+  // Display-only fitting against the stored original widths: a
+  // table whose original widths fit is shown at its original
+  // widths (restoring them after a narrower stay), a table that
+  // does not fit is compressed proportionally with the minimum
+  // readable column width for display only. The percentage-
+  // resolution rounding overshoot of a pixel per column is
+  // tolerated, as before. The whole round runs through
+  // applyWithoutUndo as derived state: no undo step, no dirty
+  // mark, and no edited() callback (the derived-state flag keeps
+  // the Editor's textChanged handler out). Tables without
+  // recorded originals adopt their current constraints as the
+  // originals first.
   void fitTablesToWidth() {
-    if (fittingTables)
+    if (applyingDerivedState)
       return;
     auto *doc = document();
     if (!doc || doc->textWidth() <= 1)
@@ -693,35 +709,33 @@ public:
     const int available = qRound(doc->textWidth());
     if (available <= 0)
       return;
-    struct Change {
-      QTextTable *table;
-      QList<int> widths;
-      int padding;
-    };
-    QList<Change> changes;
-    for (auto *table : Markdown::tables(doc)) {
-      const QList<int> widths = tableColumnWidths(table);
-      int total = 0;
-      for (int w : widths)
-        total += w;
-      if (total <= available + table->columns())
-        continue;
-      QList<int> fitted = Markdown::fitTableWidths(widths, available);
-      if (fitted == widths)
-        continue;
-      changes.append(
-          {table, fitted, qRound(table->format().cellPadding())});
-    }
-    if (changes.isEmpty())
-      return;
-    fittingTables = true;
-    for (const auto &change : changes) {
-      QTextCursor edit(change.table->firstCursorPosition());
-      edit.beginEditBlock();
-      Markdown::layoutTable(change.table, change.widths, change.padding);
-      edit.endEditBlock();
-    }
-    fittingTables = false;
+    applyingDerivedState = true;
+    applyWithoutUndo(doc, [&] {
+      for (auto *table : Markdown::tables(doc)) {
+        QList<QTextLength> original = Markdown::originalConstraints(table);
+        if (original.size() != table->columns()) {
+          original = table->format().columnWidthConstraints();
+          if (original.size() != table->columns())
+            continue;
+          Markdown::setOriginalConstraints(table, original);
+        }
+        const QList<int> px = resolvedWidths(table, original);
+        int sum = 0;
+        for (int w : px)
+          sum += w;
+        const QList<QTextLength> desired =
+            sum <= available + table->columns()
+                ? original
+                : Markdown::constraintsFromWidths(
+                      Markdown::fitTableWidths(px, available),
+                      table->columns());
+        if (desired != table->format().columnWidthConstraints() ||
+            Markdown::tableWidthForConstraints(desired) !=
+                table->format().width())
+          Markdown::applyConstraints(table, desired);
+      }
+    });
+    applyingDerivedState = false;
     viewport()->update();
   }
   void clearImageSelection() {
@@ -729,16 +743,6 @@ public:
       selectedImage = -1;
       viewport()->update();
     }
-  }
-  // Clipboard image sources are untrusted: never fetch them. Only
-  // an existing assets/ file or a strictly validated data: image
-  // (see saveEmbeddedImageSource) is kept; remote, protocol-relative
-  // and file:// sources return empty and are stripped after insert.
-  QString copyImageSourceToAsset(const QString &source) {
-    return saveEmbeddedImageSource(source);
-  }
-  QString localizeHtmlImages(const QString &html) {
-    return localizeEmbeddedImagesInHtml(html);
   }
   void copyPlain() {
     auto c = textCursor();
@@ -771,8 +775,11 @@ public:
     // Both clipboard flavors come from the trimmed clone without
     // runtime CJK spacing: the Guidance payload is recomputed on
     // load, and the plain HTML flavor must not leak our derived
-    // letter-spacing either.
+    // letter-spacing either. Table widths are restored to the
+    // stored originals for the same reason (RichDocument::write
+    // does it again for its own clone).
     Markdown::stripMonoSpacing(copy.get());
+    Markdown::restoreTableWidths(copy.get());
     {
       QTextCursor whole(copy.get());
       whole.setPosition(0);
@@ -788,13 +795,16 @@ public:
   // data: image localization and invalid-image stripping all happen
   // here so no caller can bypass cleanup with a crafted fragment.
   bool pasteHtml(const QString &html) {
-    if (html.size() > 16 * 1024 * 1024)
+    if (html.size() > 16 * 1024 * 1024) {
+      if (pasteTooLarge)
+        pasteTooLarge();
       return false;
+    }
     auto c = textCursor();
     const int startPos = c.hasSelection() ? c.selectionStart() : c.position();
     QString normalized = normalizeClipboardHtml(html);
     if (preferences().value("copyPastedImages", true).toBool())
-      normalized = localizeHtmlImages(normalized);
+      normalized = localizeEmbeddedImagesInHtml(normalized);
     c.insertHtml(normalized);
     const int endPos = c.position();
     const auto removed = Markdown::stripInvalidImages(document());
@@ -804,6 +814,8 @@ public:
         ++shift;
     c.setPosition(qMax(startPos, endPos - shift));
     setTextCursor(c);
+    if (shift > 0 && droppedPasteImages)
+      droppedPasteImages(shift);
     return true;
   }
   bool insertGuidanceRich(const QMimeData *mime) {
@@ -1057,7 +1069,24 @@ public:
         dragTable = table;
         dragColumn = column;
         dragStartPos = pos;
-        dragStartWidths = tableColumnWidths(table);
+        // Drag from the stored original widths, not the fitted
+        // display widths: scale converts display-pixel deltas to
+        // original pixels (1.0 when the table is not fitted).
+        const QList<int> displayWidths = tableColumnWidths(table);
+        const QList<QTextLength> original =
+            Markdown::originalConstraints(table);
+        dragStartWidths =
+            original.size() == table->columns()
+                ? resolvedWidths(table, original)
+                : displayWidths;
+        int displayTotal = 0, originalTotal = 0;
+        for (int w : displayWidths)
+          displayTotal += w;
+        for (int w : dragStartWidths)
+          originalTotal += w;
+        dragWidthScale = displayTotal > 0 && originalTotal > 0
+                             ? double(originalTotal) / displayTotal
+                             : 1.0;
         viewport()->setCursor(Qt::SplitHCursor);
         event->accept();
         return;
@@ -1186,9 +1215,23 @@ public:
     adjustingScrollMargin = false;
   }
   void resizeEvent(QResizeEvent *event) override {
-    updateSideMargins();
-    QTextEdit::resizeEvent(event);
-    document()->setTextWidth(viewport()->width());
+    // QTextEdit synchronizes the document text width with the
+    // viewport inside its own resize handling (and a viewport
+    // margin change can do the same before any nested resizeEvent
+    // runs); that width sync changes the root frame format and
+    // would otherwise leave a GroupFormatChange undo step and a
+    // dirty mark for what is only a window resize. Treat the
+    // margins/base/sync segment as derived state. A nested
+    // resizeEvent triggered from inside it sees the flag already
+    // set and restores it on the way out.
+    const bool wasApplyingDerivedState = applyingDerivedState;
+    applyingDerivedState = true;
+    applyWithoutUndo(document(), [&] {
+      updateSideMargins();
+      QTextEdit::resizeEvent(event);
+      document()->setTextWidth(viewport()->width());
+    });
+    applyingDerivedState = wasApplyingDerivedState;
     fitLargeImages();
     fitTablesToWidth();
     scheduleMonoApply();
@@ -1270,6 +1313,12 @@ class Editor : public QFrame {
     QApplication::setCursorFlashTime(on ? normal : 0);
   }
   void trimUndoStacks() {
+    // Derived edits run with undo recording off, so they should
+    // never reach here; guard anyway -- trimming the live stack
+    // mid-apply would shift it under applyWithoutUndo's saved
+    // state and corrupt the history.
+    if (page->isApplyingDerivedState())
+      return;
     const int limit =
         qBound(1, preferences().value("undoLimit", 50).toInt(), 2000);
     trimUndoHistory(page->document(), limit);
@@ -1374,8 +1423,8 @@ class Editor : public QFrame {
     source->QPlainTextEdit::zoomIn(next - zoomSteps);
     zoomSteps = next;
     preferences().setValue("zoom", next);
-    applyCursorOptions();
     refreshSourceHighlightFormats();
+    applyCursorOptions();
     page->applyMonoSpacing();
     scale->setText(QString::number(qRound(100 * (baseSize + next) / baseSize)) +
                    "%");
@@ -1629,6 +1678,7 @@ private:
   }
   void showSource(bool raw) {
     QScopedValueRollback<bool> guard(loading, true);
+    office->updateSourceModeActions(raw);
     tools->setEnabled(!raw);
     if (sourceExtraTools)
       sourceExtraTools->setDisabled(raw);
@@ -1643,6 +1693,10 @@ private:
     updateContext();
     setFocusProxy(pages->currentWidget());
     pages->currentWidget()->setFocus();
+    // The text swap above ran against the old page, so refresh the
+    // status line for the newly visible document immediately
+    // instead of waiting for its next cursor movement.
+    office->sync();
   }
   void codeAppearance(QTextBlockFormat &format) {
     format.setBackground(palette().base().color().lightness() > 128
@@ -2156,7 +2210,10 @@ private:
           return;
         auto cell = t->cellAt(c);
         c.beginEditBlock();
-        auto widths = Markdown::widths(t);
+        // Base the edit on the stored original widths, not the
+        // possibly fitted display widths, so inserting or deleting
+        // a column while fitted keeps the original scale.
+        auto widths = Markdown::storedWidths(t);
         auto padding = qRound(t->format().cellPadding());
         bool erased = i == 6 || (i == 4 && t->rows() == 1) ||
                       (i == 5 && t->columns() == 1);
@@ -2177,6 +2234,10 @@ private:
         else
           t->removeRows(0, t->rows());
         if (!erased) {
+          // The edited (pre-fit) widths become the new originals;
+          // the table is then laid out at fitted display widths.
+          Markdown::setOriginalConstraints(
+              t, Markdown::constraintsFromWidths(widths, t->columns()));
           if (page->document()->textWidth() > 1)
             widths = Markdown::fitTableWidths(
                 widths, qRound(page->document()->textWidth()));
@@ -2475,6 +2536,21 @@ public:
       formatting.picture(image);
       page->fitLargeImages();
     };
+    // Paste notices go to the status line, never a modal dialog:
+    // pasting must not interrupt the input flow.
+    page->droppedPasteImages = [this](int count) {
+      office->flashStatus(
+          QStringLiteral("粘贴：有 %1 张图片未保存到素材目录，已丢弃%2")
+              .arg(count)
+              .arg(preferences().value("copyPastedImages", true).toBool()
+                       ? QString()
+                       : QStringLiteral("（可在「视图」开启粘贴保存内嵌图"
+                                        "片后重试）")));
+    };
+    page->pasteTooLarge = [this] {
+      office->flashStatus(
+          QStringLiteral("粘贴内容过大，已取消粘贴。"));
+    };
     applyGlobal();
     auto *line = new QFrame;
     line->setFrameShape(QFrame::HLine);
@@ -2538,7 +2614,7 @@ public:
             &Editor::syncTools);
     connect(page, &QTextEdit::cursorPositionChanged, this, &Editor::syncTools);
     connect(page, &QTextEdit::textChanged, this, [this] {
-      if (loading || page->isApplyingMonoSpacing() ||
+      if (loading || page->isApplyingDerivedState() ||
           pages->currentWidget() != page)
         return;
       markdown = Markdown::write(page->document());
@@ -2598,6 +2674,12 @@ public:
     };
     office->build(layout, tools, extra, tableTools, codeTools, inlineTools,
                   mode, bar, [this](int level) { heading(level); });
+    // The source editor drives the same status-line sync as the
+    // rich page (Office::sync follows the visible document).
+    connect(source, &QPlainTextEdit::cursorPositionChanged, office,
+            &Office::sync);
+    connect(source, &QPlainTextEdit::selectionChanged, office, &Office::sync);
+    connect(source, &QPlainTextEdit::textChanged, office, &Office::sync);
     navPane->setVisible(office->navAction && office->navAction->isChecked());
     if (!preferences().value("cursorBlink", true).toBool())
       QApplication::setCursorFlashTime(0);

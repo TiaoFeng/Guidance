@@ -21,6 +21,16 @@ constexpr int Queue = QTextFormat::UserProperty + 71;
 constexpr int English = QTextFormat::UserProperty + 72;
 }
 
+// Original (stored) column constraints of a table, kept on the
+// table format so display-only fitting can compress the visible
+// widths for a narrow window without losing the user's widths:
+// widening restores them, and serialization writes them back. Each
+// column is one token, "F:<raw>" for a fixed length or "P:<raw>"
+// for a percentage length.
+namespace TableMeta {
+constexpr int OriginalConstraints = QTextFormat::UserProperty + 90;
+}
+
 // Only plain files directly under assets/ are trusted image references.
 // Anything absolute, parent-traversing or nested is rejected at the
 // document boundary so a crafted file cannot point the editor at
@@ -54,6 +64,99 @@ inline QList<QTextTable *> tables(QTextDocument *doc) {
       result << table;
   return result;
 }
+// Column constraints for a pixel-width list, the rule layoutTable
+// has always used: a positive width is a fixed column, a missing
+// or zero width shares the table equally as a percentage.
+inline QList<QTextLength> constraintsFromWidths(const QList<int> &widths,
+                                                int columns) {
+  QList<QTextLength> sizes;
+  for (int i = 0; i < columns; ++i) {
+    const int w = widths.value(i);
+    sizes << (w > 0 ? QTextLength(QTextLength::FixedLength, w)
+                    : QTextLength(QTextLength::PercentageLength,
+                                  columns > 0 ? 100.0 / columns : 100.0));
+  }
+  return sizes;
+}
+// Table width matching a constraint list under the same rule: the
+// fixed total when any column is fixed, otherwise 100%.
+inline QTextLength tableWidthForConstraints(
+    const QList<QTextLength> &constraints) {
+  qreal total = 0;
+  for (const auto &length : constraints)
+    if (length.type() == QTextLength::FixedLength)
+      total += length.rawValue();
+  return total > 0 ? QTextLength(QTextLength::FixedLength, total)
+                   : QTextLength(QTextLength::PercentageLength, 100);
+}
+inline QStringList encodeConstraints(const QList<QTextLength> &constraints) {
+  QStringList tokens;
+  for (const auto &length : constraints) {
+    const bool fixed = length.type() == QTextLength::FixedLength;
+    tokens << (fixed ? QStringLiteral("F:%1") : QStringLiteral("P:%1"))
+                  .arg(length.rawValue(), 0, 'g', 17);
+  }
+  return tokens;
+}
+// Empty result for a malformed token list, which callers treat as
+// "no original constraints recorded".
+inline QList<QTextLength> decodeConstraints(const QStringList &tokens) {
+  QList<QTextLength> constraints;
+  for (const QString &token : tokens) {
+    bool ok = false;
+    const double raw = token.mid(2).toDouble(&ok);
+    if (token.size() < 3 || token.at(1) != QChar(':') || !ok ||
+        !std::isfinite(raw) || raw < 0)
+      return {};
+    constraints << QTextLength(
+        token.at(0) == QChar('F') ? QTextLength::FixedLength
+                                  : QTextLength::PercentageLength,
+        raw);
+  }
+  return constraints;
+}
+// The decoded original constraints, or empty when none (or only
+// malformed ones) are recorded on the table.
+inline QList<QTextLength> originalConstraints(QTextTable *table) {
+  if (!table || !table->format().hasProperty(
+                     TableMeta::OriginalConstraints))
+    return {};
+  return decodeConstraints(
+      table->format().property(TableMeta::OriginalConstraints).toStringList());
+}
+inline void setOriginalConstraints(QTextTable *table,
+                                   const QList<QTextLength> &constraints) {
+  if (!table)
+    return;
+  auto format = table->format();
+  if (constraints.isEmpty())
+    format.clearProperty(TableMeta::OriginalConstraints);
+  else
+    format.setProperty(TableMeta::OriginalConstraints,
+                       encodeConstraints(constraints));
+  table->setFormat(format);
+}
+// Apply column constraints (and the matching table width) only:
+// cell formats, borders and padding are left alone, unlike
+// layoutTable. This is the display-only fitting primitive.
+inline void applyConstraints(QTextTable *table,
+                               const QList<QTextLength> &constraints) {
+  if (!table)
+    return;
+  auto format = table->format();
+  format.setColumnWidthConstraints(constraints);
+  format.setWidth(tableWidthForConstraints(constraints));
+  table->setFormat(format);
+}
+// Restore every table's original widths on the given document
+// (a clone, before serializing or exporting it).
+inline void restoreTableWidths(QTextDocument *doc) {
+  for (auto *table : tables(doc)) {
+    const QList<QTextLength> original = originalConstraints(table);
+    if (original.size() == table->columns())
+      applyConstraints(table, original);
+  }
+}
 inline void layoutTable(QTextTable *table, const QList<int> &widths,
                         int padding) {
   auto f = table->format();
@@ -64,18 +167,9 @@ inline void layoutTable(QTextTable *table, const QList<int> &widths,
   f.setBorderBrush(QApplication::palette().mid());
   f.setCellPadding(padding);
   f.setCellSpacing(0);
-  QList<QTextLength> sizes;
-  int total = 0;
-  for (int i = 0; i < table->columns(); ++i) {
-    int w = widths.value(i);
-    if (w > 0)
-      total += w;
-    sizes << (w > 0 ? QTextLength(QTextLength::FixedLength, w)
-                    : QTextLength(QTextLength::PercentageLength,
-                                  100.0 / table->columns()));
-  }
-  f.setWidth(total ? QTextLength(QTextLength::FixedLength, total)
-                   : QTextLength(QTextLength::PercentageLength, 100));
+  const QList<QTextLength> sizes =
+      constraintsFromWidths(widths, table->columns());
+  f.setWidth(tableWidthForConstraints(sizes));
   f.setColumnWidthConstraints(sizes);
   table->setFormat(f);
   for (int r = 0; r < table->rows(); ++r)
@@ -95,6 +189,22 @@ inline QList<int> widths(QTextTable *table) {
   for (auto w : table->format().columnWidthConstraints())
     result << (w.type() == QTextLength::FixedLength ? qRound(w.rawValue()) : 0);
   return result;
+}
+// Widths as they must be written back to storage: the original
+// widths when recorded for this column count (fixed columns at
+// their pixel value, percentage columns as 0/auto, exactly as
+// widths() has always reported them), otherwise the current ones.
+inline QList<int> storedWidths(QTextTable *table) {
+  const QList<QTextLength> original = originalConstraints(table);
+  if (table && original.size() == table->columns()) {
+    QList<int> result;
+    for (const auto &length : original)
+      result << (length.type() == QTextLength::FixedLength
+                     ? qRound(length.rawValue())
+                     : 0);
+    return result;
+  }
+  return widths(table);
 }
 // Smallest width a column is shrunk to when a table must fit a
 // narrower area; the drag-to-resize boundary uses the same floor.
@@ -358,7 +468,7 @@ inline QString write(QTextDocument *doc) {
   QJsonArray sizes;
   for (auto *table : tables(doc)) {
     QJsonArray row{qRound(table->format().cellPadding())};
-    for (int w : widths(table))
+    for (int w : storedWidths(table))
       row.append(w);
     sizes.append(row);
   }

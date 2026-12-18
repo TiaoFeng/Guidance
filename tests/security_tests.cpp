@@ -62,24 +62,6 @@ class SecurityTests : public QObject {
       last = it;
     return last.fragment().charFormat();
   }
-  // The font MonoMetrics sees for a fragment: its own families and
-  // point size when set, otherwise the fixed system family and the
-  // document default size (where zoom lives).
-  QFont monoFontFor(const QTextCharFormat &format, QTextDocument *doc) {
-    QFont font = doc->defaultFont();
-    const QStringList families =
-        format.property(QTextFormat::FontFamilies).toStringList();
-    if (!families.isEmpty())
-      font.setFamilies(families);
-    else
-      font.setFamilies(
-          QFontDatabase::systemFont(QFontDatabase::FixedFont).families());
-    font.setFixedPitch(true);
-    font.setStyleHint(QFont::Monospace);
-    if (format.fontPointSize() > 0)
-      font.setPointSizeF(format.fontPointSize());
-    return font;
-  }
   // QFile::link() on Windows may create a shortcut/hardlink instead
   // of a symbolic link, so ask the OS directly for a true symlink.
   // Returns false when the platform cannot create one (tests skip).
@@ -556,6 +538,153 @@ private slots:
                  .isValid());
   }
 
+  void pasteReportsDroppedImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    auto dataUrlFor = [](const QColor &color) {
+      QImage image(8, 8, QImage::Format_ARGB32);
+      image.fill(color);
+      QByteArray bytes;
+      QBuffer buffer(&bytes);
+      buffer.open(QIODevice::WriteOnly);
+      if (!image.save(&buffer, "PNG"))
+        return QString();
+      return QStringLiteral("data:image/png;base64,") +
+             QString::fromLatin1(bytes.toBase64());
+    };
+    auto countImages = [](QTextDocument *document) {
+      int count = 0;
+      for (auto b = document->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            ++count;
+      return count;
+    };
+    const QString one = dataUrlFor(QColor(Qt::blue));
+    QVERIFY(!one.isEmpty());
+
+    // Under the cap with localization on: kept, nothing reported.
+    {
+      WritingPage page;
+      int dropped = -1;
+      page.droppedPasteImages = [&dropped](int n) { dropped = n; };
+      QVERIFY(page.pasteHtml(
+          QStringLiteral("<p>x</p><img src=\"%1\">").arg(one)));
+      QCOMPARE(dropped, -1);
+      QCOMPARE(countImages(page.document()), 1);
+    }
+    // Over the per-paste cap: the excess data: images are dropped
+    // and the exact count is reported.
+    {
+      QString html = QStringLiteral("<p>x</p>");
+      for (int i = 0; i < kMaxEmbeddedDataImagesPerPaste + 2; ++i)
+        html += QStringLiteral("<img src=\"%1\">")
+                    .arg(dataUrlFor(QColor(i, i * 3, i * 7)));
+      WritingPage page;
+      int dropped = -1;
+      page.droppedPasteImages = [&dropped](int n) { dropped = n; };
+      QVERIFY(page.pasteHtml(html));
+      QCOMPARE(dropped, 2);
+      QCOMPARE(countImages(page.document()),
+               kMaxEmbeddedDataImagesPerPaste);
+    }
+    // Localization turned off: data: images are dropped instead of
+    // being stored, and that is reported too.
+    {
+      preferences().setValue("copyPastedImages", false);
+      WritingPage page;
+      int dropped = -1;
+      page.droppedPasteImages = [&dropped](int n) { dropped = n; };
+      QVERIFY(page.pasteHtml(
+          QStringLiteral("<p>x</p><img src=\"%1\"><img src=\"%1\">")
+              .arg(one)));
+      preferences().remove("copyPastedImages");
+      QCOMPARE(dropped, 2);
+      QCOMPARE(countImages(page.document()), 0);
+      QVERIFY(page.toPlainText().contains(QStringLiteral("x")));
+    }
+    // Oversized paste is rejected wholesale and reported, not
+    // silently dropped.
+    {
+      WritingPage page;
+      bool tooLarge = false;
+      int dropped = -1;
+      page.pasteTooLarge = [&tooLarge] { tooLarge = true; };
+      page.droppedPasteImages = [&dropped](int n) { dropped = n; };
+      const QString huge = QStringLiteral("<p>") +
+                           QString(16 * 1024 * 1024 + 1, QChar('x')) +
+                           QStringLiteral("</p>");
+      QVERIFY(!page.pasteHtml(huge));
+      QVERIFY(tooLarge);
+      QCOMPARE(dropped, -1);
+      QVERIFY(page.toPlainText().isEmpty());
+    }
+    // Through the Editor the notices land on the status line.
+    {
+      Editor editor;
+      editor.resize(900, 600);
+      editor.edited = [](const QString &, const QString &) {};
+      editor.load(QStringLiteral("start\n"), QString());
+      auto *page = static_cast<WritingPage *>(
+          editor.findChild<QTextEdit *>());
+      QVERIFY(page);
+      auto *office = editor.officeWidget();
+      QVERIFY(office);
+      QVERIFY(page->pasteHtml(
+          QStringLiteral("<p>x</p><img src=\"https://example.com/a.png\">")));
+      QVERIFY(office->statusText().contains(QStringLiteral("已丢弃")));
+      const QString huge = QStringLiteral("<p>") +
+                           QString(16 * 1024 * 1024 + 1, QChar('y')) +
+                           QStringLiteral("</p>");
+      QVERIFY(!page->pasteHtml(huge));
+      QVERIFY(office->statusText().contains(QStringLiteral("过大")));
+    }
+  }
+
+  void multiLineSelectionDoesNotSeedSearch() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QStringLiteral("Alpha beta\n\nGamma delta\n"), QString());
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+    auto selectRange = [&editor](int from, int to) {
+      QTextCursor cursor(editor.activeDocument());
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      editor.setActiveCursor(cursor);
+    };
+    // Single-line selection seeds the find field as before.
+    selectRange(6, 10);
+    office->showSearch();
+    QCOMPARE(office->searchText(), QStringLiteral("beta"));
+    // A selection spanning paragraphs does not seed (and clears
+    // whatever was there) instead of inserting line breaks.
+    selectRange(6, 14);
+    office->setSearchText(QStringLiteral("previous"));
+    office->showSearch();
+    QCOMPARE(office->searchText(), QString());
+  }
+
   void recoveryPreservesIndexOnlyAfterSuccess() {
     QStringList calls;
     const auto failed = recoverThenPreserve(
@@ -650,6 +779,72 @@ private slots:
                                QStringLiteral("entries/b.json"),
                                QStringLiteral("entries/c.json")}),
              QSet<QString>());
+  }
+
+  void backupNamesAreUniqueAndUntrackedEntriesCounted() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString stamp = QStringLiteral("20260102-030405-006");
+    QCOMPARE(uniqueStampedPath(dir.path(), QStringLiteral("diary.before-"),
+                               stamp, QStringLiteral(".json")),
+             QDir(dir.path()).filePath("diary.before-" + stamp + ".json"));
+    auto touch = [](const QString &path) {
+      QFile file(path);
+      return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
+    };
+    QVERIFY(touch(QDir(dir.path()).filePath("diary.before-" + stamp +
+                                            ".json")));
+    QCOMPARE(uniqueStampedPath(dir.path(), QStringLiteral("diary.before-"),
+                               stamp, QStringLiteral(".json")),
+             QDir(dir.path()).filePath("diary.before-" + stamp + "-1.json"));
+    QVERIFY(touch(QDir(dir.path()).filePath("diary.before-" + stamp +
+                                            "-1.json")));
+    QCOMPARE(uniqueStampedPath(dir.path(), QStringLiteral("diary.before-"),
+                               stamp, QStringLiteral(".json")),
+             QDir(dir.path()).filePath("diary.before-" + stamp + "-2.json"));
+    QVERIFY(touch(QDir(dir.path()).filePath("diary.before-" + stamp +
+                                            "-2.json")));
+    // Ordering is (timestamp, suffix), not lexicographic: '-'
+    // sorts before '.', so name order would rank -1/-2 *before*
+    // the plain file and pick the wrong "latest" backup.
+    const QString plain = QDir(dir.path()).filePath("diary.before-" + stamp +
+                                                    ".json");
+    const QString minus1 = QDir(dir.path()).filePath("diary.before-" + stamp +
+                                                     "-1.json");
+    const QString minus2 = QDir(dir.path()).filePath("diary.before-" + stamp +
+                                                     "-2.json");
+    QCOMPARE(sortedBackupFiles(dir.path()),
+             QStringList({plain, minus1, minus2}));
+    QCOMPARE(latestBackupFile(dir.path(), {}), minus2);
+    QCOMPARE(latestBackupFile(dir.path(), {minus2}), minus1);
+    QCOMPARE(latestBackupFile(dir.path(), {minus2, minus1}), plain);
+    QVERIFY(latestBackupFile(dir.path(), {plain, minus1, minus2}).isEmpty());
+
+    QCOMPARE(backupTimestampText("diary.before-20260102-030405-006.json"),
+             QStringLiteral("2026-01-02 03:04:05.006"));
+    QCOMPARE(backupTimestampText("/some/dir/diary.before-20260102-030405-006-2.json"),
+             QStringLiteral("2026-01-02 03:04:05.006"));
+    QVERIFY(backupTimestampText("diary.before-x.json").isEmpty());
+    QVERIFY(backupTimestampText("diary.before-20261340-030405-006.json")
+                .isEmpty());
+    QVERIFY(backupTimestampText(QString()).isEmpty());
+
+    QVERIFY(writeEntryFile(dir.path(), "A.json", QStringLiteral("a")));
+    QVERIFY(writeEntryFile(dir.path(), "B.json", QStringLiteral("b")));
+    QVERIFY(writeEntryFile(dir.path(), "E.json", QStringLiteral("e")));
+    // Case differs from disk; B and E were created after the backup.
+    QCOMPARE(countUntrackedEntryFiles(
+                 dir.path(), QSet<QString>{QStringLiteral("entries/a.json")}),
+             2);
+    QCOMPARE(countUntrackedEntryFiles(
+                 dir.path(),
+                 QSet<QString>{QStringLiteral("entries/A.json"),
+                               QStringLiteral("entries/b.json"),
+                               QStringLiteral("entries/E.json")}),
+             0);
+    QCOMPARE(countUntrackedEntryFiles(QDir(dir.path()).filePath("missing"),
+                                      {}),
+             0);
   }
 
   void entryFilenames() {
@@ -784,6 +979,37 @@ private slots:
     QImage decoded;
     QVERIFY(decodeBoundedImageData(buffer.data(), false, decoded));
     QCOMPARE(decoded.size(), QSize(16, 16));
+  }
+
+  void boundedDecodeRejectsCompressedSvg() {
+    // gzip-compressed SVG (an "svgz" payload) for a 4x4 rect.
+    const QByteArray svgz = QByteArray::fromBase64(
+        "H4sIAAAAAAACCrMpLktXqMjNySu2VcooKSmw0tcvLy/XKzfWyy9K1zcyMDD"
+        "QB6pQUijPTCnJsFUyUVLISM1MzygBMe1silKTS7BK6dvZgPTZAQAT6jFqXwAAAA==");
+    QVERIFY(svgz.size() > 2);
+    QCOMPARE(static_cast<uchar>(svgz.at(0)), 0x1f);
+    QCOMPARE(static_cast<uchar>(svgz.at(1)), 0x8b);
+    // Without an SVG-capable plugin this environment cannot
+    // exercise the distinction at all.
+    QImage probe;
+    if (!decodeBoundedImageData(svgz, true, probe))
+      QSKIP("SVG plugin unavailable in this environment");
+    QImage image;
+    QVERIFY(!decodeBoundedImageData(svgz, false, image));
+    // The file path applies the same rejection.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString disguised = QDir(dir.path()).filePath("disguised.png");
+    QFile file(disguised);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(svgz), qint64(svgz.size()));
+    file.close();
+    QVERIFY(!decodeBoundedImageFile(disguised, false, image));
+    // Plain (uncompressed) SVG is rejected on the same terms.
+    const QByteArray svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" "
+        "height=\"4\"><rect width=\"4\" height=\"4\"/></svg>";
+    QVERIFY(!decodeBoundedImageData(svg, false, image));
   }
 
   void undoTrimKeepsMultiCommandBlockIntact() {
@@ -1273,6 +1499,175 @@ private slots:
     QVERIFY(restored.toPlainText().contains(QStringLiteral("beta")));
   }
 
+  void richWhitespaceHeavyRoundTripPreservesTextAndMetadata() {
+    auto roundTrip = [](QTextDocument &doc, QTextDocument &out) {
+      const QString rich = RichDocument::write(&doc);
+      return RichDocument::read(&out, rich);
+    };
+    // Repeated spaces, tabs, leading/trailing spaces and
+    // whitespace-only lines in plain paragraphs.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("a   b\t\tc\n  leading\ntrailing   \n"
+                                      "   \n\ttab lead\n"));
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(restored.blockCount(), doc.blockCount());
+      for (int i = 0; i < doc.blockCount(); ++i)
+        QCOMPARE(restored.findBlockByNumber(i).text(),
+                 doc.findBlockByNumber(i).text());
+      // A second cycle is a fixed point as well.
+      QTextDocument again;
+      QVERIFY(roundTrip(restored, again));
+      QCOMPARE(again.toPlainText(), doc.toPlainText());
+    }
+    // Soft line breaks (U+2028) inside one block, with spaces and a
+    // tab around them.
+    {
+      QTextDocument doc;
+      QTextCursor cursor(&doc);
+      cursor.insertText(
+          QStringLiteral("x\u2028  ind\ty  \u2028\u2028z"));
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.blockCount(), 1);
+      QCOMPARE(restored.begin().text(), doc.begin().text());
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+    }
+    // Leading spaces, tabs and trailing spaces inside a code block.
+    {
+      QTextDocument doc;
+      Markdown::read(&doc, "```cpp\n  int   x\t= 1;  \n\tTabbed  \n```\n");
+      QVERIFY(!doc.begin().text().isEmpty());
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(restored.blockCount(), doc.blockCount());
+      for (auto b = restored.begin(); b.isValid(); b = b.next())
+        QVERIFY(Markdown::code(b));
+    }
+    // Metadata (heading and an inline-code run sitting on the
+    // spaces) must still land on the right characters after the
+    // round trip: block hashes and run offsets are computed over
+    // the whitespace-heavy text.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("head   ing  x\nbody  text\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      QTextBlockFormat heading;
+      heading.setHeadingLevel(2);
+      cursor.setBlockFormat(heading);
+      cursor.setPosition(4);
+      cursor.setPosition(11, QTextCursor::KeepAnchor);
+      QTextCharFormat code;
+      code.setFontFixedPitch(true);
+      code.setFontFamilies({QStringLiteral("Courier New")});
+      cursor.setCharFormat(code);
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(restored.findBlockByNumber(0).blockFormat().headingLevel(), 2);
+      const int base = restored.findBlockByNumber(0).position();
+      QVERIFY(charFormatAt(&restored, base + 4).fontFixedPitch());
+      QVERIFY(charFormatAt(&restored, base + 10).fontFixedPitch());
+      QVERIFY(!charFormatAt(&restored, base + 0).fontFixedPitch());
+      QVERIFY(!charFormatAt(&restored, base + 12).fontFixedPitch());
+      QVERIFY(!charFormatAt(&restored, base + 12).hasProperty(
+          InlineMeta::FamilySet));
+    }
+    // Whitespace inside table cells.
+    {
+      QTextDocument doc;
+      Markdown::read(&doc, "| A  B | C |\n|---|---|\n|  1\t2  | 3 |\n");
+      QTextDocument restored;
+      QVERIFY(roundTrip(doc, restored));
+      QCOMPARE(restored.toPlainText(), doc.toPlainText());
+      QCOMPARE(Markdown::tables(&restored).size(),
+               Markdown::tables(&doc).size());
+    }
+    // The stored body carries whitespace preservation itself.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("  spaced  \n"));
+      QVERIFY(RichDocument::write(&doc)
+                  .contains(QStringLiteral("<body style=\"white-space: "
+                                           "pre-wrap;\">")));
+    }
+  }
+
+  void richSkippedMetadataIsCountedAndReported() {
+    // A clean round trip skips nothing.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("alpha\nbeta\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(doc.findBlockByNumber(1).position());
+      QTextBlockFormat format;
+      format.setHeadingLevel(2);
+      cursor.setBlockFormat(format);
+      QTextDocument restored;
+      int skipped = -1;
+      QVERIFY(RichDocument::read(&restored, RichDocument::write(&doc),
+                                 &skipped));
+      QCOMPARE(skipped, 0);
+      QCOMPARE(restored.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    }
+    // One unmatched entry plus six malformed runs: every skip is
+    // counted, a warning names the total, and no skipped run is
+    // applied anywhere.
+    QJsonObject bogus;
+    bogus["block"] = 0;
+    bogus["text"] = QString(40, QChar('0'));
+    bogus["heading"] = 5;
+    QJsonObject meta;
+    meta["block"] = 1;
+    meta["heading"] = 2;
+    meta["inline"] = QJsonArray{QJsonArray{0}, QJsonArray{0.5, 2},
+                                QJsonArray{0, 9999}};
+    meta["images"] = QJsonArray{QJsonArray{0},
+                                QJsonArray{-1, QStringLiteral("assets/x.png"),
+                                           0.0}};
+    {
+      QJsonArray fontRuns;
+      fontRuns << QJsonArray{0, 1};
+      meta["fontQueues"] = fontRuns;
+    }
+    QJsonArray blocks{bogus, meta};
+    const QString rich = QStringLiteral("<p>alpha</p><p>beta gamma</p>"
+                                        "\n<!--Guidance:") +
+                         QJsonDocument(blocks)
+                             .toJson(QJsonDocument::Compact)
+                             .toBase64() +
+                         QStringLiteral("-->");
+    static QStringList captured;
+    captured.clear();
+    const auto previous = qInstallMessageHandler(
+        [](QtMsgType, const QMessageLogContext &, const QString &message) {
+          captured << message;
+        });
+    QTextDocument doc;
+    int skipped = -1;
+    const bool ok = RichDocument::read(&doc, rich, &skipped);
+    qInstallMessageHandler(previous);
+    QVERIFY(ok);
+    QCOMPARE(skipped, 7);
+    bool reported = false;
+    for (const QString &message : captured)
+      if (message.contains(QStringLiteral("skipped 7")))
+        reported = true;
+    QVERIFY(reported);
+    QCOMPARE(doc.findBlockByNumber(0).blockFormat().headingLevel(), 0);
+    QCOMPARE(doc.findBlockByNumber(1).blockFormat().headingLevel(), 2);
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().fontFixedPitch());
+        QVERIFY(!it.fragment().charFormat().isImageFormat());
+        QVERIFY(!it.fragment().charFormat().hasProperty(FontMeta::Queue));
+      }
+  }
+
   void monoMetricsWideClassification() {
     QVERIFY(!MonoMetrics::isWideCodePoint(U'a'));
     QVERIFY(!MonoMetrics::isWideCodePoint(U'1'));
@@ -1296,7 +1691,6 @@ private slots:
     QCOMPARE(emoji.size(), 1);
     QCOMPARE(emoji.at(0).length, 2);
     QVERIFY(emoji.at(0).wide);
-    QCOMPARE(emoji.at(0).codePoint, char32_t(0x1F600));
     // combining acute stays with its ASCII base, still one cell wide.
     const auto combined = MonoMetrics::clusters(QStringLiteral("e\u0301x"));
     QCOMPARE(combined.size(), 2);
@@ -1526,7 +1920,7 @@ private slots:
 
     const int b0 = doc->findBlockByNumber(0).position();
     const auto format0 = charFormatAt(doc, b0);
-    const QFont expectedFont = monoFontFor(format0, doc);
+    const QFont expectedFont = MonoMetrics::codeFontFor(format0, doc->defaultFont());
     const double cell = MonoMetrics::asciiAdvancePx(expectedFont);
     QVERIFY(cell > 0);
     // ASCII cells carry no derived spacing.
@@ -1583,7 +1977,7 @@ private slots:
     doc->setDefaultFont(bigger);
     page.applyMonoSpacing();
     const QFont expected18 =
-        monoFontFor(charFormatAt(doc, b0), doc);
+        MonoMetrics::codeFontFor(charFormatAt(doc, b0), doc->defaultFont());
     const double cell18 = MonoMetrics::asciiAdvancePx(expected18);
     const auto adj18 =
         MonoMetrics::adjustmentForFont(expected18, QStringLiteral("中"));
@@ -1800,7 +2194,8 @@ private slots:
     // point size, so its spacing must still match that effective
     // font exactly (stability, not necessarily growth).
     const auto zoomedAdj = MonoMetrics::adjustmentForFont(
-        monoFontFor(charFormatAt(doc, codePos), doc), QStringLiteral("中"));
+        MonoMetrics::codeFontFor(charFormatAt(doc, codePos),
+                                   doc->defaultFont()), QStringLiteral("中"));
     QVERIFY(zoomedAdj.valid);
     QVERIFY(qAbs(spacingZoomed - zoomedAdj.letterSpacingPoints) < 1e-6);
     // Zoom preserves the user's undo step and dirty state, and does
@@ -1830,7 +2225,7 @@ private slots:
     const double toolbarSpacing =
         charFormatAt(doc, 2).fontLetterSpacing();
     const auto toolbarAdj = MonoMetrics::adjustmentForFont(
-        monoFontFor(charFormatAt(doc, 2), doc), QStringLiteral("中"));
+        MonoMetrics::codeFontFor(charFormatAt(doc, 2), doc->defaultFont()), QStringLiteral("中"));
     QVERIFY(toolbarAdj.valid);
     QVERIFY(qAbs(toolbarSpacing - toolbarAdj.letterSpacingPoints) < 1e-6);
     const int stepsAfterCodeBlock = doc->availableUndoSteps();
@@ -1839,7 +2234,7 @@ private slots:
     QVERIFY(!qFuzzyCompare(charFormatAt(doc, 2).fontLetterSpacing(),
                            toolbarSpacing));
     const auto toolbarZoomAdj = MonoMetrics::adjustmentForFont(
-        monoFontFor(charFormatAt(doc, 2), doc), QStringLiteral("中"));
+        MonoMetrics::codeFontFor(charFormatAt(doc, 2), doc->defaultFont()), QStringLiteral("中"));
     QVERIFY(toolbarZoomAdj.valid);
     QVERIFY(qAbs(charFormatAt(doc, 2).fontLetterSpacing() -
                  toolbarZoomAdj.letterSpacingPoints) < 1e-6);
@@ -2221,7 +2616,7 @@ private slots:
       if (!f.hasProperty(MonoMeta::CjkSpacing))
         return false;
       const auto adj = MonoMetrics::adjustmentForFont(
-          monoFontFor(f, srcDoc), glyph);
+          MonoMetrics::codeFontFor(f, srcDoc->defaultFont()), glyph);
       return adj.valid &&
              qAbs(f.fontLetterSpacing() - adj.letterSpacingPoints) < 1e-6;
     };
@@ -2311,7 +2706,7 @@ private slots:
     const auto richFormat = charFormatAt(richDoc, richCodePos);
     QVERIFY(richFormat.hasProperty(MonoMeta::CjkSpacing));
     const auto richAdj = MonoMetrics::adjustmentForFont(
-        monoFontFor(richFormat, richDoc), QStringLiteral("中"));
+        MonoMetrics::codeFontFor(richFormat, richDoc->defaultFont()), QStringLiteral("中"));
     QVERIFY(richAdj.valid);
     QVERIFY(qAbs(richFormat.fontLetterSpacing() -
                  richAdj.letterSpacingPoints) < 1e-6);
@@ -2642,6 +3037,143 @@ private slots:
     QVERIFY(!markdown.contains(secretPath));
   }
 
+  void exportValidationStripsSymlinkOversizedUndecodableAndNonAsset() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(dir.path()).filePath("assets/ok.png"), "PNG"));
+    const QString secretPath = QDir(dir.path()).filePath("secret.png");
+    QVERIFY(image.save(secretPath, "PNG"));
+    // Oversized asset: header size alone puts it over the byte cap.
+    {
+      QFile big(QDir(dir.path()).filePath("assets/big.png"));
+      QVERIFY(big.open(QIODevice::WriteOnly));
+      QVERIFY(big.write("x") > 0);
+      QVERIFY(big.resize(kMaxImageBytes + 1));
+      big.close();
+    }
+    // Undecodable asset: present in assets/ but not an image.
+    {
+      QFile bad(QDir(dir.path()).filePath("assets/bad.png"));
+      QVERIFY(bad.open(QIODevice::WriteOnly));
+      QVERIFY(bad.write("not really a png") > 0);
+      bad.close();
+    }
+    const QString linkPath = QDir(dir.path()).filePath("assets/link.png");
+    const bool linked = createSymlinkFile(secretPath, linkPath);
+
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    auto addImage = [&cursor](const QString &name) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    };
+    addImage(secretPath); // non-asset name (absolute local path)
+    addImage(QStringLiteral("assets/big.png"));
+    addImage(QStringLiteral("assets/bad.png"));
+    if (linked)
+      addImage(QStringLiteral("assets/link.png")); // symlink out of assets/
+    addImage(QStringLiteral("assets/ok.png"));
+
+    std::unique_ptr<QTextDocument> cleaned(doc.clone());
+    const int removed = stripImagesFailingExportValidation(cleaned.get());
+    QCOMPARE(removed, linked ? 4 : 3);
+    int images = 0;
+    for (auto b = cleaned->begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+      }
+    QCOMPARE(images, 1);
+    const QString markdown = Markdown::write(cleaned.get());
+    QVERIFY(markdown.contains(QStringLiteral("assets/ok.png")));
+    QVERIFY(!markdown.contains(secretPath));
+    QVERIFY(!markdown.contains(QStringLiteral("assets/big.png")));
+    QVERIFY(!markdown.contains(QStringLiteral("assets/bad.png")));
+    QVERIFY(!markdown.contains(QStringLiteral("assets/link.png")));
+    const QString html = cleaned->toHtml();
+    QVERIFY(!html.contains(QStringLiteral("big.png")));
+    QVERIFY(!html.contains(QStringLiteral("bad.png")));
+    QVERIFY(!html.contains(QStringLiteral("link.png")));
+    QVERIFY(!html.contains(secretPath));
+    if (!linked)
+      QSKIP("cannot create symlinks on this platform");
+  }
+
+  void exportPreResolvesAndEmbedsWithActualMime() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage green(8, 8, QImage::Format_ARGB32);
+    green.fill(Qt::green);
+    QVERIFY(green.save(QDir(dir.path()).filePath("assets/a&b.png"), "PNG"));
+    QImage blue(8, 8, QImage::Format_ARGB32);
+    blue.fill(Qt::blue);
+    QVERIFY(blue.save(QDir(dir.path()).filePath("assets/photo.jpg"), "JPG"));
+    QCOMPARE(mimeTypeForImageFile(QDir(dir.path()).filePath("assets/a&b.png")),
+             QStringLiteral("image/png"));
+    QCOMPARE(mimeTypeForImageFile(QDir(dir.path()).filePath("assets/photo.jpg")),
+             QStringLiteral("image/jpeg"));
+
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    for (const QString &name :
+         {QStringLiteral("assets/a&b.png"), QStringLiteral("assets/photo.jpg")}) {
+      QTextImageFormat format;
+      format.setName(name);
+      cursor.insertImage(format);
+      cursor.insertText(QStringLiteral(" "));
+    }
+    std::unique_ptr<QTextDocument> cleaned(doc.clone());
+    QCOMPARE(stripImagesFailingExportValidation(cleaned.get()), 0);
+
+    // The validated image is pre-resolved into the clone: even
+    // overwriting the asset file afterwards cannot change what a
+    // writer picks up from the document resources.
+    const QVariant resolved = cleaned->resource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("assets/a&b.png")));
+    QVERIFY(resolved.isValid());
+    QCOMPARE(resolved.value<QImage>().pixelColor(0, 0), QColor(Qt::green));
+    QImage red(8, 8, QImage::Format_ARGB32);
+    red.fill(Qt::red);
+    QVERIFY(red.save(QDir(dir.path()).filePath("assets/a&b.png"), "PNG"));
+    const QVariant resolvedAfter = cleaned->resource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("assets/a&b.png")));
+    QCOMPARE(resolvedAfter.value<QImage>().pixelColor(0, 0), QColor(Qt::green));
+
+    // HTML embedding: the '&' name is matched in escaped form and
+    // the JPEG asset gets its actual MIME type, not image/png.
+    const QString embedded =
+        embedAssetImagesInHtml(cleaned->toHtml(), cleaned.get());
+    QVERIFY(embedded.contains(QStringLiteral("data:image/png;base64,")));
+    QVERIFY(embedded.contains(QStringLiteral("data:image/jpeg;base64,")));
+    QVERIFY(!embedded.contains(
+        QStringLiteral("src=\"assets/a&amp;b.png\"")));
+    QVERIFY(!embedded.contains(QStringLiteral("src=\"assets/photo.jpg\"")));
+  }
+
   void malformedTableMetadataDoesNotCrash() {
     // Two tables but a short, partly malformed sizes comment: fewer
     // widths than columns, non-array entries and wild numbers. The
@@ -2781,6 +3313,240 @@ private slots:
       QCOMPARE(doc.toPlainText(), QStringLiteral("1"));
       QVERIFY(!doc.isModified());
     }
+  }
+
+  void applyWithoutUndoPreservesRedoTailAndModifiedSignal() {
+    struct CustomItem : QAbstractUndoItem {
+      static int &undoCount() { static int n = 0; return n; }
+      static int &redoCount() { static int n = 0; return n; }
+      static int &destroyCount() { static int n = 0; return n; }
+      ~CustomItem() override { ++destroyCount(); }
+      void undo() override { ++undoCount(); }
+      void redo() override { ++redoCount(); }
+    };
+    // Direct helper use: a custom undo item sitting in the redo
+    // tail must survive a derived format edit, and the final
+    // modificationChanged must report the restored (unmodified)
+    // state rather than the derived edit's intermediate dirty mark.
+    {
+      CustomItem::undoCount() = CustomItem::redoCount() =
+          CustomItem::destroyCount() = 0;
+      QTextDocument doc;
+      QTextCursor cursor(&doc);
+      cursor.insertText(QStringLiteral("A"));
+      QTextDocumentPrivate::get(&doc)->appendUndoItem(new CustomItem);
+      cursor.setPosition(1);
+      cursor.insertText(QStringLiteral("B"));
+      doc.setModified(false);
+      doc.undo();
+      doc.undo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("A"));
+      QVERIFY(doc.isRedoAvailable());
+      QVERIFY(doc.isModified());
+      const int steps = doc.availableUndoSteps();
+      // Listener state starts at the current value; a signal is
+      // only owed when the derived edit flipped it mid-apply.
+      bool listenerModified = doc.isModified();
+      connect(&doc, &QTextDocument::modificationChanged, &doc,
+              [&](bool m) { listenerModified = m; });
+      applyWithoutUndo(&doc, [&] {
+        QTextCursor edit(&doc);
+        edit.beginEditBlock();
+        edit.setPosition(0);
+        edit.setPosition(1, QTextCursor::KeepAnchor);
+        QTextCharFormat format;
+        format.setFontWeight(QFont::Bold);
+        edit.setCharFormat(format);
+        edit.endEditBlock();
+      });
+      QCOMPARE(CustomItem::destroyCount(), 0);
+      QCOMPARE(doc.availableUndoSteps(), steps);
+      QVERIFY(doc.isRedoAvailable());
+      QVERIFY(doc.isModified());
+      QCOMPARE(listenerModified, doc.isModified());
+      doc.redo();
+      QCOMPARE(CustomItem::redoCount(), 1);
+      doc.redo();
+      QCOMPARE(doc.toPlainText(), QStringLiteral("AB"));
+      QVERIFY(!doc.isRedoAvailable());
+      QCOMPARE(CustomItem::destroyCount(), 0);
+    }
+    // Unmodified document: the terminal signal is false again.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("hi"));
+      doc.clearUndoRedoStacks();
+      doc.setModified(false);
+      QList<bool> seen;
+      connect(&doc, &QTextDocument::modificationChanged, &doc,
+              [&seen](bool m) { seen << m; });
+      applyWithoutUndo(&doc, [&] {
+        QTextCursor edit(&doc);
+        edit.setPosition(0);
+        edit.setPosition(2, QTextCursor::KeepAnchor);
+        QTextCharFormat format;
+        format.setFontWeight(QFont::Bold);
+        edit.setCharFormat(format);
+      });
+      QVERIFY(!doc.isModified());
+      QCOMPARE(doc.availableUndoSteps(), 0);
+      QVERIFY(!seen.isEmpty());
+      QCOMPARE(seen.last(), false);
+    }
+    // The monospace derived-spacing pass goes through the same
+    // helper: with a custom item in the redo tail, applying the
+    // spacing must neither destroy it nor truncate the tail.
+    {
+      CustomItem::undoCount() = CustomItem::redoCount() =
+          CustomItem::destroyCount() = 0;
+      WritingPage page;
+      auto *doc = page.document();
+      QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+      if (fixed.families().isEmpty())
+        QSKIP("no fixed-pitch system font on this machine");
+      fixed.setFixedPitch(true);
+      fixed.setPointSizeF(12.0);
+      doc->setDefaultFont(fixed);
+      if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+        QSKIP("fixed-pitch font cannot be measured on this machine");
+      doc->setPlainText(QStringLiteral("中a"));
+      {
+        QTextCursor all(doc);
+        all.select(QTextCursor::Document);
+        QTextCharFormat codeFormat;
+        codeFormat.setFontFamilies(fixed.families());
+        codeFormat.setFontFixedPitch(true);
+        all.setCharFormat(codeFormat);
+        QTextCursor block(doc->begin());
+        auto bf = block.blockFormat();
+        bf.setProperty(QTextFormat::BlockCodeLanguage, QString());
+        bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+        block.setBlockFormat(bf);
+      }
+      doc->clearUndoRedoStacks();
+      doc->setModified(false);
+      {
+        QTextCursor cursor(doc);
+        cursor.setPosition(2);
+        cursor.insertText(QStringLiteral("B"));
+      }
+      QTextDocumentPrivate::get(doc)->appendUndoItem(new CustomItem);
+      {
+        QTextCursor cursor(doc);
+        cursor.setPosition(3);
+        cursor.insertText(QStringLiteral("C"));
+      }
+      doc->undo();
+      doc->undo();
+      QVERIFY(doc->isRedoAvailable());
+      bool listenerModified = doc->isModified();
+      connect(doc, &QTextDocument::modificationChanged, doc,
+              [&](bool m) { listenerModified = m; });
+      page.applyMonoSpacing();
+      QVERIFY(charFormatAt(doc, 0).hasProperty(MonoMeta::CjkSpacing));
+      QCOMPARE(CustomItem::destroyCount(), 0);
+      QVERIFY(doc->isRedoAvailable());
+      QCOMPARE(listenerModified, doc->isModified());
+      doc->redo();
+      QCOMPARE(CustomItem::redoCount(), 1);
+      doc->redo();
+      QCOMPARE(doc->toPlainText(), QStringLiteral("中aBC"));
+    }
+  }
+
+  void derivedSpacingAtUndoLimitKeepsUserSteps() {
+    // Regression: at the undo limit, a derived spacing pass used
+    // to fire undoCommandAdded, the trimmer then dropped the
+    // oldest *user* step mid-apply, and the restored stack ended
+    // up holding the derived format commands instead. The Editor
+    // is required here (a bare WritingPage has no trimmer wired).
+    QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (fixed.families().isEmpty())
+      QSKIP("no fixed-pitch system font on this machine");
+    fixed.setFixedPitch(true);
+    fixed.setPointSizeF(12.0);
+    if (!(MonoMetrics::asciiAdvancePx(fixed) > 0))
+      QSKIP("fixed-pitch font cannot be measured on this machine");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    struct UndoLimitGuard {
+      ~UndoLimitGuard() { preferences().remove("undoLimit"); }
+    };
+    UndoLimitGuard undoLimitGuard;
+    preferences().setValue("undoLimit", 2);
+
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("```cpp\n") + QStringLiteral("中a") +
+                    QStringLiteral("\n```\n"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    auto codeBlock = [doc] {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        if (Markdown::code(b))
+          return b;
+      return QTextBlock();
+    };
+    QVERIFY(codeBlock().isValid());
+    QCOMPARE(doc->availableUndoSteps(), 0);
+    auto appendInCode = [&codeBlock, doc](const QString &text) {
+      const auto block = codeBlock();
+      QTextCursor cursor(doc);
+      cursor.setPosition(block.position() + block.length() - 1);
+      cursor.beginEditBlock();
+      cursor.insertText(text);
+      cursor.endEditBlock();
+    };
+    appendInCode(QStringLiteral("1"));
+    QCoreApplication::processEvents();
+    appendInCode(QStringLiteral("2"));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), 2);
+
+    // Typing a wide glyph queues a derived spacing pass; at the
+    // undo limit that pass must not consume or replace user steps.
+    appendInCode(QStringLiteral("中"));
+    QCoreApplication::processEvents();
+    QCOMPARE(codeBlock().text(),
+             QStringLiteral("中a12") + QStringLiteral("中"));
+    const int wideAt = codeBlock().text().lastIndexOf(QStringLiteral("中"));
+    QVERIFY(wideAt > 0);
+    QVERIFY(charFormatAt(doc, codeBlock().position() + wideAt)
+                .hasProperty(MonoMeta::CjkSpacing));
+    QCOMPARE(doc->availableUndoSteps(), 2);
+    const auto *priv = QTextDocumentPrivate::get(doc);
+    for (const auto &command : priv->undoStack) {
+      QVERIFY(int(command.command) !=
+              int(QTextUndoCommand::CharFormatChanged));
+      QVERIFY(int(command.command) !=
+              int(QTextUndoCommand::GroupFormatChange));
+    }
+    // The retained steps are the user's: undoing twice removes the
+    // wide glyph and then "2", leaving the trimmed-away "1" edit
+    // (the oldest) as the floor.
+    doc->undo();
+    QCOMPARE(codeBlock().text(), QStringLiteral("中a12"));
+    doc->undo();
+    QCOMPARE(codeBlock().text(), QStringLiteral("中a1"));
+    QVERIFY(!doc->isUndoAvailable());
+    doc->redo();
+    doc->redo();
+    QCOMPARE(codeBlock().text(),
+             QStringLiteral("中a12") + QStringLiteral("中"));
   }
 
   void assetCleanupMatchesNamesCaseInsensitively() {
@@ -3087,6 +3853,149 @@ private slots:
                 .contains(QStringLiteral("One beta X")));
   }
 
+  void sourceModeSearchActionsAndStatusStayUsable() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.show();
+    QCoreApplication::processEvents();
+    const QString body =
+        QStringLiteral("Alpha beta Alpha\nBeta alpha BETA\n");
+    editor.load(body, QString());
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(office->isStatusVisible());
+    QVERIFY(!office->isSearchVisible());
+    office->showSearch();
+    QVERIFY(office->isSearchVisible());
+    auto actionByText = [office](const QString &text) {
+      for (auto *action : office->findChildren<QAction *>())
+        if (action->text() == text)
+          return action;
+      return static_cast<QAction *>(nullptr);
+    };
+    QVERIFY(actionByText(QStringLiteral("保存")));
+    QVERIFY(actionByText(QStringLiteral("保存"))->isEnabled());
+
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    // Status line and search bar stay visible in source mode.
+    QVERIFY(office->isStatusVisible());
+    QVERIFY(office->isSearchVisible());
+    // Only Find, Replace and the undo-limit action stay enabled,
+    // in both the edit menu and the standard toolbar.
+    QVERIFY(actionByText(QStringLiteral("查找"))->isEnabled());
+    QVERIFY(actionByText(QStringLiteral("替换"))->isEnabled());
+    QVERIFY(actionByText(QStringLiteral("撤销历史次数…"))->isEnabled());
+    QVERIFY(!actionByText(QStringLiteral("保存"))->isEnabled());
+    QVERIFY(!actionByText(QStringLiteral("剪切"))->isEnabled());
+    QVERIFY(!actionByText(QStringLiteral("定位到段落…"))->isEnabled());
+    for (auto *action : editor.toolbars().at(0)->actions()) {
+      if (action->isSeparator())
+        continue;
+      const bool kept = action->text() == QStringLiteral("查找") ||
+                        action->text() == QStringLiteral("替换");
+      QVERIFY2(action->isEnabled() == kept,
+               qPrintable(action->text()));
+    }
+    auto menuByTitle = [office](const QString &title) {
+      for (auto *menu : office->findChildren<QMenu *>())
+        if (menu->title() == title)
+          return menu;
+      return static_cast<QMenu *>(nullptr);
+    };
+    QVERIFY(menuByTitle(QStringLiteral("文件(&F)")));
+    QVERIFY(!menuByTitle(QStringLiteral("文件(&F)"))->isEnabled());
+    QVERIFY(!menuByTitle(QStringLiteral("插入(&I)"))->isEnabled());
+    QVERIFY(!menuByTitle(QStringLiteral("格式(&O)"))->isEnabled());
+    QVERIFY(!menuByTitle(QStringLiteral("工具(&T)"))->isEnabled());
+    QVERIFY(!menuByTitle(QStringLiteral("表格(&A)"))->isEnabled());
+    QVERIFY(menuByTitle(QStringLiteral("编辑(&E)"))->isEnabled());
+    for (auto *action : menuByTitle(QStringLiteral("编辑(&E)"))->actions()) {
+      if (action->isSeparator())
+        continue;
+      const bool kept = action->text() == QStringLiteral("查找") ||
+                        action->text() == QStringLiteral("替换") ||
+                        action->text() == QStringLiteral("撤销历史次数…");
+      QVERIFY2(action->isEnabled() == kept,
+               qPrintable(action->text()));
+    }
+    // The status line follows the source cursor (paragraph,
+    // column, character count, selection).
+    // (The source text itself is whatever the rich round trip
+    // serialized, so expectations are derived from the source
+    // document rather than the originally loaded body.)
+    auto expectedStatus = [&editor, office] {
+      const auto cursor = editor.activeCursor();
+      return QString("  第 %1 段    第 %2 列    %3 字符%4")
+          .arg(cursor.blockNumber() + 1)
+          .arg(cursor.positionInBlock() + 1)
+          .arg(editor.activeDocument()->characterCount() - 1)
+          .arg(cursor.hasSelection()
+                   ? QString("    已选 %1 字符")
+                         .arg(cursor.selectionEnd() - cursor.selectionStart())
+                   : "");
+    };
+    // Already refreshed at the moment of the switch, before any
+    // cursor movement in the source editor.
+    QCOMPARE(office->statusText(), expectedStatus());
+    setActivePosition(editor, 19);
+    QCoreApplication::processEvents();
+    QCOMPARE(office->statusText(), expectedStatus());
+    {
+      QTextCursor cursor(editor.activeDocument());
+      cursor.setPosition(17);
+      cursor.setPosition(22, QTextCursor::KeepAnchor);
+      editor.setActiveCursor(cursor);
+    }
+    QCoreApplication::processEvents();
+    QCOMPARE(office->statusText(), expectedStatus());
+    QVERIFY(office->statusText().contains(QStringLiteral("已选 5 字符")));
+    // Find works from the source mode action.
+    setActivePosition(editor, 0);
+    office->setMatchCase(true);
+    office->setSearchText(QStringLiteral("Beta"));
+    QVERIFY(actionByText(QStringLiteral("查找")));
+    actionByText(QStringLiteral("查找"))->trigger();
+    QVERIFY(office->isSearchVisible());
+    office->runFind(false);
+    QCOMPARE(editor.activeCursor().selectedText(),
+             QStringLiteral("Beta"));
+
+    // Back in rich mode the other actions are enabled again, but
+    // undo/redo keep their real (unavailable) state: this document
+    // has no undo steps, so both stay disabled.
+    editor.setSourceMode(false);
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(office->isStatusVisible());
+    QVERIFY(actionByText(QStringLiteral("保存"))->isEnabled());
+    QVERIFY(actionByText(QStringLiteral("剪切"))->isEnabled());
+    QVERIFY(actionByText(QStringLiteral("定位到段落…"))->isEnabled());
+    QVERIFY(menuByTitle(QStringLiteral("文件(&F)"))->isEnabled());
+    auto standardByText = [&editor](const QString &text) {
+      for (auto *action : editor.toolbars().at(0)->actions())
+        if (action->text() == text)
+          return action;
+      return static_cast<QAction *>(nullptr);
+    };
+    QVERIFY(standardByText(QStringLiteral("撤销")));
+    QVERIFY(!standardByText(QStringLiteral("撤销"))->isEnabled());
+    QVERIFY(standardByText(QStringLiteral("重做")));
+    QVERIFY(!standardByText(QStringLiteral("重做"))->isEnabled());
+  }
+
   void tableWidthsSurviveSavedRoundTrips() {
     auto widthsOf = [](QTextDocument *doc, int index) {
       return Markdown::widths(Markdown::tables(doc).at(index));
@@ -3299,7 +4208,8 @@ private slots:
              QList<int>({50, 60}));
 
     // A table twice the available width is compressed on load to
-    // fit, keeping every column at or above the minimum.
+    // fit, keeping every column at or above the minimum, while its
+    // stored original widths stay untouched.
     const QString overWide =
         QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
                        "<!--guidance-tables:[[5,%1,%1]]-->\n")
@@ -3311,10 +4221,13 @@ private slots:
       QVERIFY(w >= 30);
     QVERIFY(widths.at(0) + widths.at(1) <= wideAvailable);
     QVERIFY(qAbs(widths.at(0) - widths.at(1)) <= 1);
+    QTRY_COMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+                 QList<int>({wideAvailable, wideAvailable}));
     QVERIFY(doc->toPlainText().contains(QStringLiteral("1")));
 
-    // Narrowing the window compresses further; restoring the width
-    // does not expand the columns again or change them at all.
+    // Narrowing the window compresses the display further; the
+    // stored originals are unchanged, and widening again restores
+    // the display to exactly the original widths.
     editor.resize(500, 700);
     QCoreApplication::processEvents();
     const int narrowAvailable = qRound(doc->textWidth());
@@ -3322,12 +4235,27 @@ private slots:
     for (int w : widths)
       QVERIFY(w >= 30);
     QVERIFY(widths.at(0) + widths.at(1) <= qMax(narrowAvailable, 60));
-    const QList<int> narrowed = widths;
+    QCOMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable}));
 
+    // Back at the wide width the display is fitted to it again
+    // (the originals total twice that width, so they still do not
+    // fit), and widening far beyond it restores the exact originals.
     editor.resize(1200, 700);
     QCoreApplication::processEvents();
-    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)), narrowed);
-    QVERIFY(qRound(doc->textWidth()) >= wideAvailable - 400);
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             Markdown::fitTableWidths(
+                 QList<int>({wideAvailable, wideAvailable}), wideAvailable));
+    QCOMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable}));
+
+    editor.resize(2800, 700);
+    QCoreApplication::processEvents();
+    QVERIFY(qRound(doc->textWidth()) >= 2 * wideAvailable - 400);
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             Markdown::storedWidths(Markdown::tables(doc).at(0)));
+    QCOMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable}));
 
     // Inserting a column into a fitted table at narrow width keeps
     // the result inside the available width.
@@ -3353,6 +4281,237 @@ private slots:
       sum += w;
     }
     QVERIFY(sum <= qMax(insertAvailable, 90));
+    // The insert recorded the edited (pre-fit) widths as the new
+    // originals at the original scale: the inserted column copies
+    // the stored width of its neighbour, not the fitted display one.
+    QCOMPARE(Markdown::storedWidths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable, wideAvailable}));
+  }
+
+  void tableFittingDoesNotDirtyUndoOrEdited() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    QStringList edited;
+    editor.edited = [&edited](const QString &body, const QString &) {
+      edited << body;
+    };
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const int wideAvailable = qRound(doc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                               "<!--guidance-tables:[[5,%1,%1]]-->\n")
+                    .arg(wideAvailable),
+                QString());
+    QCoreApplication::processEvents();
+    const int stepsAfterLoad = doc->availableUndoSteps();
+    const bool modifiedAfterLoad = doc->isModified();
+    edited.clear();
+
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+    QVERIFY(Markdown::widths(Markdown::tables(doc).at(0)).at(0) <
+            wideAvailable);
+
+    editor.resize(2800, 700);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+    QVERIFY(edited.isEmpty());
+    QCOMPARE(Markdown::widths(Markdown::tables(doc).at(0)),
+             QList<int>({wideAvailable, wideAvailable}));
+  }
+
+  void tableDragInFittedStateKeepsOriginalScale() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const int wideAvailable = qRound(doc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                               "<!--guidance-tables:[[5,%1,%1]]-->\n")
+                    .arg(wideAvailable),
+                QString());
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    auto *table = Markdown::tables(doc).at(0);
+    QVERIFY(table);
+    QCOMPARE(Markdown::storedWidths(table),
+             QList<int>({wideAvailable, wideAvailable}));
+    const int narrowAvailable = qRound(doc->textWidth());
+    QVERIFY(narrowAvailable < 2 * wideAvailable);
+
+    auto *page =
+        static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    const int pad = qRound(table->format().cellPadding());
+    const QPoint boundary(
+        page->cursorRect(table->cellAt(0, 1).firstCursorPosition()).left() -
+            pad,
+        page->cursorRect(table->cellAt(0, 0).firstCursorPosition())
+            .center()
+            .y());
+    QTest::mousePress(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      boundary);
+    QTest::mouseMove(page->viewport(), QPoint(boundary.x() + 24, boundary.y()));
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        QPoint(boundary.x() + 24, boundary.y()));
+    QCoreApplication::processEvents();
+
+    // The drag moved the boundary at original scale: the pair
+    // total is preserved and the left column grew well beyond the
+    // 24 display pixels dragged (scaled by original/display).
+    const QList<int> stored = Markdown::storedWidths(table);
+    QCOMPARE(stored.size(), 2);
+    QCOMPARE(stored.at(0) + stored.at(1), 2 * wideAvailable);
+    QVERIFY(stored.at(0) > wideAvailable + 24);
+    const QList<int> display = Markdown::widths(table);
+    QVERIFY(display.at(0) + display.at(1) <= narrowAvailable + 2);
+  }
+
+  void tableOriginalWidthsSurviveSerializationPaths() {
+    // Unit level: tokens round-trip, storedWidths prefers the
+    // originals, and applyConstraints only touches width data.
+    {
+      QTextDocument doc;
+      Markdown::read(&doc, "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                           "<!--guidance-tables:[[5,120,0]]-->\n");
+      auto *table = Markdown::tables(&doc).at(0);
+      Markdown::setOriginalConstraints(
+          table, Markdown::constraintsFromWidths({120, 0}, 2));
+      QCOMPARE(Markdown::storedWidths(table), QList<int>({120, 0}));
+      QCOMPARE(Markdown::originalConstraints(table).size(), 2);
+      QCOMPARE(Markdown::originalConstraints(table).at(0).type(),
+               QTextLength::FixedLength);
+      QCOMPARE(Markdown::originalConstraints(table).at(0).rawValue(), 120.0);
+      QCOMPARE(Markdown::originalConstraints(table).at(1).type(),
+               QTextLength::PercentageLength);
+      Markdown::applyConstraints(
+          table, Markdown::constraintsFromWidths({60, 60}, 2));
+      QCOMPARE(Markdown::widths(table), QList<int>({60, 60}));
+      QCOMPARE(Markdown::storedWidths(table), QList<int>({120, 0}));
+      QVERIFY(Markdown::write(&doc).contains(
+          QStringLiteral("[5,120,0]")));
+      Markdown::restoreTableWidths(&doc);
+      QCOMPARE(Markdown::widths(table), QList<int>({120, 0}));
+    }
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    struct RestoreDir {
+      explicit RestoreDir(QString value) : saved(std::move(value)) {}
+      ~RestoreDir() { dataDirectory() = saved; }
+      QString saved;
+    };
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(1200, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const int wideAvailable = qRound(doc->textWidth());
+    QVERIFY(wideAvailable >= 200);
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                               "<!--guidance-tables:[[5,%1,%1]]-->\n")
+                    .arg(wideAvailable),
+                QString());
+    editor.resize(500, 700);
+    QCoreApplication::processEvents();
+    auto *table = Markdown::tables(doc).at(0);
+    QVERIFY(table);
+    const QList<int> originals{wideAvailable, wideAvailable};
+    QCOMPARE(Markdown::storedWidths(table), originals);
+    // The live display is fitted, narrower than the originals.
+    const QList<int> display = Markdown::widths(table);
+    QVERIFY(display.at(0) + display.at(1) <
+            originals.at(0) + originals.at(1));
+
+    // Markdown path: the sizes comment carries the originals even
+    // though the display is fitted, without mutating the live doc.
+    QVERIFY(Markdown::write(doc)
+                .contains(QStringLiteral("[5,%1,%1]").arg(wideAvailable)));
+    QCOMPARE(Markdown::widths(table), display);
+
+    // Rich path: writing the fitted live document restores the
+    // originals into the stored HTML.
+    {
+      QTextDocument restored;
+      QVERIFY(RichDocument::read(&restored, RichDocument::write(doc)));
+      QCOMPARE(Markdown::widths(Markdown::tables(&restored).at(0)),
+               originals);
+      QCOMPARE(Markdown::storedWidths(Markdown::tables(&restored).at(0)),
+               originals);
+    }
+    // Export path: the cleaned clone (office.h) restores widths
+    // before every format is written from it.
+    {
+      std::unique_ptr<QTextDocument> cleaned(doc->clone());
+      Markdown::stripInvalidImages(cleaned.get());
+      Markdown::stripMonoSpacing(cleaned.get());
+      Markdown::restoreTableWidths(cleaned.get());
+      QCOMPARE(Markdown::widths(Markdown::tables(cleaned.get()).at(0)),
+               originals);
+      QVERIFY(Markdown::write(cleaned.get())
+                  .contains(QStringLiteral("[5,%1,%1]").arg(wideAvailable)));
+    }
+    // Clipboard path: the Guidance payload goes through
+    // RichDocument::write, so it carries the originals too.
+    {
+      auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+      QVERIFY(page);
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      editor.setActiveCursor(all);
+      page->copyRich();
+      QCoreApplication::processEvents();
+      const auto *mime = QApplication::clipboard()->mimeData();
+      if (!mime ||
+          !mime->hasFormat(QStringLiteral("application/x-guidance-rich")))
+        QSKIP("native clipboard unavailable in this environment");
+      QTextDocument restored;
+      QVERIFY(RichDocument::read(
+          &restored,
+          QString::fromUtf8(mime->data(
+              QStringLiteral("application/x-guidance-rich")))));
+      QCOMPARE(Markdown::widths(Markdown::tables(&restored).at(0)),
+               originals);
+    }
   }
 
   void lastSelectedEntryRestoresTopAndChild() {

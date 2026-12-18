@@ -85,6 +85,17 @@ class Office : public QWidget {
   QWidget *search = new QWidget;
   QTextCharFormat brush;
   QAction *painter = nullptr;
+  // Menus and the search-related actions whose enabled state the
+  // source-mode switch drives (see updateSourceModeActions).
+  QMenu *fileMenu = nullptr, *editMenu = nullptr, *insertMenu = nullptr,
+        *formatMenu = nullptr, *toolsMenu = nullptr, *tableMenu = nullptr;
+  QAction *findAction = nullptr, *replaceAction = nullptr,
+          *undoLimitAction = nullptr;
+  // Enabled states captured on entering source mode, restored on
+  // leaving it (undo/redo availability is signal-driven and must
+  // not be reset to enabled unconditionally).
+  bool sourceActionsTaken = false;
+  QHash<QAction *, bool> savedActionEnabled;
   bool painterActive = false;
   bool painterLocked = false;
   bool painterApplying = false;
@@ -319,20 +330,27 @@ class Office : public QWidget {
     if (!name.endsWith("." + type, Qt::CaseInsensitive))
       name += "." + type;
     auto *doc = page->document();
-    // Every export format goes through a clone stripped of invalid
-    // images, so no path can leak a local/remote image reference or
-    // embed a non-assets file (html/md serialization, PDF printing
-    // and ODT writing alike). Prompt on the actual fragment count.
+    // Every export format goes through a clone whose images are
+    // pre-resolved and validated, so no path can leak a local/
+    // remote image reference, follow a symlink out of assets/, or
+    // embed an oversized/undecodable file (html/md serialization,
+    // PDF printing and ODT writing alike). Prompt on the actual
+    // removed fragment count.
     std::unique_ptr<QTextDocument> cleaned(doc->clone());
-    const auto removed = Markdown::stripInvalidImages(cleaned.get());
+    const int removed = stripImagesFailingExportValidation(cleaned.get());
     // Runtime CJK spacing is display-only derived state; exports
     // (HTML/Markdown/PDF/ODT alike) carry the clean document.
     Markdown::stripMonoSpacing(cleaned.get());
-    if (!removed.isEmpty() &&
+    // Table fitting is display-only too: exports carry the original
+    // stored column widths, not the fitted display widths.
+    Markdown::restoreTableWidths(cleaned.get());
+    if (removed > 0 &&
         QMessageBox::question(
             this, "导出图片",
-            QString("有 %1 张图片不在素材目录中，导出时将被移除。继续？")
-                .arg(removed.size()),
+            QString("有 %1 张图片无法导出（不在素材目录中、经符号"
+                    "链接指向外部、过大或无法解码），导出时将被移除。"
+                    "继续？")
+                .arg(removed),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
             QMessageBox::Yes)
       return;
@@ -361,23 +379,8 @@ class Office : public QWidget {
       QString result = type == "md"    ? Markdown::write(exportDoc)
                        : type == "txt" ? exportDoc->toPlainText()
                                        : exportDoc->toHtml();
-      if (type == "html") {
-        for (auto b = exportDoc->begin(); b.isValid(); b = b.next())
-          for (auto i = b.begin(); !i.atEnd(); ++i) {
-            auto format = i.fragment().charFormat();
-            if (!format.isImageFormat())
-              continue;
-            auto src = format.toImageFormat().name();
-            const QString file = resolveAssetFile(src);
-            if (file.isEmpty())
-              continue;
-            QFile imageFile(file);
-            if (imageFile.open(QIODevice::ReadOnly))
-              result.replace("src=\"" + src + "\"",
-                             "src=\"data:image/png;base64," +
-                                 imageFile.readAll().toBase64() + "\"");
-          }
-      }
+      if (type == "html")
+        result = embedAssetImagesInHtml(result, exportDoc);
       auto bytes = result.toUtf8();
       ok = file.write(bytes) == bytes.size();
     }
@@ -429,7 +432,72 @@ class Office : public QWidget {
     });
     search->hide();
   }
+public:
+  // Source mode formally supports searching: the file, insert,
+  // format, tools and table menus go away, but the edit menu and
+  // the standard toolbar stay usable with only Find, Replace and
+  // the undo-limit action enabled (per action, since those actions
+  // are shared between the menu and the toolbar). The status line
+  // and the search bar stay visible in both modes. Editor calls
+  // this from its mode switch, which also covers programmatic
+  // switches that never fire the mode button's toggled signal.
+  void updateSourceModeActions(bool on) {
+    for (auto *menu : {fileMenu, insertMenu, formatMenu, toolsMenu,
+                       tableMenu})
+      if (menu)
+        menu->setEnabled(!on);
+    const QList<QAction *> kept{findAction, replaceAction, undoLimitAction};
+    QList<QAction *> all;
+    auto collect = [&all](const QList<QAction *> &actions) {
+      for (auto *action : actions)
+        if (action && !all.contains(action))
+          all << action;
+    };
+    if (editMenu)
+      collect(editMenu->actions());
+    collect(standard->actions());
+    if (on) {
+      // Remember each action's own enabled state (undo/redo are
+      // availability-driven and may legitimately be disabled) so
+      // leaving source mode restores it instead of enabling all.
+      if (!sourceActionsTaken) {
+        savedActionEnabled.clear();
+        for (auto *action : all)
+          savedActionEnabled[action] = action->isEnabled();
+        sourceActionsTaken = true;
+      }
+      for (auto *action : all)
+        action->setEnabled(kept.contains(action));
+    } else if (sourceActionsTaken) {
+      for (auto *action : all)
+        action->setEnabled(savedActionEnabled.value(action, true));
+      savedActionEnabled.clear();
+      sourceActionsTaken = false;
+    }
+  }
   void sync() {
+    // In source mode the visible document is not the rich page:
+    // only the status line (paragraph, column, character count,
+    // selection) follows the source cursor; the font/size/style
+    // controls belong to the rich page and stay untouched.
+    if (activeDocument) {
+      if (auto *doc = activeDocument()) {
+        if (doc != page->document()) {
+          const QTextCursor c =
+              activeCursor ? activeCursor() : QTextCursor(doc);
+          status->setText(QString("  第 %1 段    第 %2 列    %3 字符%4")
+                              .arg(c.blockNumber() + 1)
+                              .arg(c.positionInBlock() + 1)
+                              .arg(doc->characterCount() - 1)
+                              .arg(c.hasSelection()
+                                       ? QString("    已选 %1 字符")
+                                             .arg(c.selectionEnd() -
+                                                  c.selectionStart())
+                                       : ""));
+          return;
+        }
+      }
+    }
     auto c = page->textCursor();
     auto f = c.charFormat();
     if (!family->hasFocus()) {
@@ -530,6 +598,10 @@ public:
   void setReplacementText(const QString &text) { replacement->setText(text); }
   void setMatchCase(bool on) { matchCase->setChecked(on); }
   QString statusText() const { return status->text(); }
+  // Transient status-line notice (replaced by the next sync).
+  void flashStatus(const QString &message) { status->setText(message); }
+  bool isSearchVisible() const { return search->isVisible(); }
+  bool isStatusVisible() const { return status->isVisible(); }
   void runFind(bool backwards = false) {
     if (findText->text().isEmpty())
       return;
@@ -608,9 +680,17 @@ public:
   void showSearch() {
     search->show();
     const auto cursor = searchCursor();
-    if (cursor.hasSelection())
-      findText->setText(cursor.selectedText().replace(
-          QChar::ParagraphSeparator, QChar('\n')));
+    if (cursor.hasSelection()) {
+      const QString selected = cursor.selectedText().replace(
+          QChar::ParagraphSeparator, QChar('\n'));
+      // A multi-line selection cannot seed a single-line find
+      // field usefully; clear it instead of seeding the break.
+      if (selected.contains(QChar('\n')) ||
+          selected.contains(QChar(0x2028)))
+        findText->clear();
+      else
+        findText->setText(selected);
+    }
     findText->setFocus();
     findText->selectAll();
   }
@@ -650,6 +730,12 @@ public:
     auto *fmt = menus->addMenu("格式(&O)"), *tools = menus->addMenu("工具(&T)");
     auto *table = menus->addMenu("表格(&A)"),
          *help = menus->addMenu("帮助(&H)");
+    fileMenu = file;
+    editMenu = edit;
+    insertMenu = insert;
+    formatMenu = fmt;
+    toolsMenu = tools;
+    tableMenu = table;
     for (auto *bar : {standard, format, extra, tables, code, inlineTools, zoom}) {
       bar->setIconSize({16, 16});
     }
@@ -922,16 +1008,18 @@ public:
     }
     buildSearch();
     layout->insertWidget(layout->count() - 1, search);
-    edit->addAction("撤销历史次数…", this, [this] {
+    undoLimitAction = edit->addAction("撤销历史次数…", this, [this] {
       if (configureUndoLimit)
         configureUndoLimit();
     });
-    standardAction(edit, "查找", "edit-find", [this] {
+    findAction = standardAction(edit, "查找", "edit-find", [this] {
       showSearch();
-    })->setShortcut(QKeySequence::Find);
-    standardAction(edit, "替换", "edit-find-replace", [this] {
+    });
+    findAction->setShortcut(QKeySequence::Find);
+    replaceAction = standardAction(edit, "替换", "edit-find-replace", [this] {
       showSearch();
-    })->setShortcut(QKeySequence("Ctrl+H"));
+    });
+    replaceAction->setShortcut(QKeySequence("Ctrl+H"));
     edit->addAction("定位到段落…", QKeySequence("Ctrl+G"), this, [this] {
       bool ok;
       int n = QInputDialog::getInt(this, "定位", "段落", 1, 1,
@@ -1350,15 +1438,9 @@ public:
       if (resetLayout)
         resetLayout();
     });
-    connect(mode, &QToolButton::toggled, this,
-            [this, file, edit, insert, fmt, tools, table](bool on) {
-              for (auto *menu : {file, edit, insert, fmt, tools, table})
-                menu->setEnabled(!on);
-              standard->setDisabled(on);
-              status->setVisible(!on);
-              if (on)
-                search->hide();
-            });
+    // The source-mode menu/toolbar state is applied by the Editor
+    // through updateSourceModeActions() whenever the mode switches
+    // (button click or programmatic setSourceMode alike).
     help->addAction("快捷键", this, [this] {
       QMessageBox::information(
           this, "Guidance",
