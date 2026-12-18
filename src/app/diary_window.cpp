@@ -4,6 +4,7 @@
 #include "image_utils.h"
 #include "path_utils.h"
 #include "preferences.h"
+#include "stale_lock.h"
 #include <QtWidgets>
 
 void Diary::changed() {
@@ -99,7 +100,10 @@ void Diary::remove(Item *item) {
     } else if (parent->parent()) {
       branch->selectItem(parent);
     } else {
-      select(parent);
+      // The parent is a top-level entry here, but never hand the
+      // tree's invisible root to select() as if it were an entry:
+      // selecting nothing (editor disabled) is the safe boundary.
+      select(parent != tree->invisibleRootItem() ? parent : nullptr);
     }
     changed();
   }
@@ -440,7 +444,8 @@ bool Diary::preserveCorruptIndex() {
   }
 
 bool Diary::start() {
-    lock.setStaleLockTime(30000);
+    const qint64 staleLockTimeMs = 30000;
+    lock.setStaleLockTime(int(staleLockTimeMs));
     if (!lock.tryLock()) {
       if (lock.error() == QLockFile::PermissionError) {
         QMessageBox::critical(
@@ -451,11 +456,22 @@ bool Diary::start() {
       qint64 pid = 0;
       QString hostname, appname;
       const bool hasInfo = lock.getLockInfo(&pid, &hostname, &appname);
-      bool stale = !hasInfo;
+      bool ownerAliveKnown = false;
+      bool ownerAlive = false;
 #ifdef Q_OS_LINUX
-      if (hasInfo && pid > 0 && hostname == QSysInfo::machineHostName())
-        stale = !QFile::exists(QStringLiteral("/proc/%1").arg(pid));
+      if (hasInfo && pid > 0 && hostname == QSysInfo::machineHostName()) {
+        ownerAliveKnown = true;
+        ownerAlive = QFile::exists(QStringLiteral("/proc/%1").arg(pid));
+      }
 #endif
+      const QFileInfo lockInfo(lock.fileName());
+      const qint64 lockAgeMs =
+          lockInfo.exists()
+              ? lockInfo.lastModified().msecsTo(QDateTime::currentDateTime())
+              : -1;
+      const bool stale = lockFileIsStale(hasInfo, ownerAliveKnown,
+                                         ownerAlive, lockAgeMs,
+                                         staleLockTimeMs);
       if (stale) {
         lock.removeStaleLockFile();
         if (!lock.tryLock()) {

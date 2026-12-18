@@ -968,6 +968,80 @@ private slots:
     QVERIFY(dataLinkCleanup.removeNow());
   }
 
+
+  void diaryStoreRefusesOversizedEntryOnWrite() {
+    // Entry body of control characters: each one expands to a
+    // six-byte JSON escape, so the normalized entry passes the
+    // 64 MiB cap with a much smaller in-memory body. The save
+    // must refuse before anything reaches disk.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    DiaryStore::createEntry(
+        root, QStringLiteral("Huge"),
+        QString(12 * 1024 * 1024, QChar(0x01)));
+    QString error;
+    QVERIFY(!store.save(root, nullptr, &error));
+    QVERIFY2(error.contains(QStringLiteral("上限")), qPrintable(error));
+    QVERIFY(!QFile::exists(store.indexPath()));
+    QVERIFY(QDir(QDir(dir.path()).filePath("entries"))
+                .entryList(QStringList() << "*.json", QDir::Files)
+                .isEmpty());
+    QCOMPARE(store.cachedEntryCount(), 0);
+  }
+
+
+  void diaryStoreRefusesOversizedIndexOnWrite() {
+    // Index: 1000 entries sharing one long title string (shared
+    // QString data, so the items themselves stay cheap) put the
+    // serialized index itself over the cap while every single
+    // entry file stays far below it. The index must not be
+    // written at all.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DiaryStore store(dir.path());
+    QTreeWidget tree;
+    auto *root = tree.invisibleRootItem();
+    const QString longTitle(80000, QChar('t'));
+    // Plain items, not Entry: Entry derives a pronunciation key
+    // through ICU for every title, which is exactly the cost
+    // this fixture must avoid at 1000 x 80000 characters.
+    for (int i = 0; i < 1000; ++i) {
+      auto *item = new QTreeWidgetItem(root);
+      item->setText(0, longTitle);
+      item->setData(0, Body, QStringLiteral("body"));
+    }
+    QString error;
+    QVERIFY(!store.save(root, nullptr, &error));
+    QVERIFY2(error.contains(QStringLiteral("索引")), qPrintable(error));
+    QVERIFY2(error.contains(QStringLiteral("上限")), qPrintable(error));
+    QVERIFY(!QFile::exists(store.indexPath()));
+  }
+
+
+  void staleLockFileDecision() {
+    // Known-live owner: never stale, however old the file looks.
+    QVERIFY(!lockFileIsStale(true, true, true, 999999, 30000));
+    // Known-dead owner (the Linux /proc fast path): stale at once.
+    QVERIFY(lockFileIsStale(true, true, false, 0, 30000));
+    QVERIFY(lockFileIsStale(true, true, false, 999999, 30000));
+    // Lock info present but no liveness knowledge (non-Linux):
+    // the owner is presumed alive.
+    QVERIFY(!lockFileIsStale(true, false, false, 999999, 30000));
+    // No lock info: a fresh lock file belongs to a process that
+    // is starting up (it has not written its pid yet) and must
+    // not be removed from under it.
+    QVERIFY(!lockFileIsStale(false, false, false, 0, 30000));
+    QVERIFY(!lockFileIsStale(false, false, false, 1000, 30000));
+    QVERIFY(!lockFileIsStale(false, false, false, 30000, 30000));
+    QVERIFY(lockFileIsStale(false, false, false, 30001, 30000));
+    // Missing/unreadable lock file (negative age): nothing left
+    // to protect, the retry after removal decides.
+    QVERIFY(lockFileIsStale(false, false, false, -1, 30000));
+  }
+
 };
 
 QObject *createStorageRecoveryTests() { return new StorageRecoveryTests; }

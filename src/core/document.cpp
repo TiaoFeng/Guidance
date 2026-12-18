@@ -234,6 +234,29 @@ QString write(QTextDocument *doc) {
   // the same restore-and-clear treatment.
   Markdown::restoreTableWidths(htmlDoc.get());
   Markdown::restoreImageSizes(htmlDoc.get());
+  // Write-side mirror of decodeGuidanceMetadata()'s cap: the
+  // stored tail must never exceed what read() will accept.
+  // Metadata is optional per block, so an over-cap document
+  // drops trailing block entries (newest blocks lose their
+  // optional metadata first) until the tail fits, instead of
+  // storing a tail the next load would refuse wholesale.
+  QByteArray metadataJson = QJsonDocument(blocks).toJson(QJsonDocument::Compact);
+  QByteArray encodedMetadata = metadataJson.toBase64();
+  if (encodedMetadata.size() > kMaxGuidanceMetadataEncodedSize) {
+    const int totalBlocks = blocks.size();
+    const qsizetype decodedLimit = kMaxGuidanceMetadataEncodedSize / 4 * 3;
+    while (!blocks.isEmpty() && metadataJson.size() > decodedLimit) {
+      const int remove = qMax(1, blocks.size() / 10);
+      for (int i = 0; i < remove && !blocks.isEmpty(); ++i)
+        blocks.removeAt(blocks.size() - 1);
+      metadataJson = QJsonDocument(blocks).toJson(QJsonDocument::Compact);
+    }
+    encodedMetadata = metadataJson.toBase64();
+    qWarning("Guidance: rich metadata exceeded the %lld-byte encoded "
+             "limit; dropped %d of %d trailing block entries",
+             qlonglong(kMaxGuidanceMetadataEncodedSize),
+             totalBlocks - blocks.size(), totalBlocks);
+  }
   QString html = htmlDoc->toHtml();
   // Drop Qt's body font attributes (the editor re-supplies them on
   // load), but keep whitespace preservation on the stored body
@@ -243,8 +266,7 @@ QString write(QTextDocument *doc) {
   html.replace(QRegularExpression("<body\\b[^>]*>"),
                "<body style=\"white-space: pre-wrap;\">");
   return html + "\n<!--Guidance:" +
-         QJsonDocument(blocks).toJson(QJsonDocument::Compact).toBase64() +
-         "-->";
+         QString::fromLatin1(encodedMetadata) + "-->";
 }
 
 bool decodeGuidanceMetadata(const QString &html, QJsonArray *blocks,
@@ -257,7 +279,7 @@ bool decodeGuidanceMetadata(const QString &html, QJsonArray *blocks,
   QString encoded = html.mid(pos + 14);
   if (encoded.endsWith("-->"))
     encoded.chop(3);
-  if (encoded.size() > 32 * 1024 * 1024)
+  if (encoded.size() > kMaxGuidanceMetadataEncodedSize)
     return false;
   const auto decoded = QByteArray::fromBase64Encoding(
       encoded.toLatin1(),

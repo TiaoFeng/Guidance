@@ -1,6 +1,7 @@
 #include "writing_page.h"
 #include "document.h"
 #include "image_utils.h"
+#include "size_limits.h"
 #include "markdown.h"
 #include "monometrics.h"
 #include "path_utils.h"
@@ -9,6 +10,26 @@
 #include <QSvgRenderer>
 #include <QtWidgets>
 #include <climits>
+#include <cmath>
+
+namespace {
+// A column width computed from HTML/QTextLength raw values,
+// clamped to the accepted range before any int arithmetic on it.
+int boundedTableColumnWidth(double value) {
+  if (!std::isfinite(value))
+    return 0;
+  return qBound(0,
+                qRound(qBound(0.0, value,
+                              double(Markdown::kMaxTableColumnWidth))),
+                Markdown::kMaxTableColumnWidth);
+}
+
+double boundedPercentage(double value) {
+  if (!std::isfinite(value))
+    return 0.0;
+  return qBound(0.0, value, 100.0);
+}
+} // namespace
 
 QCursor WritingPage::mirroredArrowCursor() {
     QCursor base(Qt::ArrowCursor);
@@ -180,20 +201,32 @@ QList<int> WritingPage::tableColumnWidths(QTextTable *table) const {
     QList<int> result;
     const auto constraints = table->format().columnWidthConstraints();
     const auto width = table->format().width();
-    qreal total = width.type() == QTextLength::FixedLength
-                      ? width.rawValue()
-                      : document()->textWidth() * width.rawValue() / 100.0;
-    if (total <= 0)
+    // Raw lengths from HTML can claim any magnitude; bound every
+    // input before it enters width arithmetic.
+    const double columnCap =
+        double(Markdown::kMaxTableColumnWidth) *
+        qMax(1, table->columns());
+    qreal total =
+        width.type() == QTextLength::FixedLength
+            ? (std::isfinite(width.rawValue())
+                   ? qBound(0.0, width.rawValue(), columnCap)
+                   : 0.0)
+            : document()->textWidth() * boundedPercentage(width.rawValue()) /
+                  100.0;
+    if (!(total > 0))
       total = qMax(1, viewport()->width());
     if (constraints.size() != table->columns()) {
       for (int i = 0; i < table->columns(); ++i)
-        result << qMax(30, qRound(total / table->columns()));
+        result << qMax(30, boundedTableColumnWidth(
+                               total / qMax(1, table->columns())));
       return result;
     }
     for (const auto &length : constraints) {
       result << (length.type() == QTextLength::FixedLength
-                     ? qRound(length.rawValue())
-                     : qRound(total * length.rawValue() / 100.0));
+                     ? boundedTableColumnWidth(length.rawValue())
+                     : boundedTableColumnWidth(
+                           total * boundedPercentage(length.rawValue()) /
+                           100.0));
     }
     return result;
   }
@@ -205,21 +238,29 @@ QList<int> WritingPage::resolvedWidths(QTextTable *table,
     qreal fixedSum = 0;
     for (const auto &length : constraints)
       if (length.type() == QTextLength::FixedLength)
-        fixedSum += length.rawValue();
+        fixedSum += boundedTableColumnWidth(length.rawValue());
     qreal total = fixedSum;
     if (total <= 0) {
       const auto width = table->format().width();
+      const double columnCap =
+          double(Markdown::kMaxTableColumnWidth) *
+          qMax(1, table->columns());
       total = width.type() == QTextLength::FixedLength
-                  ? width.rawValue()
-                  : document()->textWidth() * width.rawValue() / 100.0;
-      if (total <= 0)
+                  ? (std::isfinite(width.rawValue())
+                         ? qBound(0.0, width.rawValue(), columnCap)
+                         : 0.0)
+                  : document()->textWidth() *
+                        boundedPercentage(width.rawValue()) / 100.0;
+      if (!(total > 0))
         total = qMax(1, viewport()->width());
     }
     QList<int> result;
     for (const auto &length : constraints) {
       result << (length.type() == QTextLength::FixedLength
-                     ? qRound(length.rawValue())
-                     : qRound(total * length.rawValue() / 100.0));
+                     ? boundedTableColumnWidth(length.rawValue())
+                     : boundedTableColumnWidth(
+                           total * boundedPercentage(length.rawValue()) /
+                           100.0));
     }
     return result;
   }
@@ -229,20 +270,22 @@ void WritingPage::resizeTableTo(const QPoint &pos) {
       return;
     if (dragColumn <= 0 || dragColumn >= dragTable->columns())
       return;
-    const int total =
-        dragStartWidths[dragColumn - 1] + dragStartWidths[dragColumn];
+    const qint64 total = qint64(dragStartWidths[dragColumn - 1]) +
+                         dragStartWidths[dragColumn];
     // dragStartWidths are original-scale widths; map the display
     // pixel delta onto that scale so dragging while fitted does
     // not shrink the stored originals to display size.
     const int delta =
         qRound((pos.x() - dragStartPos.x()) * dragWidthScale);
-    const int left = qBound(30, dragStartWidths[dragColumn - 1] + delta,
-                            qMax(30, total - 30));
+    const qint64 left64 =
+        qBound<qint64>(30, qint64(dragStartWidths[dragColumn - 1]) + delta,
+                       qMax<qint64>(30, total - 30));
+    const int left = int(left64);
     QList<int> widths = dragStartWidths;
     widths[dragColumn - 1] = left;
-    widths[dragColumn] = qMax(30, total - left);
-    if (left + widths[dragColumn] != total)
-      widths[dragColumn - 1] = total - widths[dragColumn];
+    widths[dragColumn] = int(qMax<qint64>(30, total - left64));
+    if (left64 + widths[dragColumn] != total)
+      widths[dragColumn - 1] = int(total - widths[dragColumn]);
     QTextCursor edit(dragTable->firstCursorPosition());
     edit.beginEditBlock();
     // The dragged widths become the stored originals; only the
@@ -773,11 +816,11 @@ void WritingPage::fitTablesToWidth() {
           Markdown::setOriginalConstraints(table, original);
         }
         const QList<int> px = resolvedWidths(table, original);
-        int sum = 0;
+        qint64 sum = 0;
         for (int w : px)
           sum += w;
         const QList<QTextLength> desired =
-            sum <= available + table->columns()
+            sum <= qint64(available) + table->columns()
                 ? original
                 : Markdown::constraintsFromWidths(
                       Markdown::fitTableWidths(px, available),
@@ -828,12 +871,13 @@ void WritingPage::copyRich() {
       trim.removeSelectedText();
     }
     // Both clipboard flavors come from the trimmed clone without
-    // runtime CJK spacing: the Guidance payload is recomputed on
+    // runtime derived state: the Guidance payload is recomputed on
     // load, and the plain HTML flavor must not leak our derived
-    // letter-spacing either. Table widths are restored to the
-    // stored originals for the same reason (RichDocument::write
-    // does it again for its own clone).
+    // letter-spacing or AutoFamily fonts either. Table widths are
+    // restored to the stored originals for the same reason
+    // (RichDocument::write does it again for its own clone).
     Markdown::stripMonoSpacing(copy.get());
+    Markdown::stripDerivedFontFamilies(copy.get());
     Markdown::restoreTableWidths(copy.get());
     Markdown::restoreImageSizes(copy.get());
     {
@@ -848,7 +892,7 @@ void WritingPage::copyRich() {
   }
 
 bool WritingPage::pasteHtml(const QString &html) {
-    if (html.size() > 16 * 1024 * 1024) {
+    if (html.size() > kMaxPasteHtmlSize) {
       if (pasteTooLarge)
         pasteTooLarge();
       return false;
@@ -874,7 +918,8 @@ bool WritingPage::pasteHtml(const QString &html) {
 
 bool WritingPage::insertGuidanceRich(const QMimeData *mime) {
     if (!mime->hasFormat("application/x-guidance-rich") ||
-        mime->data("application/x-guidance-rich").size() > 64 * 1024 * 1024)
+        mime->data("application/x-guidance-rich").size() >
+        kMaxRichClipboardBytes)
       return false;
     // GuidanceDocument confines loading during parsing; RichDocument
     // additionally strips any invalid image fragments.
@@ -895,7 +940,8 @@ void WritingPage::pasteRich() {
     if (!mime)
       return;
     if (mime->hasFormat("application/x-guidance-rich") &&
-        mime->data("application/x-guidance-rich").size() > 64 * 1024 * 1024)
+        mime->data("application/x-guidance-rich").size() >
+        kMaxRichClipboardBytes)
       return;
     if (insertGuidanceRich(mime))
       return;
@@ -1142,13 +1188,13 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
             original.size() == table->columns()
                 ? resolvedWidths(table, original)
                 : displayWidths;
-        int displayTotal = 0, originalTotal = 0;
+        qint64 displayTotal = 0, originalTotal = 0;
         for (int w : displayWidths)
           displayTotal += w;
         for (int w : dragStartWidths)
           originalTotal += w;
         dragWidthScale = displayTotal > 0 && originalTotal > 0
-                             ? double(originalTotal) / displayTotal
+                             ? double(originalTotal) / double(displayTotal)
                              : 1.0;
         viewport()->setCursor(Qt::SplitHCursor);
         event->accept();

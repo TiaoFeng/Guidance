@@ -1159,6 +1159,44 @@ private slots:
     }
   }
 
+
+  void extremeTableWidthsFitWithoutOverflow() {
+    // Every column at the accepted maximum in a narrow editor:
+    // fitting sums in 64-bit and lands inside the available
+    // width, while the stored originals keep their exact values.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(500, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    editor.load("| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n"
+                "<!--guidance-tables:[[5,4000,4000,4000]]-->\n",
+                QString());
+    auto *table = Markdown::tables(doc).at(0);
+    QVERIFY(table);
+    QCOMPARE(Markdown::storedWidths(table),
+             QList<int>({4000, 4000, 4000}));
+    const QList<int> display = Markdown::widths(table);
+    QCOMPARE(display.size(), 3);
+    qint64 displaySum = 0;
+    for (int w : display) {
+      QVERIFY(w >= 30 && w <= 4000);
+      displaySum += w;
+    }
+    QVERIFY(displaySum <= qint64(qRound(doc->textWidth())) + 3);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("1")));
+    QVERIFY(Markdown::write(doc).contains(
+        QStringLiteral("[5,4000,4000,4000]")));
+  }
+
 };
 
 QObject *createSearchTablesTests() { return new SearchTablesTests; }

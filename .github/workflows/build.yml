@@ -127,55 +127,25 @@ jobs:
           $env:PATH = "$env:QT_INSTALL_DIR\bin;$icuBin;$env:PATH"
           ctest --test-dir build -C Release --output-on-failure
 
-      # Packaging runs windeployqt again on a clean staging copy instead of
-      # zipping build/Release, which also contains the test binary and PDBs.
-      # windeployqt does not deploy ICU or the MSVC CRT, so both are copied
-      # explicitly from the vcpkg and Visual Studio redistributable trees.
+      # Packaging logic lives in packaging/package-windows.ps1 (also
+      # runnable locally as a dry run); it re-runs windeployqt on a
+      # clean staging copy instead of zipping build/Release, which
+      # also contains the test binary and PDBs.
       - name: Package (portable ZIP)
         if: ${{ inputs.package }}
         shell: pwsh
         run: |
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
-          $stage = Join-Path $env:RUNNER_TEMP "Guidance-$version-windows-x64"
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          New-Item -ItemType Directory -Path $stage | Out-Null
-          Copy-Item "build\Release\Guidance.exe" (Join-Path $stage "Guidance.exe")
-
-          $windeployqt = Join-Path $env:QT_INSTALL_DIR "bin\windeployqt.exe"
-          & $windeployqt --release --no-translations (Join-Path $stage "Guidance.exe")
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
           $icuBin = Join-Path $env:VCPKG_ROOT "installed\x64-windows\bin"
-          $icuDlls = @(Get-ChildItem -Path $icuBin -Filter "icu*.dll" -File)
-          if ($icuDlls.Count -eq 0) { throw "ICU runtime DLLs not found in $icuBin" }
-          $icuDlls | Copy-Item -Destination $stage
-
-          $vswhere = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found: $vswhere" }
-          $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vsRoot) { throw "Visual Studio C++ tools not found" }
-          $crtDir = Get-ChildItem (Join-Path $vsRoot "VC\Redist\MSVC") -Directory |
-            Sort-Object Name -Descending |
-            ForEach-Object { Join-Path $_.FullName "x64\Microsoft.VC143.CRT" } |
-            Where-Object { Test-Path $_ } |
-            Select-Object -First 1
-          if (-not $crtDir) { throw "MSVC runtime redistributable directory not found under $vsRoot" }
-          Copy-Item (Join-Path $crtDir "*.dll") -Destination $stage
-
-          $dist = Join-Path $PWD "dist"
-          New-Item -ItemType Directory -Path $dist -Force | Out-Null
-          $zip = Join-Path $dist "Guidance-$version-windows-x64.zip"
-          if (Test-Path $zip) { Remove-Item -Force $zip }
-          $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
-          if (-not (Test-Path $sevenZip)) { throw "7-Zip not found: $sevenZip" }
-          Push-Location $env:RUNNER_TEMP
-          try {
-            & $sevenZip a -tzip $zip "Guidance-$version-windows-x64" | Out-Host
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
-          Write-Host "Packaged $zip"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./packaging/package-windows.ps1 `
+            -Executable "build\Release\Guidance.exe" `
+            -QtDir $env:QT_INSTALL_DIR `
+            -IcuBinDir $icuBin `
+            -Version $version `
+            -OutputDir dist `
+            -StageRoot $env:RUNNER_TEMP `
+            -SevenZipPath (Join-Path $env:ProgramFiles "7-Zip\7z.exe")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows package
         if: ${{ inputs.package }}
@@ -249,85 +219,28 @@ jobs:
       - name: Test (offscreen)
         env:
           QT_QPA_PLATFORM: offscreen
+          # Fail instead of silently skipping symlink coverage.
+          GUIDANCE_REQUIRE_SYMLINK_TESTS: "1"
           QT_PLUGIN_PATH: ${{ runner.temp }}/Qt/${{ env.QT_VERSION }}/gcc_64/plugins
         run: |
           export PATH="$QT_ROOT/$QT_VERSION/gcc_64/bin:$PATH"
           ctest --test-dir build --output-on-failure
 
-      # linuxdeploy and its Qt plugin are pinned by release + SHA-256.
-      # APPIMAGE_EXTRACT_AND_RUN lets the tools (and any AppImage they run,
-      # such as appimagetool) execute without FUSE on the runner. The Qt
-      # plugin deploys the xcb platform plugin by default; the offscreen
-      # plugin is added only so the bundled AppRun can be smoke-tested
-      # headlessly. The Qt 6.10 prebuilt binaries target Ubuntu 22.04+, so
-      # the package's minimum glibc follows ubuntu-latest.
+      # Packaging logic lives in packaging/package-linux.sh (pinned
+      # linuxdeploy downloads, AppImage + tar.gz, offscreen smoke
+      # test); the workflow only passes paths and the runner temp dirs.
       - name: Package (AppImage + tar.gz)
         if: ${{ inputs.package }}
         shell: bash
         env:
           QT_PREFIX: ${{ runner.temp }}/Qt/${{ env.QT_VERSION }}/gcc_64
         run: |
-          set -euo pipefail
-          version="$GITHUB_REF_NAME"
-          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
-            version="dev-${GITHUB_SHA:0:7}"
-          fi
-          workspace="$GITHUB_WORKSPACE"
-          tools="$RUNNER_TEMP/linuxdeploy-tools"
-          mkdir -p "$tools" dist
-          curl -fsSL -o "$tools/linuxdeploy-x86_64.AppImage" \
-            "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage"
-          printf '%s  %s\n' "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d" "$tools/linuxdeploy-x86_64.AppImage" | sha256sum -c -
-          curl -fsSL -o "$tools/linuxdeploy-plugin-qt-x86_64.AppImage" \
-            "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-x86_64.AppImage"
-          printf '%s  %s\n' "15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724" "$tools/linuxdeploy-plugin-qt-x86_64.AppImage" | sha256sum -c -
-          chmod +x "$tools/linuxdeploy-x86_64.AppImage" "$tools/linuxdeploy-plugin-qt-x86_64.AppImage"
-
-          appdir="$RUNNER_TEMP/Guidance-${version}-linux-x86_64"
-          rm -rf "$appdir"
-          mkdir -p "$appdir"
-
-          export QMAKE="$QT_PREFIX/bin/qmake"
-          export PATH="$QT_PREFIX/bin:$PATH"
-          export LD_LIBRARY_PATH="$QT_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          export EXTRA_QT_MODULES="svg;"
-          export EXTRA_PLATFORM_PLUGINS="libqoffscreen.so;"
-          export APPIMAGE_EXTRACT_AND_RUN=1
-          export VERSION="$version"
-
-          (cd dist && "$tools/linuxdeploy-x86_64.AppImage" \
-            --appdir "$appdir" \
-            --executable "$workspace/build/Guidance" \
-            --desktop-file "$workspace/packaging/Guidance.desktop" \
-            --icon-file "$workspace/packaging/guidance.png" \
-            --plugin qt \
-            --output appimage)
-
-          shopt -s nullglob
-          appimages=(dist/*.AppImage)
-          if [ "${#appimages[@]}" -ne 1 ]; then
-            echo "Expected exactly one AppImage, found: ${appimages[*]}" >&2
-            ls -la dist >&2
-            exit 1
-          fi
-          mv "${appimages[0]}" "dist/Guidance-${version}-linux-x86_64.AppImage"
-
-          tar -czf "dist/Guidance-${version}-linux-x86_64.tar.gz" \
-            -C "$RUNNER_TEMP" "Guidance-${version}-linux-x86_64"
-
-          # Smoke test the bundled AppRun without a display: creating the
-          # window and entering the event loop should keep it running until
-          # timeout terminates it (exit code 124).
-          smoke_log="$RUNNER_TEMP/guidance-smoke.log"
-          set +e
-          timeout 5 env QT_QPA_PLATFORM=offscreen "$appdir/AppRun" >"$smoke_log" 2>&1
-          status=$?
-          set -e
-          if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then
-            cat "$smoke_log" >&2
-            exit 1
-          fi
-          ls -lh dist
+          bash packaging/package-linux.sh \
+            --executable "$GITHUB_WORKSPACE/build/Guidance" \
+            --qt-prefix "$QT_PREFIX" \
+            --output-dir "$GITHUB_WORKSPACE/dist" \
+            --tools-dir "$RUNNER_TEMP/linuxdeploy-tools" \
+            --stage-root "$RUNNER_TEMP"
 
       - name: Upload Linux packages
         if: ${{ inputs.package }}

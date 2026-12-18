@@ -41,11 +41,21 @@ QList<QTextTable *> tables(QTextDocument *doc) {
   return result;
 }
 
+// A raw fixed width from a QTextLength (HTML import or crafted
+// metadata) clamped to the accepted column range before it can
+// reach an int sum anywhere downstream.
+static int boundedColumnWidthValue(double raw) {
+  if (!std::isfinite(raw))
+    return 0;
+  return qBound(0, qRound(qBound(0.0, raw, double(kMaxTableColumnWidth))),
+                kMaxTableColumnWidth);
+}
+
 QList<QTextLength> constraintsFromWidths(const QList<int> &widths,
                                                 int columns) {
   QList<QTextLength> sizes;
   for (int i = 0; i < columns; ++i) {
-    const int w = widths.value(i);
+    const int w = qBound(0, widths.value(i), kMaxTableColumnWidth);
     sizes << (w > 0 ? QTextLength(QTextLength::FixedLength, w)
                     : QTextLength(QTextLength::PercentageLength,
                                   columns > 0 ? 100.0 / columns : 100.0));
@@ -76,10 +86,20 @@ QStringList encodeConstraints(const QList<QTextLength> &constraints) {
 QList<QTextLength> decodeConstraints(const QStringList &tokens) {
   QList<QTextLength> constraints;
   for (const QString &token : tokens) {
+    // Strict token grammar: exactly "F:<fixed>" or "P:<percent>"
+    // (the forms encodeConstraints produces), finite, non-negative,
+    // and within the range the matching width kind can mean --
+    // a fixed column at most kMaxTableColumnWidth, a percentage
+    // at most 100. Anything else discards the whole list.
+    if (token.size() < 3 || token.at(1) != QChar(':') ||
+        (token.at(0) != QChar('F') && token.at(0) != QChar('P')))
+      return {};
     bool ok = false;
     const double raw = token.mid(2).toDouble(&ok);
-    if (token.size() < 3 || token.at(1) != QChar(':') || !ok ||
-        !std::isfinite(raw) || raw < 0)
+    const double limit = token.at(0) == QChar('F')
+                             ? double(kMaxTableColumnWidth)
+                             : 100.0;
+    if (!ok || !std::isfinite(raw) || raw < 0 || raw > limit)
       return {};
     constraints << QTextLength(
         token.at(0) == QChar('F') ? QTextLength::FixedLength
@@ -204,7 +224,9 @@ void layoutTable(QTextTable *table, const QList<int> &widths,
 QList<int> widths(QTextTable *table) {
   QList<int> result;
   for (auto w : table->format().columnWidthConstraints())
-    result << (w.type() == QTextLength::FixedLength ? qRound(w.rawValue()) : 0);
+    result << (w.type() == QTextLength::FixedLength
+                   ? boundedColumnWidthValue(w.rawValue())
+                   : 0);
   return result;
 }
 
@@ -214,7 +236,7 @@ QList<int> storedWidths(QTextTable *table) {
     QList<int> result;
     for (const auto &length : original)
       result << (length.type() == QTextLength::FixedLength
-                     ? qRound(length.rawValue())
+                     ? boundedColumnWidthValue(length.rawValue())
                      : 0);
     return result;
   }
@@ -224,6 +246,11 @@ QList<int> storedWidths(QTextTable *table) {
 QList<int> fitTableWidths(QList<int> widths, int availableWidth) {
   if (availableWidth <= 0 || widths.isEmpty())
     return widths;
+  // Accepted widths only: clamping here keeps every downstream
+  // sum, average and excess computation far from int overflow,
+  // whatever a caller scraped together.
+  for (int &w : widths)
+    w = qBound(0, w, kMaxTableColumnWidth);
   qint64 positiveSum = 0;
   int positiveCount = 0;
   for (int w : widths)
@@ -333,6 +360,47 @@ void stripMonoSpacing(QTextDocument *doc) {
   cursor.endEditBlock();
 }
 
+bool hasDerivedFontFamilies(const QTextDocument *doc) {
+  if (!doc)
+    return false;
+  for (auto b = doc->begin(); b.isValid(); b = b.next())
+    for (auto it = b.begin(); !it.atEnd(); ++it)
+      if (it.fragment().charFormat().property(FontMeta::AutoFamily).toBool())
+        return true;
+  return false;
+}
+
+void stripDerivedFontFamilies(QTextDocument *doc) {
+  if (!doc)
+    return;
+  struct Range {
+    int from, to;
+    QTextCharFormat format;
+  };
+  QList<Range> ranges;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      auto cf = frag.charFormat();
+      if (!cf.property(FontMeta::AutoFamily).toBool())
+        continue;
+      cf.clearProperty(QTextFormat::FontFamilies);
+      cf.clearProperty(FontMeta::AutoFamily);
+      ranges.append({frag.position(), frag.position() + frag.length(), cf});
+    }
+  }
+  if (ranges.isEmpty())
+    return;
+  QTextCursor cursor(doc);
+  cursor.beginEditBlock();
+  for (const auto &range : ranges) {
+    cursor.setPosition(range.from);
+    cursor.setPosition(range.to, QTextCursor::KeepAnchor);
+    cursor.setCharFormat(range.format);
+  }
+  cursor.endEditBlock();
+}
+
 QString encodeMarkdownImageDestination(const QString &name) {
   const auto needsPercent = [&name] {
     for (const QChar ch : name)
@@ -394,8 +462,11 @@ void read(QTextDocument *doc, QString source) {
       const auto values = sizes.at(n).toArray();
       if (!values.isEmpty()) {
         padding = qBound(0, values.at(0).toInt(5), 60);
-        for (int i = 1; i < values.size(); ++i)
-          w << qBound(0, values.at(i).toInt(), 4000);
+        // Only the table's actual columns are read: a crafted
+        // sizes row with thousands of surplus entries must not
+        // allocate a width list to match.
+        for (int i = 1; i < values.size() && i <= table->columns(); ++i)
+          w << qBound(0, values.at(i).toInt(), kMaxTableColumnWidth);
       }
     }
     ++n;
@@ -453,7 +524,11 @@ QString span(const QTextFragment &frag) {
   if (special(f))
     return {};
   QStringList css;
-  if (f.hasProperty(QTextFormat::FontFamilies)) {
+  // An AutoFamily-derived family is load-time state, not user
+  // formatting: it never reaches serialized Markdown. Other
+  // explicit styling on the same fragment still produces a span.
+  if (f.hasProperty(QTextFormat::FontFamilies) &&
+      !f.property(FontMeta::AutoFamily).toBool()) {
     auto family = f.fontFamilies().toStringList().value(0);
     if (!family.isEmpty())
       css << "font-family:" + family.toHtmlEscaped();
@@ -542,24 +617,41 @@ QString write(QTextDocument *doc) {
     sizes.append(row);
   }
   QString result;
-  if (replacements.isEmpty() && !hasMonoSpacing(doc))
+  if (replacements.isEmpty() && !hasMonoSpacing(doc) &&
+      !hasDerivedFontFamilies(doc))
     result = doc->toMarkdown();
   else if (replacements.isEmpty()) {
     // Markdown has no letter-spacing syntax, but serialize the
-    // cleaned clone anyway so no derived state can leak through a
-    // future Qt writer change.
+    // cleaned clone anyway so no derived state (mono spacing or
+    // AutoFamily fonts) can leak through a future Qt writer change.
     std::unique_ptr<QTextDocument> copy(doc->clone());
     stripMonoSpacing(copy.get());
+    stripDerivedFontFamilies(copy.get());
     restoreImageSizes(copy.get());
     result = copy->toMarkdown();
   } else {
     std::unique_ptr<QTextDocument> copy(doc->clone());
     stripMonoSpacing(copy.get());
+    stripDerivedFontFamilies(copy.get());
     restoreImageSizes(copy.get());
     QTextCursor c(copy.get());
     QString prefix = QChar(0xe000);
     const auto raw = doc->toRawText();
-    while (raw.contains(prefix))
+    // The placeholder prefix must occur neither in the raw
+    // document text nor in any replacement text (image alt text
+    // and asset names are user-controlled): replacements are
+    // substituted back one token at a time, so a token pattern
+    // inside an earlier replacement would otherwise be rewritten
+    // when its turn in the substitution loop comes.
+    auto conflicts = [&raw, &replacements](const QString &candidate) {
+      if (raw.contains(candidate))
+        return true;
+      for (const auto &replacement : replacements)
+        if (replacement.text.contains(candidate))
+          return true;
+      return false;
+    };
+    while (conflicts(prefix))
       prefix += QChar(0xe001);
     auto token = [&](int i) {
       return prefix + QString::number(i) + QChar(0xe002);

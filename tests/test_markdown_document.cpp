@@ -1011,6 +1011,247 @@ private slots:
              QStringList{QStringLiteral("assets/plain.png")});
   }
 
+
+  void markdownWriteDoesNotLeakAutoFamilyFonts() {
+    // Derived-only document: span() drops the family, so there are
+    // no replacements at all and write() must still take the
+    // cleaned-clone path instead of serializing the live document.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("Alpha 中文 tail\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      cursor.setPosition(5, QTextCursor::KeepAnchor);
+      QTextCharFormat derived;
+      derived.setFontFamilies({QStringLiteral("DerivedOnlyFont")});
+      derived.setProperty(FontMeta::AutoFamily, true);
+      cursor.setCharFormat(derived);
+      QVERIFY(Markdown::hasDerivedFontFamilies(&doc));
+      const QString written = Markdown::write(&doc);
+      QVERIFY(written.contains(QStringLiteral("Alpha")));
+      QVERIFY(written.contains(QStringLiteral("中文")));
+      QVERIFY(!written.contains(QStringLiteral("DerivedOnlyFont")));
+      QVERIFY(!written.contains(QStringLiteral("font-family")));
+      // Writing never mutates the live document's derived state.
+      QVERIFY(Markdown::hasDerivedFontFamilies(&doc));
+    }
+    // Mixed document: the derived fragment keeps its explicit
+    // color span without the family, and an explicit user family
+    // on a neighbouring fragment survives serialization.
+    {
+      QTextDocument doc;
+      doc.setPlainText(QStringLiteral("derived explicit\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      cursor.setPosition(7, QTextCursor::KeepAnchor);
+      QTextCharFormat derived;
+      derived.setFontFamilies({QStringLiteral("DerivedMixedFont")});
+      derived.setProperty(FontMeta::AutoFamily, true);
+      derived.setForeground(QColor(Qt::red));
+      cursor.setCharFormat(derived);
+      cursor.setPosition(8);
+      cursor.setPosition(16, QTextCursor::KeepAnchor);
+      QTextCharFormat explicitFormat;
+      explicitFormat.setFontFamilies({QStringLiteral("ExplicitSerif")});
+      explicitFormat.setForeground(QColor(Qt::blue));
+      cursor.setCharFormat(explicitFormat);
+      const QString written = Markdown::write(&doc);
+      QVERIFY(written.contains(QStringLiteral("derived")));
+      QVERIFY(written.contains(QStringLiteral("explicit")));
+      QVERIFY(!written.contains(QStringLiteral("DerivedMixedFont")));
+      QVERIFY(written.contains(QStringLiteral("color:")));
+      QVERIFY(written.contains(QStringLiteral("font-family:ExplicitSerif")));
+      QTextDocument restored;
+      Markdown::read(&restored, written);
+      QVERIFY(restored.toPlainText().contains(QStringLiteral("derived")));
+      QVERIFY(restored.toPlainText().contains(QStringLiteral("explicit")));
+    }
+  }
+
+
+  void tableConstraintDecodingIsStrictAndWidthsAreBounded() {
+    const auto valid = Markdown::decodeConstraints(
+        {QStringLiteral("F:100"), QStringLiteral("P:33.5")});
+    QCOMPARE(valid.size(), 2);
+    QCOMPARE(valid.at(0).type(), QTextLength::FixedLength);
+    QCOMPARE(valid.at(0).rawValue(), 100.0);
+    QCOMPARE(valid.at(1).type(), QTextLength::PercentageLength);
+    QCOMPARE(valid.at(1).rawValue(), 33.5);
+    QVERIFY(Markdown::decodeConstraints({}).isEmpty());
+    const QStringList malformed = {
+        QStringLiteral("X:50"),   QStringLiteral("f:50"),
+        QStringLiteral("F:-1"),   QStringLiteral("P:-0.5"),
+        QStringLiteral("F:4001"), QStringLiteral("P:101"),
+        QStringLiteral("F:1e999"), QStringLiteral("F:"),
+        QStringLiteral("F"),      QStringLiteral(":100"),
+        QStringLiteral("F:abc"),  QStringLiteral("F100"),
+        QStringLiteral("P:1000000000")};
+    for (const QString &token : malformed)
+      QVERIFY2(Markdown::decodeConstraints({token}).isEmpty(),
+               qPrintable(token));
+    // One bad token discards the whole list, never a partial one.
+    QVERIFY(Markdown::decodeConstraints({QStringLiteral("F:100"),
+                                         QStringLiteral("X:1")})
+                .isEmpty());
+    // Boundary values are accepted.
+    QCOMPARE(Markdown::decodeConstraints({QStringLiteral("F:4000"),
+                                          QStringLiteral("P:100")})
+                 .size(),
+             2);
+
+    // Widths built from the accepted range stay in it.
+    QCOMPARE(Markdown::encodeConstraints(
+                 Markdown::constraintsFromWidths({9999, -3}, 2)),
+             QStringList({QStringLiteral("F:4000"),
+                          QStringLiteral("P:50")}));
+
+    // Raw fixed lengths far outside the range (as HTML import
+    // can produce) clamp to the accepted column range instead of
+    // overflowing downstream int sums.
+    QTextDocument doc;
+    Markdown::read(&doc, "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n");
+    auto *table = Markdown::tables(&doc).at(0);
+    const QList<QTextLength> huge{
+        QTextLength(QTextLength::FixedLength, 2e9),
+        QTextLength(QTextLength::FixedLength, -5.0),
+        QTextLength(QTextLength::PercentageLength, 1e9)};
+    Markdown::applyConstraints(table, huge);
+    QCOMPARE(Markdown::widths(table), QList<int>({4000, 0, 0}));
+    Markdown::setOriginalConstraints(table, huge);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({4000, 0, 0}));
+
+    // The fitter itself clamps its inputs the same way.
+    const QList<int> fitted =
+        Markdown::fitTableWidths({2000000000, 2000000000}, 300);
+    QCOMPARE(fitted.size(), 2);
+    qint64 fittedSum = 0;
+    for (int w : fitted) {
+      QVERIFY(w >= 30 && w <= 4000);
+      fittedSum += w;
+    }
+    QCOMPARE(fittedSum, qint64(300));
+  }
+
+
+  void markdownTableSizesAreLimitedToColumnCount() {
+    // Thousands of surplus size entries must not change the
+    // layout (and, in the reader, are not even iterated over).
+    QString extras;
+    for (int i = 0; i < 5000; ++i)
+      extras += QStringLiteral(",777");
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                   "<!--guidance-tables:[[5,111,222" +
+                       extras + QStringLiteral("]]-->\n"));
+    const auto tables = Markdown::tables(&doc);
+    QCOMPARE(tables.size(), 1);
+    QCOMPARE(Markdown::widths(tables.at(0)), QList<int>({111, 222}));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("1")));
+  }
+
+
+  void richWriteKeepsMetadataWithinEncodedLimit() {
+    // 1300 blocks, each carrying a maximal font-queue run: the
+    // metadata JSON alone is well over the decoded budget the
+    // 32 MiB encoded cap allows. write() must trim trailing
+    // entries to fit instead of emitting a tail read() refuses.
+    constexpr int blockCount = 1300;
+    QString text;
+    for (int i = 0; i < blockCount; ++i)
+      text += QStringLiteral("x%1\n").arg(i);
+    QTextDocument doc;
+    doc.setPlainText(text);
+    const QString filler(200, QChar('B'));
+    for (auto b = doc.begin(); b.isValid(); b = b.next()) {
+      const int number = b.blockNumber();
+      QStringList queue;
+      queue << QStringLiteral("F%1").arg(number).rightJustified(200, QChar('A'));
+      for (int i = 1; i < 128; ++i)
+        queue << filler;
+      QTextCursor cursor(&doc);
+      cursor.setPosition(b.position());
+      cursor.setPosition(b.position() + qMax(0, b.length() - 1),
+                         QTextCursor::KeepAnchor);
+      QTextCharFormat format;
+      format.setProperty(FontMeta::Queue, queue);
+      format.setProperty(FontMeta::English, QString());
+      cursor.setCharFormat(format);
+    }
+    const QString rich = RichDocument::write(&doc);
+    const int tailPos = rich.lastIndexOf(QStringLiteral("\n<!--Guidance:"));
+    QVERIFY(tailPos >= 0);
+    const qsizetype encodedSize =
+        rich.size() - tailPos - 14 - 3;
+    QVERIFY(encodedSize <= kMaxGuidanceMetadataEncodedSize);
+    QJsonArray blocks;
+    QVERIFY(RichDocument::decodeGuidanceMetadata(rich, &blocks));
+    QVERIFY(!blocks.isEmpty());
+    QVERIFY(blocks.size() < blockCount);
+    QTextDocument restored;
+    int skipped = -1;
+    QVERIFY(RichDocument::read(&restored, rich, &skipped));
+    QCOMPARE(skipped, 0);
+    QCOMPARE(restored.blockCount(), doc.blockCount());
+    // The retained head still carries its font queue.
+    QVERIFY(charFormatAt(&restored, 0).hasProperty(FontMeta::Queue));
+  }
+
+
+  void markdownWritePlaceholderTokensDoNotCollideWithReplacements() {
+    // Token-shaped private-use sequences in the raw text and in
+    // an image's alt text must survive write() verbatim: the
+    // placeholder prefix is chosen to occur in neither, so the
+    // sequential token substitution cannot rewrite replacement
+    // text that merely looks like a later token.
+    const auto tokenPattern = [](int index) {
+      return QString(QChar(0xe000)) + QString::number(index) +
+             QChar(0xe002);
+    };
+    const QString rawPattern = tokenPattern(0);
+    const QString altPattern = tokenPattern(1);
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    cursor.insertText(QStringLiteral("pre") + rawPattern +
+                      QStringLiteral("post "));
+    QTextImageFormat image;
+    image.setName(QStringLiteral("assets/ok.png"));
+    image.setProperty(QTextFormat::ImageAltText, altPattern);
+    image.setWidth(10);
+    cursor.insertImage(image);
+    QTextCharFormat colored;
+    colored.setForeground(QColor(Qt::red));
+    cursor.insertText(QStringLiteral(" colored"), colored);
+
+    const QString written = Markdown::write(&doc);
+    QVERIFY(written.contains(QStringLiteral("pre") + rawPattern +
+                             QStringLiteral("post")));
+    QVERIFY2(written.contains(QStringLiteral("![") + altPattern +
+                               QStringLiteral("|10](assets/ok.png)")),
+             qPrintable(written));
+    QCOMPARE(written.count(rawPattern), 1);
+    QCOMPARE(written.count(altPattern), 1);
+    QVERIFY(written.contains(QStringLiteral("color:")));
+
+    QTextDocument restored;
+    Markdown::read(&restored, written);
+    QVERIFY(restored.toPlainText().contains(rawPattern));
+    int images = 0;
+    for (auto b = restored.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (!format.isImageFormat())
+          continue;
+        ++images;
+        QCOMPARE(format.toImageFormat().name(),
+                 QStringLiteral("assets/ok.png"));
+        QVERIFY(format.toImageFormat().stringProperty(
+                    QTextFormat::ImageAltText)
+                    .contains(altPattern));
+      }
+    QCOMPARE(images, 1);
+  }
+
 };
 
 QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }

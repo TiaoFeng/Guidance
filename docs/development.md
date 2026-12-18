@@ -48,6 +48,8 @@ tests/
 third_party/qmarkdowntextedit/
   PATCHES.md                  # vendored 本地补丁清单与升级重放步骤
 packaging/
+  package-windows.ps1         # Windows 便携 ZIP 打包（CI 与本地 dry-run 共用）
+  package-linux.sh            # Linux AppImage/tar.gz 打包（CI 调用）
   Guidance.desktop            # Linux 桌面入口（AppImage 集成）
   guidance.png                # 应用图标（AppImage 集成）
 ```
@@ -149,12 +151,18 @@ ctest --test-dir build --output-on-failure
   `Qt6Gui` 找不到；`Qt6GuiPrivate` 的 `FindXKB` 则需要
   `xkbcommon/xkbcommon.h` 与 `libxkbcommon.so`。
 
-发布产物（`release.yml` 的 `build` job 在标签/手动触发时生成）：
+发布产物（`release.yml` 的 `build` job 在标签/手动触发时生成；
+打包逻辑在 `packaging/package-windows.ps1` /
+`packaging/package-linux.sh` 中，`build.yml` 只传参调用，本地也可
+以同样的参数做 dry-run）：
 
 - Windows：`Guidance-<version>-windows-x64.zip`。在干净的暂存目录中
-  复制 `Guidance.exe`，重新运行 `windeployqt --release --no-translations`
-  （不打包 `build/Release` 里的测试程序与 PDB），再复制 vcpkg 的
-  `icu*.dll` 与 Visual Studio 的 `Microsoft.VC143.CRT` 运行库。
+  复制传入的 `Guidance.exe`，重新运行
+  `windeployqt --release --no-translations`
+  （不打包 `build/Release` 里的测试程序与 PDB），再复制传入目录的
+  `icu*.dll` 与 Visual Studio 的 `Microsoft.VC143.CRT` 运行库，
+  两者缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
+  `Compress-Archive`。
 - Linux：`Guidance-<version>-linux-x86_64.AppImage` 与
   `Guidance-<version>-linux-x86_64.tar.gz`（AppDir 归档，含 `AppRun`）。
   使用固定版本并校验 SHA-256 的 `linuxdeploy`

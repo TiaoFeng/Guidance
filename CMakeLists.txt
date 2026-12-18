@@ -24,6 +24,8 @@ endfunction()
 add_library(guidance_core STATIC
     src/core/document.cpp
     src/core/image_utils.cpp
+    src/core/size_limits.h
+    src/core/stale_lock.h
     src/core/markdown.cpp
     src/core/path_utils.cpp
     src/core/preferences.cpp

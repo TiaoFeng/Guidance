@@ -462,10 +462,18 @@ void Formatting::picture(QImage image, QTextCursor target) {
           "图片 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.svg);;所有文件 (*)");
       if (path.isEmpty())
         return false;
-      QImageReader reader(path);
+      // File-based bounded decode applies the byte cap (and the
+      // svgz rejection) that the header-only reader check cannot
+      // see -- for the initial pick and for "更换图片" alike.
       QImage next;
-      if (!decodeBoundedImage(reader, true, next)) {
-        QMessageBox::warning(page, "图片", reader.errorString());
+      if (!decodeBoundedImageFile(path, true, next)) {
+        QMessageBox::warning(
+            page, "图片",
+            "无法读取图片（文件过大、格式不支持或尺寸超出上限）。");
+        return false;
+      }
+      if (exceedsImagePixelLimit(next)) {
+        QMessageBox::warning(page, "图片", "图片像素尺寸过大。");
         return false;
       }
       image = next;
@@ -488,7 +496,7 @@ void Formatting::picture(QImage image, QTextCursor target) {
     } else {
       if (image.isNull() && !choose())
         return;
-      if (qint64(image.width()) * image.height() > kMaxImagePixels) {
+      if (exceedsImagePixelLimit(image)) {
         QMessageBox::warning(page, "图片", "图片像素尺寸过大。");
         return;
       }
@@ -504,14 +512,12 @@ void Formatting::picture(QImage image, QTextCursor target) {
     angle->setSingleStep(15.0);
     angle->setSuffix(" °");
     angle->setValue(std::fmod(std::fmod(initialAngle, 360.0) + 360.0, 360.0));
+    // Aspect from the rotated bounding rect only: spinning the
+    // angle dial must not transform the full-resolution original
+    // on every step. The single real transform happens below,
+    // once, when the dialog is confirmed.
     auto rotatedAspect = [&](double degrees) {
-      QImage rotated =
-          originalImage.transformed(QTransform().rotate(degrees),
-                                    Qt::SmoothTransformation);
-      if (rotated.isNull())
-        return double(originalImage.width()) /
-               qMax(1, originalImage.height());
-      return double(rotated.width()) / qMax(1, rotated.height());
+      return rotatedImageAspect(originalImage.size(), degrees);
     };
     double aspect = rotatedAspect(angle->value());
     int initial =
@@ -550,17 +556,14 @@ void Formatting::picture(QImage image, QTextCursor target) {
       h->setValue(qRound(w->value() / aspect));
     });
     QObject::connect(restoreSize, &QPushButton::clicked, &dialog, [&] {
-      QImage rotatedImage =
-          originalImage.transformed(QTransform().rotate(angle->value()),
-                                    Qt::SmoothTransformation);
-      if (rotatedImage.isNull())
-        rotatedImage = originalImage;
+      const QSize rotatedSize =
+          rotatedImageSize(originalImage.size(), angle->value());
       ratio->setChecked(true);
       aspect = rotatedAspect(angle->value());
       QSignalBlocker blockW(w);
       QSignalBlocker blockH(h);
-      w->setValue(qMax(1, rotatedImage.width()));
-      h->setValue(qMax(1, rotatedImage.height()));
+      w->setValue(qMax(1, rotatedSize.width()));
+      h->setValue(qMax(1, rotatedSize.height()));
     });
     QObject::connect(w, &QSpinBox::valueChanged, &dialog, [&](int x) {
       if (ratio->isChecked()) {
