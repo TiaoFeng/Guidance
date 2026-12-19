@@ -1641,6 +1641,27 @@ private slots:
                  qPrintable(QStringLiteral("horizontal gap at %1,%2").arg(x).arg(y)));
   }
 
+  void richWritePreservesEmptyFirstParagraphBlockFormat() {
+    // QTextDocument::clone() drops the block format of an empty first
+    // paragraph. Writing the rich cache must restore it (upstream
+    // f13480c fixed the same clone loss in its save clone).
+    QTextDocument doc;
+    QTextCursor cursor(&doc);
+    auto format = cursor.blockFormat();
+    format.setHeadingLevel(2);
+    format.setBottomMargin(0);
+    format.setLineHeight(155, QTextBlockFormat::ProportionalHeight);
+    cursor.setBlockFormat(format);
+    const QString rich = RichDocument::write(&doc);
+
+    QTextDocument reload;
+    QVERIFY(RichDocument::read(&reload, rich));
+    const auto restored = reload.begin().blockFormat();
+    QCOMPARE(restored.headingLevel(), 2);
+    QCOMPARE(restored.bottomMargin(), 0.0);
+    QCOMPARE(restored.lineHeight(), 155.0);
+  }
+
 };
 
 QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }
