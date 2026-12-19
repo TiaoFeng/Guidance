@@ -59,7 +59,19 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。所有�
 
 ## 构建与运行
 
-需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、ICU 和 CMake。
+需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、ICU 和 CMake ≥ 3.22。
+
+日常开发用 CMake 预设：复制 `CMakeUserPresets.json.example` 为 `CMakeUserPresets.json`（已在 `.gitignore` 中，仅本机使用），填入 Qt 与 ICU 前缀后：
+
+```powershell
+cmake --preset local-dev
+cmake --build --preset local-dev
+ctest --preset local-dev
+```
+
+安装了 `just` 时也可用 `just build`、`just test`、`just clean`，Windows 上另有 `just run`（见 `justfile`）；Linux 直接运行 `build/<preset>/Guidance`。仓库自带的 `dev` / `debug` / `package` 预设从环境变量 `QT_ROOT`、`ICU_ROOT` 读取路径，`local-*` 预设继承它们并注入本机路径。预设不指定生成器，沿用平台默认（Windows 为 Visual Studio 多配置，Linux 为 Unix Makefiles）；可用 `CMAKE_GENERATOR` 环境变量改选 Ninja。`package` 预设开启 `GUIDANCE_DEPLOY_RUNTIME`，把 Qt 运行时部署到可执行文件旁；开发构建不部署，`just run` 会从 CMake 缓存补齐 Qt 与 ICU 的运行时 `PATH`。
+
+不使用预设时也可直接指定参数：
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -112,6 +124,9 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 ├── .github/workflows/            # CI、发布与 lint 工作流
 ├── resources.qrc                 # Qt 资源清单
 ├── CMakeLists.txt
+├── CMakePresets.json             # 开发/调试/打包预设（路径读 QT_ROOT、ICU_ROOT）
+├── CMakeUserPresets.json.example # 本机预设模板（复制为已忽略的 CMakeUserPresets.json）
+├── justfile                      # 可选的 just 封装（build/test/clean/run）
 ├── LICENSE
 ├── NOTICE
 ├── THIRD-PARTY-NOTICES.md

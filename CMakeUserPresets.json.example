@@ -1,0 +1,29 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "local-dev",
+      "inherits": "dev",
+      "environment": {
+        "QT_ROOT": "<Qt 6.10.3 prefix, e.g. C:/Qt/6.10.3/msvc2022_64>",
+        "ICU_ROOT": "<ICU prefix, e.g. C:/icu>"
+      }
+    },
+    {
+      "name": "local-debug",
+      "inherits": "debug",
+      "environment": {
+        "QT_ROOT": "<Qt 6.10.3 prefix, e.g. C:/Qt/6.10.3/msvc2022_64>",
+        "ICU_ROOT": "<ICU prefix, e.g. C:/icu>"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "local-dev", "inherits": "dev", "configurePreset": "local-dev" },
+    { "name": "local-debug", "inherits": "debug", "configurePreset": "local-debug" }
+  ],
+  "testPresets": [
+    { "name": "local-dev", "inherits": "dev", "configurePreset": "local-dev" },
+    { "name": "local-debug", "inherits": "debug", "configurePreset": "local-debug" }
+  ]
+}

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.22)
 project(Guidance LANGUAGES CXX)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -17,6 +17,17 @@ function(guidance_target_defaults target)
         target_compile_options(${target} PRIVATE /W4
             $<$<CONFIG:Release>:/Zi>)
     endif()
+endfunction()
+
+# Qt module headers dominate compile time; precompile them per target.
+# Only public module headers go here, never Qt private headers.
+function(guidance_precompile target)
+    target_precompile_headers(${target} PRIVATE
+        <QtCore>
+        <QtGui>
+        <QtWidgets>
+        <QtSvg>
+        <QtPrintSupport>)
 endfunction()
 
 # Shared core/storage library used by both the application and the tests.
@@ -45,6 +56,7 @@ add_library(guidance_core STATIC
     ${md}/qplaintexteditsearchwidget.cpp
     ${md}/qplaintexteditsearchwidget.ui)
 guidance_target_defaults(guidance_core)
+guidance_precompile(guidance_core)
 target_include_directories(guidance_core PUBLIC
     ${CMAKE_SOURCE_DIR}/src/core
     ${CMAKE_SOURCE_DIR}/src/storage
@@ -62,6 +74,7 @@ guidance_target_defaults(guidance_res)
 
 add_executable(Guidance WIN32 src/app/main.cpp src/app/diary_window.cpp)
 guidance_target_defaults(Guidance)
+guidance_precompile(Guidance)
 if(WIN32)
     target_sources(Guidance PRIVATE resources/Guidance.rc)
 endif()
@@ -70,7 +83,9 @@ if(MSVC)
     target_link_options(Guidance PRIVATE
         $<$<CONFIG:Release>:/DEBUG>)
 endif()
-if(WIN32 AND TARGET Qt6::qmake)
+option(GUIDANCE_DEPLOY_RUNTIME
+    "Copy the Qt runtime next to Guidance.exe (release packaging)" OFF)
+if(GUIDANCE_DEPLOY_RUNTIME AND WIN32 AND TARGET Qt6::qmake)
     get_target_property(_guidance_qmake Qt6::qmake IMPORTED_LOCATION)
     get_filename_component(_guidance_qt_bin "${_guidance_qmake}" DIRECTORY)
     if(EXISTS "${_guidance_qt_bin}/windeployqt.exe")
@@ -96,6 +111,8 @@ if(GUIDANCE_BUILD_TESTS)
         tests/test_search_tables.cpp
         tests/test_storage_recovery.cpp)
     guidance_target_defaults(guidance_tests)
+    guidance_precompile(guidance_tests)
+    target_precompile_headers(guidance_tests PRIVATE <QtTest>)
     target_link_libraries(guidance_tests PRIVATE Qt6::Test guidance_core guidance_res)
     add_custom_command(TARGET guidance_tests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -139,12 +156,7 @@ if(GUIDANCE_BUILD_TESTS)
             "QT_QPA_FONTDIR=set:${_guidance_font_dir}"
             "QT_FORCE_STDERR_LOGGING=set:1")
 
-        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
-            set_tests_properties(guidance_tests PROPERTIES
-                ENVIRONMENT_MODIFICATION "${_guidance_test_env}")
-        else()
-            message(STATUS
-                "CMake < 3.22: guidance_tests runtime environment must be set manually")
-        endif()
+        set_tests_properties(guidance_tests PROPERTIES
+            ENVIRONMENT_MODIFICATION "${_guidance_test_env}")
     endif()
 endif()
