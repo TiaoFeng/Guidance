@@ -5243,6 +5243,58 @@ private slots:
     reset->trigger();
   }
 
+  void headingSizeFollowsDefaultFontChange() {
+    ZoomPrefsGuard zoomGuard;
+    MarkerPrefsGuard markerGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("# One\n\n正文\n"), QString());
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const int headingPos = doc->begin().position();
+    QVERIFY(qAbs(charFormatAt(doc, headingPos).fontPointSize() - 24.0) < 0.1);
+
+    QAction *fontOptions = findEditorAction(editor, QStringLiteral("字体和字号"));
+    QVERIFY(fontOptions);
+    QTimer timer;
+    timer.setInterval(5);
+    bool changed = false;
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog)
+        return;
+      auto *points = dialog->findChild<QDoubleSpinBox *>();
+      if (!points)
+        return;
+      changed = true;
+      points->setValue(15.0);
+      timer.stop();
+      dialog->accept();
+    });
+    timer.start();
+    fontOptions->trigger();
+    QVERIFY(changed);
+    QCoreApplication::processEvents();
+    doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 15.0) < 0.1);
+    const auto headingFormat = charFormatAt(doc, doc->begin().position());
+    QVERIFY2(qAbs(headingFormat.fontPointSize() - 30.0) < 0.1,
+             qPrintable(QString::number(headingFormat.fontPointSize())));
+    QVERIFY(qAbs(ZoomMeta::basePointSize(headingFormat) - 30.0) < 0.1);
+    const QString markdown = Markdown::write(doc);
+    QVERIFY2(markdown.contains(QStringLiteral("font-size:30pt")),
+             qPrintable(markdown));
+    QVERIFY(!markdown.contains(QStringLiteral("font-size:24pt")));
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }

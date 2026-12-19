@@ -19,6 +19,9 @@ namespace InlineMeta {
 constexpr int FamilySet = QTextFormat::UserProperty + 50;
 constexpr int Family = QTextFormat::UserProperty + 51;
 constexpr int PointSize = QTextFormat::UserProperty + 52;
+// Derived heading size follows the document default font size; explicit
+// user sizes clear this marker.
+constexpr int HeadingSize = QTextFormat::UserProperty + 53;
 }
 
 namespace ImageMeta {

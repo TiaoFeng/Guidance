@@ -76,6 +76,7 @@ class Editor : public QFrame {
   void refreshSourceHighlightFormats();
   void applyCursorBlink(bool on);
   void applyCursorOptions();
+  void refreshDerivedHeadingSizes();
   void setCursorBlink(bool on);
   void trimUndoStacks();
   void configureUndoLimit();

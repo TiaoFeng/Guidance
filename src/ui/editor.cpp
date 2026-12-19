@@ -678,7 +678,48 @@ void Editor::applyGlobal() {
     font.setPointSizeF(baseSize);
     page->document()->setDefaultFont(font);
     applyDefaultScriptFonts();
+    refreshDerivedHeadingSizes();
     zoom(preferences().value("zoom", 0).toInt());
+  }
+
+void Editor::refreshDerivedHeadingSizes() {
+    auto *doc = page->document();
+    if (!doc)
+      return;
+    const double factor = ZoomMeta::factor(doc);
+    struct Change {
+      int from, to;
+      QTextCharFormat format;
+    };
+    QList<Change> changes;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      const int level = b.blockFormat().headingLevel();
+      if (level <= 0)
+        continue;
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto frag = it.fragment();
+        auto f = frag.charFormat();
+        if (!f.property(InlineMeta::HeadingSize).toBool())
+          continue;
+        ZoomMeta::setDisplayPointSize(f, headingSize(level), factor);
+        f.setProperty(InlineMeta::HeadingSize, true);
+        if (f != frag.charFormat())
+          changes.append({frag.position(),
+                          frag.position() + frag.length(), f});
+      }
+    }
+    if (changes.isEmpty())
+      return;
+    applyWithoutUndo(doc, [&] {
+      QTextCursor edit(doc);
+      edit.beginEditBlock();
+      for (const auto &change : changes) {
+        edit.setPosition(change.from);
+        edit.setPosition(change.to, QTextCursor::KeepAnchor);
+        edit.setCharFormat(change.format);
+      }
+      edit.endEditBlock();
+    });
   }
 
 QIcon Editor::icon(const QString &path) const {
@@ -748,14 +789,28 @@ void Editor::normalizeHeadings() {
       int level = b.blockFormat().headingLevel();
       if (level <= 0)
         continue;
+      const double expected = headingSize(level) * factor;
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         auto frag = it.fragment();
         auto f = frag.charFormat();
-        if (!f.hasProperty(QTextFormat::FontSizeAdjustment))
+        bool changedFormat = false;
+        if (f.hasProperty(QTextFormat::FontSizeAdjustment)) {
+          f.clearProperty(QTextFormat::FontSizeAdjustment);
+          if (f.fontPointSize() <= 0 && !f.hasProperty(ZoomMeta::PointSize))
+            ZoomMeta::setDisplayPointSize(f, headingSize(level), factor);
+          f.setProperty(InlineMeta::HeadingSize, true);
+          changedFormat = true;
+        } else if (!f.property(InlineMeta::HeadingSize).toBool() &&
+                   f.fontPointSize() > 0 &&
+                   qAbs(f.fontPointSize() - expected) < 0.05) {
+          // Loaded rich/Markdown headings carry the level size
+          // explicitly; mark matching sizes as derived so later
+          // default-font changes can re-derive them.
+          f.setProperty(InlineMeta::HeadingSize, true);
+          changedFormat = true;
+        }
+        if (!changedFormat)
           continue;
-        f.clearProperty(QTextFormat::FontSizeAdjustment);
-        if (f.fontPointSize() <= 0 && !f.hasProperty(ZoomMeta::PointSize))
-          ZoomMeta::setDisplayPointSize(f, headingSize(level), factor);
         QTextCursor fc(doc);
         fc.setPosition(frag.position());
         fc.setPosition(frag.position() + frag.length(), QTextCursor::KeepAnchor);
@@ -1582,6 +1637,8 @@ void Editor::heading(int level) {
       QTextCharFormat f;
       ZoomMeta::setDisplayPointSize(f, preset, zoomFactor);
       f.setFontWeight(level ? QFont::Bold : QFont::Normal);
+      if (level > 0)
+        f.setProperty(InlineMeta::HeadingSize, true);
       return f;
     };
     bool touched = false;
@@ -1600,6 +1657,10 @@ void Editor::heading(int level) {
         f.clearProperty(QTextFormat::FontSizeAdjustment);
         ZoomMeta::setDisplayPointSize(f, preset, zoomFactor);
         f.setFontWeight(level ? QFont::Bold : QFont::Normal);
+        if (level > 0)
+          f.setProperty(InlineMeta::HeadingSize, true);
+        else
+          f.clearProperty(InlineMeta::HeadingSize);
         QTextCursor fc(doc);
         fc.setPosition(from);
         fc.setPosition(to, QTextCursor::KeepAnchor);

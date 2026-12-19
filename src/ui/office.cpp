@@ -377,6 +377,7 @@ void Office::changeFont(bool changeSize) {
       if (changeSize) {
         ZoomMeta::setDisplayPointSize(f, points, factor);
         f.clearProperty(QTextFormat::FontSizeAdjustment);
+        f.clearProperty(InlineMeta::HeadingSize);
       } else {
         f.setFontFamilies({name});
         f.clearProperty(FontMeta::AutoFamily);
