@@ -867,6 +867,8 @@ void Editor::render() {
     page->updateScrollPastEnd();
     updateContext();
     updateOutline();
+    richReady = true;
+    renderedMarkdown = markdown;
   }
 
 void Editor::showSource(bool raw) {
@@ -885,10 +887,20 @@ void Editor::showSource(bool raw) {
     if (modeButton)
       modeButton->setToolTip(raw ? QStringLiteral("返回排版")
                                  : QStringLiteral("源码"));
-    if (raw)
-      source->setPlainText(markdown);
-    else
-      render();
+    if (raw) {
+      // Reloading identical text would clear the source undo stack;
+      // only replace the source document when its text is actually stale.
+      if (!sourceLoaded || source->toPlainText() != markdown) {
+        source->setPlainText(markdown);
+        sourceLoaded = true;
+      }
+    } else {
+      // Re-rendering re-imports the rich document and clears its undo
+      // history. Skip it when source mode did not change the text.
+      const QString sourceText = source->toPlainText();
+      if (!richReady || sourceText != renderedMarkdown)
+        render();
+    }
     pages->setCurrentWidget(raw ? static_cast<QWidget *>(source) : page);
     updateContext();
     setFocusProxy(pages->currentWidget());
@@ -2182,6 +2194,8 @@ bool Editor::flushPendingEdits() {
     } else {
       markdown = Markdown::write(page->document());
       html = RichDocument::write(page->document());
+      renderedMarkdown = markdown;
+      richReady = true;
     }
     if (edited)
       edited(markdown, html);
@@ -2196,12 +2210,15 @@ void Editor::load(const QString &body, const QString &rich) {
     wheelDelta = 0;
     page->clearImageSelection();
     loading = true;
+    sourceLoaded = false;
+    richReady = false;
     markdown = body;
     html = rich;
     if (pages->currentWidget() == page)
       render();
     else {
       source->setPlainText(body);
+      sourceLoaded = true;
       outline->clear();
       outline->addItem("无标题书签");
     }

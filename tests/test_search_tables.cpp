@@ -1204,6 +1204,67 @@ private slots:
         QStringLiteral("[5,4000,4000,4000]")));
   }
 
+  void tableCellEditsUndoKeepStructureAndList() {
+    // Localized from upstream tests/probes/history-probe.cpp: cell
+    // formatting and typing undo without losing table shape or lists.
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("- item1\n- item2\n\n"
+                               "| a | b |\n|---|---|\n| c | d |\n"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    QTextDocument *doc = page->document();
+    const QString initialText = doc->toPlainText();
+    QVERIFY(doc->begin().textList());
+
+    QTextTable *table = Markdown::tables(doc).value(0);
+    QVERIFY(table);
+    QCOMPARE(table->rows(), 2);
+    {
+      QTextTableCell cell = table->cellAt(1, 0);
+      auto format = cell.format().toTableCellFormat();
+      format.setBackground(Qt::yellow);
+      cell.setFormat(format);
+    }
+    QCoreApplication::processEvents();
+    page->undo();
+    QCoreApplication::processEvents();
+    table = Markdown::tables(doc).value(0);
+    QVERIFY(table);
+    QCOMPARE(table->rows(), 2);
+    QCOMPARE(table->columns(), 2);
+    QVERIFY(doc->begin().textList());
+    QVERIFY(table->cellAt(1, 0).format().background().color() != Qt::yellow);
+    QCOMPARE(doc->toPlainText(), initialText);
+    page->redo();
+    QCoreApplication::processEvents();
+    table = Markdown::tables(doc).value(0);
+    QVERIFY(table);
+    QCOMPARE(table->cellAt(1, 0).format().background().color(), QColor(Qt::yellow));
+
+    {
+      QTextCursor cursor = table->cellAt(1, 0).firstCursorPosition();
+      cursor.movePosition(QTextCursor::EndOfBlock);
+      cursor.insertText(QStringLiteral("2"));
+      page->setTextCursor(cursor);
+    }
+    QCoreApplication::processEvents();
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("c2")));
+    page->undo();
+    QCoreApplication::processEvents();
+    table = Markdown::tables(doc).value(0);
+    QVERIFY(table);
+    QCOMPARE(table->rows(), 2);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("c")));
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("c2")));
+    QVERIFY(doc->begin().textList());
+  }
+
 };
 
 QObject *createSearchTablesTests() { return new SearchTablesTests; }
