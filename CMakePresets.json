@@ -1,0 +1,63 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 22, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "$env{QT_ROOT};$env{ICU_ROOT}",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "Release + tests",
+      "description": "Default development build. QT_ROOT and ICU_ROOT come from the environment or from a local CMakeUserPresets.json (see CMakeUserPresets.json.example).",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "GUIDANCE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "RelWithDebInfo + tests",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "GUIDANCE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "package",
+      "displayName": "Release + Qt runtime deployment",
+      "description": "Manual packaging preset; deploys the Qt runtime next to Guidance.exe (packaging scripts still take a prebuilt executable).",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build/package",
+      "cacheVariables": {
+        "GUIDANCE_DEPLOY_RUNTIME": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev", "configurePreset": "dev", "configuration": "Release" },
+    { "name": "debug", "configurePreset": "debug", "configuration": "RelWithDebInfo" },
+    { "name": "package", "configurePreset": "package", "configuration": "Release" }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "configuration": "RelWithDebInfo",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}
