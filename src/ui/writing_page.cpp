@@ -1784,6 +1784,7 @@ void WritingPage::keyPressEvent(QKeyEvent *event) {
         c.insertBlock(format, input);
         c.endEditBlock();
         setTextCursor(c);
+        ensureCursorVisible();
         event->accept();
         return;
       }

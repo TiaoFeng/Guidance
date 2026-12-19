@@ -805,7 +805,9 @@ void Editor::normalizeHeadings() {
                    qAbs(f.fontPointSize() - expected) < 0.05) {
           // Loaded rich/Markdown headings carry the level size
           // explicitly; mark matching sizes as derived so later
-          // default-font changes can re-derive them.
+          // default-font changes can re-derive them. The runtime-only
+          // marker is not persisted, so an explicit user size equal
+          // to the preset is intentionally treated as derived.
           f.setProperty(InlineMeta::HeadingSize, true);
           changedFormat = true;
         }
@@ -1639,6 +1641,8 @@ void Editor::heading(int level) {
       f.setFontWeight(level ? QFont::Bold : QFont::Normal);
       if (level > 0)
         f.setProperty(InlineMeta::HeadingSize, true);
+      else
+        f.clearProperty(InlineMeta::HeadingSize);
       return f;
     };
     bool touched = false;
@@ -1750,6 +1754,8 @@ bool Editor::selectionStyleActive(StyleActive active) const {
       }
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         const auto frag = it.fragment();
+        // Links/anchors, inline code and inline objects are protected
+        // formatting targets, matching Formatting::changeSelection().
         if (Markdown::special(frag.charFormat()))
           continue;
         if (frag.position() + frag.length() <= clipFrom ||
@@ -1808,6 +1814,8 @@ void Editor::applyCharStyle(StyleChange change, StyleActive active, bool on) {
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         const auto frag = it.fragment();
         const auto format = frag.charFormat();
+        // Links/anchors, inline code and inline objects are protected
+        // formatting targets, matching Formatting::changeSelection().
         if (Markdown::special(format))
           continue;
         const int from = qMax(frag.position(), clipFrom);

@@ -429,9 +429,6 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
     auto cursor = page->textCursor();
     const bool selected = cursor.hasSelection();
     const auto currentFormat = cursor.charFormat();
-    const bool hadExplicitSize =
-        currentFormat.fontPointSize() > 0 ||
-        currentFormat.hasProperty(ZoomMeta::PointSize);
     QStringList queue;
     QString english;
     if (currentFormat.hasProperty(FontMeta::Queue) ||
@@ -709,12 +706,11 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
       if (applyGlobal)
         applyGlobal();
     } else {
-      // Saving a selection without touching the size spin must not bake
-      // the displayed default into an explicit size on inherited text.
+      // Saving a selection without changing the size spin must not bake
+      // the displayed default into an explicit size on inherited text,
+      // clear a derived heading marker, or unify mixed explicit sizes.
       const double selectionSize =
-          !hadExplicitSize && qAbs(finalSize - initialSize) < 1e-6
-              ? 0.0
-              : finalSize;
+          qAbs(finalSize - initialSize) < 1e-6 ? 0.0 : finalSize;
       if (defaultFontMode)
         applyFontConfig(QStringList(), QString(), selectionSize);
       else
