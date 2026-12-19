@@ -320,9 +320,9 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 均为既有存量（头文件实现与 vendored 上游代码中同名变量），
 不属于新增代码。基线清单：
 
-- `src/ui/editor.cpp:706` C4458 `scale` 隐藏成员；
+- `src/ui/editor.cpp:719` C4458 `scale` 隐藏成员；
 - `src/ui/office.cpp:561` C4458 `data` 隐藏成员；
-- `src/ui/writing_page.cpp:1788/:1793` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1855/:1860` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
