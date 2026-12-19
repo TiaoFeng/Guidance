@@ -32,7 +32,9 @@
   `test/alpha` 并删除工作分支；提交说明注明来源提交号与本地落位模块
   （与 `docs/upstream.md` 的合并策略一致）。
 
-## 第一阶段完成记录
+## 已完成移植批次
+
+### 第一阶段
 
 | 工作分支（已合回并删除） | 提交 | 本地化测试 | 对应上游探针 |
 | --- | --- | --- | --- |
@@ -40,7 +42,23 @@
 | `phase1/tests-editor-format` | `866ff2e` | `EditorTests::styleTogglesAtSelectionBoundariesAndMixedSelections` | `style-shortcut-probe` |
 | `phase1/tests-markdown-tablegrid` | `f86d00d` | `MarkdownDocumentTests::tableBordersFormSingleCollapsedGrid` | `table-grid-probe` |
 | `phase1/tests-editor-outline` | `7a15f54` | `EditorTests::outlineShowsHierarchyAndAlignsJumpsToTop` | `outline-pane-probe`（富文本子集） |
-| `phase1/docs-upstream-tracking` | 本文件所在提交 | - | - |
+| `phase1/docs-upstream-tracking` | `7ae7daa` | - | - |
+| `phase1/tests-editor-table-return` | `87f87ed` | 扩展 `bodyParagraphSpacing...` 到表格单元格 | - |
+
+### 第二阶段
+
+| 工作分支（已合回并删除） | 提交 | 本地化测试/修复 | 对应上游提交或探针 |
+| --- | --- | --- | --- |
+| `phase2/editor-preferences-cursor` | `41dfcef` | `EditorTests::cursorBlinkPreferenceRestoresFlashTimeAcrossEditors` | `2da137f`（光标闪烁部分） |
+| `phase2/editor-link-painter` | `00a16d2` | `EditorTests::linkOpeningRequiresPairedCtrlPressAndRelease`、`formatPainterAppliesAfterSelectionAndStaysLocked` | `a2597c9`、`7d08ef7` |
+| `phase2/markdown-document` | `f6a5b27` | `MarkdownDocumentTests::richWritePreservesEmptyFirstParagraphBlockFormat` | `f13480c`（clone 等价验证） |
+| `phase2/tests-undo-history` | `5c81aba` | `MonoUndoTests::editorViewSwitchPreservesUndoHistory`、`richPasteOverRangeUndoesAtomically`；`SearchTablesTests::tableCellEditsUndoKeepStructureAndList` | `history-probe`、`955f809`（视图切换撤销部分） |
+| `phase2/editor-font-undo` | `c77da85` | `EditorTests::fontOptionsDialogKeepsUndoHistory` | `history-probe` 派生字体撤销 |
+| `phase2/tests-inline-code-exit` | `9c03a85` | `EditorTests::inlineCodeExitActionClearsWholeDerivedSpan`、`inlineCodeExitAndTogglePathsKeepTypingPlain` | `inline-exit-probe` |
+| `phase2/tests-markdown-clipboard` | `e261e19` | `EditorTests::clipboardRichRoundTripUndoCutAndPlainCopy` | `markdown-clipboard-probe`（裁剪版） |
+| `phase2/tests-default-css` | `8c6381f` | `EditorTests::defaultFormattingRoundTripsAndZoomPaste` | `default-css-probe`（本地子集） |
+| `phase2/editor-heading-size` | `0121b68` | `EditorTests::headingSizeFollowsDefaultFontChange` | `default-css-probe` 发现的标题派生字号缺陷 |
+| `phase2/docs-upstream-tracking` | 本文件所在提交 | - | - |
 
 ## 上游提交审计表
 
@@ -48,7 +66,7 @@
 
 | 提交 | 主题 | 类型 | 状态 | 本地模块/落位 | 回归测试/备注 |
 | --- | --- | --- | --- | --- | --- |
-| `955f809` | 修复从最近的文件切换时语法标记导致的崩溃，改进长文编辑与排版 | 修复+特性 | 待审 | `src/ui/editor.cpp`、`src/ui/writing_page.cpp`、`src/core/markdown.h` | 崩溃路径依赖上游最近文件页+语法检查，本地无此路径；需确认长文高亮/源码历史部分是否适用 |
+| `955f809` | 修复从最近的文件切换时语法标记导致的崩溃，改进长文编辑与排版 | 修复+特性 | 部分移植 | `src/ui/editor.cpp`、`src/ui/writing_page.cpp`、`src/core/markdown.h` | `5c81aba` 保留正史/源码切换撤销历史（`MonoUndoTests::editorViewSwitchPreservesUndoHistory`）；崩溃路径依赖上游最近文件页+语法检查，长文高亮等其余部分待审 |
 
 ### P1 既有功能缺陷修复
 
@@ -58,16 +76,16 @@
 | `8b184ac` | 支持块光标、反色选区和改写模式，修复混排显示与私密词条恢复 | 特性含修复 | 待审 | `src/ui/writing_page.cpp`、`src/ui/editor.cpp`、`src/core/monometrics.h` | 本地块光标仅调光标宽度；块内测宽、选区格式保留等待评估，私密词条范围外 |
 | `e241fad` | 稳定正文混排与增删换行时的行距，修复撤销误选和行尾加粗解析 | 修复 | 部分移植 | `src/ui/writing_page.cpp`、`src/ui/editor.cpp`、`src/core/markdown.h` | `e4dcca8` 修复空段落 Return 与段距；撤销选区、行尾加粗待审 |
 | `88092eb` | 加快词典启动和正文编辑，支持表格行列拖动、自适应与整表对齐 | 特性含修复 | 待审 | `src/ui/writing_page.cpp`、`src/ui/editor.cpp`、`src/core/markdown.h` | 表格对齐/行高拖动/内容自适应属新功能；选区颜色、IME、公式相关修复需分离 |
-| `fbb142d` | 超链接和复选框修复 | 修复+特性 | 待移植 | `src/ui/writing_page.cpp`、`src/ui/editor.cpp`、`src/ui/office.cpp` | 任务复选框交互、源码图片单击打开、状态栏链接地址；本地需先核对现有链接/任务列表行为 |
-| `2da137f` | 支持按选区删除表格整行、整列或整表，并记住光标闪烁设置 | 特性含修复 | 待移植 | `src/ui/editor.cpp`、`src/ui/office.cpp` | 光标闪烁偏好持久化修复适用（本地结构与上游修复前一致）；表格选区删除行列属新行为 |
+| `fbb142d` | 超链接和复选框修复 | 修复+特性 | 待审 | `src/ui/writing_page.cpp`、`src/ui/editor.cpp`、`src/ui/office.cpp` | 复选框点按热区、源码图片单击打开、状态栏链接地址属本地未做的交互；链接按下/释放配对已由 `a2597c9` 覆盖，其余暂不引入 |
+| `2da137f` | 支持按选区删除表格整行、整列或整表，并记住光标闪烁设置 | 特性含修复 | 部分移植 | `src/ui/editor.cpp`、`src/ui/office.cpp` | `41dfcef` 修复并测试光标闪烁默认间隔保存/恢复（`EditorTests::cursorBlinkPreferenceRestoresFlashTimeAcrossEditors`）；表格选区删除行列属新行为 |
 | `a45debe` | 保留 Markdown 制表符，修复选区边界样式切换并转换输入标记 | 修复+特性 | 部分移植 | `src/ui/editor.cpp`、`src/ui/formatting.cpp`、`src/core/markdown.h`、`src/core/document.h` | `866ff2e` 完成选区边界/混合选区/受保护代码与表格列；输入自动转换、制表符、撤销选区待审 |
 | `f8f4f65` | 跨混合选区应用格式、继承样式字号并查找词条标题 | 修复+特性 | 部分移植 | `src/ui/formatting.cpp`、`src/ui/editor.cpp`、`src/core/document.h`、`src/core/markdown.h` | `866ff2e` 完成混合选区统一/取消与按钮状态；继承字号、跨文件查找待审/范围外 |
-| `f789699` | 缩放后保留粘贴字号并让列表标记跟随首字符 | 修复+特性 | 待审 | `src/core/document.h`、`src/ui/editor.cpp`、`src/core/markdown.h` | 缩放粘贴字号换算与列表标记字体适配本地已有派生状态机制，需对照本地实现 |
+| `f789699` | 缩放后保留粘贴字号并让列表标记跟随首字符 | 修复+特性 | 部分移植 | `src/core/document.h`、`src/ui/editor.cpp`、`src/core/markdown.h` | `8c6381f` 本地化测试确认跨缩放粘贴逻辑字号正确（`EditorTests::defaultFormattingRoundTripsAndZoomPaste`）；列表标记跟随首字符与输入标记行为待审 |
 | `161b130` | 粘贴文本只设置行高时保留默认段间距 | 修复 | 已移植 | `src/ui/writing_page.cpp` | `e4dcca8`；`EditorTests::bodyParagraphSpacingSurvivesEditingAndRoundTrip`（粘贴后恢复默认 bottom margin 与可见段距） |
 | `1839eb9` | 制表符按字体对齐并稳定跨段落类型混排行 | 修复 | 待审 | `src/ui/writing_page.cpp`、`src/core/markdown.h`、`src/core/monometrics.h` | 本地 CJK 度量路线不同，需对照重实现 |
 | `64382ab` | 首次绘制前按编辑范围恢复整段文字基线 | 修复 | 待审 | `src/ui/writing_page.cpp` | 本地基线/布局机制不同，需先复现再评估 |
-| `7d08ef7` | 锁定格式刷跨视图保持且链接跟随延后 | 修复 | 待审 | `src/ui/office.cpp`、`src/ui/editor.cpp` | 本地有格式刷；跨视图锁定与指示器需对照本地实现 |
-| `a2597c9` | Ctrl 点击按下/释放配对并在真实选区后应用格式刷 | 修复 | 待移植 | `src/ui/writing_page.cpp`、`src/ui/editor.cpp`、`src/ui/office.cpp` | 本地已安装 Ctrl+点击打开链接与格式刷，修复点明确；需补回归测试 |
+| `7d08ef7` | 锁定格式刷跨视图保持且链接跟随延后 | 修复 | 部分移植 | `src/ui/office.cpp`、`src/ui/editor.cpp` | `00a16d2` 本地化测试确认选区/锁定格式刷跨源码切换与单步撤销保持；源码涂刷模式等未纳入 |
+| `a2597c9` | Ctrl 点击按下/释放配对并在真实选区后应用格式刷 | 修复 | 已移植 | `src/ui/writing_page.cpp`、`src/ui/editor.cpp`、`src/ui/office.cpp` | `00a16d2`；`EditorTests::linkOpeningRequiresPairedCtrlPressAndRelease`、`formatPainterAppliesAfterSelectionAndStaysLocked` |
 | `fdd9cda` | 大纲跳转对齐到所选标题首行 | 修复 | 已移植 | `src/ui/editor.cpp`（`goToHeading`） | `7a15f54`；`EditorTests::outlineShowsHierarchyAndAlignsJumpsToTop`（富文本视图；源码大纲同步未做） |
 
 ### P2 行为修复（需要本地化重设计或部分适用）
@@ -79,9 +97,9 @@
 | `677d3c2` | 完善 Markdown 编辑与排版，迁移词条存储并新增最近文件页 | 特性含修复 | 部分移植 | `src/core/markdown.cpp`、`src/ui/editor.cpp`、`src/ui/writing_page.cpp` | `f86d00d` 吸收表格折叠网格（`table-grid-probe`）；存储迁移/最近文件页/源码样式/公式均范围外或需拆分评估 |
 | `0d7e407` | 仅在首次创建配置时写入默认值，保留缩放、字体和布局设置 | 修复 | 本地已存在/不适用 | - | 本地按 `value(key, 默认值)` 读取，启动不写默认配置，问题不存在 |
 | `07bb076` | 支持 EPUB 导入导出、网页导入和词条递归删除，完善链接与图文编辑 | 特性含修复 | 待审 | `src/ui/editor.cpp`、`src/ui/writing_page.cpp`、`src/core/markdown.h` | EPUB/网页导入/递归删除范围外；浮动图片、字体回退、颜色转换、链接文字排版等修复可参考 |
-| `0c54d4e` | 读取词典和创建回滚副本时并行初始化拼音排序规则 | 性能 | 待移植 | `src/ui/tree.cpp` | 本地启动排序预热；可直接参考小范围改动 |
-| `5e4a71d` | Linux 使用 gio 打开本地链接 | 修复(平台) | 待移植 | `src/ui/writing_page.cpp` 等本地链接打开处 | 保留 `#page=` 片段；需确认本地本地链接策略后移植 |
-| `f13480c` | 独立 `---` 转为可撤销水平线并在保存时保留 | 特性含修复 | 待审 | `src/core/markdown.h`、`src/core/document.cpp`、`src/ui/editor.cpp` | 水平线功能本地未做（范围外）；通用的 `cloneDocument` 空首段格式修复可抽取 |
+| `0c54d4e` | 读取词典和创建回滚副本时并行初始化拼音排序规则 | 性能 | 待移植 | `src/ui/tree.cpp` | 可选启动预热；本地 `pronunciation()` 首次调用懒创建 ICU 转换器，建议低优先级评估 |
+| `5e4a71d` | Linux 使用 gio 打开本地链接 | 修复(平台) | 范围外 | `src/ui/writing_page.cpp` 等本地链接打开处 | 本地仅允许外部 http/https/mailto 策略，未实现本地文件链接打开 |
+| `f13480c` | 独立 `---` 转为可撤销水平线并在保存时保留 | 特性含修复 | 部分移植 | `src/core/markdown.h`、`src/core/document.cpp`、`src/ui/editor.cpp` | `f6a5b27` 测试确认本地 `RichDocument::write` 不丢空首段块格式（上游 clone 修复本地等价）；水平线功能范围外 |
 | `54c6fae` | CSS 样式随存活源文本跨编辑/粘贴/撤销迁移 | 修复 | 待审 | `src/ui/guidance_highlighter.*`、`src/core/markdown.h` | 本地无上游 `sourceformat`/`sourcestyles` 机制，需重设计 |
 | `cdd0a9d` | 查找替换限定选区/词条、中序遍历与回绕提示 | 特性含修复 | 待审 | `src/ui/office.cpp`、`src/ui/editor.cpp` | 本地只有当前文件查找；选区范围与回绕提示可评估，跨文件查找范围外 |
 | `5009c09` | 查找替换同时匹配简繁中文且独立于大小写 | 特性 | 范围外 | `src/ui/office.cpp` | 新增简繁转换表与搜索选项，本地未做；若引入按需评估 |
@@ -144,7 +162,7 @@
 `tests/probe.h`；本地化时改写为 `guidance_tests` 套件中的 Qt Test 用例，
 只覆盖本地已有功能。
 
-已转换（第一阶段）：
+已转换（第一、二阶段）：
 
 | 上游探针 | 本地测试 | 本地模块 | 覆盖说明 |
 | --- | --- | --- | --- |
@@ -152,15 +170,17 @@
 | `style-shortcut-probe` | `EditorTests::styleTogglesAtSelectionBoundariesAndMixedSelections` | `src/ui/editor.cpp`、`src/ui/editor.h`、`tests/test_editor.cpp` | 加粗/斜体/下划线/删除线边界、混合选区统一与取消、受保护代码/行内代码/对象、反向选区、折叠光标、表格整列 |
 | `table-grid-probe` | `MarkdownDocumentTests::tableBordersFormSingleCollapsedGrid` | `src/core/markdown.cpp`、`tests/test_markdown_document.cpp`、`tests/test_assets_export.cpp` | 折叠边框格式、渲染后单条连续黑线；公式/图片单元格未纳入 |
 | `outline-pane-probe` | `EditorTests::outlineShowsHierarchyAndAlignsJumpsToTop` | `src/ui/editor.cpp`、`tests/test_editor.cpp` | 标题层级缩进、tooltip、点击跳转置顶、空文档占位；折叠/源码大纲未纳入 |
+| `history-probe` | `MonoUndoTests::editorViewSwitchPreservesUndoHistory`、`richPasteOverRangeUndoesAtomically`；`SearchTablesTests::tableCellEditsUndoKeepStructureAndList` | `src/ui/editor.*`、`tests/test_mono_undo.cpp`、`tests/test_search_tables.cpp` | 正史/源码切换保留各自撤销栈、跨段落粘贴一步撤销、表格单元格编辑撤销、源历史隔离；跨词条/公式/纯 Markdown 不纳入 |
+| `inline-exit-probe` | `EditorTests::inlineCodeExitActionClearsWholeDerivedSpan`、`inlineCodeExitAndTogglePathsKeepTypingPlain` | `src/ui/editor.cpp`、`tests/test_editor.cpp` | 退出行内代码覆盖 CJK 派生片段、选区/开关/退格路径、撤销重做、独立代码段；Return 自动退出属产品决定未引入 |
+| `markdown-clipboard-probe` | `EditorTests::clipboardRichRoundTripUndoCutAndPlainCopy` | `tests/test_editor.cpp` | 原生富剪贴板/HTML/纯文本、粘贴一步撤销、剪切粘贴、纯文本不泄漏 HTML；本地无 `text/markdown` 档与公式 |
+| `default-css-probe` | `EditorTests::defaultFormattingRoundTripsAndZoomPaste`、`headingSizeFollowsDefaultFontChange` | `src/core/markdown.h`、`src/ui/editor.*`、`tests/test_editor.cpp` | 默认输入不泄漏 CSS、富文本往返保留语法、跨缩放粘贴逻辑字号、默认字体变化重算标题字号；本地标题保留显式字号序列化、无 `<默认>` 字号项/纯 Markdown/公式 |
+| `format-painter-probe`（裁剪） | `EditorTests::formatPainterAppliesAfterSelectionAndStaysLocked` | `tests/test_editor.cpp` | 选区后单次应用、无选区不误刷、锁定格式刷跨视图保持、撤销；上游 CSS/公式/纯 Markdown 规则未纳入 |
 
 后续候选批次（待评估优先级）：
 
-- `history-probe`：撤销/重做上限、跨词条隔离、源码历史隔离、表格单元格撤销；
-  本地已有 `test_mono_undo` 大量覆盖，需先列缺口。
-- `inline-exit-probe`：行内代码多路径退出与转换。
-- `markdown-clipboard-probe`：富文本复制/粘贴往返与剪切（裁剪上游纯 Markdown/公式部分）。
-- `default-css-probe`：默认样式往返不泄漏 CSS、字号重置（裁剪公式/纯 Markdown 部分）。
 - `line-stability-probe`：编辑/IME/格式切换时基线稳定（本地已有部分 CJK 派生状态测试）。
+- `search-probe`、`table-column-width-probe`、`table-spacing-probe`：补齐裁剪后的本地化场景。
+- `cjk-edit-probe`、`cjk-product-probe`、`zoom-cjk-formula-probe`：CJK 等宽派生状态已有较多覆盖，仅补缺口。
 
 已判定范围外（本地无对应功能，未来引入时再评估）：
 公式类 `formula-*` / `inline-formula-align-probe` / `grammar-columns-probe`、
@@ -174,6 +194,6 @@
 部分可本地化、已有本地测试覆盖但尚未转成独立探针用例的：
 `search-probe`、`table-column-width-probe`、`table-spacing-probe`、
 `markdown-file-mode-probe`、`source-style-probe`、`list-marker-product-probe`、
-`list-size-probe`、`color-tools-probe`、`format-painter-probe`、`cjk-edit-probe`、
+`list-size-probe`、`color-tools-probe`、`cjk-edit-probe`、
 `cjk-product-probe`、`zoom-cjk-formula-probe`、`heading-spacing-probe`、
 `clipboard-image-probe`、`fitimg-probe`、`preferences-default-probe`、`options-actions-probe`。
