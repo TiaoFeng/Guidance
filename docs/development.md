@@ -52,9 +52,12 @@ tests/
   test_naming.cpp             # 词条命名与分配
 third_party/qmarkdowntextedit/
   PATCHES.md                  # vendored 本地补丁清单与升级重放步骤
+third_party/qt-6.10.3/
+  *.cdx.json                  # Qt 官方 qtbase/qtsvg SBOM（随发布包分发）
 packaging/
   package-windows.ps1         # Windows 便携 ZIP 打包（CI 与本地 dry-run 共用）
   package-linux.sh            # Linux AppImage/tar.gz 打包（CI 调用）
+  license-files.txt           # 随发布包复制的许可文件清单（保持相对路径）
   Guidance.desktop            # Linux 桌面入口（AppImage 集成）
   guidance.png                # 应用图标（AppImage 集成）
 ```
@@ -149,8 +152,9 @@ ctest --test-dir build --output-on-failure
 - `test/alpha`：开发线。日常工作在它拉出的工作分支上进行，
   完成后合回 `test/alpha` 并删除工作分支。
 - `test/beta`：beta/发布线，通过从 `test/alpha` cherry-pick 修复同步；
-  现有 `v0.1.0-beta.1`、`v0.1.0-beta.2` 标签均指向该分支提交。
-- `master`：当前与 `test/beta` 指向同一发布提交（`origin/master` 同），
+  预发布标签（如 `v0.1.0-beta.1`、`v0.1.0-beta.2`）指向该线提交。
+- `master`：稳定发布线，通过同一组 cherry-pick 与 `test/beta` 保持内容
+  同步（两边提交哈希不同）；稳定标签（如 `v0.1.0`）指向该分支提交，
   不作为日常开发线。
 - 提交规范：`type(scope): summary`（英文小写类型），单个提交
   保持可编译、测试通过；重构类提交保持行为不变。
@@ -203,11 +207,19 @@ ctest --test-dir build --output-on-failure
 
 - Windows：`Guidance-<version>-windows-x64.zip`。在干净的暂存目录中
   复制传入的 `Guidance.exe`，重新运行
-  `windeployqt --release --no-translations`
-  （不打包 `build/Release` 里的测试程序与 PDB），再复制传入目录的
+  `windeployqt --release --no-translations --no-opengl-sw
+  --no-system-d3d-compiler --no-system-dxc-compiler
+  --skip-plugin-types generic`
+  （不打包 `build/Release` 里的测试程序与 PDB；同时不部署仅由通用
+  触控插件间接引入的 Qt Network/TLS 链，也不带入当前许可声明未覆盖的
+  Mesa 软件 OpenGL 与 D3D/DXC 编译器），再复制传入目录的
   `icu*.dll` 与 Visual Studio 的 `Microsoft.VC143.CRT` 运行库，
   两者缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
-  `Compress-Archive`。
+  `Compress-Archive`。脚本还按 `packaging/license-files.txt`
+  把 `LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、本地第三方许可文件与
+  `third_party/qt-6.10.3/` 的 Qt 官方 SBOM 复制到包内 `licenses/`，
+  保持仓库相对路径以便 notices 内的链接在包内仍可解析，缺失或空文件
+  时打包直接失败。
 - Linux：`Guidance-<version>-linux-x86_64.AppImage` 与
   `Guidance-<version>-linux-x86_64.tar.gz`（AppDir 归档，含 `AppRun`）。
   使用固定版本并校验 SHA-256 的 `linuxdeploy`
@@ -215,7 +227,12 @@ ctest --test-dir build --output-on-failure
   （`1-alpha-20250213-1`），设置 `APPIMAGE_EXTRACT_AND_RUN=1` 使其在
   runner 上无需 FUSE 运行；`EXTRA_QT_MODULES=svg;` 与
   `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于 offscreen 冒烟
-  测试，`AppRun` 超时退出码 124 视为启动成功）。Qt 6.10 预编译包面向
+  测试，`AppRun` 超时退出码 124 视为启动成功）。打包前按同一清单把
+  许可材料复制到 AppDir 的 `usr/share/doc/guidance/licenses/`，并把
+  `/usr/share/common-licenses` 放入其 `common-licenses/` 子目录
+  （linuxdeploy 为捆绑的系统库附带 Debian copyright，这些文件引用的
+  完整文本由此补齐），因此 AppImage 与 `tar.gz` 都携带完整许可声明。
+  Qt 6.10 预编译包面向
   Ubuntu 22.04+，`ubuntu-latest` 构建出的包最低 glibc 随 runner 版本
   变化；需要兼容更旧发行版时把 Linux 作业固定到较旧的 runner。
 - `<version>` 在标签触发时为标签名（如 `v1.0.0`），手动在分支触发时
@@ -274,8 +291,8 @@ ctest --test-dir build --output-on-failure
   （当前各主版本均运行于 node24；v4 系是 node20，会被强制升级
   运行并产生弃用警告）。
 - 快速验证发布流程：在分支上手动运行 `Release` workflow 且不勾选
-  `publish`，或向 `origin` 推送 `v*` 标签（发布标签应打在 `test/beta`
-  的提交上，不触碰 `main`/`upstream`）。本地如已安装 `actionlint`
+  `publish`，或向 `origin` 推送 `v*` 标签（预发布标签打在 `test/beta`，
+  稳定标签打在 `master`，不触碰 `main`/`upstream`）。本地如已安装 `actionlint`
   可先检查全部 workflow；`lint.yml` 仍会在 CI 中复核。
 
 `.github/workflows/lint.yml`（必过）：`ubuntu-latest` 上运行
@@ -324,3 +341,7 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
   （`git ls-files` 检查）。用户数据（如 `~/.Guidance`）不进仓库。
 - 中文文档使用无 BOM 的 UTF-8；修改测试/警告基线时同步
   `README.md`、`AGENTS.md` 与本文件，警告行号以实际 `/W4` 构建输出为准。
+- 许可合规：保留上游 serial2007/Guidance 的 MIT 版权与许可声明
+  （`NOTICE`、`THIRD-PARTY-NOTICES.md`）；新增或升级第三方组件、图标时
+  同步更新 `README.md`、`THIRD-PARTY-NOTICES.md` 与
+  `packaging/license-files.txt`，确保发布包携带对应许可材料。

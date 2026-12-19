@@ -26,6 +26,7 @@
 ## 代码与安全约束
 - 安全边界不可降级：图片仅限本地/已有素材，不联网下载；路径约束、图片解码上限、导出校验、粘贴 `data:` 图片策略、索引备份与损坏恢复均是对外承诺。改动图片、路径、URL、备份逻辑时须补 `tests/` 回归测试。
 - `third_party/qmarkdowntextedit` 只保留 `PATCHES.md` 记录的最小钩子；任何 vendored 改动必须同步更新 `PATCHES.md`。应用侧高亮/等宽行为放在 `src/ui/guidance_highlighter.*`，不要写回 vendored 目录。
+- 许可合规：保留上游 serial2007/Guidance 的 MIT 版权与许可声明（`NOTICE`、`THIRD-PARTY-NOTICES.md`）；新增或升级第三方组件/图标时同步更新 `README.md`、`NOTICE`（如涉及归属）、`THIRD-PARTY-NOTICES.md` 与 `packaging/license-files.txt`。
 - 不自动合并 `upstream/main`，也不把 `test/alpha` 合入 `main`；上游功能按 `docs/upstream.md` 单个移植并适配本地分层。
 - `src/core/undohistory.cpp` 使用 Qt 私有头，相关隔离必须保留；升级 Qt 后需重新验证。
 - 新功能保持与周边一致的命名、分层与代码风格；重构单元保持行为不变。

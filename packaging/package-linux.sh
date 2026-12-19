@@ -85,6 +85,34 @@ stage_root="$(to_absolute_path "$stage_root")"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 workspace="$(dirname "$script_dir")"
 
+license_manifest="$workspace/packaging/license-files.txt"
+if [ ! -f "$license_manifest" ]; then
+    echo "License manifest not found: $license_manifest" >&2
+    exit 1
+fi
+license_files=()
+while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+        ''|'#'*) continue ;;
+    esac
+    case "$line" in
+        /*|../*|*/../*|*/..)
+            echo "Invalid license manifest path: $line" >&2
+            exit 1
+            ;;
+    esac
+    if [ ! -f "$workspace/$line" ] || [ ! -s "$workspace/$line" ]; then
+        echo "License file missing or empty: $line" >&2
+        exit 1
+    fi
+    license_files+=("$line")
+done < "$license_manifest"
+if [ "${#license_files[@]}" -eq 0 ]; then
+    echo "License manifest is empty: $license_manifest" >&2
+    exit 1
+fi
+
 if [ -z "$version" ]; then
   if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
     version="${GITHUB_REF_NAME:-}"
@@ -131,6 +159,34 @@ appdir="$stage_root/Guidance-${version}-linux-x86_64"
 rm -rf "$appdir"
 mkdir -p "$appdir"
 
+license_doc_dir="$appdir/usr/share/doc/guidance/licenses"
+for relative in "${license_files[@]}"; do
+    install -D -m 0644 "$workspace/$relative" "$license_doc_dir/$relative"
+done
+for relative in "${license_files[@]}"; do
+    if [ ! -s "$license_doc_dir/$relative" ]; then
+        echo "License file missing from AppDir: $relative" >&2
+        exit 1
+    fi
+done
+
+# linuxdeploy copies the Debian copyright files of the bundled system
+# libraries into usr/share/doc/<package>/copyright, but those files
+# reference texts under /usr/share/common-licenses that the AppDir
+# does not otherwise contain. Copy them in before linuxdeploy packs
+# the AppDir so every referenced license stays available in the package.
+common_licenses="/usr/share/common-licenses"
+if [ ! -d "$common_licenses" ]; then
+    echo "Common license directory not found: $common_licenses" >&2
+    exit 1
+fi
+install -d "$license_doc_dir/common-licenses"
+cp -a "$common_licenses/." "$license_doc_dir/common-licenses/"
+if [ -z "$(ls -A "$license_doc_dir/common-licenses")" ]; then
+    echo "Common license texts missing from AppDir" >&2
+    exit 1
+fi
+
 export QMAKE="$qt_prefix/bin/qmake"
 export PATH="$qt_prefix/bin:$PATH"
 export LD_LIBRARY_PATH="$qt_prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -146,6 +202,17 @@ export VERSION="$version"
   --icon-file "$icon_file" \
   --plugin qt \
   --output appimage)
+
+for relative in "${license_files[@]}"; do
+    if [ ! -s "$license_doc_dir/$relative" ]; then
+        echo "License file missing from AppDir after linuxdeploy: $relative" >&2
+        exit 1
+    fi
+done
+if [ -z "$(ls -A "$license_doc_dir/common-licenses" 2>/dev/null)" ]; then
+    echo "Common license texts missing from AppDir after linuxdeploy" >&2
+    exit 1
+fi
 
 shopt -s nullglob
 appimages=("$output_dir"/*.AppImage)

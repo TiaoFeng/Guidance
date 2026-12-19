@@ -1,0 +1,16 @@
+Guidance
+Copyright (c) 2026, 條風
+
+This project is a fork of serial2007/Guidance
+(https://github.com/serial2007/Guidance), based on commit
+4da01768bff2a09f79b935904951a898793aab43.
+
+Portions derived from serial2007/Guidance:
+Copyright (c) 2026 Guidance contributors
+Licensed under the MIT License. The upstream MIT license was added in
+commit 120ef3c62429fbc9a9e27c3df8f95dfbe22ce03b
+(https://github.com/serial2007/Guidance/blob/120ef3c62429fbc9a9e27c3df8f95dfbe22ce03b/LICENSE).
+The full MIT license text is reproduced in THIRD-PARTY-NOTICES.md.
+
+The project's own contributions are licensed under the BSD 3-Clause License;
+see LICENSE.

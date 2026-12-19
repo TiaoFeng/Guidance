@@ -5,8 +5,10 @@
 .DESCRIPTION
     Copies the given Guidance executable into a clean staging
     directory, re-runs windeployqt there (so test binaries and PDBs
-    from the build tree never reach the package), adds the ICU
-    runtime DLLs and the Microsoft.VC143.CRT redistributable, and
+    from the build tree never reach the package; unused generic touch
+    plugin, Mesa software OpenGL and D3D/DXC compilers are skipped),
+    adds the ICU runtime DLLs, the Microsoft.VC143.CRT redistributable
+    and the license/notice bundle listed in packaging/license-files.txt, and
     archives the staging directory as
     Guidance-<Version>-windows-x64.zip in OutputDir.
 
@@ -115,6 +117,33 @@ foreach ($required in @("vcruntime140.dll", "msvcp140.dll")) {
     }
 }
 
+$workspace = Split-Path -Parent $PSScriptRoot
+$licenseManifest = Join-Path $PSScriptRoot "license-files.txt"
+if (-not (Test-Path -LiteralPath $licenseManifest -PathType Leaf)) {
+    throw "License manifest not found: $licenseManifest"
+}
+$licenseFiles = @(
+    Get-Content -LiteralPath $licenseManifest |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -and -not $_.StartsWith("#") }
+)
+if ($licenseFiles.Count -eq 0) {
+    throw "License manifest is empty: $licenseManifest"
+}
+foreach ($relative in $licenseFiles) {
+    if ($relative.StartsWith("/") -or $relative.StartsWith("\") -or
+        $relative -match '(^|[\\/])\.\.([\\/]|$)') {
+        throw "Invalid license manifest path: $relative"
+    }
+    $licenseSource = Join-Path $workspace ($relative -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $licenseSource -PathType Leaf)) {
+        throw "License file not found: $relative ($licenseSource)"
+    }
+    if ((Get-Item -LiteralPath $licenseSource).Length -eq 0) {
+        throw "License file is empty: $relative"
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($StageRoot)) {
     $StageRoot = [System.IO.Path]::GetTempPath()
 }
@@ -125,7 +154,9 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item -LiteralPath $Executable -Destination (Join-Path $stage "Guidance.exe") `
     -Force
 
-& $windeployqt --release --no-translations (Join-Path $stage "Guidance.exe")
+& $windeployqt --release --no-translations --no-opengl-sw `
+    --no-system-d3d-compiler --no-system-dxc-compiler `
+    --skip-plugin-types generic (Join-Path $stage "Guidance.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
 
 $icuDlls | Copy-Item -Destination $stage
@@ -136,6 +167,20 @@ $crtDlls | Copy-Item -Destination $stage
 foreach ($required in @("vcruntime140.dll", "msvcp140.dll")) {
     if (-not (Test-Path -LiteralPath (Join-Path $stage $required))) {
         throw "Expected VC143 CRT DLL missing from staging directory: $required"
+    }
+}
+
+$licenseRoot = Join-Path $stage "licenses"
+foreach ($relative in $licenseFiles) {
+    $normalized = $relative -replace '/', '\'
+    $licenseSource = Join-Path $workspace $normalized
+    $licenseDestination = Join-Path $licenseRoot $normalized
+    New-Item -ItemType Directory -Path (Split-Path -Parent $licenseDestination) `
+        -Force | Out-Null
+    Copy-Item -LiteralPath $licenseSource -Destination $licenseDestination -Force
+    if (-not (Test-Path -LiteralPath $licenseDestination -PathType Leaf) -or
+        (Get-Item -LiteralPath $licenseDestination).Length -eq 0) {
+        throw "License file missing from staging directory: $relative"
     }
 }
 
