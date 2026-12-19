@@ -46,7 +46,7 @@ class Editor : public QFrame {
   // stopped by a page switch or the window closes.
   QTimer serializeTimer;
   bool serializePending = false;
-  QAction *bold, *italic, *strike;
+  QAction *bold, *italic, *strike, *underline = nullptr;
   bool loading = false;
   QString markdown, html;
   QToolButton *scale = new QToolButton;
@@ -109,8 +109,12 @@ private:
   void syncTools();
   void heading(int level);
   void list(QTextListFormat::Style type);
+  using StyleChange = void (*)(QTextCharFormat &, bool);
+  using StyleActive = bool (*)(const QTextCharFormat &);
+  void applyCharStyle(StyleChange change, StyleActive active, bool on);
+  bool selectionStyleActive(StyleActive active) const;
   QAction *toggle(const QString &name, QKeySequence key,
-                  std::function<void(QTextCharFormat &, bool)> change);
+                  StyleChange change, StyleActive active);
   void insertLink();
   bool eventFilter(QObject *object, QEvent *event) override;
 

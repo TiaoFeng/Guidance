@@ -4336,6 +4336,236 @@ private slots:
     QCOMPARE(doc->begin().blockFormat().bottomMargin(), 0.0);
   }
 
+  void styleTogglesAtSelectionBoundariesAndMixedSelections() {
+    // Localized from upstream tests/probes/style-shortcut-probe.cpp:
+    // character style actions apply across mixed selections as a whole,
+    // preserve selection direction, skip protected code/objects, and
+    // leave table columns outside the selection untouched.
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+
+    struct StyleCase {
+      const char *name;
+      std::function<bool(const QTextCharFormat &)> active;
+    };
+    const QList<StyleCase> styles = {
+        {"加粗", [](const QTextCharFormat &f) {
+           return f.fontWeight() >= QFont::Bold;
+         }},
+        {"斜体", [](const QTextCharFormat &f) { return f.fontItalic(); }},
+        {"下划线", [](const QTextCharFormat &f) {
+           return f.fontUnderline();
+         }},
+        {"删除线", [](const QTextCharFormat &f) {
+           return f.fontStrikeOut();
+         }},
+    };
+
+    auto fragmentIsActiveOutside = [&](QTextDocument *document, int first,
+                                       int last,
+                                       const std::function<bool(const QTextCharFormat &)> &active) {
+      for (auto b = document->begin(); b.isValid(); b = b.next()) {
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const auto frag = it.fragment();
+          const int from = frag.position();
+          const int to = from + frag.length();
+          if (from >= first && to <= last)
+            continue;
+          if (!frag.text().trimmed().isEmpty() && active(frag.charFormat()))
+            return true;
+        }
+      }
+      return false;
+    };
+
+    const QList<QPair<QString, QString>> examples = {
+        {QStringLiteral("aa目标bb"), QStringLiteral("目标")},
+        {QStringLiteral("目标\n\nnext"), QStringLiteral("目标")},
+        {QStringLiteral("目标`code`"), QStringLiteral("目标")},
+        {QStringLiteral("`code`目标"), QStringLiteral("目标")},
+        {QStringLiteral("甲目标乙"), QStringLiteral("目标")},
+        {QStringLiteral("目标\n\n```\ncode\n```"), QStringLiteral("目标")},
+        {QStringLiteral("目标"), QStringLiteral("目标")},
+    };
+    for (const auto &style : styles) {
+      QAction *action = findEditorAction(editor, QString::fromUtf8(style.name));
+      QVERIFY2(action, style.name);
+      QVERIFY2(action->isCheckable(), style.name);
+
+      for (const auto &example : examples) {
+        editor.load(example.first, QString());
+        QCoreApplication::processEvents();
+        QTextDocument *doc = page->document();
+        const QTextCursor hit = doc->find(example.second);
+        QVERIFY2(!hit.isNull(), qPrintable(example.first));
+        const int first = hit.selectionStart();
+        const int last = hit.selectionEnd();
+        const bool selectAll = example.first.contains(QLatin1Char('`'));
+        for (bool reverse : {false, true}) {
+          int a = selectAll ? 0 : first;
+          int b = selectAll ? doc->characterCount() - 1 : last;
+          if (reverse)
+            std::swap(a, b);
+          QTextCursor selection(doc);
+          selection.setPosition(a);
+          selection.setPosition(b, QTextCursor::KeepAnchor);
+          page->setTextCursor(selection);
+          QCoreApplication::processEvents();
+          const int anchor = page->textCursor().anchor();
+          const int position = page->textCursor().position();
+          const QString original = Markdown::write(doc);
+
+          action->trigger();
+          QCoreApplication::processEvents();
+          QVERIFY2(style.active(doc->find(example.second).charFormat()),
+                   qPrintable(QStringLiteral("%1 on %2")
+                                  .arg(style.name, example.first)));
+          QVERIFY2(!fragmentIsActiveOutside(doc, first, last, style.active),
+                   qPrintable(QStringLiteral("%1 leaked on %2")
+                                  .arg(style.name, example.first)));
+          QVERIFY2(action->isChecked(), style.name);
+          QCOMPARE(page->textCursor().anchor(), anchor);
+          QCOMPARE(page->textCursor().position(), position);
+
+          action->trigger();
+          QCoreApplication::processEvents();
+          QVERIFY2(!style.active(doc->find(example.second).charFormat()),
+                   qPrintable(QStringLiteral("%1 off %2")
+                                  .arg(style.name, example.first)));
+          QVERIFY2(!action->isChecked(), style.name);
+          QCOMPARE(Markdown::write(doc), original);
+        }
+
+        // Reverse selection cancels the style again.
+        QTextCursor forward(doc);
+        forward.setPosition(first);
+        forward.setPosition(last, QTextCursor::KeepAnchor);
+        page->setTextCursor(forward);
+        action->trigger();
+        QTextCursor backward(doc);
+        backward.setPosition(last);
+        backward.setPosition(first, QTextCursor::KeepAnchor);
+        page->setTextCursor(backward);
+        action->trigger();
+        QCoreApplication::processEvents();
+        QVERIFY(!style.active(doc->find(example.second).charFormat()));
+      }
+
+      // A mixed selection is unified first and cleared second.
+      editor.load(QStringLiteral("left 中间 right"), QString());
+      QCoreApplication::processEvents();
+      QTextDocument *doc = page->document();
+      QTextCursor middle = doc->find(QStringLiteral("中间"));
+      page->setTextCursor(middle);
+      action->trigger();
+      QCoreApplication::processEvents();
+      const QString mixed = Markdown::write(doc);
+      page->selectAll();
+      QCoreApplication::processEvents();
+      auto uniform = [&](bool on) {
+        if (!page->textCursor().hasSelection() ||
+            action->isChecked() != on)
+          return false;
+        for (auto b = doc->begin(); b.isValid(); b = b.next())
+          for (auto it = b.begin(); !it.atEnd(); ++it)
+            if (!it.fragment().text().trimmed().isEmpty() &&
+                style.active(it.fragment().charFormat()) != on)
+              return false;
+        return true;
+      };
+      action->trigger();
+      QCoreApplication::processEvents();
+      QVERIFY2(uniform(true), style.name);
+      action->trigger();
+      QCoreApplication::processEvents();
+      QVERIFY2(uniform(false), style.name);
+      page->undo();
+      QCoreApplication::processEvents();
+      page->selectAll();
+      QCoreApplication::processEvents();
+      QVERIFY2(uniform(true), style.name);
+      page->undo();
+      QCoreApplication::processEvents();
+      QCOMPARE(Markdown::write(doc), mixed);
+      page->redo();
+      QCoreApplication::processEvents();
+      page->selectAll();
+      QCoreApplication::processEvents();
+      QVERIFY2(uniform(true), style.name);
+      page->undo();
+      QCoreApplication::processEvents();
+
+      // Two presses with a collapsed caret at the end of a styled run
+      // keep the style active and leave the document text unchanged.
+      QTextCursor edge = doc->find(QStringLiteral("中间"));
+      edge.setPosition(edge.selectionEnd());
+      page->setTextCursor(edge);
+      QCoreApplication::processEvents();
+      action->trigger();
+      action->trigger();
+      QCoreApplication::processEvents();
+      QVERIFY2(style.active(page->currentCharFormat()), style.name);
+      QCOMPARE(Markdown::write(doc), mixed);
+
+      // Selecting a table column formats only that column.
+      editor.load(QStringLiteral("| a | b | c |\n|---|---|---|\n"
+                                 "| d | e | f |\n| g | h | i |"),
+                  QString());
+      QCoreApplication::processEvents();
+      doc = page->document();
+      QTextTable *table = Markdown::tables(doc).value(0);
+      QVERIFY(table);
+      QTextCursor column = table->cellAt(0, 1).firstCursorPosition();
+      column.setPosition(table->cellAt(2, 1).lastPosition(),
+                         QTextCursor::KeepAnchor);
+      page->setTextCursor(column);
+      QCoreApplication::processEvents();
+      bool before[3][3] = {};
+      for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col)
+          before[row][col] = style.active(
+              table->cellAt(row, col)
+                  .firstCursorPosition()
+                  .block()
+                  .begin()
+                  .fragment()
+                  .charFormat());
+      action->trigger();
+      QCoreApplication::processEvents();
+      table = Markdown::tables(doc).value(0);
+      QVERIFY(table);
+      for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+          const bool active =
+              style.active(table->cellAt(row, col)
+                               .firstCursorPosition()
+                               .block()
+                               .begin()
+                               .fragment()
+                               .charFormat());
+          if (col == 1)
+            QVERIFY2(active,
+                     qPrintable(QStringLiteral("%1 table cell %2,%3")
+                                    .arg(style.name)
+                                    .arg(row)
+                                    .arg(col)));
+          else
+            QVERIFY2(active == before[row][col],
+                     qPrintable(QStringLiteral("%1 table cell %2,%3")
+                                    .arg(style.name)
+                                    .arg(row)
+                                    .arg(col)));
+        }
+      }
+    }
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }
