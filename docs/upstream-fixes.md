@@ -58,7 +58,7 @@
 | `phase2/tests-markdown-clipboard` | `e261e19` | `EditorTests::clipboardRichRoundTripUndoCutAndPlainCopy` | `markdown-clipboard-probe`（裁剪版） |
 | `phase2/tests-default-css` | `8c6381f` | `EditorTests::defaultFormattingRoundTripsAndZoomPaste` | `default-css-probe`（本地子集） |
 | `phase2/editor-heading-size` | `0121b68` | `EditorTests::headingSizeFollowsDefaultFontChange` | `default-css-probe` 发现的标题派生字号缺陷 |
-| `phase2/docs-upstream-tracking` | 本文件所在提交 | - | - |
+| `phase2/docs-upstream-tracking` | `7a79cef` | - | - |
 
 ### 第三阶段
 
@@ -68,7 +68,7 @@
 | `phase3/editor-font-dialog` | `98cc053` | `EditorTests::fontDialogSaveWithoutSizeChangePreservesInheritedSize` | 字体对话框未改字号不烘焙显式字号 |
 | `phase3/editor-link-drag` | `e392ef1` | 扩展 `EditorTests::linkOpeningRequiresPairedCtrlPressAndRelease` | `dd39dcc` 拖动取消链接激活 |
 | `phase3/editor-baseline-stability` | `0bcae8d` | `EditorTests::formattingAndEditingKeepLineBaselinesStable` | `line-stability-probe`（本地适用子集） |
-| `phase3/docs-upstream-tracking` | 本文件所在提交 | 增量审计与状态分诊 | 上游新增提交 `dd39dcc` 等 |
+| `phase3/docs-upstream-tracking` | `2368b44` | 增量审计与状态分诊 | 上游新增提交 `dd39dcc` 等 |
 
 ## 上游提交审计表
 
@@ -76,7 +76,7 @@
 
 | 提交 | 主题 | 类型 | 状态 | 本地模块/落位 | 回归测试/备注 |
 | --- | --- | --- | --- | --- | --- |
-| `955f809` | 修复从最近的文件切换时语法标记导致的崩溃，改进长文编辑与排版 | 修复+特性 | 部分移植 | `src/ui/editor.cpp`、`src/ui/writing_page.cpp`、`src/core/markdown.h` | `5c81aba` 保留正史/源码切换撤销历史（`MonoUndoTests::editorViewSwitchPreservesUndoHistory`）；崩溃路径依赖上游最近文件页+语法检查，长文高亮等其余部分待审 |
+| `955f809` | 修复从最近的文件切换时语法标记导致的崩溃，改进长文编辑与排版 | 修复+特性 | 部分移植 | `src/ui/editor.cpp`、`src/ui/writing_page.cpp`、`src/core/markdown.h` | `5c81aba` 保留正文/源码切换撤销历史（`MonoUndoTests::editorViewSwitchPreservesUndoHistory`）；崩溃路径依赖上游最近文件页+语法检查，长文高亮等其余部分待审 |
 
 ### P1 既有功能缺陷修复
 
@@ -177,15 +177,15 @@
 `tests/probe.h`；本地化时改写为 `guidance_tests` 套件中的 Qt Test 用例，
 只覆盖本地已有功能。
 
-已转换（第一、二阶段）：
+已转换（第一至第三阶段）：
 
 | 上游探针 | 本地测试 | 本地模块 | 覆盖说明 |
 | --- | --- | --- | --- |
 | `body-line-probe` | `EditorTests::bodyParagraphSpacingSurvivesEditingAndRoundTrip` | `src/ui/writing_page.cpp`、`tests/test_editor.cpp` | 段落间距、Return/Backspace/Delete 合并撤销、连续空段、粘贴只设行高、显式紧凑段距保留；单换行/IME 字体等上游新语义未照搬 |
-| `style-shortcut-probe` | `EditorTests::styleTogglesAtSelectionBoundariesAndMixedSelections` | `src/ui/editor.cpp`、`src/ui/editor.h`、`tests/test_editor.cpp` | 加粗/斜体/下划线/删除线边界、混合选区统一与取消、受保护代码/行内代码/对象、反向选区、折叠光标、表格整列 |
+| `style-shortcut-probe` | `EditorTests::styleTogglesAtSelectionBoundariesAndMixedSelections` | `src/ui/editor.cpp`、`src/ui/editor.h`、`tests/test_editor.cpp` | 加粗/斜体/下划线/删除线边界、混合选区统一与取消、受保护代码/行内代码/对象/链接、反向选区、折叠光标、表格整列 |
 | `table-grid-probe` | `MarkdownDocumentTests::tableBordersFormSingleCollapsedGrid` | `src/core/markdown.cpp`、`tests/test_markdown_document.cpp`、`tests/test_assets_export.cpp` | 折叠边框格式、渲染后单条连续黑线；公式/图片单元格未纳入 |
 | `outline-pane-probe` | `EditorTests::outlineShowsHierarchyAndAlignsJumpsToTop` | `src/ui/editor.cpp`、`tests/test_editor.cpp` | 标题层级缩进、tooltip、点击跳转置顶、空文档占位；折叠/源码大纲未纳入 |
-| `history-probe` | `MonoUndoTests::editorViewSwitchPreservesUndoHistory`、`richPasteOverRangeUndoesAtomically`；`SearchTablesTests::tableCellEditsUndoKeepStructureAndList` | `src/ui/editor.*`、`tests/test_mono_undo.cpp`、`tests/test_search_tables.cpp` | 正史/源码切换保留各自撤销栈、跨段落粘贴一步撤销、表格单元格编辑撤销、源历史隔离；跨词条/公式/纯 Markdown 不纳入 |
+| `history-probe` | `MonoUndoTests::editorViewSwitchPreservesUndoHistory`、`richPasteOverRangeUndoesAtomically`；`SearchTablesTests::tableCellEditsUndoKeepStructureAndList` | `src/ui/editor.*`、`tests/test_mono_undo.cpp`、`tests/test_search_tables.cpp` | 正文/源码切换保留各自撤销栈、跨段落粘贴一步撤销、表格单元格编辑撤销、源历史隔离；跨词条/公式/纯 Markdown 不纳入 |
 | `inline-exit-probe` | `EditorTests::inlineCodeExitActionClearsWholeDerivedSpan`、`inlineCodeExitAndTogglePathsKeepTypingPlain` | `src/ui/editor.cpp`、`tests/test_editor.cpp` | 退出行内代码覆盖 CJK 派生片段、选区/开关/退格路径、撤销重做、独立代码段；Return 自动退出属产品决定未引入 |
 | `markdown-clipboard-probe` | `EditorTests::clipboardRichRoundTripUndoCutAndPlainCopy` | `tests/test_editor.cpp` | 原生富剪贴板/HTML/纯文本、粘贴一步撤销、剪切粘贴、纯文本不泄漏 HTML；本地无 `text/markdown` 档与公式 |
 | `default-css-probe` | `EditorTests::defaultFormattingRoundTripsAndZoomPaste`、`headingSizeFollowsDefaultFontChange` | `src/core/markdown.h`、`src/ui/editor.*`、`tests/test_editor.cpp` | 默认输入不泄漏 CSS、富文本往返保留语法、跨缩放粘贴逻辑字号、默认字体变化重算标题字号；本地标题保留显式字号序列化、无 `<默认>` 字号项/纯 Markdown/公式 |
