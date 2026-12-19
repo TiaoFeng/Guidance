@@ -2,6 +2,7 @@
 #include <QAbstractTextDocumentLayout>
 #include <QFontMetricsF>
 #include <QImage>
+#include <QInputMethodEvent>
 #include <QPainter>
 #include <QTextList>
 #include <QTextTable>
@@ -4891,6 +4892,137 @@ private slots:
     painterAction->trigger();
     QCoreApplication::processEvents();
     QVERIFY(!painterAction->isChecked());
+  }
+
+  void inlineCodeExitActionClearsWholeDerivedSpan() {
+    // Localized from upstream tests/probes/inline-exit-probe.cpp:
+    // derived CJK spacing splits an inline code span into fragments;
+    // exiting at any fragment must convert the whole contiguous span.
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    QAction *exit = findEditorAction(editor, QStringLiteral("退出行内代码"));
+    QVERIFY(exit);
+
+    editor.load(QStringLiteral("`abc中文def`"), QString());
+    QCoreApplication::processEvents();
+    page->applyMonoSpacing();
+    const int zhong = doc->toPlainText().indexOf(QStringLiteral("中"));
+    QVERIFY(zhong > 0);
+    if (!charFormatAt(doc, zhong).hasProperty(MonoMeta::CjkSpacing))
+      QSKIP("no measurable fixed-pitch font for CJK mono spacing");
+
+    QTextCursor cursor(doc);
+    cursor.setPosition(zhong);
+    page->setTextCursor(cursor);
+    QCoreApplication::processEvents();
+    QVERIFY(exit->isEnabled());
+    exit->trigger();
+    QCoreApplication::processEvents();
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        QVERIFY(!it.fragment().charFormat().fontFixedPitch());
+    QCOMPARE(page->toPlainText(), QStringLiteral("abc中文def"));
+    QVERIFY(!exit->isEnabled());
+    QVERIFY(!Markdown::write(doc).contains(QLatin1Char('`')));
+
+    page->undo();
+    QCoreApplication::processEvents();
+    page->applyMonoSpacing();
+    QVERIFY(charFormatAt(doc, zhong).fontFixedPitch());
+    QVERIFY(Markdown::write(doc).contains(QStringLiteral("`abc中文def`")));
+    page->redo();
+    QCoreApplication::processEvents();
+
+    QInputMethodEvent ime;
+    ime.setCommitString(QStringLiteral("正文"));
+    QApplication::sendEvent(page, &ime);
+    QTest::keyClicks(page, QStringLiteral("body"));
+    QCoreApplication::processEvents();
+    const auto typed = doc->find(QStringLiteral("正文body"));
+    QVERIFY(!typed.isNull());
+    QVERIFY(!typed.charFormat().fontFixedPitch());
+    QVERIFY(!typed.charFormat().hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(!typed.charFormat().hasProperty(InlineMeta::FamilySet));
+  }
+
+  void inlineCodeExitAndTogglePathsKeepTypingPlain() {
+    // Localized from inline-exit-probe applicable local paths: action at
+    // span start/selection, toggle off/on, backspace removal, and
+    // independent spans in the same paragraph.
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    QAction *exit = findEditorAction(editor, QStringLiteral("退出行内代码"));
+    QAction *toggle = findEditorAction(editor, QStringLiteral("行内代码"));
+    QVERIFY(exit && toggle);
+    auto load = [&](const QString &source) {
+      editor.load(source, QString());
+      QCoreApplication::processEvents();
+    };
+    auto place = [&](int pos) {
+      QTextCursor c(doc);
+      c.setPosition(pos);
+      page->setTextCursor(c);
+      QCoreApplication::processEvents();
+    };
+    auto typedStaysPlain = [&](const QString &expected) {
+      QInputMethodEvent ime;
+      ime.setCommitString(QStringLiteral("正文"));
+      QApplication::sendEvent(page, &ime);
+      QTest::keyClicks(page, QStringLiteral("body"));
+      QCoreApplication::processEvents();
+      const auto typed = doc->find(expected);
+      return !typed.isNull() && !typed.charFormat().fontFixedPitch() &&
+             !typed.charFormat().hasProperty(MonoMeta::CjkSpacing);
+    };
+
+    load(QStringLiteral("`abc`"));
+    page->selectAll();
+    QCoreApplication::processEvents();
+    QVERIFY(exit->isEnabled());
+    exit->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!charFormatAt(doc, 0).fontFixedPitch());
+    QVERIFY(typedStaysPlain(QStringLiteral("正文body")));
+
+    load(QStringLiteral("`abc`"));
+    place(3);
+    toggle->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!charFormatAt(doc, 0).fontFixedPitch());
+    toggle->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(page->textCursor().charFormat().fontFixedPitch());
+
+    load(QStringLiteral("`abc`"));
+    place(3);
+    for (int i = 0; i < 3; ++i)
+      QTest::keyClick(page, Qt::Key_Backspace);
+    QCoreApplication::processEvents();
+    QVERIFY(typedStaysPlain(QStringLiteral("正文body")));
+
+    load(QStringLiteral("`a` x `b`"));
+    place(1);
+    QVERIFY(exit->isEnabled());
+    exit->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!charFormatAt(doc, 0).fontFixedPitch());
+    QVERIFY(charFormatAt(doc, 4).fontFixedPitch());
+
+    load(QStringLiteral("x `abc` y"));
+    place(2);
+    QVERIFY2(exit->isEnabled(), "exit action must be available at span start");
   }
 
 };

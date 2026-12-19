@@ -974,8 +974,18 @@ bool Editor::hasInlineCode() const {
     if (Markdown::code(c.block()))
       return false;
     auto *doc = page->document();
-    if (!c.hasSelection())
-      return c.charFormat().fontFixedPitch();
+    if (!c.hasSelection()) {
+      if (c.charFormat().fontFixedPitch())
+        return true;
+      const int pos = c.position();
+      for (auto it = c.block().begin(); !it.atEnd(); ++it) {
+        const auto frag = it.fragment();
+        if (pos >= frag.position() &&
+            pos < frag.position() + frag.length())
+          return frag.charFormat().fontFixedPitch();
+      }
+      return false;
+    }
     const int start = c.selectionStart(), end = c.selectionEnd();
     for (auto b = doc->findBlock(start); b.isValid() && b.position() < end;
          b = b.next()) {
@@ -1306,6 +1316,28 @@ void Editor::setInlineCode(bool enable) {
       tryPos(original.position());
       if (!found)
         tryPos(original.position() - 1);
+      if (found) {
+        // Derived CJK spacing splits one inline-code span into several
+        // fragments. Expand to the whole contiguous fixed-pitch run so
+        // exiting anywhere converts the complete span.
+        bool grew = true;
+        while (grew) {
+          grew = false;
+          for (auto it = b.begin(); !it.atEnd(); ++it) {
+            const auto frag = it.fragment();
+            if (!frag.charFormat().fontFixedPitch())
+              continue;
+            const int from = frag.position();
+            const int to = from + frag.length();
+            if (from <= end && to >= start &&
+                (from < start || to > end)) {
+              start = qMin(start, from);
+              end = qMax(end, to);
+              grew = true;
+            }
+          }
+        }
+      }
       if (!found) {
         // Empty inline code carries formatting only; clear the insertion
         // format so typing no longer stays in code style.
