@@ -114,10 +114,22 @@ void scheduleAcceptNextDialog() {
   });
   timer->start();
   QTimer::singleShot(2000, timer, [timer] {
-    if (timer->isActive()) {
-      timer->stop();
-      timer->deleteLater();
-    }
+    if (!timer->isActive())
+      return;
+    timer->stop();
+    timer->deleteLater();
+    if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+      dialog->reject();
+  });
+}
+
+void armDialogTimeout(QTimer &timer) {
+  QTimer::singleShot(2000, &timer, [&timer] {
+    if (!timer.isActive())
+      return;
+    timer.stop();
+    if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+      dialog->reject();
   });
 }
 
@@ -237,7 +249,9 @@ QStringList markerFontGuardKeys() {
           QStringLiteral("englishFontOverride"),
           QStringLiteral("font"),
           QStringLiteral("fontSize"),
-          QStringLiteral("zoom")};
+          QStringLiteral("zoom"),
+          QStringLiteral("recentFonts"),
+          QStringLiteral("useFontQueue")};
 }
 
 struct MarkerPrefsGuard {
@@ -256,6 +270,29 @@ struct MarkerPrefsGuard {
     }
     preferences().sync();
   }
+};
+
+struct PrefGuard {
+  QString key;
+  bool had = false;
+  QVariant value;
+  explicit PrefGuard(const QString &k) : key(k) {
+    had = preferences().contains(key);
+    if (had)
+      value = preferences().value(key);
+  }
+  ~PrefGuard() {
+    if (had)
+      preferences().setValue(key, value);
+    else
+      preferences().remove(key);
+    preferences().sync();
+  }
+};
+
+struct CursorFlashGuard {
+  int saved = QApplication::cursorFlashTime();
+  ~CursorFlashGuard() { QApplication::setCursorFlashTime(saved); }
 };
 
 QList<QTextBlock> blocksWithList(QTextDocument *doc) {
@@ -4604,6 +4641,7 @@ private slots:
     // headings populate the outline with level indentation, a click
     // selects the heading and puts its first line at the viewport top.
     MarkerPrefsGuard prefsGuard;
+    PrefGuard navigationGuard(QStringLiteral("navigation"));
     Editor editor;
     editor.resize(900, 420);
     editor.show();
@@ -4613,8 +4651,6 @@ private slots:
     QVERIFY(page);
     auto *outline = editor.findChild<QListWidget *>();
     QVERIFY(outline);
-    const bool hadNavigation = preferences().contains("navigation");
-    const QVariant savedNavigation = preferences().value("navigation");
     QAction *navigation = findEditorAction(editor, QStringLiteral("导航窗格"));
     QVERIFY(navigation);
     navigation->trigger();
@@ -4663,20 +4699,14 @@ private slots:
     QCoreApplication::processEvents();
     QCOMPARE(outline->count(), 1);
     QVERIFY(!(outline->item(0)->flags() & Qt::ItemIsEnabled));
-    if (hadNavigation)
-      preferences().setValue("navigation", savedNavigation);
-    else
-      preferences().remove("navigation");
-    preferences().sync();
   }
 
   void cursorBlinkPreferenceRestoresFlashTimeAcrossEditors() {
     // Localized from upstream alternatives to 2da137f/options-actions-probe:
     // disabling cursor blink persists across a new editor/restart and
     // enabling it again restores the remembered default interval.
-    const bool hadPref = preferences().contains("cursorBlink");
-    const QVariant savedPref = preferences().value("cursorBlink");
-    const int savedFlash = QApplication::cursorFlashTime();
+    PrefGuard blinkGuard(QStringLiteral("cursorBlink"));
+    CursorFlashGuard flashGuard;
     preferences().setValue("cursorBlink", false);
     preferences().sync();
 
@@ -4719,13 +4749,6 @@ private slots:
     QCoreApplication::processEvents();
     QVERIFY(QApplication::cursorFlashTime() > 0);
     QCOMPARE(QApplication::cursorFlashTime(), restored);
-
-    if (hadPref)
-      preferences().setValue("cursorBlink", savedPref);
-    else
-      preferences().remove("cursorBlink");
-    preferences().sync();
-    QApplication::setCursorFlashTime(savedFlash);
   }
 
   void linkOpeningRequiresPairedCtrlPressAndRelease() {
@@ -5309,6 +5332,7 @@ private slots:
       }
     });
     selectionTimer.start();
+    armDialogTimeout(selectionTimer);
     fontOptions->trigger();
     QVERIFY(savedSelection);
     QCoreApplication::processEvents();
@@ -5339,6 +5363,7 @@ private slots:
       dialog->accept();
     });
     timer.start();
+    armDialogTimeout(timer);
     fontOptions->trigger();
     QVERIFY(changed);
     QCoreApplication::processEvents();
@@ -5412,6 +5437,7 @@ private slots:
       }
     });
     timer.start();
+    armDialogTimeout(timer);
     fontOptions->trigger();
     QVERIFY(saved);
     QCoreApplication::processEvents();
