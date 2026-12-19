@@ -5280,6 +5280,46 @@ private slots:
 
     QAction *fontOptions = findEditorAction(editor, QStringLiteral("字体和字号"));
     QVERIFY(fontOptions);
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+
+    // Saving a selection without touching the size spin must keep the
+    // derived heading marker so later default-font changes still apply.
+    const QTextCursor headingHit = doc->find(QStringLiteral("One"));
+    QVERIFY(!headingHit.isNull());
+    page->setTextCursor(headingHit);
+    QCoreApplication::processEvents();
+    QTimer selectionTimer;
+    selectionTimer.setInterval(5);
+    bool savedSelection = false;
+    connect(&selectionTimer, &QTimer::timeout, &selectionTimer, [&] {
+      auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog)
+        return;
+      for (auto *button : dialog->findChildren<QPushButton *>()) {
+        if (button->text() == QStringLiteral("保存")) {
+          savedSelection = true;
+          selectionTimer.stop();
+          button->click();
+          return;
+        }
+      }
+    });
+    selectionTimer.start();
+    fontOptions->trigger();
+    QVERIFY(savedSelection);
+    QCoreApplication::processEvents();
+    doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const auto afterSelectionSave = charFormatAt(doc, headingPos);
+    QVERIFY(afterSelectionSave.hasProperty(InlineMeta::HeadingSize));
+    QVERIFY(qAbs(afterSelectionSave.fontPointSize() - 24.0) < 0.1);
+
+    QTextCursor bodyCursor(doc);
+    bodyCursor.setPosition(doc->find(QStringLiteral("正文")).selectionStart());
+    page->setTextCursor(bodyCursor);
+    QCoreApplication::processEvents();
+
     QTimer timer;
     timer.setInterval(5);
     bool changed = false;
