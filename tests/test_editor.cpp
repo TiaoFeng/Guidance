@@ -5295,6 +5295,80 @@ private slots:
     QVERIFY(!markdown.contains(QStringLiteral("font-size:24pt")));
   }
 
+  void fontDialogSaveWithoutSizeChangePreservesInheritedSize() {
+    ZoomPrefsGuard zoomGuard;
+    MarkerPrefsGuard markerGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("**bold** inherited\n"), QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    QTextDocument *doc = page->document();
+    const QTextCursor inherited = doc->find(QStringLiteral("inherited"));
+    QVERIFY(!inherited.isNull());
+    QVERIFY(!inherited.charFormat().hasProperty(QTextFormat::FontPointSize));
+    page->setTextCursor(inherited);
+    QCoreApplication::processEvents();
+
+    QAction *fontOptions = findEditorAction(editor, QStringLiteral("字体和字号"));
+    QVERIFY(fontOptions);
+    QTimer timer;
+    timer.setInterval(5);
+    bool saved = false;
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog)
+        return;
+      for (auto *button : dialog->findChildren<QPushButton *>()) {
+        if (button->text() == QStringLiteral("保存")) {
+          saved = true;
+          timer.stop();
+          button->click();
+          return;
+        }
+      }
+    });
+    timer.start();
+    fontOptions->trigger();
+    QVERIFY(saved);
+    QCoreApplication::processEvents();
+    const auto inheritedAfter = doc->find(QStringLiteral("inherited")).charFormat();
+    QVERIFY2(!inheritedAfter.hasProperty(QTextFormat::FontPointSize),
+             "unchanged font dialog baked an inherited size");
+    QVERIFY(!inheritedAfter.hasProperty(ZoomMeta::PointSize));
+    QVERIFY(doc->find(QStringLiteral("bold")).charFormat().fontWeight() >=
+            QFont::Bold);
+
+    // Applying only a font family through applyFontConfig(points = 0)
+    // also leaves an existing list-marker size intact.
+    WritingPage standalone;
+    standalone.setPlainText(QStringLiteral("item"));
+    QTextCursor listCursor(standalone.document());
+    listCursor.select(QTextCursor::Document);
+    listCursor.createList(QTextListFormat::ListDisc);
+    QTextBlock listBlock = standalone.document()->begin();
+    QTextCursor markerCursor(listBlock);
+    QTextCharFormat marker = markerCursor.blockCharFormat();
+    marker.setFontPointSize(16.0);
+    markerCursor.setBlockCharFormat(marker);
+    QTextCursor itemCursor(standalone.document());
+    itemCursor.setPosition(listBlock.position());
+    itemCursor.setPosition(listBlock.position() + listBlock.length() - 1,
+                           QTextCursor::KeepAnchor);
+    standalone.setTextCursor(itemCursor);
+    Formatting formatting(&standalone);
+    formatting.applyFontConfig({}, QString(), 0.0);
+    QCOMPARE(standalone.document()->begin().charFormat().fontPointSize(),
+             16.0);
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }
