@@ -65,7 +65,8 @@ packaging/
 `guidance_core` 静态库编译 `core`/`storage`/`ui` 与 vendored
 qmarkdowntextedit 源码（只编译一次），主程序与测试共用同一库；
 Qt 资源经 `guidance_res` OBJECT 库链接，避免静态库吞掉 `.qrc`
-初始化。`windeployqt` 只挂在 `Guidance` 可执行目标上。
+初始化。`windeployqt` 只挂在 `Guidance` 可执行目标上，由
+`GUIDANCE_DEPLOY_RUNTIME` 控制（默认关闭，`package` 预设开启）。
 
 ## 派生视图状态与存储边界
 
@@ -92,7 +93,28 @@ Qt 资源经 `guidance_res` OBJECT 库链接，避免静态库吞掉 `.qrc`
 ## 构建与测试
 
 需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、ICU
-与 CMake。
+与 CMake ≥ 3.22。
+
+推荐用 CMake 预设：把 `CMakeUserPresets.json.example` 复制为
+`CMakeUserPresets.json`（已忽略，仅本机使用）并填入 Qt/ICU 前缀，然后：
+
+```powershell
+cmake --preset local-dev
+cmake --build --preset local-dev
+ctest --preset local-dev
+```
+
+已安装 `just` 时可简写为 `just build`、`just test`、`just clean`，Windows 上另有 `just run`。
+`CMakePresets.json` 中的 `dev`、`debug`、`package` 从环境变量
+`QT_ROOT`、`ICU_ROOT` 取路径，`local-*` 用户预设继承它们并注入本机
+路径；不指定生成器，Windows 使用 Visual Studio 多配置、Linux 使用
+Unix Makefiles，可用 `CMAKE_GENERATOR` 改选 Ninja。构建目录为
+`build/dev`、`build/debug`、`build/package`；`package` 开启
+`GUIDANCE_DEPLOY_RUNTIME` 部署 Qt 运行时，开发预设不部署。各目标
+（`guidance_core`、`Guidance`、`guidance_tests`）预编译 Qt 模块头以
+加速增量构建；`undohistory.cpp` 的私有头不进入预编译头。
+
+不使用预设时：
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -102,7 +124,8 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Windows 本地参考（MSVC 2022 + Ninja，已验证）：
+Windows 本地也可用 MSVC 2022 + Ninja（需 Developer PowerShell 提供
+`cl.exe` 环境）：
 
 ```powershell
 cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUIDANCE_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="C:/Qt/6.10.3/msvc2022_64;<conda ICU prefix>" && cmake --build build'
