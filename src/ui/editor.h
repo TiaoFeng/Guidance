@@ -49,6 +49,18 @@ class Editor : public QFrame {
   QAction *bold, *italic, *strike, *underline = nullptr;
   bool loading = false;
   QString markdown, html;
+  // View-switch caches: keep each view's own undo stack when the
+  // underlying text did not change. renderedMarkdown is the rich
+  // document's serialized Markdown at the last render/flush.
+  bool sourceLoaded = false;
+  bool richReady = false;
+  QString renderedMarkdown;
+  // Ctrl+click pairing: a link opens only when the matching press was
+  // also made with Ctrl on the same target. Late Ctrl during an
+  // ordinary drag therefore cannot trigger a link.
+  QString pressedLinkHref;
+  bool pressedLinkInSource = false;
+  void followLink(const QString &href);
   QToolButton *scale = new QToolButton;
   QStringList appliedDefaultQueue;
   QString appliedEnglishOverride;
@@ -62,7 +74,9 @@ class Editor : public QFrame {
 
   static int &cursorFlashDefault();
   void refreshSourceHighlightFormats();
+  void applyCursorBlink(bool on);
   void applyCursorOptions();
+  void refreshDerivedHeadingSizes();
   void setCursorBlink(bool on);
   void trimUndoStacks();
   void configureUndoLimit();
@@ -120,6 +134,9 @@ private:
 
 public:
   std::function<void(const QString &, const QString &)> edited;
+  // Test/integration hook for opening a link; default opens through the
+  // external-URL allowlist.
+  std::function<void(const QString &)> linkOpened;
   void setupFileActions(std::function<void()> create,
                         std::function<void()> save);
   QMenuBar *takeMenuBar();

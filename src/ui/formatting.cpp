@@ -383,6 +383,7 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
           if (points > 0) {
             ZoomMeta::setDisplayPointSize(f, points, factor);
             f.clearProperty(QTextFormat::FontSizeAdjustment);
+            f.clearProperty(InlineMeta::HeadingSize);
           }
           f.clearProperty(FontMeta::AutoFamily);
           if (!primary.isEmpty() || !english.isEmpty()) {
