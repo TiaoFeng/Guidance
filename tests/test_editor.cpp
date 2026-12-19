@@ -4724,6 +4724,175 @@ private slots:
     QApplication::setCursorFlashTime(savedFlash);
   }
 
+  void linkOpeningRequiresPairedCtrlPressAndRelease() {
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QStringList opened;
+    editor.linkOpened = [&opened](const QString &url) { opened << url; };
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    const QString url = QStringLiteral("https://example.com/a");
+    editor.load(QStringLiteral("before [example](%1) after\n\nsecond\n").arg(url),
+                QString());
+    QCoreApplication::processEvents();
+    auto *doc = page->document();
+    const QTextCursor linkHit = doc->find(QStringLiteral("example"));
+    QVERIFY(!linkHit.isNull());
+    QTextCursor linkMid(doc);
+    linkMid.setPosition(linkHit.selectionStart() + 1);
+    const QPoint linkPoint = page->cursorRect(linkMid).center();
+    QCOMPARE(page->anchorAt(linkPoint), url);
+
+    // Ctrl pressed only before releasing an ordinary click/drag must not
+    // open the link.
+    QTest::mousePress(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      linkPoint);
+    QTest::mouseMove(page->viewport(), linkPoint + QPoint(8, 0));
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton,
+                        Qt::ControlModifier, linkPoint);
+    QCoreApplication::processEvents();
+    QVERIFY(opened.isEmpty());
+
+    // A paired Ctrl press without Ctrl on release does not follow either.
+    QTest::mousePress(page->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                      linkPoint);
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        linkPoint);
+    QCoreApplication::processEvents();
+    QVERIFY(opened.isEmpty());
+
+    QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                      linkPoint);
+    QCoreApplication::processEvents();
+    QCOMPARE(opened, QStringList{url});
+
+    // Source mode uses the same paired press/release rule.
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    auto *source = editor.findChild<QMarkdownTextEdit *>();
+    QVERIFY(source);
+    QTextCursor srcHit = source->document()->find(QStringLiteral("example"));
+    QVERIFY(!srcHit.isNull());
+    QTextCursor srcMid(source->document());
+    srcMid.setPosition(srcHit.selectionStart() + 1);
+    const QPoint sourcePoint = source->cursorRect(srcMid).center();
+    QTest::mousePress(source->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      sourcePoint);
+    QTest::mouseRelease(source->viewport(), Qt::LeftButton,
+                        Qt::ControlModifier, sourcePoint);
+    QCoreApplication::processEvents();
+    QCOMPARE(opened.size(), 1);
+    QTest::mouseClick(source->viewport(), Qt::LeftButton,
+                      Qt::ControlModifier, sourcePoint);
+    QCoreApplication::processEvents();
+    QCOMPARE(opened, QStringList({url, url}));
+  }
+
+  void formatPainterAppliesAfterSelectionAndStaysLocked() {
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    editor.load(QStringLiteral("source\n\nplain body text\n"), QString());
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page->document();
+    QAction *painterAction = findEditorAction(editor, QStringLiteral("格式刷"));
+    QVERIFY(painterAction);
+    QVERIFY(painterAction->isCheckable());
+
+    const QTextCursor sourceHit = doc->find(QStringLiteral("source"));
+    QVERIFY(!sourceHit.isNull());
+    page->setTextCursor(sourceHit);
+    QTextCharFormat style;
+    style.setFontWeight(QFont::Bold);
+    style.setForeground(QColor(QStringLiteral("#112233")));
+    style.setBackground(QColor(QStringLiteral("#ffee00")));
+    page->mergeCurrentCharFormat(style);
+    QTextCursor caret(doc);
+    caret.setPosition(sourceHit.selectionStart() + 1);
+    page->setTextCursor(caret);
+    QCoreApplication::processEvents();
+
+    painterAction->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(painterAction->isChecked());
+
+    // A release without any selected text must not paint or consume the
+    // single-use painter.
+    const QTextCursor bodyHit = doc->find(QStringLiteral("body"));
+    QVERIFY(!bodyHit.isNull());
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        page->cursorRect(bodyHit).center());
+    QCoreApplication::processEvents();
+    QVERIFY(painterAction->isChecked());
+    QVERIFY(doc->find(QStringLiteral("body")).charFormat().fontWeight() <
+            QFont::Bold);
+
+    auto paintWord = [&](const QString &word) {
+      const QTextCursor hit = doc->find(word);
+      QVERIFY(!hit.isNull());
+      page->setTextCursor(hit);
+      QCoreApplication::processEvents();
+      QTest::mouseRelease(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          page->cursorRect(hit).center());
+      QCoreApplication::processEvents();
+      QCoreApplication::processEvents();
+    };
+    paintWord(QStringLiteral("body"));
+    const auto painted = doc->find(QStringLiteral("body")).charFormat();
+    QVERIFY(painted.fontWeight() >= QFont::Bold);
+    QCOMPARE(painted.foreground().color(), QColor(QStringLiteral("#112233")));
+    QCOMPARE(painted.background().color(), QColor(QStringLiteral("#ffee00")));
+    QVERIFY(!painterAction->isChecked());
+    page->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->find(QStringLiteral("body")).charFormat().fontWeight() <
+            QFont::Bold);
+
+    // Double-click starts a locked painter that survives a view switch.
+    page->setTextCursor(caret);
+    QCoreApplication::processEvents();
+    FormatPainterButton *button = nullptr;
+    for (QToolBar *bar : editor.toolbars()) {
+      for (auto *candidate : bar->findChildren<QToolButton *>()) {
+        auto *painterButton = dynamic_cast<FormatPainterButton *>(candidate);
+        if (painterButton) {
+          button = painterButton;
+          break;
+        }
+      }
+      if (button)
+        break;
+    }
+    QVERIFY(button);
+    QTest::mouseDClick(button, Qt::LeftButton, Qt::NoModifier,
+                       button->rect().center());
+    QCoreApplication::processEvents();
+    QVERIFY(painterAction->isChecked());
+    QVERIFY(painterAction->toolTip().contains(QStringLiteral("持续模式")));
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QVERIFY(painterAction->isChecked());
+    QVERIFY(painterAction->toolTip().contains(QStringLiteral("持续模式")));
+    paintWord(QStringLiteral("text"));
+    QVERIFY(doc->find(QStringLiteral("text")).charFormat().fontWeight() >=
+            QFont::Bold);
+    QVERIFY(painterAction->isChecked());
+    painterAction->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!painterAction->isChecked());
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }

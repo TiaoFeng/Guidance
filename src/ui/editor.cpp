@@ -1755,6 +1755,13 @@ void Editor::insertLink() {
     page->setFocus();
   }
 
+void Editor::followLink(const QString &href) {
+    if (linkOpened)
+      linkOpened(href);
+    else
+      openExternalUrl(href);
+  }
+
 bool Editor::eventFilter(QObject *object, QEvent *event) {
     if (object == page->viewport() &&
         event->type() == QEvent::MouseButtonDblClick) {
@@ -1789,13 +1796,38 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
       // An ordinary wheel cancels any partial Ctrl+wheel notch.
       wheelDelta = 0;
     }
-    if (object == page->viewport() &&
-        event->type() == QEvent::MouseButtonRelease) {
+    const bool pageViewport = object == page->viewport();
+    const bool sourceViewport = object == source->viewport();
+    if ((pageViewport || sourceViewport) &&
+        (event->type() == QEvent::MouseButtonPress ||
+         event->type() == QEvent::MouseButtonRelease)) {
       auto *mouse = static_cast<QMouseEvent *>(event);
-      auto href = page->anchorAt(mouse->position().toPoint());
-      if (mouse->modifiers() & Qt::ControlModifier && !href.isEmpty()) {
-        openExternalUrl(href);
-        return true;
+      if (mouse->button() == Qt::LeftButton) {
+        const QPoint pos = mouse->position().toPoint();
+        QString href;
+        if (pageViewport)
+          href = page->anchorAt(pos);
+        else {
+          const QTextCursor c = source->cursorForPosition(pos);
+          href = source->getMarkdownUrlAtPosition(c.block().text(),
+                                                  c.positionInBlock());
+        }
+        const bool ctrl = mouse->modifiers().testFlag(Qt::ControlModifier);
+        if (event->type() == QEvent::MouseButtonPress) {
+          pressedLinkHref =
+              ctrl && !href.isEmpty() ? href : QString();
+          pressedLinkInSource = sourceViewport;
+          if (!pressedLinkHref.isEmpty())
+            return true;
+        } else if (!pressedLinkHref.isEmpty() &&
+                   pressedLinkInSource == sourceViewport) {
+          const QString pressed = pressedLinkHref;
+          pressedLinkHref.clear();
+          pressedLinkInSource = false;
+          if (ctrl && href == pressed)
+            followLink(pressed);
+          return true;
+        }
       }
     }
     if (object != page || event->type() != QEvent::KeyPress)
@@ -2034,9 +2066,10 @@ Editor::Editor() {
       serializeTimer.start();
     });
     // Route source-mode link clicks through the same scheme allowlist;
-    // having a receiver also suppresses the vendored openUrl fallback.
+    // paired Ctrl-click handling above opens them. This receiver stays
+    // connected so the vendored fallback never calls openUrl directly.
     connect(source, &QMarkdownTextEdit::urlClicked, this,
-            [](const QString &url) { openExternalUrl(url); });
+            [](const QString &) {});
     connect(mode, &QToolButton::toggled, this,
             [this](bool raw) { showSource(raw); });
     outlineTimer.setSingleShot(true);
