@@ -38,7 +38,7 @@ SOFTWARE.
 ```
 
 ## Qt 6.10.3
-- Component: Qt 6.10.3 (Core, Gui, Widgets, Svg, PrintSupport and deployed Qt plugins)
+- Component: Qt 6.10.3 (Core, Gui, Widgets, Svg, PrintSupport, DBus, XcbQpa and deployed Qt plugins)
 - License: GNU Lesser General Public License v3.0 only (LGPL-3.0-only); Guidance uses Qt under the open-source LGPLv3 option. The LGPLv3 incorporates the GNU General Public License v3.0 only by reference, so both texts are included below.
 - Copyright: Copyright (C) The Qt Company Ltd. and other contributors.
 - Sources: https://github.com/qt/qtbase and https://github.com/qt/qtsvg; Qt 6.10.3 source release archives are available at https://download.qt.io/official_releases/qt/6.10/6.10.3/submodules/
@@ -891,7 +891,7 @@ Public License instead of this License.  But first, please read
 ```
 
 ## ICU (International Components for Unicode)
-- Component: ICU runtime (bundled `icu*.dll` in the Windows package and a source-build dependency). The Windows CI build installs `icu:x64-windows` via vcpkg; the license text below is from ICU 78.3, the version used for the local reference build.
+- Component: ICU runtime (bundled `icu*.dll` in the Windows package and `libicu*.so` in the Linux packages, as well as a source-build dependency). The Windows CI build installs `icu:x64-windows` via vcpkg; the Linux artifacts contain ICU 73 shipped with the Qt 6.10.3 binaries and ICU 78 linked by Guidance. The license text below is from ICU 78.3, the version used for the local reference build.
 - License: Unicode License V3, including the third-party notices reproduced in its LICENSE file
 - Source: https://github.com/unicode-org/icu
 
@@ -1541,6 +1541,16 @@ the following terms:
 * zlib, licensed under the terms of
   https://zlib.net/zlib_license.html
 ```
+
+## Linux bundled libraries (AppImage and tar.gz)
+- Components: the Ubuntu runtime libraries bundled by linuxdeploy next to Guidance (about 50 shared libraries), in addition to the Qt libraries and plugins listed under Qt 6.10.3 above.
+- Notices: linuxdeploy ships the Debian copyright file of each bundled package as `usr/share/doc/<package>/copyright` inside the artifact; `packaging/package-linux.sh` also copies the texts those files reference into `usr/share/doc/guidance/licenses/common-licenses/`.
+- X11/XCB/xkbcommon stack (`libXau`, `libXdmcp`, `libxcb-*`, `libxkbcommon`, `libxkbcommon-x11`): MIT.
+- GLib (`libglib-2.0`, `libgthread-2.0`): LGPL-2.1-or-later; `libpcre2-8`: BSD-3-Clause; `libffi`: MIT.
+- D-Bus (`libdbus-1`): GPL-2.0-or-later or AFL-2.1; `libsystemd`: LGPL-2.1-or-later.
+- Printing chain pulled in by the CUPS plugin: `libcups` (Apache-2.0), `libgnutls` (LGPL-2.1-or-later), `libavahi-client`/`libavahi-common` (LGPL-2.1-or-later), Kerberos libraries (MIT), `libnettle`/`libhogweed` (LGPL-3.0-or-later or GPL-2.0-or-later), `libp11-kit` (BSD-3-Clause), `libtasn1` (LGPL-2.1-or-later), `libidn2`/`libunistring` (LGPL-3.0-or-later), `libkeyutils` (LGPL-2.1-or-later), `libbrotli` (MIT), `libbz2` (bzip2-1.0.6), `libpng` (libpng), `libzstd` (BSD-3-Clause or GPL-2.0).
+- `libatomic`: GPL-3.0-or-later with the GCC Runtime Library Exception.
+- ICU: see the ICU section above for the bundled ICU 73 and ICU 78 copies.
 
 ## Microsoft Visual C++ Redistributable
 - Component: Microsoft Visual C++ 2015-2022 Redistributable (`Microsoft.VC143.CRT`, Windows package only)

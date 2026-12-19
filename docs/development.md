@@ -228,8 +228,11 @@ ctest --test-dir build --output-on-failure
   runner 上无需 FUSE 运行；`EXTRA_QT_MODULES=svg;` 与
   `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于 offscreen 冒烟
   测试，`AppRun` 超时退出码 124 视为启动成功）。打包前按同一清单把
-  许可材料复制到 AppDir 的 `usr/share/doc/guidance/licenses/`，因此
-  AppImage 与 `tar.gz` 都携带完整许可声明。Qt 6.10 预编译包面向
+  许可材料复制到 AppDir 的 `usr/share/doc/guidance/licenses/`，并把
+  `/usr/share/common-licenses` 放入其 `common-licenses/` 子目录
+  （linuxdeploy 为捆绑的系统库附带 Debian copyright，这些文件引用的
+  完整文本由此补齐），因此 AppImage 与 `tar.gz` 都携带完整许可声明。
+  Qt 6.10 预编译包面向
   Ubuntu 22.04+，`ubuntu-latest` 构建出的包最低 glibc 随 runner 版本
   变化；需要兼容更旧发行版时把 Linux 作业固定到较旧的 runner。
 - `<version>` 在标签触发时为标签名（如 `v1.0.0`），手动在分支触发时
