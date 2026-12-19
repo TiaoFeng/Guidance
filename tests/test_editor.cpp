@@ -2417,6 +2417,152 @@ private slots:
     QCOMPARE(qRound(zoomed.property(ZoomMeta::ImageHeight).toDouble()), 50);
   }
 
+  void imageHandleDragKeepsViewportScrollPosition() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(400, 200, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkMagenta);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/tall.png"), "PNG"));
+    const QVariant savedFit = preferences().value("fitLargeImages", true);
+    struct FitRestore {
+      QVariant value;
+      ~FitRestore() {
+        preferences().setValue("fitLargeImages", value);
+        preferences().sync();
+      }
+    } fitGuard{savedFit};
+
+    WritingPage page;
+    page.resize(700, 300);
+    page.show();
+    page.setFitLargeImages(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/tall.png"));
+    format.setWidth(400);
+    format.setHeight(800);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+
+    auto *vbar = page.verticalScrollBar();
+    auto imageFormat = [&]() { return charFormatAt(doc, 0).toImageFormat(); };
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 800.0);
+    QVERIFY(imageDisplayRect(&page, 0).height() > page.viewport()->height());
+
+    // Scroll until the lower handles are visible: the image is taller
+    // than the viewport, so pressing a lower handle used to select the
+    // image cursor and jump the view back to the image top.
+    const auto scrollToLowerHandle = [&]() {
+      QCoreApplication::processEvents();
+      // An undo can leave a pending cursor-visibility pass that resets
+      // the bar after it is first set; set it again once layout settled.
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        const QRect full = imageDisplayRect(&page, 0);
+        vbar->setValue(qMin(vbar->maximum(),
+                           full.bottom() - page.viewport()->height() + 30));
+        QCoreApplication::processEvents();
+        if (vbar->value() > 0)
+          break;
+      }
+    };
+    scrollToLowerHandle();
+    QVERIFY(vbar->value() > 0);
+    QRect rect = imageDisplayRect(&page, 0);
+    QVERIFY(rect.bottom() > 0);
+    QVERIFY(rect.bottom() < page.viewport()->height());
+
+    // Bottom edge: scroll position and image top stay put from press
+    // through move to release; height follows the pointer 1:1, width
+    // does not change, and one undo restores the original size.
+    const int scroll = vbar->value();
+    const int top = rect.top();
+    const QPoint bottomHandle(rect.center().x(), rect.bottom());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      bottomHandle);
+    QCOMPARE(vbar->value(), scroll);
+    QCOMPARE(imageDisplayRect(&page, 0).top(), top);
+    QTest::mouseMove(page.viewport(), bottomHandle - QPoint(0, 80));
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), scroll);
+    QCOMPARE(imageDisplayRect(&page, 0).top(), top);
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 720.0);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        bottomHandle - QPoint(0, 80));
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), scroll);
+    const QRect movedRect = imageDisplayRect(&page, 0);
+    QCOMPARE(movedRect.top(), top);
+    QCOMPARE(movedRect.height(), 720);
+    QCOMPARE(movedRect.bottom(), bottomHandle.y() - 80);
+    QCOMPARE(imageFormat().height(), 720.0);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 800.0);
+
+    // Bottom-right corner: same stable viewport, and the displayed
+    // aspect ratio is kept while both dimensions scale together.
+    scrollToLowerHandle();
+    rect = imageDisplayRect(&page, 0);
+    QVERIFY(vbar->value() > 0);
+    QVERIFY(rect.bottom() > 0);
+    QVERIFY(rect.bottom() < page.viewport()->height());
+    const int cornerScroll = vbar->value();
+    const int cornerTop = rect.top();
+    const QPoint corner = rect.bottomRight();
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, corner);
+    QCOMPARE(vbar->value(), cornerScroll);
+    QCOMPARE(imageDisplayRect(&page, 0).top(), cornerTop);
+    const QPoint cornerEnd = corner - QPoint(40, 80);
+    QTest::mouseMove(page.viewport(), cornerEnd);
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), cornerScroll);
+    QCOMPARE(imageDisplayRect(&page, 0).top(), cornerTop);
+    auto cornerFormat = imageFormat();
+    QCOMPARE(cornerFormat.width(), 360.0);
+    QCOMPARE(cornerFormat.height(), 720.0);
+    QVERIFY(qAbs(cornerFormat.width() / cornerFormat.height() - 0.5) < 0.001);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        cornerEnd);
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), cornerScroll);
+    const QRect cornerRect = imageDisplayRect(&page, 0);
+    QCOMPARE(cornerRect.top(), cornerTop);
+    QCOMPARE(cornerRect.size(), QSize(360, 720));
+    QVERIFY(qAbs(cornerRect.bottomRight().x() - cornerEnd.x()) <= 1);
+    QVERIFY(qAbs(cornerRect.bottomRight().y() - cornerEnd.y()) <= 1);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 800.0);
+
+    // A plain click on the image body selects it without scrolling
+    // either.
+    scrollToLowerHandle();
+    rect = imageDisplayRect(&page, 0);
+    const int clickScroll = vbar->value();
+    const QPoint body(rect.left() + 20, page.viewport()->height() / 2);
+    QVERIFY(body.y() > 0);
+    QVERIFY(body.y() < page.viewport()->height());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, body);
+    QCOMPARE(vbar->value(), clickScroll);
+    QVERIFY(page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().selectionStart(), 0);
+    QCOMPARE(page.textCursor().selectionEnd(), 1);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier, body);
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), clickScroll);
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 800.0);
+  }
+
   void imageRectMatchesPaintedImageNotLineBox() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

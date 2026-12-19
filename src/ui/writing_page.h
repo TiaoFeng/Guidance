@@ -113,6 +113,11 @@ class WritingPage : public QTextEdit {
   static bool nearImageHandle(const QRect &r, const QPoint &p, int &handle);
   int imageAvailableWidth(const QTextBlock &block) const;
   bool selectedImageCursor(QTextCursor *cursor = nullptr) const;
+  // Selects an image cursor without moving the viewport. A press on a
+  // resize handle or image body must keep the scroll position: handle
+  // hit testing and drag deltas use the coordinates captured at press,
+  // and setTextCursor() would scroll a tall image back to its top.
+  void setImageCursorKeepingScroll(const QTextCursor &cursor);
   void updateImageMoveTarget(const QPoint &pos);
   void moveImageTo(int fromPos, int toPos);
   bool placeCaretBelowTrailingImage(const QPoint &pos);

@@ -1237,6 +1237,18 @@ bool WritingPage::selectedImageCursor(QTextCursor *cursor) const {
   return true;
 }
 
+void WritingPage::setImageCursorKeepingScroll(const QTextCursor &cursor) {
+  const int vertical = verticalScrollBar()->value();
+  const int horizontal = horizontalScrollBar()->value();
+  setTextCursor(cursor);
+  // setTextCursor() scrolls the viewport synchronously to show the new
+  // cursor. Restore both bars with plain setValue() rather than a
+  // QSignalBlocker: the viewport has to scroll back with them so the
+  // image stays where the user pressed it.
+  verticalScrollBar()->setValue(vertical);
+  horizontalScrollBar()->setValue(horizontal);
+}
+
 void WritingPage::updateImageMoveTarget(const QPoint &pos) {
   imageDropPos = -1;
   imageDropIndicator = QRect();
@@ -1309,7 +1321,7 @@ void WritingPage::moveImageTo(int fromPos, int toPos) {
     viewport()->update();
     return;
   }
-  setTextCursor(selected);
+  setImageCursorKeepingScroll(selected);
   selectedImage = toPos;
   viewport()->update();
 }
@@ -1880,7 +1892,7 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
         QTextCursor c(document());
         c.setPosition(imagePos);
         c.setPosition(imagePos + 1, QTextCursor::KeepAnchor);
-        setTextCursor(c);
+        setImageCursorKeepingScroll(c);
         if (nearImageHandle(rect, pos, handle)) {
           const QTextImageFormat imageFormat =
               c.charFormat().toImageFormat();
