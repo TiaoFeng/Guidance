@@ -83,7 +83,10 @@ bool isStrikeStyle(const QTextCharFormat &f) { return f.fontStrikeOut(); }
 } // namespace
 
 int &Editor::cursorFlashDefault() {
-    static int value = QApplication::cursorFlashTime();
+    static int value = [] {
+      const int current = QApplication::cursorFlashTime();
+      return current > 0 ? current : 1000;
+    }();
     return value;
   }
 
@@ -126,12 +129,16 @@ void Editor::applyCursorOptions() {
     source->setCursorWidth(sourceWidth);
   }
 
+void Editor::applyCursorBlink(bool on) {
+    const int normal = cursorFlashDefault();
+    const int interval = on ? normal : 0;
+    if (QApplication::cursorFlashTime() != interval)
+      QApplication::setCursorFlashTime(interval);
+  }
+
 void Editor::setCursorBlink(bool on) {
     preferences().setValue("cursorBlink", on);
-    int normal = cursorFlashDefault();
-    if (normal <= 0)
-      normal = 1000;
-    QApplication::setCursorFlashTime(on ? normal : 0);
+    applyCursorBlink(on);
   }
 
 void Editor::trimUndoStacks() {
@@ -632,15 +639,19 @@ void Editor::applyDefaultScriptFonts() {
       return;
     }
     applyingScriptFonts = true;
-    QTextCursor edit(doc);
-    edit.beginEditBlock();
-    for (const auto &change : changes) {
-      edit.setPosition(change.from);
-      edit.setPosition(change.to, QTextCursor::KeepAnchor);
-      edit.setCharFormat(change.format);
-    }
-    edit.endEditBlock();
-    doc->clearUndoRedoStacks();
+    // Script-font assignment is derived from preferences: do not record
+    // undo commands or clear the user's existing history when fonts are
+    // refreshed from the font options dialog.
+    applyWithoutUndo(doc, [&] {
+      QTextCursor edit(doc);
+      edit.beginEditBlock();
+      for (const auto &change : changes) {
+        edit.setPosition(change.from);
+        edit.setPosition(change.to, QTextCursor::KeepAnchor);
+        edit.setCharFormat(change.format);
+      }
+      edit.endEditBlock();
+    });
     appliedDefaultQueue = primary;
     appliedEnglishOverride = english;
     applyingScriptFonts = false;
@@ -667,7 +678,48 @@ void Editor::applyGlobal() {
     font.setPointSizeF(baseSize);
     page->document()->setDefaultFont(font);
     applyDefaultScriptFonts();
+    refreshDerivedHeadingSizes();
     zoom(preferences().value("zoom", 0).toInt());
+  }
+
+void Editor::refreshDerivedHeadingSizes() {
+    auto *doc = page->document();
+    if (!doc)
+      return;
+    const double factor = ZoomMeta::factor(doc);
+    struct Change {
+      int from, to;
+      QTextCharFormat format;
+    };
+    QList<Change> changes;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      const int level = b.blockFormat().headingLevel();
+      if (level <= 0)
+        continue;
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto frag = it.fragment();
+        auto f = frag.charFormat();
+        if (!f.property(InlineMeta::HeadingSize).toBool())
+          continue;
+        ZoomMeta::setDisplayPointSize(f, headingSize(level), factor);
+        f.setProperty(InlineMeta::HeadingSize, true);
+        if (f != frag.charFormat())
+          changes.append({frag.position(),
+                          frag.position() + frag.length(), f});
+      }
+    }
+    if (changes.isEmpty())
+      return;
+    applyWithoutUndo(doc, [&] {
+      QTextCursor edit(doc);
+      edit.beginEditBlock();
+      for (const auto &change : changes) {
+        edit.setPosition(change.from);
+        edit.setPosition(change.to, QTextCursor::KeepAnchor);
+        edit.setCharFormat(change.format);
+      }
+      edit.endEditBlock();
+    });
   }
 
 QIcon Editor::icon(const QString &path) const {
@@ -737,14 +789,28 @@ void Editor::normalizeHeadings() {
       int level = b.blockFormat().headingLevel();
       if (level <= 0)
         continue;
+      const double expected = headingSize(level) * factor;
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         auto frag = it.fragment();
         auto f = frag.charFormat();
-        if (!f.hasProperty(QTextFormat::FontSizeAdjustment))
+        bool changedFormat = false;
+        if (f.hasProperty(QTextFormat::FontSizeAdjustment)) {
+          f.clearProperty(QTextFormat::FontSizeAdjustment);
+          if (f.fontPointSize() <= 0 && !f.hasProperty(ZoomMeta::PointSize))
+            ZoomMeta::setDisplayPointSize(f, headingSize(level), factor);
+          f.setProperty(InlineMeta::HeadingSize, true);
+          changedFormat = true;
+        } else if (!f.property(InlineMeta::HeadingSize).toBool() &&
+                   f.fontPointSize() > 0 &&
+                   qAbs(f.fontPointSize() - expected) < 0.05) {
+          // Loaded rich/Markdown headings carry the level size
+          // explicitly; mark matching sizes as derived so later
+          // default-font changes can re-derive them.
+          f.setProperty(InlineMeta::HeadingSize, true);
+          changedFormat = true;
+        }
+        if (!changedFormat)
           continue;
-        f.clearProperty(QTextFormat::FontSizeAdjustment);
-        if (f.fontPointSize() <= 0 && !f.hasProperty(ZoomMeta::PointSize))
-          ZoomMeta::setDisplayPointSize(f, headingSize(level), factor);
         QTextCursor fc(doc);
         fc.setPosition(frag.position());
         fc.setPosition(frag.position() + frag.length(), QTextCursor::KeepAnchor);
@@ -860,6 +926,8 @@ void Editor::render() {
     page->updateScrollPastEnd();
     updateContext();
     updateOutline();
+    richReady = true;
+    renderedMarkdown = markdown;
   }
 
 void Editor::showSource(bool raw) {
@@ -878,10 +946,20 @@ void Editor::showSource(bool raw) {
     if (modeButton)
       modeButton->setToolTip(raw ? QStringLiteral("返回排版")
                                  : QStringLiteral("源码"));
-    if (raw)
-      source->setPlainText(markdown);
-    else
-      render();
+    if (raw) {
+      // Reloading identical text would clear the source undo stack;
+      // only replace the source document when its text is actually stale.
+      if (!sourceLoaded || source->toPlainText() != markdown) {
+        source->setPlainText(markdown);
+        sourceLoaded = true;
+      }
+    } else {
+      // Re-rendering re-imports the rich document and clears its undo
+      // history. Skip it when source mode did not change the text.
+      const QString sourceText = source->toPlainText();
+      if (!richReady || sourceText != renderedMarkdown)
+        render();
+    }
     pages->setCurrentWidget(raw ? static_cast<QWidget *>(source) : page);
     updateContext();
     setFocusProxy(pages->currentWidget());
@@ -955,8 +1033,18 @@ bool Editor::hasInlineCode() const {
     if (Markdown::code(c.block()))
       return false;
     auto *doc = page->document();
-    if (!c.hasSelection())
-      return c.charFormat().fontFixedPitch();
+    if (!c.hasSelection()) {
+      if (c.charFormat().fontFixedPitch())
+        return true;
+      const int pos = c.position();
+      for (auto it = c.block().begin(); !it.atEnd(); ++it) {
+        const auto frag = it.fragment();
+        if (pos >= frag.position() &&
+            pos < frag.position() + frag.length())
+          return frag.charFormat().fontFixedPitch();
+      }
+      return false;
+    }
     const int start = c.selectionStart(), end = c.selectionEnd();
     for (auto b = doc->findBlock(start); b.isValid() && b.position() < end;
          b = b.next()) {
@@ -1287,6 +1375,28 @@ void Editor::setInlineCode(bool enable) {
       tryPos(original.position());
       if (!found)
         tryPos(original.position() - 1);
+      if (found) {
+        // Derived CJK spacing splits one inline-code span into several
+        // fragments. Expand to the whole contiguous fixed-pitch run so
+        // exiting anywhere converts the complete span.
+        bool grew = true;
+        while (grew) {
+          grew = false;
+          for (auto it = b.begin(); !it.atEnd(); ++it) {
+            const auto frag = it.fragment();
+            if (!frag.charFormat().fontFixedPitch())
+              continue;
+            const int from = frag.position();
+            const int to = from + frag.length();
+            if (from <= end && to >= start &&
+                (from < start || to > end)) {
+              start = qMin(start, from);
+              end = qMax(end, to);
+              grew = true;
+            }
+          }
+        }
+      }
       if (!found) {
         // Empty inline code carries formatting only; clear the insertion
         // format so typing no longer stays in code style.
@@ -1527,6 +1637,8 @@ void Editor::heading(int level) {
       QTextCharFormat f;
       ZoomMeta::setDisplayPointSize(f, preset, zoomFactor);
       f.setFontWeight(level ? QFont::Bold : QFont::Normal);
+      if (level > 0)
+        f.setProperty(InlineMeta::HeadingSize, true);
       return f;
     };
     bool touched = false;
@@ -1545,6 +1657,10 @@ void Editor::heading(int level) {
         f.clearProperty(QTextFormat::FontSizeAdjustment);
         ZoomMeta::setDisplayPointSize(f, preset, zoomFactor);
         f.setFontWeight(level ? QFont::Bold : QFont::Normal);
+        if (level > 0)
+          f.setProperty(InlineMeta::HeadingSize, true);
+        else
+          f.clearProperty(InlineMeta::HeadingSize);
         QTextCursor fc(doc);
         fc.setPosition(from);
         fc.setPosition(to, QTextCursor::KeepAnchor);
@@ -1748,6 +1864,13 @@ void Editor::insertLink() {
     page->setFocus();
   }
 
+void Editor::followLink(const QString &href) {
+    if (linkOpened)
+      linkOpened(href);
+    else
+      openExternalUrl(href);
+  }
+
 bool Editor::eventFilter(QObject *object, QEvent *event) {
     if (object == page->viewport() &&
         event->type() == QEvent::MouseButtonDblClick) {
@@ -1782,13 +1905,38 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
       // An ordinary wheel cancels any partial Ctrl+wheel notch.
       wheelDelta = 0;
     }
-    if (object == page->viewport() &&
-        event->type() == QEvent::MouseButtonRelease) {
+    const bool pageViewport = object == page->viewport();
+    const bool sourceViewport = object == source->viewport();
+    if ((pageViewport || sourceViewport) &&
+        (event->type() == QEvent::MouseButtonPress ||
+         event->type() == QEvent::MouseButtonRelease)) {
       auto *mouse = static_cast<QMouseEvent *>(event);
-      auto href = page->anchorAt(mouse->position().toPoint());
-      if (mouse->modifiers() & Qt::ControlModifier && !href.isEmpty()) {
-        openExternalUrl(href);
-        return true;
+      if (mouse->button() == Qt::LeftButton) {
+        const QPoint pos = mouse->position().toPoint();
+        QString href;
+        if (pageViewport)
+          href = page->anchorAt(pos);
+        else {
+          const QTextCursor c = source->cursorForPosition(pos);
+          href = source->getMarkdownUrlAtPosition(c.block().text(),
+                                                  c.positionInBlock());
+        }
+        const bool ctrl = mouse->modifiers().testFlag(Qt::ControlModifier);
+        if (event->type() == QEvent::MouseButtonPress) {
+          pressedLinkHref =
+              ctrl && !href.isEmpty() ? href : QString();
+          pressedLinkInSource = sourceViewport;
+          if (!pressedLinkHref.isEmpty())
+            return true;
+        } else if (!pressedLinkHref.isEmpty() &&
+                   pressedLinkInSource == sourceViewport) {
+          const QString pressed = pressedLinkHref;
+          pressedLinkHref.clear();
+          pressedLinkInSource = false;
+          if (ctrl && href == pressed)
+            followLink(pressed);
+          return true;
+        }
       }
     }
     if (object != page || event->type() != QEvent::KeyPress)
@@ -2027,9 +2175,10 @@ Editor::Editor() {
       serializeTimer.start();
     });
     // Route source-mode link clicks through the same scheme allowlist;
-    // having a receiver also suppresses the vendored openUrl fallback.
+    // paired Ctrl-click handling above opens them. This receiver stays
+    // connected so the vendored fallback never calls openUrl directly.
     connect(source, &QMarkdownTextEdit::urlClicked, this,
-            [](const QString &url) { openExternalUrl(url); });
+            [](const QString &) {});
     connect(mode, &QToolButton::toggled, this,
             [this](bool raw) { showSource(raw); });
     outlineTimer.setSingleShot(true);
@@ -2079,8 +2228,7 @@ Editor::Editor() {
     connect(source, &QPlainTextEdit::selectionChanged, office, &Office::sync);
     connect(source, &QPlainTextEdit::textChanged, office, &Office::sync);
     navPane->setVisible(office->navAction && office->navAction->isChecked());
-    if (!preferences().value("cursorBlink", true).toBool())
-      QApplication::setCursorFlashTime(0);
+    applyCursorBlink(preferences().value("cursorBlink", true).toBool());
     applyCursorOptions();
     applyMarginPreset();
     connect(page->document(), &QTextDocument::undoCommandAdded, this,
@@ -2143,6 +2291,8 @@ bool Editor::flushPendingEdits() {
     } else {
       markdown = Markdown::write(page->document());
       html = RichDocument::write(page->document());
+      renderedMarkdown = markdown;
+      richReady = true;
     }
     if (edited)
       edited(markdown, html);
@@ -2157,12 +2307,15 @@ void Editor::load(const QString &body, const QString &rich) {
     wheelDelta = 0;
     page->clearImageSelection();
     loading = true;
+    sourceLoaded = false;
+    richReady = false;
     markdown = body;
     html = rich;
     if (pages->currentWidget() == page)
       render();
     else {
       source->setPlainText(body);
+      sourceLoaded = true;
       outline->clear();
       outline->addItem("无标题书签");
     }

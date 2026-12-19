@@ -2,6 +2,7 @@
 #include <QAbstractTextDocumentLayout>
 #include <QFontMetricsF>
 #include <QImage>
+#include <QInputMethodEvent>
 #include <QPainter>
 #include <QTextList>
 #include <QTextTable>
@@ -4664,6 +4665,634 @@ private slots:
     else
       preferences().remove("navigation");
     preferences().sync();
+  }
+
+  void cursorBlinkPreferenceRestoresFlashTimeAcrossEditors() {
+    // Localized from upstream alternatives to 2da137f/options-actions-probe:
+    // disabling cursor blink persists across a new editor/restart and
+    // enabling it again restores the remembered default interval.
+    const bool hadPref = preferences().contains("cursorBlink");
+    const QVariant savedPref = preferences().value("cursorBlink");
+    const int savedFlash = QApplication::cursorFlashTime();
+    preferences().setValue("cursorBlink", false);
+    preferences().sync();
+
+    Editor first;
+    QCoreApplication::processEvents();
+    QCOMPARE(QApplication::cursorFlashTime(), 0);
+    QAction *blink = findEditorAction(first, QStringLiteral("光标闪烁"));
+    QVERIFY(blink);
+    QVERIFY(blink->isCheckable());
+    QVERIFY(!blink->isChecked());
+
+    blink->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(preferences().value("cursorBlink").toBool());
+    QVERIFY(blink->isChecked());
+    const int restored = QApplication::cursorFlashTime();
+    QVERIFY(restored > 0);
+
+    blink->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!preferences().value("cursorBlink").toBool());
+    QCOMPARE(QApplication::cursorFlashTime(), 0);
+
+    blink->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(QApplication::cursorFlashTime(), restored);
+
+    // Reopen with the disabled preference: flash time is off at startup;
+    // toggling it on in the new editor uses the same remembered interval.
+    preferences().setValue("cursorBlink", false);
+    preferences().sync();
+    Editor second;
+    QCoreApplication::processEvents();
+    QCOMPARE(QApplication::cursorFlashTime(), 0);
+    QAction *secondBlink =
+        findEditorAction(second, QStringLiteral("光标闪烁"));
+    QVERIFY(secondBlink);
+    QVERIFY(!secondBlink->isChecked());
+    secondBlink->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(QApplication::cursorFlashTime() > 0);
+    QCOMPARE(QApplication::cursorFlashTime(), restored);
+
+    if (hadPref)
+      preferences().setValue("cursorBlink", savedPref);
+    else
+      preferences().remove("cursorBlink");
+    preferences().sync();
+    QApplication::setCursorFlashTime(savedFlash);
+  }
+
+  void linkOpeningRequiresPairedCtrlPressAndRelease() {
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QStringList opened;
+    editor.linkOpened = [&opened](const QString &url) { opened << url; };
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    const QString url = QStringLiteral("https://example.com/a");
+    editor.load(QStringLiteral("before [example](%1) after\n\nsecond\n").arg(url),
+                QString());
+    QCoreApplication::processEvents();
+    auto *doc = page->document();
+    const QTextCursor linkHit = doc->find(QStringLiteral("example"));
+    QVERIFY(!linkHit.isNull());
+    QTextCursor linkMid(doc);
+    linkMid.setPosition(linkHit.selectionStart() + 1);
+    const QPoint linkPoint = page->cursorRect(linkMid).center();
+    QCOMPARE(page->anchorAt(linkPoint), url);
+
+    // Ctrl pressed only before releasing an ordinary click/drag must not
+    // open the link.
+    QTest::mousePress(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      linkPoint);
+    QTest::mouseMove(page->viewport(), linkPoint + QPoint(8, 0));
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton,
+                        Qt::ControlModifier, linkPoint);
+    QCoreApplication::processEvents();
+    QVERIFY(opened.isEmpty());
+
+    // A paired Ctrl press without Ctrl on release does not follow either.
+    QTest::mousePress(page->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                      linkPoint);
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        linkPoint);
+    QCoreApplication::processEvents();
+    QVERIFY(opened.isEmpty());
+
+    QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                      linkPoint);
+    QCoreApplication::processEvents();
+    QCOMPARE(opened, QStringList{url});
+
+    // Source mode uses the same paired press/release rule.
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    auto *source = editor.findChild<QMarkdownTextEdit *>();
+    QVERIFY(source);
+    QTextCursor srcHit = source->document()->find(QStringLiteral("example"));
+    QVERIFY(!srcHit.isNull());
+    QTextCursor srcMid(source->document());
+    srcMid.setPosition(srcHit.selectionStart() + 1);
+    const QPoint sourcePoint = source->cursorRect(srcMid).center();
+    QTest::mousePress(source->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      sourcePoint);
+    QTest::mouseRelease(source->viewport(), Qt::LeftButton,
+                        Qt::ControlModifier, sourcePoint);
+    QCoreApplication::processEvents();
+    QCOMPARE(opened.size(), 1);
+    QTest::mouseClick(source->viewport(), Qt::LeftButton,
+                      Qt::ControlModifier, sourcePoint);
+    QCoreApplication::processEvents();
+    QCOMPARE(opened, QStringList({url, url}));
+  }
+
+  void formatPainterAppliesAfterSelectionAndStaysLocked() {
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    editor.load(QStringLiteral("source\n\nplain body text\n"), QString());
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page->document();
+    QAction *painterAction = findEditorAction(editor, QStringLiteral("格式刷"));
+    QVERIFY(painterAction);
+    QVERIFY(painterAction->isCheckable());
+
+    const QTextCursor sourceHit = doc->find(QStringLiteral("source"));
+    QVERIFY(!sourceHit.isNull());
+    page->setTextCursor(sourceHit);
+    QTextCharFormat style;
+    style.setFontWeight(QFont::Bold);
+    style.setForeground(QColor(QStringLiteral("#112233")));
+    style.setBackground(QColor(QStringLiteral("#ffee00")));
+    page->mergeCurrentCharFormat(style);
+    QTextCursor caret(doc);
+    caret.setPosition(sourceHit.selectionStart() + 1);
+    page->setTextCursor(caret);
+    QCoreApplication::processEvents();
+
+    painterAction->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(painterAction->isChecked());
+
+    // A release without any selected text must not paint or consume the
+    // single-use painter.
+    const QTextCursor bodyHit = doc->find(QStringLiteral("body"));
+    QVERIFY(!bodyHit.isNull());
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        page->cursorRect(bodyHit).center());
+    QCoreApplication::processEvents();
+    QVERIFY(painterAction->isChecked());
+    QVERIFY(doc->find(QStringLiteral("body")).charFormat().fontWeight() <
+            QFont::Bold);
+
+    auto paintWord = [&](const QString &word) {
+      const QTextCursor hit = doc->find(word);
+      QVERIFY(!hit.isNull());
+      page->setTextCursor(hit);
+      QCoreApplication::processEvents();
+      QTest::mouseRelease(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          page->cursorRect(hit).center());
+      QCoreApplication::processEvents();
+      QCoreApplication::processEvents();
+    };
+    paintWord(QStringLiteral("body"));
+    const auto painted = doc->find(QStringLiteral("body")).charFormat();
+    QVERIFY(painted.fontWeight() >= QFont::Bold);
+    QCOMPARE(painted.foreground().color(), QColor(QStringLiteral("#112233")));
+    QCOMPARE(painted.background().color(), QColor(QStringLiteral("#ffee00")));
+    QVERIFY(!painterAction->isChecked());
+    page->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->find(QStringLiteral("body")).charFormat().fontWeight() <
+            QFont::Bold);
+
+    // Double-click starts a locked painter that survives a view switch.
+    page->setTextCursor(caret);
+    QCoreApplication::processEvents();
+    FormatPainterButton *button = nullptr;
+    for (QToolBar *bar : editor.toolbars()) {
+      for (auto *candidate : bar->findChildren<QToolButton *>()) {
+        auto *painterButton = dynamic_cast<FormatPainterButton *>(candidate);
+        if (painterButton) {
+          button = painterButton;
+          break;
+        }
+      }
+      if (button)
+        break;
+    }
+    QVERIFY(button);
+    QTest::mouseDClick(button, Qt::LeftButton, Qt::NoModifier,
+                       button->rect().center());
+    QCoreApplication::processEvents();
+    QVERIFY(painterAction->isChecked());
+    QVERIFY(painterAction->toolTip().contains(QStringLiteral("持续模式")));
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QVERIFY(painterAction->isChecked());
+    QVERIFY(painterAction->toolTip().contains(QStringLiteral("持续模式")));
+    paintWord(QStringLiteral("text"));
+    QVERIFY(doc->find(QStringLiteral("text")).charFormat().fontWeight() >=
+            QFont::Bold);
+    QVERIFY(painterAction->isChecked());
+    painterAction->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!painterAction->isChecked());
+  }
+
+  void inlineCodeExitActionClearsWholeDerivedSpan() {
+    // Localized from upstream tests/probes/inline-exit-probe.cpp:
+    // derived CJK spacing splits an inline code span into fragments;
+    // exiting at any fragment must convert the whole contiguous span.
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    QAction *exit = findEditorAction(editor, QStringLiteral("退出行内代码"));
+    QVERIFY(exit);
+
+    editor.load(QStringLiteral("`abc中文def`"), QString());
+    QCoreApplication::processEvents();
+    page->applyMonoSpacing();
+    const int zhong = doc->toPlainText().indexOf(QStringLiteral("中"));
+    QVERIFY(zhong > 0);
+    if (!charFormatAt(doc, zhong).hasProperty(MonoMeta::CjkSpacing))
+      QSKIP("no measurable fixed-pitch font for CJK mono spacing");
+
+    QTextCursor cursor(doc);
+    cursor.setPosition(zhong);
+    page->setTextCursor(cursor);
+    QCoreApplication::processEvents();
+    QVERIFY(exit->isEnabled());
+    exit->trigger();
+    QCoreApplication::processEvents();
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        QVERIFY(!it.fragment().charFormat().fontFixedPitch());
+    QCOMPARE(page->toPlainText(), QStringLiteral("abc中文def"));
+    QVERIFY(!exit->isEnabled());
+    QVERIFY(!Markdown::write(doc).contains(QLatin1Char('`')));
+
+    page->undo();
+    QCoreApplication::processEvents();
+    page->applyMonoSpacing();
+    QVERIFY(charFormatAt(doc, zhong).fontFixedPitch());
+    QVERIFY(Markdown::write(doc).contains(QStringLiteral("`abc中文def`")));
+    page->redo();
+    QCoreApplication::processEvents();
+
+    QInputMethodEvent ime;
+    ime.setCommitString(QStringLiteral("正文"));
+    QApplication::sendEvent(page, &ime);
+    QTest::keyClicks(page, QStringLiteral("body"));
+    QCoreApplication::processEvents();
+    const auto typed = doc->find(QStringLiteral("正文body"));
+    QVERIFY(!typed.isNull());
+    QVERIFY(!typed.charFormat().fontFixedPitch());
+    QVERIFY(!typed.charFormat().hasProperty(MonoMeta::CjkSpacing));
+    QVERIFY(!typed.charFormat().hasProperty(InlineMeta::FamilySet));
+  }
+
+  void inlineCodeExitAndTogglePathsKeepTypingPlain() {
+    // Localized from inline-exit-probe applicable local paths: action at
+    // span start/selection, toggle off/on, backspace removal, and
+    // independent spans in the same paragraph.
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.show();
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    QAction *exit = findEditorAction(editor, QStringLiteral("退出行内代码"));
+    QAction *toggle = findEditorAction(editor, QStringLiteral("行内代码"));
+    QVERIFY(exit && toggle);
+    auto load = [&](const QString &source) {
+      editor.load(source, QString());
+      QCoreApplication::processEvents();
+    };
+    auto place = [&](int pos) {
+      QTextCursor c(doc);
+      c.setPosition(pos);
+      page->setTextCursor(c);
+      QCoreApplication::processEvents();
+    };
+    auto typedStaysPlain = [&](const QString &expected) {
+      QInputMethodEvent ime;
+      ime.setCommitString(QStringLiteral("正文"));
+      QApplication::sendEvent(page, &ime);
+      QTest::keyClicks(page, QStringLiteral("body"));
+      QCoreApplication::processEvents();
+      const auto typed = doc->find(expected);
+      return !typed.isNull() && !typed.charFormat().fontFixedPitch() &&
+             !typed.charFormat().hasProperty(MonoMeta::CjkSpacing);
+    };
+
+    load(QStringLiteral("`abc`"));
+    page->selectAll();
+    QCoreApplication::processEvents();
+    QVERIFY(exit->isEnabled());
+    exit->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!charFormatAt(doc, 0).fontFixedPitch());
+    QVERIFY(typedStaysPlain(QStringLiteral("正文body")));
+
+    load(QStringLiteral("`abc`"));
+    place(3);
+    toggle->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!charFormatAt(doc, 0).fontFixedPitch());
+    toggle->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(page->textCursor().charFormat().fontFixedPitch());
+
+    load(QStringLiteral("`abc`"));
+    place(3);
+    for (int i = 0; i < 3; ++i)
+      QTest::keyClick(page, Qt::Key_Backspace);
+    QCoreApplication::processEvents();
+    QVERIFY(typedStaysPlain(QStringLiteral("正文body")));
+
+    load(QStringLiteral("`a` x `b`"));
+    place(1);
+    QVERIFY(exit->isEnabled());
+    exit->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!charFormatAt(doc, 0).fontFixedPitch());
+    QVERIFY(charFormatAt(doc, 4).fontFixedPitch());
+
+    load(QStringLiteral("x `abc` y"));
+    place(2);
+    QVERIFY2(exit->isEnabled(), "exit action must be available at span start");
+  }
+
+  void clipboardRichRoundTripUndoCutAndPlainCopy() {
+    // Localized from upstream tests/probes/markdown-clipboard-probe.cpp:
+    // rich copy carries HTML and native data, paste round-trips as one
+    // undo step, cut/paste stays rich inside a paragraph, and plain
+    // copy provides text only.
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    editor.load(QStringLiteral(
+                    "# 标题\n\n**粗体** *斜体* ~~删除~~ `inline` "
+                    "[Link](https://example.org)\n\n1. First\n2. Second\n\n"
+                    "| A | B |\n|---|---|\n| C | D |\n"),
+                QString());
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page->document();
+    page->selectAll();
+    page->copyRich();
+    QCoreApplication::processEvents();
+    const QMimeData *mime = QApplication::clipboard()->mimeData();
+    QVERIFY(mime);
+    QVERIFY(mime->hasText());
+    QVERIFY(mime->hasHtml());
+    QVERIFY(mime->hasFormat(QStringLiteral("application/x-guidance-rich")));
+    QVERIFY(mime->text().contains(QStringLiteral("粗体")));
+
+    editor.load(QString(), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    page->pasteRich();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->find(QStringLiteral("标题")).blockFormat().headingLevel(), 1);
+    QVERIFY(doc->find(QStringLiteral("粗体")).charFormat().fontWeight() >=
+            QFont::Bold);
+    QVERIFY(doc->find(QStringLiteral("斜体")).charFormat().fontItalic());
+    QVERIFY(doc->find(QStringLiteral("inline")).charFormat().fontFixedPitch());
+    QVERIFY(doc->find(QStringLiteral("Link")).charFormat().isAnchor());
+    QVERIFY(doc->find(QStringLiteral("First")).currentList());
+    QCOMPARE(doc->find(QStringLiteral("First"))
+                 .currentList()
+                 ->format()
+                 .style(),
+             QTextListFormat::ListDecimal);
+    QVERIFY(!Markdown::tables(doc).isEmpty());
+    page->undo();
+    QCoreApplication::processEvents();
+    QVERIFY2(doc->isEmpty(), "one undo removes the whole rich paste");
+    page->redo();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->find(QStringLiteral("粗体")).charFormat().fontWeight() >=
+            QFont::Bold);
+
+    // Cut rich text and paste it inside an existing paragraph.
+    editor.load(QStringLiteral("**bold**"), QString());
+    QCoreApplication::processEvents();
+    page->setFocus();
+    page->selectAll();
+    QTest::keyClick(page, Qt::Key_X, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QVERIFY(page->document()->isEmpty());
+    editor.load(QStringLiteral("prefix "), QString());
+    QCoreApplication::processEvents();
+    page->moveCursor(QTextCursor::End);
+    QTest::keyClick(page, Qt::Key_V, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QVERIFY(page->toPlainText().contains(QStringLiteral("prefix")));
+    QVERIFY(page->toPlainText().contains(QStringLiteral("bold")));
+    QVERIFY(doc->find(QStringLiteral("bold")).charFormat().fontWeight() >=
+            QFont::Bold);
+
+    // Plain copy publishes text only.
+    page->selectAll();
+    page->copyPlain();
+    QCoreApplication::processEvents();
+    const QMimeData *plain = QApplication::clipboard()->mimeData();
+    QVERIFY(plain);
+    QVERIFY(plain->hasText());
+    QVERIFY(!plain->hasHtml());
+    QVERIFY(!plain->hasFormat(QStringLiteral("application/x-guidance-rich")));
+  }
+
+  void fontOptionsDialogKeepsUndoHistory() {
+    ZoomPrefsGuard zoomGuard;
+    MarkerPrefsGuard markerGuard;
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("alpha"), QString());
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTextCursor edit(doc);
+    edit.movePosition(QTextCursor::End);
+    edit.insertText(QStringLiteral("R"));
+    editor.setActiveCursor(edit);
+    QCoreApplication::processEvents();
+    QVERIFY(doc->availableUndoSteps() > 0);
+
+    QAction *fontOptions = findEditorAction(editor, QStringLiteral("字体和字号"));
+    QVERIFY(fontOptions);
+    scheduleAcceptNextDialog();
+    fontOptions->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY2(doc->isUndoAvailable(),
+             "refreshing derived script fonts must keep user undo history");
+    doc->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(!doc->toPlainText().endsWith(QStringLiteral("R")));
+  }
+
+  void defaultFormattingRoundTripsAndZoomPaste() {
+    // Localized from upstream tests/probes/default-css-probe.cpp
+    // (local subset): typed defaults and rich round trips stay free of
+    // CSS/HTML spans, and explicit sizes pasted across zoom levels keep
+    // their logical base while displaying at the destination zoom.
+    ZoomPrefsGuard zoomGuard;
+    MarkerPrefsGuard markerGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    QTextDocument *doc = page->document();
+
+    editor.load(QString(), QString());
+    page->setFocus();
+    page->insertPlainText(QStringLiteral("Hello 中文测试 123"));
+    QCoreApplication::processEvents();
+    const QString typed = Markdown::write(doc);
+    QVERIFY(typed.contains(QStringLiteral("Hello 中文测试 123")));
+    QVERIFY(!typed.contains(QStringLiteral("style=")));
+    QVERIFY(!typed.contains(QStringLiteral("<span")));
+    QVERIFY(!typed.contains(QStringLiteral("<p ")));
+
+    editor.load(QStringLiteral("# 标题\n\n正文 **粗体** 和 *斜体* 以及 `code`\n\n"
+                               "1. 第一项\n2. 第二项\n\n"
+                               "| A | B |\n|---|---|\n| 1 | 2 |\n"),
+                QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    const QString rich = RichDocument::write(doc);
+    QVERIFY(!rich.isEmpty());
+    const QString markdown = Markdown::write(doc);
+    QVERIFY(markdown.contains(QStringLiteral("标题")));
+    QVERIFY(markdown.contains(QStringLiteral("**粗体**")));
+    QVERIFY(markdown.contains(QStringLiteral("*斜体*")));
+    QVERIFY(markdown.contains(QStringLiteral("`code`")));
+    QVERIFY(markdown.contains(
+        QStringLiteral("正文 **粗体** 和 *斜体* 以及 `code`")));
+    QVERIFY(!markdown.contains(QStringLiteral("font-family:")));
+    editor.load(markdown, rich);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QCOMPARE(doc->find(QStringLiteral("标题")).blockFormat().headingLevel(), 1);
+    QVERIFY(doc->find(QStringLiteral("粗体")).charFormat().fontWeight() >=
+            QFont::Bold);
+    QVERIFY(doc->find(QStringLiteral("斜体")).charFormat().fontItalic());
+    QVERIFY(doc->find(QStringLiteral("code")).charFormat().fontFixedPitch());
+    const QString reloaded = Markdown::write(doc);
+    QVERIFY(reloaded.contains(QStringLiteral("**粗体**")));
+    QVERIFY(reloaded.contains(QStringLiteral("*斜体*")));
+    QVERIFY(!reloaded.contains(QStringLiteral("font-family:")));
+
+    editor.load(QStringLiteral("Sized normal text"), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    const QTextCursor sizedHit = doc->find(QStringLiteral("Sized"));
+    QVERIFY(!sizedHit.isNull());
+    QTextCursor explicitSize(doc);
+    explicitSize.setPosition(sizedHit.selectionStart());
+    explicitSize.setPosition(sizedHit.selectionEnd(), QTextCursor::KeepAnchor);
+    QTextCharFormat large;
+    large.setFontPointSize(24);
+    explicitSize.setCharFormat(large);
+    QCoreApplication::processEvents();
+    page->selectAll();
+    page->copyRich();
+    QCoreApplication::processEvents();
+
+    QAction *grow = findEditorAction(editor, QStringLiteral("放大"));
+    QAction *reset = findEditorAction(editor, QStringLiteral("恢复默认大小"));
+    QVERIFY(grow && reset);
+    grow->trigger();
+    grow->trigger();
+    QCoreApplication::processEvents();
+    const double zoomFactor = ZoomMeta::factor(doc);
+    QVERIFY(zoomFactor > 1.0);
+    editor.load(QString(), QString());
+    QCoreApplication::processEvents();
+    page->pasteRich();
+    QCoreApplication::processEvents();
+    doc = page->document();
+    const QTextCursor pastedSize = doc->find(QStringLiteral("Sized"));
+    QVERIFY(!pastedSize.isNull());
+    QVERIFY(qAbs(ZoomMeta::basePointSize(pastedSize.charFormat()) - 24.0) <
+            0.1);
+    QVERIFY(qAbs(pastedSize.charFormat().fontPointSize() -
+                 24.0 * zoomFactor) < 0.1);
+    const QTextCursor pastedNormal = doc->find(QStringLiteral("normal"));
+    QVERIFY(!pastedNormal.isNull());
+    QVERIFY(!pastedNormal.charFormat().hasProperty(
+        QTextFormat::FontPointSize));
+    page->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->isEmpty());
+    reset->trigger();
+  }
+
+  void headingSizeFollowsDefaultFontChange() {
+    ZoomPrefsGuard zoomGuard;
+    MarkerPrefsGuard markerGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("# One\n\n正文\n"), QString());
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const int headingPos = doc->begin().position();
+    QVERIFY(qAbs(charFormatAt(doc, headingPos).fontPointSize() - 24.0) < 0.1);
+
+    QAction *fontOptions = findEditorAction(editor, QStringLiteral("字体和字号"));
+    QVERIFY(fontOptions);
+    QTimer timer;
+    timer.setInterval(5);
+    bool changed = false;
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog)
+        return;
+      auto *points = dialog->findChild<QDoubleSpinBox *>();
+      if (!points)
+        return;
+      changed = true;
+      points->setValue(15.0);
+      timer.stop();
+      dialog->accept();
+    });
+    timer.start();
+    fontOptions->trigger();
+    QVERIFY(changed);
+    QCoreApplication::processEvents();
+    doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 15.0) < 0.1);
+    const auto headingFormat = charFormatAt(doc, doc->begin().position());
+    QVERIFY2(qAbs(headingFormat.fontPointSize() - 30.0) < 0.1,
+             qPrintable(QString::number(headingFormat.fontPointSize())));
+    QVERIFY(qAbs(ZoomMeta::basePointSize(headingFormat) - 30.0) < 0.1);
+    const QString markdown = Markdown::write(doc);
+    QVERIFY2(markdown.contains(QStringLiteral("font-size:30pt")),
+             qPrintable(markdown));
+    QVERIFY(!markdown.contains(QStringLiteral("font-size:24pt")));
   }
 
 };

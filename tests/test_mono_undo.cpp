@@ -1611,6 +1611,130 @@ private slots:
              QStringLiteral("中a12") + QStringLiteral("中"));
   }
 
+  void editorViewSwitchPreservesUndoHistory() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("alpha\n\nbeta\n"), QString());
+    QCoreApplication::processEvents();
+    auto *rich = richDocumentOf(editor);
+    QVERIFY(rich);
+    {
+      QTextCursor edit(rich);
+      edit.movePosition(QTextCursor::End);
+      edit.insertText(QStringLiteral("R"));
+      editor.setActiveCursor(edit);
+    }
+    QCoreApplication::processEvents();
+    QVERIFY(rich->availableUndoSteps() > 0);
+
+    // A visit to the source view and back must not re-import the rich
+    // document or wipe its undo history.
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QCOMPARE(editor.activeDocument(), rich);
+    QVERIFY2(rich->availableUndoSteps() > 0, "rich history lost on view round trip");
+    QVERIFY(rich->toPlainText().endsWith(QStringLiteral("R")));
+    rich->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(!rich->toPlainText().endsWith(QStringLiteral("R")));
+    rich->redo();
+    QCoreApplication::processEvents();
+    QVERIFY(rich->toPlainText().endsWith(QStringLiteral("R")));
+
+    // Editing/undoing in source mode survives rich/source round trips.
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    auto *source = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(source);
+    auto *sourceDoc = source->document();
+    QVERIFY(sourceDoc->toPlainText().contains(QStringLiteral("R")));
+    {
+      QTextCursor edit(sourceDoc);
+      edit.movePosition(QTextCursor::End);
+      edit.insertText(QStringLiteral("S"));
+      editor.setActiveCursor(edit);
+    }
+    QCoreApplication::processEvents();
+    QVERIFY(sourceDoc->availableUndoSteps() > 0);
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    QVERIFY2(sourceDoc->availableUndoSteps() > 0, "source history lost on view round trip");
+    QVERIFY(sourceDoc->toPlainText().endsWith(QStringLiteral("S")));
+    sourceDoc->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(!sourceDoc->toPlainText().endsWith(QStringLiteral("S")));
+
+    // Loading another entry starts with no undo history.
+    editor.load(QStringLiteral("other"), QString());
+    QCoreApplication::processEvents();
+    QVERIFY(!richDocumentOf(editor)->isUndoAvailable());
+    QVERIFY(!sourceDocumentOf(editor)->isUndoAvailable());
+  }
+
+  void richPasteOverRangeUndoesAtomically() {
+    Editor editor;
+    editor.edited = [](const QString &, const QString &) {};
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("head\n\none **bold**\ntwo\nthree\n\nend"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    const QString beforeText = page->toPlainText();
+    const QString beforeMarkdown = Markdown::write(doc);
+    const QTextCursor boldHit = doc->find(QStringLiteral("bold"));
+    QVERIFY(!boldHit.isNull());
+    QVERIFY(boldHit.charFormat().fontWeight() >= QFont::Bold);
+    QTextCursor selection(doc);
+    selection.setPosition(doc->find(QStringLiteral("one")).selectionStart());
+    selection.setPosition(doc->find(QStringLiteral("three")).selectionEnd(),
+                          QTextCursor::KeepAnchor);
+    page->setTextCursor(selection);
+    QApplication::clipboard()->setText(QStringLiteral("甲\n乙\n丙\n丁"));
+    QTest::keyClick(page, Qt::Key_V, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    const QString pastedText = page->toPlainText();
+    QVERIFY(pastedText.contains(QStringLiteral("甲")));
+    QVERIFY(pastedText.contains(QStringLiteral("丁")));
+
+    // The whole multi-paragraph paste is one undo step restoring the
+    // original document and its emphasis; redo replays the paste.
+    page->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(page->toPlainText(), beforeText);
+    QCOMPARE(Markdown::write(doc), beforeMarkdown);
+    QVERIFY(doc->find(QStringLiteral("bold")).charFormat().fontWeight() >=
+            QFont::Bold);
+    page->redo();
+    QCoreApplication::processEvents();
+    QVERIFY(page->toPlainText().contains(QStringLiteral("甲")));
+
+    // A new edit after undo invalidates the redo tail.
+    page->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->isRedoAvailable());
+    QTextCursor edit(doc);
+    edit.movePosition(QTextCursor::End);
+    edit.insertText(QStringLiteral("Z"));
+    QVERIFY(!doc->isRedoAvailable());
+  }
+
 };
 
 QObject *createMonoUndoTests() { return new MonoUndoTests; }
