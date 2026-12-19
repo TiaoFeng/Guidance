@@ -1662,6 +1662,49 @@ private slots:
     QCOMPARE(restored.lineHeight(), 155.0);
   }
 
+  void markdownImageDimensionsUseSharedStoredBound() {
+    QTextDocument doc;
+    Markdown::read(
+        &doc,
+        QStringLiteral("![x|12000x4000](assets/ok.png)\n\n"
+                       "![y|16000x16000](assets/ok.png)\n\n"
+                       "![z|16384x3000](assets/ok.png)\n\n"
+                       "![w|99999x10](assets/ok.png)\n"));
+    QList<QTextImageFormat> images;
+    for (auto b = doc.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        if (it.fragment().charFormat().isImageFormat())
+          images << it.fragment().charFormat().toImageFormat();
+    QCOMPARE(images.size(), 4);
+    QCOMPARE(images.at(0).width(), 12000.0);
+    QCOMPARE(images.at(0).height(), 4000.0);
+    QCOMPARE(images.at(0).stringProperty(QTextFormat::ImageAltText),
+             QStringLiteral("x"));
+    // Shared dimension and pixel-product bound: 16000x16000 exceeds
+    // 50 MP and falls back to the natural size (dimensions cleared).
+    QCOMPARE(images.at(1).width(), 0.0);
+    QCOMPARE(images.at(1).height(), 0.0);
+    QCOMPARE(images.at(1).stringProperty(QTextFormat::ImageAltText),
+             QStringLiteral("y"));
+    QCOMPARE(images.at(2).width(), 16384.0);
+    QCOMPARE(images.at(2).height(), 3000.0);
+    QCOMPARE(images.at(3).width(), 16384.0);
+    QCOMPARE(images.at(3).height(), 10.0);
+
+    QTextDocument roundTrip;
+    Markdown::read(&roundTrip, Markdown::write(&doc));
+    QList<QTextImageFormat> reread;
+    for (auto b = roundTrip.begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        if (it.fragment().charFormat().isImageFormat())
+          reread << it.fragment().charFormat().toImageFormat();
+    QCOMPARE(reread.size(), 4);
+    QCOMPARE(reread.at(0).width(), 12000.0);
+    QCOMPARE(reread.at(0).height(), 4000.0);
+    QCOMPARE(reread.at(2).width(), 16384.0);
+    QCOMPARE(reread.at(2).height(), 3000.0);
+  }
+
 };
 
 QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }
