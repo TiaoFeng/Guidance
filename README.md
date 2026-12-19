@@ -24,7 +24,7 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。所有�
 - **Windows**：下载便携版 ZIP，解压后运行 `Guidance.exe`。
 - **Linux**：下载 AppImage 并赋予执行权限后运行（`chmod +x Guidance-*.AppImage`），或解压 `tar.gz` 后运行其中的 `AppRun`。
 
-当前发布包未签名，Windows 可能显示 SmartScreen 提示，AppImage 也未附带 GPG 签名。发布包内的 `licenses/` 目录包含 `LICENSE`、`THIRD-PARTY-NOTICES.md`、本地第三方许可文件与 Qt 6.10.3 SBOM；AppImage 中的许可文件位于 `usr/share/doc/guidance/licenses/`（可用 `--appimage-extract` 查看）。也可以从源码构建，步骤见[构建与运行](#构建与运行)与 `docs/development.md`。
+当前发布包未签名，Windows 可能显示 SmartScreen 提示，AppImage 也未附带 GPG 签名。发布包内的 `licenses/` 目录包含 `LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、本地第三方许可文件与 Qt 6.10.3 SBOM；AppImage 中的许可文件位于 `usr/share/doc/guidance/licenses/`（可用 `--appimage-extract` 查看）。也可以从源码构建，步骤见[构建与运行](#构建与运行)与 `docs/development.md`。
 
 ## 常用快捷键
 
@@ -113,18 +113,19 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 ├── resources.qrc                 # Qt 资源清单
 ├── CMakeLists.txt
 ├── LICENSE
+├── NOTICE
 ├── THIRD-PARTY-NOTICES.md
 └── README.md
 ```
 
 ## 许可证
 
-本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance) 的 `4da01768bf`（Initial commit）演进而来，上游无许可证；本项目使用 [BSD 3-Clause License](LICENSE)。第三方组件遵循各自许可证，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance) 的 `4da01768bf`（Initial commit）演进而来；上游自提交 `120ef3c` 起采用 [MIT License](https://github.com/serial2007/Guidance/blob/120ef3c62429fbc9a9e27c3df8f95dfbe22ce03b/LICENSE)。本项目原创部分采用 [BSD 3-Clause License](LICENSE)，基于上游代码的衍生部分保留上游 MIT 版权与许可声明，详见 [`NOTICE`](NOTICE) 与 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 ## 声明与鸣谢
 
 - 项目完全由 AI 构建；
-- 本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance)；
+- 本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance)（MIT License，Copyright (c) 2026 Guidance contributors）；
 - 使用 [Qt 6](https://www.qt.io/) 开源版（LGPL-3.0）；
 - 源码高亮与编辑器组件来自 [qmarkdowntextedit](https://github.com/pbek/qmarkdowntextedit)（MIT）；
 - 图标来自 KDE 的 [Breeze](https://invent.kde.org/frameworks/breeze-icons) 与 [Oxygen](https://github.com/KDE/oxygen-icons) 图标主题（LGPL-3.0-or-later）；

@@ -8,6 +8,14 @@
 ## 当前分叉状态
 
 - 共同祖先为 `4da0176`（Initial commit），双方此后无共同提交。
+- 许可：上游于提交 `120ef3c`（2026-12-19，`License Guidance under MIT and
+  document upstream component and icon licenses`）添加 MIT `LICENSE`，
+  版权行为 `Copyright (c) 2026 Guidance contributors`，并在 README 写明
+  Guidance 原创代码与文档采用 MIT。本仓库所基于的 `4da01768bf` 属于该仓库
+  历史，上游 MIT 版权与许可声明保留在根目录 `NOTICE` 与
+  `THIRD-PARTY-NOTICES.md`（发布包同步携带）；本地新增代码与文档按
+  BSD-3-Clause 发布（见 `LICENSE`）。后续移植上游提交时须保留 MIT 归属并
+  同步更新上述声明文件。
 - 结构：本地源码整理为 `src/{app,core,storage,ui}`
   与 `guidance_core` 库分层；上游仍以根目录头文件/源文件组织，
   并保留自己的 `mdstore`/`entryarchive`/`imagefiles` 存储实现。
