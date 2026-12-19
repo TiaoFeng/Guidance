@@ -5109,6 +5109,37 @@ private slots:
     QVERIFY(!plain->hasFormat(QStringLiteral("application/x-guidance-rich")));
   }
 
+  void fontOptionsDialogKeepsUndoHistory() {
+    ZoomPrefsGuard zoomGuard;
+    MarkerPrefsGuard markerGuard;
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("alpha"), QString());
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTextCursor edit(doc);
+    edit.movePosition(QTextCursor::End);
+    edit.insertText(QStringLiteral("R"));
+    editor.setActiveCursor(edit);
+    QCoreApplication::processEvents();
+    QVERIFY(doc->availableUndoSteps() > 0);
+
+    QAction *fontOptions = findEditorAction(editor, QStringLiteral("字体和字号"));
+    QVERIFY(fontOptions);
+    scheduleAcceptNextDialog();
+    fontOptions->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY2(doc->isUndoAvailable(),
+             "refreshing derived script fonts must keep user undo history");
+    doc->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(!doc->toPlainText().endsWith(QStringLiteral("R")));
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }

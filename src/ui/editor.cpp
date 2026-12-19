@@ -639,15 +639,19 @@ void Editor::applyDefaultScriptFonts() {
       return;
     }
     applyingScriptFonts = true;
-    QTextCursor edit(doc);
-    edit.beginEditBlock();
-    for (const auto &change : changes) {
-      edit.setPosition(change.from);
-      edit.setPosition(change.to, QTextCursor::KeepAnchor);
-      edit.setCharFormat(change.format);
-    }
-    edit.endEditBlock();
-    doc->clearUndoRedoStacks();
+    // Script-font assignment is derived from preferences: do not record
+    // undo commands or clear the user's existing history when fonts are
+    // refreshed from the font options dialog.
+    applyWithoutUndo(doc, [&] {
+      QTextCursor edit(doc);
+      edit.beginEditBlock();
+      for (const auto &change : changes) {
+        edit.setPosition(change.from);
+        edit.setPosition(change.to, QTextCursor::KeepAnchor);
+        edit.setCharFormat(change.format);
+      }
+      edit.endEditBlock();
+    });
     appliedDefaultQueue = primary;
     appliedEnglishOverride = english;
     applyingScriptFonts = false;
