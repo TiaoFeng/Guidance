@@ -5140,6 +5140,109 @@ private slots:
     QVERIFY(!doc->toPlainText().endsWith(QStringLiteral("R")));
   }
 
+  void defaultFormattingRoundTripsAndZoomPaste() {
+    // Localized from upstream tests/probes/default-css-probe.cpp
+    // (local subset): typed defaults and rich round trips stay free of
+    // CSS/HTML spans, and explicit sizes pasted across zoom levels keep
+    // their logical base while displaying at the destination zoom.
+    ZoomPrefsGuard zoomGuard;
+    MarkerPrefsGuard markerGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    QTextDocument *doc = page->document();
+
+    editor.load(QString(), QString());
+    page->setFocus();
+    page->insertPlainText(QStringLiteral("Hello 中文测试 123"));
+    QCoreApplication::processEvents();
+    const QString typed = Markdown::write(doc);
+    QVERIFY(typed.contains(QStringLiteral("Hello 中文测试 123")));
+    QVERIFY(!typed.contains(QStringLiteral("style=")));
+    QVERIFY(!typed.contains(QStringLiteral("<span")));
+    QVERIFY(!typed.contains(QStringLiteral("<p ")));
+
+    editor.load(QStringLiteral("# 标题\n\n正文 **粗体** 和 *斜体* 以及 `code`\n\n"
+                               "1. 第一项\n2. 第二项\n\n"
+                               "| A | B |\n|---|---|\n| 1 | 2 |\n"),
+                QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    const QString rich = RichDocument::write(doc);
+    QVERIFY(!rich.isEmpty());
+    const QString markdown = Markdown::write(doc);
+    QVERIFY(markdown.contains(QStringLiteral("标题")));
+    QVERIFY(markdown.contains(QStringLiteral("**粗体**")));
+    QVERIFY(markdown.contains(QStringLiteral("*斜体*")));
+    QVERIFY(markdown.contains(QStringLiteral("`code`")));
+    QVERIFY(markdown.contains(
+        QStringLiteral("正文 **粗体** 和 *斜体* 以及 `code`")));
+    QVERIFY(!markdown.contains(QStringLiteral("font-family:")));
+    editor.load(markdown, rich);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QCOMPARE(doc->find(QStringLiteral("标题")).blockFormat().headingLevel(), 1);
+    QVERIFY(doc->find(QStringLiteral("粗体")).charFormat().fontWeight() >=
+            QFont::Bold);
+    QVERIFY(doc->find(QStringLiteral("斜体")).charFormat().fontItalic());
+    QVERIFY(doc->find(QStringLiteral("code")).charFormat().fontFixedPitch());
+    const QString reloaded = Markdown::write(doc);
+    QVERIFY(reloaded.contains(QStringLiteral("**粗体**")));
+    QVERIFY(reloaded.contains(QStringLiteral("*斜体*")));
+    QVERIFY(!reloaded.contains(QStringLiteral("font-family:")));
+
+    editor.load(QStringLiteral("Sized normal text"), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    const QTextCursor sizedHit = doc->find(QStringLiteral("Sized"));
+    QVERIFY(!sizedHit.isNull());
+    QTextCursor explicitSize(doc);
+    explicitSize.setPosition(sizedHit.selectionStart());
+    explicitSize.setPosition(sizedHit.selectionEnd(), QTextCursor::KeepAnchor);
+    QTextCharFormat large;
+    large.setFontPointSize(24);
+    explicitSize.setCharFormat(large);
+    QCoreApplication::processEvents();
+    page->selectAll();
+    page->copyRich();
+    QCoreApplication::processEvents();
+
+    QAction *grow = findEditorAction(editor, QStringLiteral("放大"));
+    QAction *reset = findEditorAction(editor, QStringLiteral("恢复默认大小"));
+    QVERIFY(grow && reset);
+    grow->trigger();
+    grow->trigger();
+    QCoreApplication::processEvents();
+    const double zoomFactor = ZoomMeta::factor(doc);
+    QVERIFY(zoomFactor > 1.0);
+    editor.load(QString(), QString());
+    QCoreApplication::processEvents();
+    page->pasteRich();
+    QCoreApplication::processEvents();
+    doc = page->document();
+    const QTextCursor pastedSize = doc->find(QStringLiteral("Sized"));
+    QVERIFY(!pastedSize.isNull());
+    QVERIFY(qAbs(ZoomMeta::basePointSize(pastedSize.charFormat()) - 24.0) <
+            0.1);
+    QVERIFY(qAbs(pastedSize.charFormat().fontPointSize() -
+                 24.0 * zoomFactor) < 0.1);
+    const QTextCursor pastedNormal = doc->find(QStringLiteral("normal"));
+    QVERIFY(!pastedNormal.isNull());
+    QVERIFY(!pastedNormal.charFormat().hasProperty(
+        QTextFormat::FontPointSize));
+    page->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->isEmpty());
+    reset->trigger();
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }
