@@ -2,20 +2,49 @@
 #include <QCursor>
 #include <QHash>
 #include <QList>
+#include <QPair>
 #include <QPoint>
+#include <QPointF>
 #include <QRect>
 #include <QSet>
+#include <QSizeF>
 #include <QTextBlock>
+#include <QTextBlockFormat>
+#include <QTextCharFormat>
 #include <QTextEdit>
+#include <QTextImageFormat>
 
 class WritingPage : public QTextEdit {
-  enum DragMode { None, ImageResize, TableResize };
+  enum DragMode { None, ImageResize, ImageMove, TableResize };
   DragMode dragMode = None;
   int selectedImage = -1;
   int dragImagePos = -1;
   int dragHandle = 0;
   QPoint dragStartPos;
   QRect dragStartRect;
+  // Image drag state:
+  // - imageMoveCandidate is armed by a left press on an image body and
+  //   only becomes ImageMove after the drag threshold is crossed, so a
+  //   plain click still just selects the image.
+  // - imageDropPos is the insertion position after the source image is
+  //   removed; imageDropIndicator is the viewport-space caret line drawn
+  //   while dragging.
+  // - resize works from the display size captured at press (already
+  //   fitted and zoomed) and commits every mouse move immediately;
+  //   imageResizeEditStarted only records that this gesture already
+  //   produced an edit, so later moves join it into one undo step.
+  //   Never keep an edit block open across events: Qt defers layout
+  //   updates while one is open, which freezes the painted geometry.
+  bool imageMoveCandidate = false;
+  int imageDropPos = -1;
+  QRect imageDropIndicator;
+  QTextImageFormat dragStartImageFormat;
+  // Display size and zoom captured when a resize starts: mouse
+  // deltas are display pixels applied to this base, then divided by
+  // the zoom factor for the logical size actually stored.
+  QSizeF dragStartDisplaySize;
+  qreal dragStartZoom = 1.0;
+  bool imageResizeEditStarted = false;
   QTextTable *dragTable = nullptr;
   int dragColumn = 0;
   // Original-scale column widths at drag start, plus the
@@ -78,7 +107,26 @@ class WritingPage : public QTextEdit {
 
   bool imageRectFor(int imagePos, QRect *rect) const;
   bool imageAt(const QPoint &pos, int *imagePos, QRect *rect) const;
+  // Actual displayed size of an image: the format's current width/
+  // height (already fitted and zoomed), then the document image
+  // resource's device-independent size, preserving the natural
+  // aspect when only one dimension is set. Empty when nothing is
+  // known; the caller can still fall back to cursor geometry.
+  QSizeF imageDisplaySize(const QTextImageFormat &format) const;
   static bool nearImageHandle(const QRect &r, const QPoint &p, int &handle);
+  int imageAvailableWidth(const QTextBlock &block) const;
+  bool selectedImageCursor(QTextCursor *cursor = nullptr) const;
+  // Selects an image cursor without moving the viewport. A press on an
+  // image body must keep the scroll position: drag deltas use the
+  // coordinates captured at press, and setTextCursor() would scroll a
+  // tall image back to its top. Resize-handle presses do not touch the
+  // widget cursor at all (the drag works on its own cursor).
+  void setImageCursorKeepingScroll(const QTextCursor &cursor);
+  void updateImageMoveTarget(const QPoint &pos);
+  void moveImageTo(int fromPos, int toPos);
+  bool placeCaretBelowTrailingImage(const QPoint &pos);
+  void finishImageResize();
+  void cancelImageDrag();
   bool tableBoundaryAt(const QPoint &pos, QTextTable **tableOut,
                        int *columnOut) const;
   QList<int> tableColumnWidths(QTextTable *table) const;
@@ -133,6 +181,11 @@ class WritingPage : public QTextEdit {
   // cached signatures unhashed); otherwise a full pass skips
   // blocks whose signature is unchanged since the last pass.
   void applyMonoSpacingBlocks(bool force);
+  // Block-format changes the image-paragraph normalization would
+  // make right now: line height 100% plus the marker for blocks
+  // holding an image, and the standard body/heading height restored
+  // for blocks this pass normalized before whose image is gone.
+  QList<QPair<int, QTextBlockFormat>> imageParagraphChanges() const;
 
 public:
   std::function<void(QImage)> insertPicture;
@@ -143,14 +196,60 @@ public:
   std::function<void(int)> droppedPasteImages;
   // Reports a paste rejected wholesale for exceeding the size cap.
   std::function<void()> pasteTooLarge;
+  // Editor installs this hook so list marker block char formats follow the
+  // configured script font queue / English override (and list creation or
+  // Enter on a new item can refresh the new block). WritingPage itself has
+  // no preference/Editor dependency.
+  std::function<void(const QTextBlock &)> enforceListMarkerFonts;
   WritingPage();
   // Force a full recompute of the runtime CJK spacing (load, font,
   // size, zoom and view switches call this from Editor).
   void applyMonoSpacing();
+  // Normalize the line height of every image paragraph (and restore
+  // blocks normalized before whose image was removed) as derived
+  // state: no undo step, no dirty mark, no edited() callback. Runs on
+  // load from Editor::render and on every runtime edit through the
+  // queued derived pass; idempotent.
+  void normalizeImageParagraphs();
+  // Recompute the derived list gutter (QTextDocument::indentWidth) from the
+  // current list items, marker fonts and numbering. Derived view state: no
+  // undo step, no dirty mark, no edited() callback. Called by the runtime
+  // derived pass (applyMonoSpacingBlocks) so load, zoom and font changes
+  // that go through applyMonoSpacing() pick it up automatically; Editor::zoom
+  // and formatting paths also call it explicitly.
+  void applyListLayout();
+  // Refresh marker fonts (through the Editor hook when installed) and the
+  // derived gutter for one list block or the whole document.
+  void refreshListFormatting(const QTextBlock &onlyBlock = QTextBlock());
+  // Apply derived marker block char formats without touching the undo stack,
+  // dirty flag or edited() callbacks.
+  void applyDerivedBlockCharFormats(
+      const QList<QPair<int, QTextCharFormat>> &changes);
   bool isApplyingDerivedState() const;
   void setSideLayout(int maxWidth, int minMargin);
   void setFitLargeImages(bool on);
   void fitLargeImages();
+  // Image sizing helpers shared by resize and fitting.
+  //
+  // A format carries two sizes:
+  // - logical (stored) size: ImageMeta::WantedWidth/WantedHeight when
+  //   display fitting is active, otherwise its width/height. This is
+  //   what resize edits and what serializers write back.
+  // - display size: format.width()/height(), the pixels Qt lays out
+  //   (capped by fitLargeImages and multiplied by the document zoom
+  //   factor from ZoomMeta).
+  //
+  // imageZoomFactor() returns the document display-per-logical zoom
+  // factor; logical*zoom is compared against the display width, and
+  // mouse/display deltas are divided by the factor. imageFormatForLogicalSize()
+  // takes the factor explicitly so both fit and resize share the same rule.
+  static QSizeF imageLogicalSize(const QTextImageFormat &format);
+  static QPointF imageLogicalDelta(const QPointF &displayDelta,
+                                   qreal zoomFactor = 1.0);
+  static QTextImageFormat imageFormatForLogicalSize(
+      const QTextImageFormat &base, const QSizeF &logicalSize,
+      int availableDisplayWidth, bool fitEnabled, qreal zoomFactor = 1.0);
+  qreal imageZoomFactor() const;
   // Display-only fitting against the stored original widths: a
   // table whose original widths fit is shown at its original
   // widths (restoring them after a narrower stay), a table that
@@ -165,6 +264,9 @@ public:
   // originals first.
   void fitTablesToWidth();
   void clearImageSelection();
+  // Inserts a new empty paragraph after the block containing the image
+  // at imagePos and puts the caret at its start (one undo step).
+  bool insertParagraphAfterImage(int imagePos);
   void copyPlain();
   void copyRich();
   // Unified HTML insertion entry point for paste, drag-and-drop
@@ -172,6 +274,11 @@ public:
   // data: image localization and invalid-image stripping all happen
   // here so no caller can bypass cleanup with a crafted fragment.
   bool pasteHtml(const QString &html);
+  // Display scale explicit formats/images in a freshly inserted
+  // range while the document is zoomed: inserted content is logical
+  // (clipboard/file/Markdown) and must store its logical base while
+  // displaying scaled. No-op at 100% zoom.
+  void normalizeInsertedZoom(int from, int to);
   bool insertGuidanceRich(const QMimeData *mime);
   void pasteRich();
   void pastePlain();

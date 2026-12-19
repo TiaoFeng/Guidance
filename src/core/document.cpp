@@ -199,7 +199,14 @@ QString write(QTextDocument *doc) {
     QTextCharFormat format;
   };
   QList<FontCleanup> cleanups;
+  QList<FontCleanup> blockCleanups;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    auto bcf = b.charFormat();
+    if (bcf.property(FontMeta::AutoFamily).toBool()) {
+      bcf.clearProperty(QTextFormat::FontFamilies);
+      bcf.clearProperty(FontMeta::AutoFamily);
+      blockCleanups.append({b.position(), 0, bcf});
+    }
     for (auto it = b.begin(); !it.atEnd(); ++it) {
       auto frag = it.fragment();
       auto cf = frag.charFormat();
@@ -222,11 +229,17 @@ QString write(QTextDocument *doc) {
     }
   }
   std::unique_ptr<QTextDocument> htmlDoc(doc->clone());
+  htmlDoc->setProperty("guidanceZoomFactor", ZoomMeta::factor(doc));
   for (const auto &cleanup : cleanups) {
     QTextCursor fc(htmlDoc.get());
     fc.setPosition(cleanup.from);
     fc.setPosition(cleanup.to, QTextCursor::KeepAnchor);
     fc.setCharFormat(cleanup.format);
+  }
+  for (const auto &block : blockCleanups) {
+    QTextCursor bc(htmlDoc.get());
+    bc.setPosition(block.from);
+    bc.setBlockCharFormat(block.format);
   }
   // The HTML carries the table widths, so restore the original
   // (stored) widths on the clone before writing: display-only
@@ -234,6 +247,7 @@ QString write(QTextDocument *doc) {
   // the same restore-and-clear treatment.
   Markdown::restoreTableWidths(htmlDoc.get());
   Markdown::restoreImageSizes(htmlDoc.get());
+  Markdown::stripZoomState(htmlDoc.get());
   // Write-side mirror of decodeGuidanceMetadata()'s cap: the
   // stored tail must never exceed what read() will accept.
   // Metadata is optional per block, so an over-cap document

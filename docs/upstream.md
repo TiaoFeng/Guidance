@@ -2,7 +2,8 @@
 
 远程关系：`origin` 是本仓库的分叉（TiaoFeng/Guidance），
 `upstream` 指向 serial2007/Guidance。本地开发线为
-`test/alpha`；`main` 仅作 `origin/main` 的本地镜像。
+`test/alpha`，beta/发布线为 `test/beta`；`main` 仅作 `origin/main`
+的本地镜像。
 
 ## 当前分叉状态
 
@@ -34,6 +35,9 @@
   `assetrefs` 引用管理；上游对应实现为 `mdstore`/`entryarchive`。
 - 模块分层与 `guidance_core` 共享库、vendor 高亮器钩子
   （见 `third_party/qmarkdowntextedit/PATCHES.md`）。
+- 视图交互与派生状态：列表标记字体/缩进、图片段落行高、图片移动与
+  缩放、文档缩放，以及表格/图片显示适配和打印/PDF 分页适配
+  （见 `docs/development.md` 的“派生视图状态与存储边界”）。
 
 两边都改过的核心文件（`editor.h`、`formatting.h`、`office.h`、
 `main.cpp`、`markdown.h`、`document.h`、`monometrics.h`、

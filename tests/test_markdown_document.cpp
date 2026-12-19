@@ -1255,6 +1255,329 @@ private slots:
     QCOMPARE(images, 1);
   }
 
+  void colorPropertiesRoundTripIndependently() {
+    auto setup = [](QTextDocument &doc, bool foreground, bool background) {
+      doc.setPlainText(QStringLiteral("both plain\n"));
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      cursor.setPosition(4, QTextCursor::KeepAnchor);
+      QTextCharFormat format;
+      if (foreground)
+        format.setForeground(QColor("#112233"));
+      if (background)
+        format.setBackground(QColor("#ffff00"));
+      cursor.setCharFormat(format);
+    };
+    auto clearProperty = [](QTextDocument &doc, int property) {
+      QTextCursor cursor(&doc);
+      cursor.setPosition(0);
+      cursor.setPosition(4, QTextCursor::KeepAnchor);
+      QTextCharFormat format = cursor.charFormat();
+      format.clearProperty(property);
+      cursor.setCharFormat(format);
+    };
+    auto verify = [](QTextDocument &doc, bool expectForeground,
+                     bool expectBackground) {
+      QTextDocument markdown;
+      Markdown::read(&markdown, Markdown::write(&doc));
+      QTextDocument rich;
+      QVERIFY(RichDocument::read(&rich, RichDocument::write(&doc)));
+      for (QTextDocument *restored : {&markdown, &rich}) {
+        const auto format = charFormatAt(restored, 0);
+        if (expectForeground) {
+          QCOMPARE(format.foreground().color(), QColor("#112233"));
+          QCOMPARE(format.foreground().style(), Qt::SolidPattern);
+        } else {
+          QCOMPARE(format.foreground().style(), Qt::NoBrush);
+        }
+        if (expectBackground) {
+          QCOMPARE(format.background().color(), QColor("#ffff00"));
+          QCOMPARE(format.background().style(), Qt::SolidPattern);
+        } else {
+          QCOMPARE(format.background().style(), Qt::NoBrush);
+        }
+      }
+    };
+
+    {
+      QTextDocument doc;
+      setup(doc, true, true);
+      const QString markdown = Markdown::write(&doc);
+      QVERIFY(markdown.contains(QStringLiteral("color:#112233")));
+      QVERIFY(markdown.contains(QStringLiteral("background-color:#ffff00")));
+      verify(doc, true, true);
+    }
+    {
+      // Removing foreground leaves background intact in both formats.
+      QTextDocument doc;
+      setup(doc, true, true);
+      clearProperty(doc, QTextFormat::ForegroundBrush);
+      const QString markdown = Markdown::write(&doc);
+      QVERIFY(markdown.contains(QStringLiteral("background-color:#ffff00")));
+      QVERIFY(!markdown.contains(QStringLiteral("#112233")));
+      QVERIFY(!markdown.contains(QStringLiteral("; color:")));
+      verify(doc, false, true);
+    }
+    {
+      // Removing background leaves foreground intact in both formats.
+      QTextDocument doc;
+      setup(doc, true, true);
+      clearProperty(doc, QTextFormat::BackgroundBrush);
+      const QString markdown = Markdown::write(&doc);
+      QVERIFY(markdown.contains(QStringLiteral("color:#112233")));
+      QVERIFY(!markdown.contains(QStringLiteral("background-color")));
+      verify(doc, true, false);
+    }
+  }
+
+  void zoomMetaStripRestoresLogicalBaseSizes() {
+    // ZoomMeta helpers keep logical sizes in format properties while
+    // display sizes are scaled, and stripZoomState() restores a clean
+    // logical clone (and is a pure no-op on an unzoomed document).
+    QTextDocument fresh;
+    QFont freshFont = fresh.defaultFont();
+    if (!(freshFont.pointSizeF() > 0))
+      freshFont.setPointSizeF(12.0);
+    fresh.setDefaultFont(freshFont);
+    QTextCursor freshCursor(&fresh);
+    freshCursor.insertText(QStringLiteral("plain "));
+    QTextCharFormat explicitFresh;
+    explicitFresh.setFontPointSize(20);
+    freshCursor.insertText(QStringLiteral("sized"), explicitFresh);
+    QTextImageFormat freshImage;
+    freshImage.setName(QStringLiteral("assets/ok.png"));
+    freshImage.setWidth(80);
+    freshImage.setHeight(40);
+    freshCursor.insertBlock();
+    freshCursor.insertImage(freshImage);
+    const QString freshBefore = Markdown::write(&fresh);
+    const QString freshRichBefore = RichDocument::write(&fresh);
+    ZoomMeta::stripZoomState(&fresh);
+    QCOMPARE(Markdown::write(&fresh), freshBefore);
+    QCOMPARE(RichDocument::write(&fresh), freshRichBefore);
+    QCOMPARE(ZoomMeta::factor(&fresh), 1.0);
+    QVERIFY(!ZoomMeta::hasZoomState(&fresh));
+
+    // Build a logically unzoomed document at 12pt with explicit-text,
+    // block-char (list marker), zoomed and fitted image metadata.
+    QTextDocument doc;
+    QFont base = doc.defaultFont();
+    base.setPointSizeF(12.0);
+    doc.setDefaultFont(base);
+    QTextCursor cursor(&doc);
+    cursor.insertText(QStringLiteral("plain "));
+    QTextCharFormat sized;
+    sized.setFontPointSize(24);
+    cursor.insertText(QStringLiteral("explicit"), sized);
+    cursor.insertBlock();
+    cursor.insertBlock();
+    QTextImageFormat plainImage;
+    plainImage.setName(QStringLiteral("assets/ok.png"));
+    plainImage.setProperty(QTextFormat::ImageAltText, QStringLiteral("a"));
+    plainImage.setWidth(200);
+    plainImage.setHeight(100);
+    cursor.insertImage(plainImage);
+    cursor.insertBlock();
+    QTextImageFormat fittedImage;
+    fittedImage.setName(QStringLiteral("assets/ok.png"));
+    fittedImage.setProperty(QTextFormat::ImageAltText, QStringLiteral("b"));
+    fittedImage.setWidth(400);
+    fittedImage.setHeight(200);
+    cursor.insertImage(fittedImage);
+
+    const QTextBlock sizedBlock = doc.findBlockByNumber(0);
+    const int explicitPos =
+        sizedBlock.position() + sizedBlock.text().indexOf(
+                                    QStringLiteral("explicit"));
+    QCOMPARE(ZoomMeta::basePointSize(charFormatAt(&doc, explicitPos)),
+             24.0);
+    const double factor = 1.5;
+    doc.setProperty("guidanceZoomFactor", factor);
+    QFont displayFont = doc.defaultFont();
+    displayFont.setPointSizeF(12.0 * factor);
+    doc.setDefaultFont(displayFont);
+    auto setFormatAt = [&doc](int pos, int length,
+                              const QTextCharFormat &format) {
+      QTextCursor edit(&doc);
+      edit.setPosition(pos);
+      edit.setPosition(pos + length, QTextCursor::KeepAnchor);
+      edit.setCharFormat(format);
+    };
+    auto formatAt = [&doc](int pos, int length) {
+      QTextCursor read(&doc);
+      read.setPosition(pos);
+      read.setPosition(pos + length, QTextCursor::KeepAnchor);
+      return read.charFormat();
+    };
+    // Explicit text fragment scaled to 36pt, logical base 24pt.
+    auto explicitDisplay = charFormatAt(&doc, explicitPos);
+    ZoomMeta::setDisplayPointSize(explicitDisplay, 24.0, factor);
+    QCOMPARE(explicitDisplay.fontPointSize(), 36.0);
+    QCOMPARE(ZoomMeta::basePointSize(explicitDisplay), 24.0);
+    setFormatAt(explicitPos, QStringLiteral("explicit").size(),
+                explicitDisplay);
+    // Empty block's block char format (list marker) scaled 18 -> 27pt.
+    const int emptyBlockPos = doc.findBlockByNumber(1).position();
+    QTextBlockFormat listFormat;
+    listFormat.setObjectIndex(-1);
+    QTextCursor blockCursor(doc.findBlockByNumber(1));
+    QTextCharFormat blockChar;
+    blockChar.setFontPointSize(18);
+    blockCursor.setBlockCharFormat(blockChar);
+    auto displayBlock = doc.findBlockByNumber(1).charFormat();
+    ZoomMeta::setDisplayPointSize(displayBlock, 18.0, factor);
+    QCOMPARE(displayBlock.fontPointSize(), 27.0);
+    blockCursor.setBlockCharFormat(displayBlock);
+    // Plain 200x100 image scaled to 300x150, logical base remembered.
+    const int plainImagePos = doc.findBlockByNumber(2).position();
+    auto plainFmt = charFormatAt(&doc, plainImagePos);
+    QVERIFY(plainFmt.isImageFormat());
+    ZoomMeta::setDisplayImageSize(plainFmt, 200.0, 100.0, factor);
+    QCOMPARE(plainFmt.toImageFormat().width(), 300.0);
+    QCOMPARE(plainFmt.toImageFormat().height(), 150.0);
+    QCOMPARE(ZoomMeta::baseImageWidth(plainFmt), 200.0);
+    QCOMPARE(ZoomMeta::baseImageHeight(plainFmt), 100.0);
+    setFormatAt(plainImagePos, 1, plainFmt);
+    // Fitted 400x200 image: display 100x50, Wanted pair keeps the
+    // logical original; a conflicting zoom base must not win.
+    const int fittedImagePos = doc.findBlockByNumber(3).position();
+    auto fittedFmt = charFormatAt(&doc, fittedImagePos).toImageFormat();
+    QVERIFY(fittedFmt.isImageFormat());
+    fittedFmt.setWidth(100);
+    fittedFmt.setHeight(50);
+    fittedFmt.setProperty(ImageMeta::WantedWidth, 400.0);
+    fittedFmt.setProperty(ImageMeta::WantedHeight, 200.0);
+    fittedFmt.setProperty(ZoomMeta::ImageWidth, 500.0);
+    fittedFmt.setProperty(ZoomMeta::ImageHeight, 250.0);
+    QCOMPARE(ZoomMeta::baseImageWidth(fittedFmt), 400.0);
+    QCOMPARE(ZoomMeta::baseImageHeight(fittedFmt), 200.0);
+    setFormatAt(fittedImagePos, 1, fittedFmt);
+
+    // Serializers never leak zoomed display sizes.
+    const QString markdown = Markdown::write(&doc);
+    QVERIFY2(markdown.contains(QStringLiteral("font-size:24pt")),
+             qPrintable(markdown));
+    QVERIFY2(!markdown.contains(QStringLiteral("font-size:36")),
+             qPrintable(markdown));
+    QVERIFY2(markdown.contains(QStringLiteral("|200x100]")),
+             qPrintable(markdown));
+    QVERIFY2(markdown.contains(QStringLiteral("|400x200]")),
+             qPrintable(markdown));
+    QVERIFY2(!markdown.contains(QStringLiteral("|300x150]")),
+             qPrintable(markdown));
+    const QString rich = RichDocument::write(&doc);
+    QVERIFY2(rich.contains(QStringLiteral("font-size:24pt")),
+             qPrintable(rich));
+    QVERIFY2(!rich.contains(QStringLiteral("font-size:36")),
+             qPrintable(rich));
+    QVERIFY2(rich.contains(QStringLiteral("width=\"200\"")),
+             qPrintable(rich));
+    QVERIFY2(!rich.contains(QStringLiteral("width=\"300\"")),
+             qPrintable(rich));
+    QVERIFY2(rich.contains(QStringLiteral("width=\"400\"")),
+             qPrintable(rich));
+    QVERIFY2(!rich.contains(QStringLiteral("width=\"100\"")),
+             qPrintable(rich));
+    // The live zoomed document was not mutated by writing.
+    QCOMPARE(ZoomMeta::factor(&doc), factor);
+    // Cloning loses the dynamic document property but keeps the root
+    // frame mirror; cleanup still restores the default font logically.
+    {
+      std::unique_ptr<QTextDocument> cloned(doc.clone());
+      QCOMPARE(ZoomMeta::factor(cloned.get()), factor);
+      ZoomMeta::stripZoomState(cloned.get());
+      QCOMPARE(ZoomMeta::factor(cloned.get()), 1.0);
+      QVERIFY(qAbs(cloned->defaultFont().pointSizeF() - 12.0) < 1e-3);
+      QVERIFY(!cloned->rootFrame()->frameFormat().hasProperty(
+          ZoomMeta::DocumentFactor));
+    }
+
+    ZoomMeta::stripZoomState(&doc);
+    QCOMPARE(ZoomMeta::factor(&doc), 1.0);
+    QCOMPARE(doc.defaultFont().pointSizeF(), 12.0);
+    QVERIFY(!ZoomMeta::hasZoomState(&doc));
+    const auto strippedExplicit = charFormatAt(&doc, explicitPos);
+    QCOMPARE(strippedExplicit.fontPointSize(), 24.0);
+    QVERIFY(!strippedExplicit.hasProperty(ZoomMeta::PointSize));
+    const auto strippedBlock = doc.findBlockByNumber(1).charFormat();
+    QCOMPARE(strippedBlock.fontPointSize(), 18.0);
+    QVERIFY(!strippedBlock.hasProperty(ZoomMeta::PointSize));
+    const auto strippedPlain =
+        charFormatAt(&doc, plainImagePos).toImageFormat();
+    QCOMPARE(strippedPlain.width(), 200.0);
+    QCOMPARE(strippedPlain.height(), 100.0);
+    QVERIFY(!strippedPlain.hasProperty(ZoomMeta::ImageWidth));
+    QVERIFY(!strippedPlain.hasProperty(ZoomMeta::ImageHeight));
+    const auto strippedFitted =
+        charFormatAt(&doc, fittedImagePos).toImageFormat();
+    QCOMPARE(strippedFitted.width(), 400.0);
+    QCOMPARE(strippedFitted.height(), 200.0);
+    QVERIFY(!strippedFitted.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!strippedFitted.hasProperty(ImageMeta::WantedHeight));
+    QVERIFY(!strippedFitted.hasProperty(ZoomMeta::ImageWidth));
+    QVERIFY(!strippedFitted.hasProperty(ZoomMeta::ImageHeight));
+    Q_UNUSED(emptyBlockPos);
+    Q_UNUSED(listFormat);
+    (void)formatAt;
+
+    // Inline-code metadata keeps its logical point size while the
+    // HTML clone is cleaned of the zoomed display size.
+    {
+      QTextDocument inlineDoc;
+      QFont f = inlineDoc.defaultFont();
+      f.setPointSizeF(12.0);
+      inlineDoc.setDefaultFont(f);
+      QTextCursor inlineCursor(&inlineDoc);
+      QTextCharFormat code;
+      code.setFontFixedPitch(true);
+      code.setProperty(InlineMeta::FamilySet, false);
+      code.setProperty(InlineMeta::Family, QString());
+      code.setProperty(InlineMeta::PointSize, 20.0);
+      ZoomMeta::setDisplayPointSize(code, 20.0, 1.5);
+      code.setFontFixedPitch(true);
+      QCOMPARE(code.fontPointSize(), 30.0);
+      inlineCursor.insertText(QStringLiteral("code"), code);
+      ZoomMeta::setDocumentZoomFactor(&inlineDoc, 1.5);
+      const QString inlineRich = RichDocument::write(&inlineDoc);
+      QJsonArray blocks;
+      QVERIFY(RichDocument::decodeGuidanceMetadata(inlineRich, &blocks));
+      bool foundRun = false;
+      for (const auto &entry : blocks) {
+        for (const auto &run : entry.toObject()["inline"].toArray()) {
+          const auto values = run.toArray();
+          if (values.size() >= 5) {
+            foundRun = true;
+            QCOMPARE(values.at(4).toDouble(), 20.0);
+          }
+        }
+      }
+      QVERIFY(foundRun);
+      QVERIFY2(inlineRich.contains(QStringLiteral("font-size:20pt")),
+               qPrintable(inlineRich));
+      QVERIFY2(!inlineRich.contains(QStringLiteral("font-size:30pt")),
+               qPrintable(inlineRich));
+    }
+
+    // A document with only default-font text still restores its
+    // default font size when cloned and cleaned.
+    {
+      QTextDocument defaultOnly;
+      QFont f = defaultOnly.defaultFont();
+      f.setPointSizeF(18.0);
+      defaultOnly.setDefaultFont(f);
+      QTextCursor defaultCursor(&defaultOnly);
+      defaultCursor.insertText(QStringLiteral("default text"));
+      ZoomMeta::setDocumentZoomFactor(&defaultOnly, 1.5);
+      std::unique_ptr<QTextDocument> clone(defaultOnly.clone());
+      QCOMPARE(ZoomMeta::factor(clone.get()), 1.5);
+      ZoomMeta::stripZoomState(clone.get());
+      QCOMPARE(ZoomMeta::factor(clone.get()), 1.0);
+      QVERIFY(qAbs(clone->defaultFont().pointSizeF() - 12.0) < 1e-3);
+      QVERIFY(!clone->rootFrame()->frameFormat().hasProperty(
+          ZoomMeta::DocumentFactor));
+    }
+  }
+
 };
 
 QObject *createMarkdownDocumentTests() { return new MarkdownDocumentTests; }

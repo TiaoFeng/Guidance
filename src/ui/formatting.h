@@ -1,4 +1,5 @@
 #pragma once
+#include <QColor>
 #include <QImage>
 #include <QSet>
 #include <QString>
@@ -24,6 +25,25 @@ public:
   explicit Formatting(QTextEdit *view);
 
   void changeSelection(std::function<void(QTextCharFormat &)> update);
+
+  // Preferred color for highlight (background) or text color
+  // (foreground), from the independent highlightColor / fontColor
+  // preferences, with valid fallbacks (#ffff00 / #ff0000).
+  static QColor textColor(bool highlight);
+
+  // Apply one color independently of the other: highlight uses
+  // BackgroundBrush, text color uses ForegroundBrush. With a
+  // selection, only non-code fragments and inline-code runs are
+  // touched (inline-code families/fixed-pitch are preserved); without
+  // one, the word under the cursor is selected and formatted, and if
+  // there is no word the current insertion format is changed. Code
+  // blocks and other special formats (images, links, objects) are
+  // left alone. An invalid color always clears the target property;
+  // with toggle=true a selection/current format that already has
+  // exactly this color loses it, while mixed or differently colored
+  // targets receive it. The edit is one undo step and the selection
+  // is collapsed to its end so the result is immediately visible.
+  void applyColor(bool highlight, const QColor &color, bool toggle = false);
 
   static bool isWesternCharacter(QChar ch);
   void applyFontConfig(const QStringList &primary, const QString &english,
