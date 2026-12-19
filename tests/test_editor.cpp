@@ -4318,6 +4318,34 @@ private slots:
                               .arg(format.lineHeight())));
     }
 
+    // Empty paragraphs inside table cells follow the same Return
+    // behavior instead of being swallowed by Qt's format reset.
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| x | y |\n"),
+                QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    {
+      QTextTable *table = Markdown::tables(doc).value(0);
+      QVERIFY(table);
+      QTextCursor cell = table->cellAt(1, 0).firstCursorPosition();
+      cell.movePosition(QTextCursor::EndOfBlock);
+      page->setTextCursor(cell);
+      QCoreApplication::processEvents();
+      const int before = doc->blockCount();
+      QTest::keyClick(page, Qt::Key_Return);
+      QCoreApplication::processEvents();
+      QCOMPARE(doc->blockCount(), before + 1);
+      QTest::keyClick(page, Qt::Key_Return);
+      QCoreApplication::processEvents();
+      QCOMPARE(doc->blockCount(), before + 2);
+      QVERIFY(standardBody(page->textCursor().block()));
+      table = Markdown::tables(doc).value(0);
+      QVERIFY(table);
+      QVERIFY(table->cellAt(1, 0).isValid());
+      QCOMPARE(table->cellAt(1, 0).firstCursorPosition().block().text(),
+               QStringLiteral("x"));
+    }
+
     // An explicitly compact paragraph stored in rich metadata survives
     // reload (derived normalization must not overwrite user spacing).
     editor.load(QStringLiteral("compact\n\nbody"), QString());

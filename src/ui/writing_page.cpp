@@ -1764,7 +1764,7 @@ void WritingPage::keyPressEvent(QKeyEvent *event) {
       const QTextBlock block = current.block();
       if (!current.hasSelection() && block.isValid() &&
           block.text().isEmpty() && !Markdown::code(block) &&
-          !block.textList() && !current.currentTable() &&
+          !block.textList() &&
           block.blockFormat().headingLevel() == 0 &&
           block.blockFormat().intProperty(QTextFormat::BlockQuoteLevel) <= 0) {
         const auto standard = Markdown::standardParagraphFormat(document());
