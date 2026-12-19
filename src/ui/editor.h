@@ -59,6 +59,7 @@ class Editor : public QFrame {
   // also made with Ctrl on the same target. Late Ctrl during an
   // ordinary drag therefore cannot trigger a link.
   QString pressedLinkHref;
+  QPointF pressedLinkPoint;
   bool pressedLinkInSource = false;
   void followLink(const QString &href);
   QToolButton *scale = new QToolButton;

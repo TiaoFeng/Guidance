@@ -4766,6 +4766,16 @@ private slots:
     QCoreApplication::processEvents();
     QVERIFY(opened.isEmpty());
 
+    // A paired Ctrl click that drags past the move threshold cancels
+    // link activation even when the release lands on the same link.
+    QTest::mousePress(page->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                      linkPoint);
+    QTest::mouseMove(page->viewport(), linkPoint + QPoint(5, 0));
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton,
+                        Qt::ControlModifier, linkPoint + QPoint(5, 0));
+    QCoreApplication::processEvents();
+    QVERIFY(opened.isEmpty());
+
     QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::ControlModifier,
                       linkPoint);
     QCoreApplication::processEvents();
@@ -4785,6 +4795,13 @@ private slots:
                       sourcePoint);
     QTest::mouseRelease(source->viewport(), Qt::LeftButton,
                         Qt::ControlModifier, sourcePoint);
+    QCoreApplication::processEvents();
+    QCOMPARE(opened.size(), 1);
+    QTest::mousePress(source->viewport(), Qt::LeftButton,
+                      Qt::ControlModifier, sourcePoint);
+    QTest::mouseMove(source->viewport(), sourcePoint + QPoint(5, 0));
+    QTest::mouseRelease(source->viewport(), Qt::LeftButton,
+                        Qt::ControlModifier, sourcePoint + QPoint(5, 0));
     QCoreApplication::processEvents();
     QCOMPARE(opened.size(), 1);
     QTest::mouseClick(source->viewport(), Qt::LeftButton,
@@ -5293,6 +5310,201 @@ private slots:
     QVERIFY2(markdown.contains(QStringLiteral("font-size:30pt")),
              qPrintable(markdown));
     QVERIFY(!markdown.contains(QStringLiteral("font-size:24pt")));
+  }
+
+  void fontDialogSaveWithoutSizeChangePreservesInheritedSize() {
+    ZoomPrefsGuard zoomGuard;
+    MarkerPrefsGuard markerGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("**bold** inherited\n"), QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    QTextDocument *doc = page->document();
+    const QTextCursor inherited = doc->find(QStringLiteral("inherited"));
+    QVERIFY(!inherited.isNull());
+    QVERIFY(!inherited.charFormat().hasProperty(QTextFormat::FontPointSize));
+    page->setTextCursor(inherited);
+    QCoreApplication::processEvents();
+
+    QAction *fontOptions = findEditorAction(editor, QStringLiteral("字体和字号"));
+    QVERIFY(fontOptions);
+    QTimer timer;
+    timer.setInterval(5);
+    bool saved = false;
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog)
+        return;
+      for (auto *button : dialog->findChildren<QPushButton *>()) {
+        if (button->text() == QStringLiteral("保存")) {
+          saved = true;
+          timer.stop();
+          button->click();
+          return;
+        }
+      }
+    });
+    timer.start();
+    fontOptions->trigger();
+    QVERIFY(saved);
+    QCoreApplication::processEvents();
+    const auto inheritedAfter = doc->find(QStringLiteral("inherited")).charFormat();
+    QVERIFY2(!inheritedAfter.hasProperty(QTextFormat::FontPointSize),
+             "unchanged font dialog baked an inherited size");
+    QVERIFY(!inheritedAfter.hasProperty(ZoomMeta::PointSize));
+    QVERIFY(doc->find(QStringLiteral("bold")).charFormat().fontWeight() >=
+            QFont::Bold);
+
+    // Applying only a font family through applyFontConfig(points = 0)
+    // also leaves an existing list-marker size intact.
+    WritingPage standalone;
+    standalone.setPlainText(QStringLiteral("item"));
+    QTextCursor listCursor(standalone.document());
+    listCursor.select(QTextCursor::Document);
+    listCursor.createList(QTextListFormat::ListDisc);
+    QTextBlock listBlock = standalone.document()->begin();
+    QTextCursor markerCursor(listBlock);
+    QTextCharFormat marker = markerCursor.blockCharFormat();
+    marker.setFontPointSize(16.0);
+    markerCursor.setBlockCharFormat(marker);
+    QTextCursor itemCursor(standalone.document());
+    itemCursor.setPosition(listBlock.position());
+    itemCursor.setPosition(listBlock.position() + listBlock.length() - 1,
+                           QTextCursor::KeepAnchor);
+    standalone.setTextCursor(itemCursor);
+    Formatting formatting(&standalone);
+    formatting.applyFontConfig({}, QString(), 0.0);
+    QCOMPARE(standalone.document()->begin().charFormat().fontPointSize(),
+             16.0);
+  }
+
+  void formattingAndEditingKeepLineBaselinesStable() {
+    // Localized from upstream tests/probes/line-stability-probe.cpp:
+    // selection formatting, mixed-size deletions and IME composition
+    // must not shift following line/block baselines.
+    Editor editor;
+    editor.resize(1100, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    auto baselineOf = [&](const QTextBlock &block) {
+      doc->documentLayout()->blockBoundingRect(block);
+      const auto *layout = block.layout();
+      if (!layout || layout->lineCount() == 0)
+        return qreal(0);
+      const QTextLine line = layout->lineAt(0);
+      return layout->position().y() + line.y() + line.ascent();
+    };
+    auto allBaselines = [&] {
+      QList<qreal> rows;
+      for (auto block = doc->begin(); block.isValid(); block = block.next())
+        rows << baselineOf(block);
+      return rows;
+    };
+    auto sameBaselines = [](const QList<qreal> &a, const QList<qreal> &b) {
+      if (a.size() != b.size())
+        return false;
+      for (int i = 0; i < a.size(); ++i)
+        if (qAbs(a[i] - b[i]) > 0.15)
+          return false;
+      return true;
+    };
+    const QString text = QStringLiteral(
+        "上段文字\n\n高亮测试 alpha\n\n中文和 English 混排\n\n"
+        "**加粗的文字**\n\n下段文字");
+    for (const QString &actionName :
+         {QStringLiteral("高亮"), QStringLiteral("文字颜色"),
+          QStringLiteral("加粗"), QStringLiteral("斜体")}) {
+      editor.load(text, QString());
+      QCoreApplication::processEvents();
+      doc = page->document();
+      QAction *action = findEditorAction(editor, actionName);
+      QVERIFY2(action, qPrintable(actionName));
+      const QList<qreal> before = allBaselines();
+      QTextCursor selection(doc);
+      selection.setPosition(doc->find(QStringLiteral("高亮")).selectionStart());
+      selection.setPosition(doc->find(QStringLiteral("加粗")).selectionEnd(),
+                             QTextCursor::KeepAnchor);
+      page->setTextCursor(selection);
+      QCoreApplication::processEvents();
+      action->trigger();
+      QCoreApplication::processEvents();
+      const QList<qreal> after = allBaselines();
+      QVERIFY2(sameBaselines(before, after), qPrintable(actionName));
+    }
+
+    // Deleting/backspacing a character inside a mixed-size CJK row must
+    // not move the following paragraph baseline.
+    editor.load(QStringLiteral("上段\n\n編輯這句話\n\n下段"), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    {
+      const QTextCursor line = doc->find(QStringLiteral("編輯這句話"));
+      QTextCursor first(doc);
+      first.setPosition(line.selectionStart());
+      first.setPosition(line.selectionStart() + 1, QTextCursor::KeepAnchor);
+      QTextCharFormat large;
+      large.setFontPointSize(22);
+      first.setCharFormat(large);
+      QTextCursor rest(doc);
+      rest.setPosition(line.selectionStart() + 1);
+      rest.setPosition(line.selectionEnd(), QTextCursor::KeepAnchor);
+      QTextCharFormat smallFormat;
+      smallFormat.setFontPointSize(10);
+      rest.setCharFormat(smallFormat);
+    }
+    QCoreApplication::processEvents();
+    const QTextBlock following = doc->find(QStringLiteral("下段")).block();
+    QVERIFY(following.isValid());
+    const qreal originalBaseline = baselineOf(following);
+    for (auto key : {Qt::Key_Backspace, Qt::Key_Delete}) {
+      QTextCursor caret = doc->find(QStringLiteral("編輯這句話"));
+      caret.setPosition(caret.selectionStart() + 3);
+      page->setTextCursor(caret);
+      QTest::keyClick(page, key);
+      QCoreApplication::processEvents();
+      const qreal moved = baselineOf(doc->find(QStringLiteral("下段")).block());
+      QVERIFY2(qAbs(moved - originalBaseline) < 0.15,
+               qPrintable(QStringLiteral("baseline %1 -> %2")
+                              .arg(originalBaseline)
+                              .arg(moved)));
+      page->undo();
+      QCoreApplication::processEvents();
+    }
+
+    // IME preedit/commit in a mixed-size row leaves the following
+    // paragraph baseline unchanged.
+    {
+      QTextCursor caret = doc->find(QStringLiteral("這句話"));
+      caret.setPosition(caret.selectionEnd());
+      page->setTextCursor(caret);
+      QCoreApplication::processEvents();
+      const qreal beforeIme = baselineOf(following);
+      QInputMethodEvent preedit(QStringLiteral("zhong"), {});
+      QApplication::sendEvent(page, &preedit);
+      QCoreApplication::processEvents();
+      QVERIFY2(qAbs(baselineOf(following) - beforeIme) < 0.15,
+               "preedit moved following baseline");
+      QInputMethodEvent clearPreedit(QString(), {});
+      QApplication::sendEvent(page, &clearPreedit);
+      QInputMethodEvent commit;
+      commit.setCommitString(QStringLiteral("中文"));
+      QApplication::sendEvent(page, &commit);
+      QCoreApplication::processEvents();
+      QVERIFY2(qAbs(baselineOf(following) - beforeIme) < 0.15,
+               "commit moved following baseline");
+    }
   }
 
 };

@@ -1926,14 +1926,19 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
           pressedLinkHref =
               ctrl && !href.isEmpty() ? href : QString();
           pressedLinkInSource = sourceViewport;
-          if (!pressedLinkHref.isEmpty())
+          if (!pressedLinkHref.isEmpty()) {
+            pressedLinkPoint = mouse->globalPosition();
             return true;
+          }
         } else if (!pressedLinkHref.isEmpty() &&
                    pressedLinkInSource == sourceViewport) {
           const QString pressed = pressedLinkHref;
+          const QPointF pressedAt = pressedLinkPoint;
           pressedLinkHref.clear();
           pressedLinkInSource = false;
-          if (ctrl && href == pressed)
+          const bool dragged =
+              (mouse->globalPosition() - pressedAt).manhattanLength() >= 3.0;
+          if (ctrl && !dragged && href == pressed)
             followLink(pressed);
           return true;
         }

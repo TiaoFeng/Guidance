@@ -123,10 +123,6 @@ void setMarkerFromFontConfig(QTextCharFormat &marker, const QTextBlock &b,
   if (points > 0) {
     ZoomMeta::setDisplayPointSize(marker, points, zoomFactor);
     marker.clearProperty(QTextFormat::FontSizeAdjustment);
-  } else {
-    marker.clearProperty(QTextFormat::FontPointSize);
-    marker.clearProperty(ZoomMeta::PointSize);
-    marker.clearProperty(QTextFormat::FontSizeAdjustment);
   }
 }
 
@@ -433,6 +429,9 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
     auto cursor = page->textCursor();
     const bool selected = cursor.hasSelection();
     const auto currentFormat = cursor.charFormat();
+    const bool hadExplicitSize =
+        currentFormat.fontPointSize() > 0 ||
+        currentFormat.hasProperty(ZoomMeta::PointSize);
     QStringList queue;
     QString english;
     if (currentFormat.hasProperty(FontMeta::Queue) ||
@@ -710,10 +709,16 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
       if (applyGlobal)
         applyGlobal();
     } else {
+      // Saving a selection without touching the size spin must not bake
+      // the displayed default into an explicit size on inherited text.
+      const double selectionSize =
+          !hadExplicitSize && qAbs(finalSize - initialSize) < 1e-6
+              ? 0.0
+              : finalSize;
       if (defaultFontMode)
-        applyFontConfig(QStringList(), QString(), finalSize);
+        applyFontConfig(QStringList(), QString(), selectionSize);
       else
-        applyFontConfig(finalQueue, finalEnglish, finalSize);
+        applyFontConfig(finalQueue, finalEnglish, selectionSize);
     }
     page->setFocus();
   }

@@ -770,9 +770,25 @@ void read(QTextDocument *doc, QString source, const QBrush &borderBrush) {
       auto m = dimensions.match(alt);
       if (!m.hasMatch())
         continue;
-      f.setWidth(qBound(1, m.captured(1).toInt(), 8192));
-      if (!m.captured(2).isEmpty())
-        f.setHeight(qBound(1, m.captured(2).toInt(), 8192));
+      const int width = qBound(
+          1, m.captured(1).toInt(),
+          int(kMaxStoredImageDimension));
+      const bool hasHeight = !m.captured(2).isEmpty();
+      const int height = hasHeight
+                             ? qBound(1, m.captured(2).toInt(),
+                                      int(kMaxStoredImageDimension))
+                             : 0;
+      const bool valid = hasHeight
+                             ? storedImageSizeWithinBounds(width, height)
+                             : width <= int(kMaxStoredImageDimension);
+      if (valid) {
+        f.setWidth(width);
+        if (hasHeight)
+          f.setHeight(height);
+      } else {
+        f.clearProperty(QTextFormat::ImageWidth);
+        f.clearProperty(QTextFormat::ImageHeight);
+      }
       f.setProperty(QTextFormat::ImageAltText, alt.left(m.capturedStart()));
       c.setCharFormat(f);
     }
