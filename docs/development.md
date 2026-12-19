@@ -1,4 +1,4 @@
-﻿# 开发说明（Guidance）
+# 开发说明（Guidance）
 
 ## 目录结构
 
@@ -18,10 +18,11 @@ src/
     monometrics.h             # 纯 CJK 度量（仅头文件，无应用依赖）
     undohistory.{h,cpp}       # 撤销栈裁剪、applyWithoutUndo
                               #   （Qt 私有头隔离在 undohistory.cpp）
-    markdown.{h,cpp}          # Markdown 读写、表格约束、图片名编解码
-    document.{h,cpp}          # RichDocument 元数据与 HTML 往返
+    markdown.{h,cpp}          # Markdown 读写、表格约束、图片名编解码、
+                              #   列表缩进与缩放元数据清理
+    document.{h,cpp}          # RichDocument 元数据与 HTML 往返（清理派生状态）
     image_utils.{h,cpp}       # 图片解码上限、GuidanceDocument、导出校验
-                              #   与嵌入、剪贴板 data: 图片、MIME
+                              #   与嵌入、剪贴板 data: 图片、MIME、分页适配
     entry_files.h             # 词条命名、分配、备份排序与恢复辅助
     size_limits.h             # 共享大小上限（JSON/粘贴/Rich 元数据/备份）
     stale_lock.h              # 锁文件过期判定（纯函数）
@@ -29,10 +30,11 @@ src/
     diary_store.{h,cpp}       # DiaryStore：索引/词条读写、备份与恢复（Entry 节点经工厂回调创建）
     assetrefs.{h,cpp}         # 素材引用收集与清理
   ui/
-    writing_page.{h,cpp}      # WritingPage（拖拽、表格/图片、CJK 派生状态、列表缩进）
-    editor.{h,cpp}            # Editor（模式切换、序列化去抖、操作接线）
-    office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步
-    formatting.{h,cpp}        # Formatting 对话框与格式操作
+    writing_page.{h,cpp}      # WritingPage（拖拽、表格/图片移动与缩放、CJK 派生状态、
+                              #   列表缩进、图片段落归一化）
+    editor.{h,cpp}            # Editor（模式切换、缩放、序列化去抖、操作接线）
+    office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步、分页输出适配
+    formatting.{h,cpp}        # Formatting 对话框、格式/颜色操作
     tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、恢复选择
     guidance_highlighter.{h,cpp}
                               # 应用侧源码高亮子类（承接 vendored 钩子）
@@ -40,10 +42,11 @@ tests/
   test_main.cpp               # 临时 QSettings、资源校验、依次运行各套件
   test_support.h              # 共享 fixture（临时目录、RestoreDir 等）
   test_core.cpp               # URL/路径/图片解码/JSON 权限等核心边界
-  test_markdown_document.cpp  # Markdown 与富文本元数据往返
+  test_markdown_document.cpp  # Markdown、富文本与缩放元数据往返
   test_mono_undo.cpp          # CJK 等宽度量与撤销栈
-  test_assets_export.cpp      # 素材清理与导出校验
-  test_editor.cpp             # 编辑器粘贴/孤行选择/颜色高亮/序列化去抖
+  test_assets_export.cpp      # 素材清理、导出校验与分页适配
+  test_editor.cpp             # 编辑器粘贴/颜色/图片拖拽缩放/缩放/列表/代码块/
+                              #   图片段落/序列化去抖
   test_search_tables.cpp      # 查找替换与表格宽度
   test_storage_recovery.cpp   # DiaryStore、备份与损坏恢复
   test_naming.cpp             # 词条命名与分配
@@ -61,15 +64,27 @@ qmarkdowntextedit 源码（只编译一次），主程序与测试共用同一�
 Qt 资源经 `guidance_res` OBJECT 库链接，避免静态库吞掉 `.qrc`
 初始化。`windeployqt` 只挂在 `Guidance` 可执行目标上。
 
-派生视图状态（不进入撤销栈、不标脏、不触发 `edited()`）：
-`WritingPage::applyMonoSpacingBlocks()` 负责 CJK 等宽间距，并在同一
-派生通道内调用 `applyListLayout()` 重算列表标记所需缩进
-（`QTextDocument::indentWidth`）；`Editor` 通过
-`WritingPage::enforceListMarkerFonts` 钩子接入
-`Editor::applyListMarkerFonts()`，`WritingPage::refreshListFormatting()`
-同时刷新标记字体与缩进。缩放/字体切换代码在更新默认字体后应调用
+## 派生视图状态与存储边界
+
+派生视图状态只影响当前显示或输出克隆，不进入撤销栈、不标脏、不触发
+`edited()`；加载、缩放、字体切换、窗口宽度变化和编辑后按需重算，
+保存/导出/复制前剥离：
+
+| 状态 | 运行时载体 | 生成与清理 |
+| --- | --- | --- |
+| CJK 等宽间距 | `FontLetterSpacing` + `MonoMeta::CjkSpacing` | `WritingPage::applyMonoSpacingBlocks()` 计算；输出前由 `Markdown::stripMonoSpacing()` 清理，富文本/导出克隆也在各自清理步骤中移除 |
+| 列表缩进 | `QTextDocument::indentWidth` | `Markdown::listIndentWidth()` + `WritingPage::applyListLayout()`；不序列化，导出克隆重算 |
+| 列表标记字体 | 块字符格式字体 + `FontMeta::AutoFamily`；用户显式字体记在 `FontMeta::Queue` / `English` | `Editor::applyListMarkerFonts()` 生成派生字体；`stripDerivedFontFamilies()` 清除自动派生字体，显式字体正常保存 |
+| 图片段落行高 | 100% 比例行高 + `BlockMeta::ImageLineHeight` | `Markdown::normalizedImageParagraphFormat()` + `WritingPage::normalizeImageParagraphs()` / 派生通道；标记不序列化，图片移除后恢复正文/标题行高 |
+| 表格显示适配 | `TableMeta::OriginalConstraints` 保存原始列宽，当前列约束用于显示 | `WritingPage::fitTablesToWidth()`；`Markdown::restoreTableWidths()` 在序列化/导出前恢复 |
+| 图片显示适配与缩放 | `ImageMeta::WantedWidth/Height`、`ZoomMeta::*`、文档属性 `guidanceZoomFactor` 与首块镜像 `ZoomMeta::DocumentFactor` | `Editor::applyDocumentZoom()` 与 `WritingPage::fitLargeImages()` 生成；`restoreImageSizes()` + `stripZoomState()` 在保存/导出/复制前清理，逻辑尺寸以 `ZoomMeta` 基值为准 |
+
+`WritingPage::applyMonoSpacingBlocks()` 在同一派生通道中调用
+`applyListLayout()`；`Editor` 通过 `WritingPage::enforceListMarkerFonts`
+钩子接入 `applyListMarkerFonts()`，`refreshListFormatting()` 同时刷新
+标记字体与缩进。缩放/字体切换代码在更新默认字体后应调用
 `applyMonoSpacing()`，至少也要调用 `applyListLayout()`；导出/打印克隆
-在 `prepareOutputDocument()` 中重算缩进，列表标记字体派生属性不序列化。
+在 `prepareOutputDocument()` 中重算缩进并剥离缩放状态。
 
 ## 构建与测试
 
@@ -133,6 +148,10 @@ ctest --test-dir build --output-on-failure
 - `main`：上游镜像，不直接开发、不合入（保持原样）。
 - `test/alpha`：开发线。日常工作在它拉出的工作分支上进行，
   完成后合回 `test/alpha` 并删除工作分支。
+- `test/beta`：beta/发布线，通过从 `test/alpha` cherry-pick 修复同步；
+  现有 `v0.1.0-beta.1`、`v0.1.0-beta.2` 标签均指向该分支提交。
+- `master`：当前与 `test/beta` 指向同一发布提交（`origin/master` 同），
+  不作为日常开发线。
 - 提交规范：`type(scope): summary`（英文小写类型），单个提交
   保持可编译、测试通过；重构类提交保持行为不变。
 - 外部远程：`origin`（本仓库分叉）与 `upstream`
@@ -255,7 +274,7 @@ ctest --test-dir build --output-on-failure
   （当前各主版本均运行于 node24；v4 系是 node20，会被强制升级
   运行并产生弃用警告）。
 - 快速验证发布流程：在分支上手动运行 `Release` workflow 且不勾选
-  `publish`，或向 `origin` 推送 `v*` 标签（标签应打在 `test/alpha`
+  `publish`，或向 `origin` 推送 `v*` 标签（发布标签应打在 `test/beta`
   的提交上，不触碰 `main`/`upstream`）。本地如已安装 `actionlint`
   可先检查全部 workflow；`lint.yml` 仍会在 CI 中复核。
 
@@ -284,9 +303,9 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 均为既有存量（头文件实现与 vendored 上游代码中同名变量），
 不属于新增代码。基线清单：
 
-- `src/ui/editor.cpp:693` C4458 `scale` 隐藏成员；
+- `src/ui/editor.cpp:706` C4458 `scale` 隐藏成员；
 - `src/ui/office.cpp:561` C4458 `data` 隐藏成员；
-- `src/ui/writing_page.cpp:1633/:1638` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1788/:1793` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
@@ -303,3 +322,5 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
   `.gitattributes` 标记二进制资源。
 - 已确认无构建产物、备份或临时文件被跟踪
   （`git ls-files` 检查）。用户数据（如 `~/.Guidance`）不进仓库。
+- 中文文档使用无 BOM 的 UTF-8；修改测试/警告基线时同步
+  `README.md`、`AGENTS.md` 与本文件，警告行号以实际 `/W4` 构建输出为准。

@@ -37,9 +37,10 @@ additions on top of it.
    `tests/test_mono_undo.cpp`).
 
 4. Code-format font sizes (application-side, no vendored change):
-   Guidance source view uses the synced default size + fixed pitch
-   for the code formats (`CodeBlock`, `InlineCodeBlock`, `Table`,
-   `CodeKeyWord`, `CodeString`, `CodeComment`, `CodeType`,
+   Guidance source view uses the synced default size (including
+   fractional zoom sizes) + fixed pitch for the code formats
+   (`CodeBlock`, `InlineCodeBlock`, `Table`, `CodeKeyWord`,
+   `CodeString`, `CodeComment`, `CodeType`,
    `CodeOther`, `CodeNumLiteral`, `CodeBuiltIn`) so it matches the
    rich view at every zoom level. This used to be patched directly
    into vendored `initTextFormats()` (9 sites); it now lives in
