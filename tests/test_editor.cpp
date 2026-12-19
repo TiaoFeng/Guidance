@@ -4566,6 +4566,77 @@ private slots:
     }
   }
 
+  void outlineShowsHierarchyAndAlignsJumpsToTop() {
+    // Localized from upstream tests/probes/outline-pane-probe.cpp:
+    // headings populate the outline with level indentation, a click
+    // selects the heading and puts its first line at the viewport top.
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(900, 420);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *outline = editor.findChild<QListWidget *>();
+    QVERIFY(outline);
+    const bool hadNavigation = preferences().contains("navigation");
+    const QVariant savedNavigation = preferences().value("navigation");
+    QAction *navigation = findEditorAction(editor, QStringLiteral("导航窗格"));
+    QVERIFY(navigation);
+    navigation->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(outline->isVisible());
+
+    QString markdown = QStringLiteral("# 第一节\n\n## 小节\n\n");
+    for (int i = 0; i < 32; ++i)
+      markdown += QStringLiteral("正文 %1\n\n").arg(i);
+    markdown += QStringLiteral("# 末节\n\n");
+    for (int i = 0; i < 32; ++i)
+      markdown += QStringLiteral("尾段 %1\n\n").arg(i);
+    editor.load(markdown, QString());
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page->document();
+    QCOMPARE(outline->count(), 3);
+    QCOMPARE(outline->item(0)->text(), QStringLiteral("第一节"));
+    QCOMPARE(outline->item(1)->text(),
+             QString(QChar(0x3000)) + QString(QChar(0x3000)) +
+                 QStringLiteral("小节"));
+    QCOMPARE(outline->item(2)->text(), QStringLiteral("末节"));
+    QCOMPARE(outline->item(0)->toolTip(), QStringLiteral("第一节"));
+    QCOMPARE(outline->item(1)->toolTip(), QStringLiteral("小节"));
+    QCOMPARE(outline->item(2)->toolTip(), QStringLiteral("末节"));
+
+    // The last heading starts below the fold; clicking its outline item
+    // selects it and scrolls its first line to the top of the viewport.
+    const QTextBlock lastHeading = doc->find(QStringLiteral("末节")).block();
+    QVERIFY(lastHeading.isValid());
+    QVERIFY(page->verticalScrollBar()->maximum() > 0);
+    const QRect itemRect = outline->visualItemRect(outline->item(2));
+    QVERIFY(itemRect.isValid());
+    QTest::mouseClick(outline->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      itemRect.center());
+    QCoreApplication::processEvents();
+    QCOMPARE(page->textCursor().block(), lastHeading);
+    QCOMPARE(page->textCursor().selectedText(), QStringLiteral("末节"));
+    QVERIFY(page->verticalScrollBar()->value() > 0);
+    const int top = page->cursorRect(QTextCursor(lastHeading)).top();
+    QVERIFY2(qAbs(top) <= 2,
+             qPrintable(QStringLiteral("heading top %1").arg(top)));
+
+    // An empty document shows a disabled placeholder instead of a fake
+    // heading.
+    editor.load(QString(), QString());
+    QCoreApplication::processEvents();
+    QCOMPARE(outline->count(), 1);
+    QVERIFY(!(outline->item(0)->flags() & Qt::ItemIsEnabled));
+    if (hadNavigation)
+      preferences().setValue("navigation", savedNavigation);
+    else
+      preferences().remove("navigation");
+    preferences().sync();
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }

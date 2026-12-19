@@ -795,7 +795,13 @@ void Editor::goToHeading(QListWidgetItem *item) {
     c.setPosition(b.position());
     c.setPosition(b.position() + b.length() - 1, QTextCursor::KeepAnchor);
     page->setTextCursor(c);
-    page->ensureCursorVisible();
+    // Select the heading and move its first line to the viewport top;
+    // ensureCursorVisible() alone only scrolls just enough to show it.
+    const int top = page->cursorRect(QTextCursor(b)).top();
+    if (top != 0) {
+      auto *bar = page->verticalScrollBar();
+      bar->setValue(bar->value() + top);
+    }
     page->setFocus();
   }
 
