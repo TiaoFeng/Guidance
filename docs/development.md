@@ -322,7 +322,7 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 
 - `src/ui/editor.cpp:771` C4458 `scale` 隐藏成员；
 - `src/ui/office.cpp:562` C4458 `data` 隐藏成员；
-- `src/ui/writing_page.cpp:1855/:1860` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1856/:1861` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
