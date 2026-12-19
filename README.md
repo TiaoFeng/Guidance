@@ -1,13 +1,52 @@
 # Guidance
 
-Guidance 是一个使用 C++ / Qt 6 编写的离线交互式词典兼日记软件。所有词条都以「关于 内容......」的形式组织，支持树形目录、富文本编辑、Markdown 源码与多种导出格式。
+[![Latest Release](https://img.shields.io/github/v/release/TiaoFeng/Guidance)](https://github.com/TiaoFeng/Guidance/releases/latest)
+[![License: BSD 3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-yellow.svg)](LICENSE)
+
+Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。所有词条都以「关于 内容......」的形式组织，支持树形目录、富文本编辑、Markdown 源码与多种导出格式。
 
 ![Guidance 界面截图](screenshot.png)
 
-## 主要功能
+## 特性
+
+- **完全离线**：词条、素材与偏好设置全部保存在本地，不依赖在线服务，也不会联网下载远程图片。
+- **树形词条**：按拼音排序的词条树、A–Z 快速索引，以及按手动顺序排列的第二个列表。
+- **双模式编辑**：所见即所得富文本与 Markdown 源码随时切换，源码模式下查找、替换与状态栏仍可用。
+- **丰富的排版能力**：字体队列与中英文覆盖、标题、列表、任务列表、引用、代码块、行内代码、高亮与文字颜色；代码中的中文和全角字符按两个等宽字符格对齐。
+- **图片与表格**：图片支持移动、缩放、旋转和素材管理；表格支持列宽拖动、增删行列与合并单元格，显示适配不改变保存尺寸。
+- **多种导出与打印**：支持 HTML、ODT、PDF、Markdown 与纯文本导出，打印/打印预览会自动适配超宽表格和图片。
+- **数据安全与恢复**：图片仅使用本地素材，导出前校验素材路径与尺寸；索引会自动备份，损坏时可从备份恢复或从词条文件重建。
+
+## 安装
+
+从 [GitHub Releases](https://github.com/TiaoFeng/Guidance/releases) 下载对应平台的发布包：
+
+- **Windows**：下载便携版 ZIP，解压后运行 `Guidance.exe`。
+- **Linux**：下载 AppImage 并赋予执行权限后运行（`chmod +x Guidance-*.AppImage`），或解压 `tar.gz` 后运行其中的 `AppRun`。
+
+当前发布包未签名，Windows 可能显示 SmartScreen 提示，AppImage 也未附带 GPG 签名。也可以从源码构建，步骤见[构建与运行](#构建与运行)与 `docs/development.md`。
+
+## 常用快捷键
+
+- 加粗/斜体/下划线：`Ctrl+B` / `Ctrl+I` / `Ctrl+U`
+- 删除线：`Ctrl+Shift+X`
+- 左对齐/居中/右对齐/两端对齐：`Ctrl+L` / `Ctrl+E` / `Ctrl+R` / `Ctrl+J`
+- 单倍/1.5 倍/两倍行距：`Ctrl+1` / `Ctrl+5` / `Ctrl+2`
+- 增加/减少缩进：`Ctrl+M` / `Ctrl+Shift+M`
+- 标题 1–3：`Ctrl+Alt+1/2/3`；正文：`Ctrl+Shift+N`
+- 字体选项：`Ctrl+D`；增大/减小字号：`Ctrl+]` / `Ctrl+[`
+- 复制格式/粘贴格式：`Ctrl+Shift+C` / `Ctrl+Shift+V`；清除选中格式：`Ctrl+Space`
+- 上标/下标：`Ctrl+Shift+=` / `Ctrl+=`
+- 链接：`Ctrl+K`；查找/替换：`Ctrl+F` / `Ctrl+H`
+- 代码块：`Ctrl+Alt+C`；退出代码块：`Ctrl+Enter`
+- 保存：`Ctrl+S`；新建词条：`Ctrl+N`；新建二级词条：`Ctrl+Alt+N`
+- 缩放：`Ctrl+滚轮` 或 `Ctrl++` / `Ctrl+-`；恢复缩放：`Ctrl+0`
+- Markdown 源码：`Ctrl+Alt+M`
+
+## 功能介绍
 
 - 左侧「关于……」词条树按拼音排序，支持二级及嵌套词条；A–Z 快速索引；第二个列表按手动顺序排列。
-- 右侧正文支持所见即所得编辑与 Markdown 源码切换，支持富文本和 Markdown 导出；源码模式下查找、替换与状态栏仍可用。
+- 右侧正文支持所见即所得编辑与 Markdown 源码切换，支持 HTML、ODT、PDF、Markdown 和纯文本导出；源码模式下查找、替换与状态栏仍可用。
 - 字体设置支持字体队列 fallback、中英文不同字体覆盖（英文字体覆盖）、字号和默认字体设置；列表编号/项目符号的字体与缩进会随当前格式自动对齐。
 - 支持标题书签与导航窗格、高亮、文字颜色、上下标、列表、引用、任务列表、行内代码与代码块；高亮与文字颜色按钮带预设调色板，可再次点击切换或从菜单清除；代码中的中文与全角字符按两个等宽字符格对齐（运行时计算，不写入保存文件）。
 - 文档缩放会同时缩放正文、显式字号、标题、列表与图片，仅影响显示，不改变保存尺寸。
@@ -17,21 +56,6 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线交互式词典兼日记软�
 - 图片仅支持本地文件插入/拖放与已有素材；粘贴 HTML 时只把内嵌的 `data:` 图片保存到素材目录（单次最多转换 20 张，超出部分会被丢弃；若在「视图」中关闭该选项，内嵌图片同样会被丢弃），远程（http/https）、协议相对与 `file://` 图片不会联网下载或读取本地文件，会被丢弃，粘贴时丢弃的图片数量会在状态栏提示；素材使用引用管理，会话结束时清理未引用素材，Ctrl+Z 可恢复。导出时会把无法解析的图片（不在素材目录中、经符号链接指向外部、过大或无法解码）剔除并提示；Markdown 源码中含空格或括号的素材名以尖括号目的地保存（如 `](<assets/a b.png>)`），重新打开自动还原。
 - 数据默认保存在 `~/.Guidance`，可在「文件」→「数据保存位置」切换为当前目录的 `./.Guidance` 或自定义目录；首次保存索引时及之后至少间隔 10 分钟会自动备份为 `diary.before-<时间戳>.json`（保留最近 5 份），索引损坏时可从备份恢复或从词条文件重建。注意备份内容仅限索引文件，不包含历史词条内容与素材；恢复备份时若其引用的词条文件已不存在，恢复会失败，请改用重建。恢复后自动保存只会清理本次会话加载过的词条文件，备份之后新建的词条文件不会被删除。
 - 工具栏可拖动停靠和浮动，布局与界面样式自动保存；「视图」菜单可恢复默认布局、调整左右留白和光标样式。
-
-## 常用快捷键
-
-- 加粗/斜体/下划线：`Ctrl+B` / `Ctrl+I` / `Ctrl+U`
-- 左对齐/居中/右对齐/两端对齐：`Ctrl+L` / `Ctrl+E` / `Ctrl+R` / `Ctrl+J`
-- 单倍/1.5 倍/两倍行距：`Ctrl+1` / `Ctrl+5` / `Ctrl+2`
-- 增加/减少缩进：`Ctrl+M` / `Ctrl+Shift+M`
-- 标题 1–3：`Ctrl+Alt+1/2/3`；正文：`Ctrl+Shift+N`
-- 字体选项：`Ctrl+D`
-- 复制格式/粘贴格式：`Ctrl+Shift+C` / `Ctrl+Shift+V`
-- 上标/下标：`Ctrl+Shift+=` / `Ctrl+=`
-- 代码块：`Ctrl+Alt+C`；退出代码块：`Ctrl+Enter`
-- 保存：`Ctrl+S`；新建词条：`Ctrl+N`；新建二级词条：`Ctrl+Alt+N`
-- 缩放：`Ctrl+滚轮` 或 `Ctrl++` / `Ctrl+-`；恢复缩放：`Ctrl+0`
-- Markdown 源码：`Ctrl+Alt+M`
 
 ## 构建与运行
 
@@ -50,10 +74,52 @@ ctest --test-dir build --output-on-failure
 
 GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和测试（`.github/workflows/ci.yml` → `.github/workflows/build.yml`）。向 `origin` 推送 `v*` 标签会触发 `.github/workflows/release.yml`，打包并发布 Windows 便携 ZIP、Linux AppImage 与 tar.gz 到 GitHub Releases；也可在 Actions 页面手动运行 `Release` 且不勾选 `publish`，只下载打包产物做验证。Windows/Linux 的打包逻辑分别在 `packaging/package-windows.ps1` 与 `packaging/package-linux.sh` 中（workflow 只传参调用），Windows 便携 ZIP 在干净暂存目录里重新部署 Qt 并附带 ICU 与 MSVC CRT，不含测试程序与 PDB。
 
-## 源码结构
+## 项目结构
 
-- `src/app/`：`main.cpp` 启动与 `Diary` 主窗口（`diary_window.*`）。
-- `src/core/`：Markdown/富文本读写、图片处理、路径与 URL 策略、偏好设置、CJK 纯度量与撤销栈裁剪；不依赖 UI。
-- `src/storage/`：`DiaryStore` 索引/备份/恢复与素材引用清理。
-- `src/ui/`：`WritingPage` / `Editor` / `Office` / `Formatting` / 词条树，及应用侧源码高亮子类 `guidance_highlighter.*`。
-- `guidance_core` 静态库被主程序与测试共用（vendored qmarkdowntextedit 源码只编译一次）；本地补丁与升级步骤见 `third_party/qmarkdowntextedit/PATCHES.md`，模块、构建、分支与上游分叉说明见 `docs/development.md`、`docs/upstream.md`。
+```text
+.
+├── src/
+│   ├── app/
+│   │   ├── main.cpp              # 启动入口
+│   │   └── diary_window.{h,cpp}  # Diary 主窗口与交互调度
+│   ├── core/
+│   │   ├── document.{h,cpp}      # RichDocument 元数据与 HTML 往返
+│   │   ├── markdown.{h,cpp}      # Markdown 读写、表格约束、图片名与缩放状态清理
+│   │   ├── image_utils.{h,cpp}   # 图片解码上限、导出校验与分页适配
+│   │   ├── entry_files.h         # 词条命名、分配与恢复辅助
+│   │   ├── monometrics.h         # CJK 纯度量
+│   │   ├── path_utils.{h,cpp}    # 路径与 URL 策略
+│   │   ├── preferences.{h,cpp}   # 偏好设置与数据目录
+│   │   ├── size_limits.h         # 共享大小上限
+│   │   ├── stale_lock.h          # 锁文件过期判定
+│   │   └── undohistory.{h,cpp}   # 撤销栈裁剪与无撤销派生编辑
+│   ├── storage/
+│   │   ├── assetrefs.{h,cpp}     # 素材引用收集与清理
+│   │   └── diary_store.{h,cpp}   # 索引/词条读写、备份与恢复
+│   └── ui/
+│       ├── writing_page.{h,cpp}  # 编辑画布：拖拽、图片/表格、列表与派生状态
+│       ├── editor.{h,cpp}        # 模式切换、缩放与操作接线
+│       ├── office.{h,cpp}        # 菜单/工具栏、搜索、导出与打印适配
+│       ├── formatting.{h,cpp}    # 格式、颜色、图片与表格对话框
+│       ├── tree.{h,cpp}          # 词条树与选择恢复
+│       └── guidance_highlighter.{h,cpp}  # 应用侧源码高亮
+├── tests/                        # Qt Test 回归测试（按领域拆分为 8 个套件）
+├── third_party/qmarkdowntextedit/  # vendored 编辑器与高亮器（补丁见 PATCHES.md）
+├── packaging/                    # Windows ZIP / Linux AppImage、tar.gz 打包脚本与桌面集成文件
+├── resources/                    # 应用图标与 Windows 资源文件
+├── docs/                         # 开发说明与上游分叉说明
+├── .github/workflows/            # CI、发布与 lint 工作流
+├── resources.qrc                 # Qt 资源清单
+├── CMakeLists.txt
+├── LICENSE
+└── README.md
+```
+
+## 许可证
+
+本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance) 的 `4da01768bf`（Initial commit）演进而来，上游无许可证；本项目使用 [BSD 3-Clause License](LICENSE)。
+
+## 声明与鸣谢
+
+- 项目完全由 AI 构建；
+- 本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance)。
