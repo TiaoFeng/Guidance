@@ -778,9 +778,11 @@ void read(QTextDocument *doc, QString source, const QBrush &borderBrush) {
                              ? qBound(1, m.captured(2).toInt(),
                                       int(kMaxStoredImageDimension))
                              : 0;
-      const bool valid = hasHeight
-                             ? storedImageSizeWithinBounds(width, height)
-                             : width <= int(kMaxStoredImageDimension);
+      // Width-only syntax is bounded by the shared dimension limit;
+      // its pixel product depends on the decoded natural height and is
+      // checked by the bounded image decode/fit paths.
+      const bool valid =
+          !hasHeight || storedImageSizeWithinBounds(width, height);
       if (valid) {
         f.setWidth(width);
         if (hasHeight)
