@@ -67,6 +67,19 @@ bool validZoomDim(double value) {
   return std::isfinite(value) && value > 0 &&
          value <= Markdown::kMaxStoredImageDimension;
 }
+
+void setBoldStyle(QTextCharFormat &f, bool on) {
+  f.setFontWeight(on ? QFont::Bold : QFont::Normal);
+}
+bool isBoldStyle(const QTextCharFormat &f) {
+  return f.fontWeight() >= QFont::Bold;
+}
+void setItalicStyle(QTextCharFormat &f, bool on) { f.setFontItalic(on); }
+bool isItalicStyle(const QTextCharFormat &f) { return f.fontItalic(); }
+void setUnderlineStyle(QTextCharFormat &f, bool on) { f.setFontUnderline(on); }
+bool isUnderlineStyle(const QTextCharFormat &f) { return f.fontUnderline(); }
+void setStrikeStyle(QTextCharFormat &f, bool on) { f.setFontStrikeOut(on); }
+bool isStrikeStyle(const QTextCharFormat &f) { return f.fontStrikeOut(); }
 } // namespace
 
 int &Editor::cursorFlashDefault() {
@@ -782,7 +795,13 @@ void Editor::goToHeading(QListWidgetItem *item) {
     c.setPosition(b.position());
     c.setPosition(b.position() + b.length() - 1, QTextCursor::KeepAnchor);
     page->setTextCursor(c);
-    page->ensureCursorVisible();
+    // Select the heading and move its first line to the viewport top;
+    // ensureCursorVisible() alone only scrolls just enough to show it.
+    const int top = page->cursorRect(QTextCursor(b)).top();
+    if (top != 0) {
+      auto *bar = page->verticalScrollBar();
+      bar->setValue(bar->value() + top);
+    }
     page->setFocus();
   }
 
@@ -1375,9 +1394,14 @@ void Editor::extraTools(QToolBar *bar) {
                      formatting.fonts([this] { applyGlobal(); });
                      page->applyMonoSpacing();
                    });
-    bar->addAction(icon("M5 4v7a7 7 0 0 0 14 0V4M4 22h16"), "下划线",
-                   QKeySequence::Underline, this,
-                   [this] { page->setFontUnderline(!page->fontUnderline()); });
+    underline = new QAction(
+        icon("M5 4v7a7 7 0 0 0 14 0V4M4 22h16"), "下划线", this);
+    underline->setShortcut(QKeySequence::Underline);
+    underline->setCheckable(true);
+    bar->addAction(underline);
+    connect(underline, &QAction::triggered, this, [this](bool on) {
+      applyCharStyle(setUnderlineStyle, isUnderlineStyle, on);
+    });
     for (bool highlight : {true, false})
       bar->addAction(
           icon(highlight ? "M5 15L17 3l4 4L9 19zM3 21h10"
@@ -1480,10 +1504,11 @@ void Editor::extraTools(QToolBar *bar) {
   }
 
 void Editor::syncTools() {
-    auto format = page->currentCharFormat();
-    bold->setChecked(format.fontWeight() >= QFont::Bold);
-    italic->setChecked(format.fontItalic());
-    strike->setChecked(format.fontStrikeOut());
+    bold->setChecked(selectionStyleActive(isBoldStyle));
+    italic->setChecked(selectionStyleActive(isItalicStyle));
+    strike->setChecked(selectionStyleActive(isStrikeStyle));
+    if (underline)
+      underline->setChecked(selectionStyleActive(isUnderlineStyle));
   }
 
 void Editor::heading(int level) {
@@ -1568,17 +1593,142 @@ void Editor::list(QTextListFormat::Style type) {
   }
 
 QAction *Editor::toggle(const QString &name, QKeySequence key,
-                  std::function<void(QTextCharFormat &, bool)> change) {
+                  StyleChange change, StyleActive active) {
     auto *action = tools->addAction(name);
     action->setShortcut(key);
     action->setCheckable(true);
-    connect(action, &QAction::triggered, this, [this, change](bool on) {
+    connect(action, &QAction::triggered, this, [this, change, active](bool on) {
+      applyCharStyle(change, active, on);
+    });
+    return action;
+  }
+
+bool Editor::selectionStyleActive(StyleActive active) const {
+    const QTextCursor cursor = page->textCursor();
+    if (!cursor.hasSelection())
+      return active(page->currentCharFormat());
+    auto *doc = page->document();
+    int firstRow = 0, rows = 0, firstColumn = 0, columns = 0;
+    cursor.selectedTableCells(&firstRow, &rows, &firstColumn, &columns);
+    const bool cells = rows > 0 && columns > 0 && cursor.currentTable();
+    QTextTable *cellTable = cells ? cursor.currentTable() : nullptr;
+    const int start = cursor.selectionStart(), end = cursor.selectionEnd();
+    bool any = false, all = true;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (Markdown::code(b))
+        continue;
+      int clipFrom = b.position(), clipTo = b.position() + b.length();
+      if (cells && cellTable) {
+        if (QTextCursor(b).currentTable() != cellTable)
+          continue;
+        const QTextTableCell cell = cellTable->cellAt(b.position());
+        if (!cell.isValid() || cell.row() < firstRow ||
+            cell.row() >= firstRow + rows || cell.column() < firstColumn ||
+            cell.column() >= firstColumn + columns)
+          continue;
+      } else {
+        clipFrom = qMax(clipFrom, start);
+        clipTo = qMin(clipTo, end);
+        if (clipFrom >= clipTo)
+          continue;
+      }
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto frag = it.fragment();
+        if (Markdown::special(frag.charFormat()))
+          continue;
+        if (frag.position() + frag.length() <= clipFrom ||
+            frag.position() >= clipTo)
+          continue;
+        any = true;
+        if (!active(frag.charFormat()))
+          all = false;
+      }
+    }
+    return any && all;
+  }
+
+void Editor::applyCharStyle(StyleChange change, StyleActive active, bool on) {
+    QTextCursor cursor = page->textCursor();
+    if (page->isReadOnly())
+      return;
+    if (!cursor.hasSelection()) {
       QTextCharFormat format;
       change(format, on);
       page->mergeCurrentCharFormat(format);
+      syncTools();
       page->setFocus();
-    });
-    return action;
+      return;
+    }
+    auto *doc = page->document();
+    int firstRow = 0, rows = 0, firstColumn = 0, columns = 0;
+    cursor.selectedTableCells(&firstRow, &rows, &firstColumn, &columns);
+    const bool cells = rows > 0 && columns > 0 && cursor.currentTable();
+    QTextTable *cellTable = cells ? cursor.currentTable() : nullptr;
+    const int start = cursor.selectionStart(), end = cursor.selectionEnd();
+    struct Run {
+      int from, to;
+      QTextCharFormat format;
+    };
+    QList<Run> candidates;
+    bool any = false, all = true;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (Markdown::code(b))
+        continue;
+      int clipFrom = b.position(), clipTo = b.position() + b.length();
+      if (cells && cellTable) {
+        if (QTextCursor(b).currentTable() != cellTable)
+          continue;
+        const QTextTableCell cell = cellTable->cellAt(b.position());
+        if (!cell.isValid() || cell.row() < firstRow ||
+            cell.row() >= firstRow + rows || cell.column() < firstColumn ||
+            cell.column() >= firstColumn + columns)
+          continue;
+      } else {
+        clipFrom = qMax(clipFrom, start);
+        clipTo = qMin(clipTo, end);
+        if (clipFrom >= clipTo)
+          continue;
+      }
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const auto frag = it.fragment();
+        const auto format = frag.charFormat();
+        if (Markdown::special(format))
+          continue;
+        const int from = qMax(frag.position(), clipFrom);
+        const int to = qMin(frag.position() + frag.length(), clipTo);
+        if (from >= to)
+          continue;
+        any = true;
+        if (!active(format))
+          all = false;
+        candidates.append({from, to, format});
+      }
+    }
+    if (!any) {
+      syncTools();
+      return;
+    }
+    const bool target = !(any && all);
+    QList<Run> runs;
+    for (const auto &candidate : candidates) {
+      QTextCharFormat updated = candidate.format;
+      change(updated, target);
+      if (updated != candidate.format)
+        runs.append({candidate.from, candidate.to, updated});
+    }
+    if (!runs.isEmpty()) {
+      QTextCursor edit(doc);
+      edit.beginEditBlock();
+      for (const auto &run : runs) {
+        edit.setPosition(run.from);
+        edit.setPosition(run.to, QTextCursor::KeepAnchor);
+        edit.setCharFormat(run.format);
+      }
+      edit.endEditBlock();
+    }
+    syncTools();
+    page->viewport()->update();
+    page->setFocus();
   }
 
 void Editor::insertLink() {
@@ -1827,13 +1977,11 @@ Editor::Editor() {
     page->viewport()->installEventFilter(this);
     source->viewport()->installEventFilter(this);
     tools->addSeparator();
-    bold = toggle("加粗", QKeySequence::Bold, [](auto &f, bool on) {
-      f.setFontWeight(on ? QFont::Bold : QFont::Normal);
-    });
-    italic = toggle("斜体", QKeySequence::Italic,
-                    [](auto &f, bool on) { f.setFontItalic(on); });
-    strike = toggle("删除线", QKeySequence("Ctrl+Shift+X"),
-                    [](auto &f, bool on) { f.setFontStrikeOut(on); });
+    bold = toggle("加粗", QKeySequence::Bold, setBoldStyle, isBoldStyle);
+    italic = toggle("斜体", QKeySequence::Italic, setItalicStyle,
+                    isItalicStyle);
+    strike = toggle("删除线", QKeySequence("Ctrl+Shift+X"), setStrikeStyle,
+                    isStrikeStyle);
     bold->setIcon(icon("M6 4h7a4 4 0 010 8H6zM6 12h8a4 4 0 010 8H6zM7 4v16"));
     italic->setIcon(icon("M11 4h9M4 20h9M15 4L9 20"));
     strike->setIcon(

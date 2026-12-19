@@ -1561,6 +1561,36 @@ bool WritingPage::pasteHtml(const QString &html) {
     c.beginEditBlock();
     c.insertHtml(normalized);
     const int endPos = c.position();
+    {
+      // Qt's HTML import leaves BlockBottomMargin unset when the pasted
+      // CSS specifies only a line height (it reports bottomMargin() as 0
+      // without the property). Restore the standard body gap for those
+      // plain body paragraphs so pasted blocks do not collapse into one
+      // continuous line block; explicit margins and non-body blocks keep
+      // their imported formatting.
+      const int gap =
+          qRound(Markdown::standardParagraphFormat(document()).bottomMargin());
+      QList<QPair<int, QTextBlockFormat>> gaps;
+      for (auto b = document()->findBlock(startPos);
+           b.isValid() && b.position() < endPos; b = b.next()) {
+        const auto format = b.blockFormat();
+        if (format.hasProperty(QTextFormat::BlockBottomMargin) ||
+            format.headingLevel() != 0 || b.textList())
+          continue;
+        QTextCursor cursorAt(b);
+        if (cursorAt.currentTable() || Markdown::code(b) ||
+            format.intProperty(QTextFormat::BlockQuoteLevel) > 0)
+          continue;
+        auto fixed = format;
+        fixed.setBottomMargin(gap);
+        gaps.append({b.position(), fixed});
+      }
+      for (const auto &change : gaps) {
+        QTextCursor fix(document());
+        fix.setPosition(change.first);
+        fix.setBlockFormat(change.second);
+      }
+    }
     const auto removed = Markdown::stripInvalidImages(document());
     int shift = 0;
     for (int pos : removed)
@@ -1721,6 +1751,43 @@ void WritingPage::keyPressEvent(QKeyEvent *event) {
         lineBreak &&
         !(event->modifiers() &
           (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier));
+    // Qt's default Return on an empty paragraph clears the paragraph
+    // format and returns without inserting a block. Body paragraphs
+    // always carry explicit spacing here (standard 155% line height
+    // and bottom margin), so that reset would swallow the second
+    // Return and leave a following typed line without paragraph gap.
+    // Insert the empty body paragraph ourselves while keeping the
+    // format; lists, code, quotes and headings keep Qt's behavior.
+    if (plainLineBreak &&
+        (event->modifiers() & ~Qt::KeypadModifier) == Qt::NoModifier) {
+      const QTextCursor current = textCursor();
+      const QTextBlock block = current.block();
+      if (!current.hasSelection() && block.isValid() &&
+          block.text().isEmpty() && !Markdown::code(block) &&
+          !block.textList() &&
+          block.blockFormat().headingLevel() == 0 &&
+          block.blockFormat().intProperty(QTextFormat::BlockQuoteLevel) <= 0) {
+        const auto standard = Markdown::standardParagraphFormat(document());
+        auto format = block.blockFormat();
+        if (format.lineHeight() <= 0 && format.topMargin() <= 0 &&
+            format.bottomMargin() <= 0) {
+          format.setTopMargin(standard.topMargin());
+          format.setLineHeight(standard.lineHeight(),
+                               standard.lineHeightType());
+          format.setBottomMargin(standard.bottomMargin());
+        }
+        QTextCharFormat input = currentCharFormat();
+        if (Markdown::special(input))
+          input = QTextCharFormat();
+        QTextCursor c = current;
+        c.beginEditBlock();
+        c.insertBlock(format, input);
+        c.endEditBlock();
+        setTextCursor(c);
+        event->accept();
+        return;
+      }
+    }
     QTextEdit::keyPressEvent(event);
     if (plainLineBreak) {
       const QTextBlock block = textCursor().block();
