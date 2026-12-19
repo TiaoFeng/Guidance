@@ -5025,6 +5025,90 @@ private slots:
     QVERIFY2(exit->isEnabled(), "exit action must be available at span start");
   }
 
+  void clipboardRichRoundTripUndoCutAndPlainCopy() {
+    // Localized from upstream tests/probes/markdown-clipboard-probe.cpp:
+    // rich copy carries HTML and native data, paste round-trips as one
+    // undo step, cut/paste stays rich inside a paragraph, and plain
+    // copy provides text only.
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    editor.load(QStringLiteral(
+                    "# 标题\n\n**粗体** *斜体* ~~删除~~ `inline` "
+                    "[Link](https://example.org)\n\n1. First\n2. Second\n\n"
+                    "| A | B |\n|---|---|\n| C | D |\n"),
+                QString());
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page->document();
+    page->selectAll();
+    page->copyRich();
+    QCoreApplication::processEvents();
+    const QMimeData *mime = QApplication::clipboard()->mimeData();
+    QVERIFY(mime);
+    QVERIFY(mime->hasText());
+    QVERIFY(mime->hasHtml());
+    QVERIFY(mime->hasFormat(QStringLiteral("application/x-guidance-rich")));
+    QVERIFY(mime->text().contains(QStringLiteral("粗体")));
+
+    editor.load(QString(), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    page->pasteRich();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->find(QStringLiteral("标题")).blockFormat().headingLevel(), 1);
+    QVERIFY(doc->find(QStringLiteral("粗体")).charFormat().fontWeight() >=
+            QFont::Bold);
+    QVERIFY(doc->find(QStringLiteral("斜体")).charFormat().fontItalic());
+    QVERIFY(doc->find(QStringLiteral("inline")).charFormat().fontFixedPitch());
+    QVERIFY(doc->find(QStringLiteral("Link")).charFormat().isAnchor());
+    QVERIFY(doc->find(QStringLiteral("First")).currentList());
+    QCOMPARE(doc->find(QStringLiteral("First"))
+                 .currentList()
+                 ->format()
+                 .style(),
+             QTextListFormat::ListDecimal);
+    QVERIFY(!Markdown::tables(doc).isEmpty());
+    page->undo();
+    QCoreApplication::processEvents();
+    QVERIFY2(doc->isEmpty(), "one undo removes the whole rich paste");
+    page->redo();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->find(QStringLiteral("粗体")).charFormat().fontWeight() >=
+            QFont::Bold);
+
+    // Cut rich text and paste it inside an existing paragraph.
+    editor.load(QStringLiteral("**bold**"), QString());
+    QCoreApplication::processEvents();
+    page->setFocus();
+    page->selectAll();
+    QTest::keyClick(page, Qt::Key_X, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QVERIFY(page->document()->isEmpty());
+    editor.load(QStringLiteral("prefix "), QString());
+    QCoreApplication::processEvents();
+    page->moveCursor(QTextCursor::End);
+    QTest::keyClick(page, Qt::Key_V, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QVERIFY(page->toPlainText().contains(QStringLiteral("prefix")));
+    QVERIFY(page->toPlainText().contains(QStringLiteral("bold")));
+    QVERIFY(doc->find(QStringLiteral("bold")).charFormat().fontWeight() >=
+            QFont::Bold);
+
+    // Plain copy publishes text only.
+    page->selectAll();
+    page->copyPlain();
+    QCoreApplication::processEvents();
+    const QMimeData *plain = QApplication::clipboard()->mimeData();
+    QVERIFY(plain);
+    QVERIFY(plain->hasText());
+    QVERIFY(!plain->hasHtml());
+    QVERIFY(!plain->hasFormat(QStringLiteral("application/x-guidance-rich")));
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }
