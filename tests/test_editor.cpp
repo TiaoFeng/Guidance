@@ -4107,6 +4107,235 @@ private slots:
     QCOMPARE(doc->begin().blockFormat().lineHeight(), 100.0);
   }
 
+  void bodyParagraphSpacingSurvivesEditingAndRoundTrip() {
+    // Localized from upstream tests/probes/body-line-probe.cpp:
+    // paragraph gaps stay visible after Return, joins, paste and
+    // Markdown/rich round trips without adding trailing whitespace.
+    MarkerPrefsGuard prefsGuard;
+    preferences().setValue("fontSize", 11);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+
+    Editor editor;
+    editor.resize(1200, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+
+    auto standardBody = [](const QTextBlock &b) {
+      const auto format = b.blockFormat();
+      return format.lineHeight() == 155.0 &&
+             format.lineHeightType() ==
+                 QTextBlockFormat::ProportionalHeight &&
+             format.topMargin() == 0.0 && format.bottomMargin() == 10.0;
+    };
+    auto blockTexts = [](QTextDocument *document) {
+      QStringList texts;
+      for (auto b = document->begin(); b.isValid(); b = b.next())
+        texts << (b.text().isEmpty() ? QStringLiteral("") : b.text());
+      return texts;
+    };
+    auto verifyTwoLines = [&](const QString &a, const QString &b) {
+      QCoreApplication::processEvents();
+      doc = page->document();
+      QCOMPARE(doc->blockCount(), 2);
+      QCOMPARE(doc->begin().text(), a);
+      QCOMPARE(doc->lastBlock().text(), b);
+      QVERIFY(standardBody(doc->begin()));
+      QVERIFY(standardBody(doc->lastBlock()));
+      doc->documentLayout()->documentSize();
+      const auto first = doc->begin();
+      const qreal advance = doc->lastBlock().layout()->position().y() -
+                            first.layout()->position().y();
+      const qreal lineHeight = first.layout()->lineAt(0).height();
+      const qreal gap = advance - lineHeight * 1.55;
+      QVERIFY2(qAbs(gap - 10.0) < 0.5,
+               qPrintable(QStringLiteral("advance %1 lineHeight %2 gap %3")
+                              .arg(advance)
+                              .arg(lineHeight)
+                              .arg(gap)));
+      const QString markdown = Markdown::write(doc);
+      QVERIFY(markdown.contains(a) && markdown.contains(b));
+      QVERIFY(!markdown.contains(QStringLiteral(" \n")));
+      QVERIFY(!markdown.contains(QStringLiteral("\t")));
+    };
+
+    // A blank document's first Return must create the next paragraph
+    // instead of being swallowed by Qt's empty-paragraph format reset.
+    editor.load(QString(), QString());
+    page->setFocus();
+    QTest::keyClick(page, Qt::Key_Return);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QCOMPARE(doc->blockCount(), 2);
+    QVERIFY(standardBody(doc->begin()));
+    QVERIFY(standardBody(doc->begin().next()));
+
+    const QString a = QStringLiteral("纯洁干净的Markdown");
+    const QString b = QStringLiteral("无添加，无污染");
+    editor.load(QString(), QString());
+    page->setFocus();
+    page->insertPlainText(a);
+    QTest::keyClick(page, Qt::Key_Return);
+    page->insertPlainText(b);
+    verifyTwoLines(a, b);
+
+    // Both the rich cache and a pure Markdown reload keep the gap.
+    const QString savedMd = Markdown::write(page->document());
+    const QString savedRich = RichDocument::write(page->document());
+    editor.load(savedMd, savedRich);
+    verifyTwoLines(a, b);
+    editor.load(savedMd, QString());
+    verifyTwoLines(a, b);
+
+    // Joining two paragraphs with Backspace or Delete keeps the
+    // paragraph gap and is a single undo step.
+    for (auto key : {Qt::Key_Backspace, Qt::Key_Delete}) {
+      editor.load(QStringLiteral("left\n\nright\n\nnext"), QString());
+      QCoreApplication::processEvents();
+      doc = page->document();
+      QCOMPARE(blockTexts(doc), QStringList({QStringLiteral("left"),
+                                             QStringLiteral("right"),
+                                             QStringLiteral("next")}));
+      QTextCursor join(doc);
+      join.setPosition(key == Qt::Key_Backspace ? 5 : 4);
+      page->setTextCursor(join);
+      QTest::keyClick(page, key);
+      QCoreApplication::processEvents();
+      QCOMPARE(blockTexts(doc), QStringList({QStringLiteral("leftright"),
+                                             QStringLiteral("next")}));
+      const auto format = doc->begin().blockFormat();
+      QVERIFY2(format.bottomMargin() > 0 && format.lineHeight() > 0,
+               key == Qt::Key_Backspace ? "backspace join" : "delete join");
+      page->undo();
+      QCoreApplication::processEvents();
+      QCOMPARE(blockTexts(doc), QStringList({QStringLiteral("left"),
+                                             QStringLiteral("right"),
+                                             QStringLiteral("next")}));
+      QVERIFY(standardBody(doc->begin()));
+    }
+
+    // Replacing a selection with Return leaves a real paragraph split
+    // and undo restores the text together with the split.
+    editor.load(QStringLiteral("leftRIGHTend"), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    page->setTextCursor(doc->find(QStringLiteral("RIGHT")));
+    QTest::keyClick(page, Qt::Key_Return);
+    QCoreApplication::processEvents();
+    QCOMPARE(blockTexts(doc), QStringList({QStringLiteral("left"),
+                                           QStringLiteral("end")}));
+    page->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(page->toPlainText(), QStringLiteral("leftRIGHTend"));
+
+    // Consecutive Return presses preserve empty paragraphs across a
+    // Markdown round trip. In particular, Qt's default Return on an
+    // empty paragraph resets its format instead of inserting a block;
+    // standard body spacing must not swallow the second Return.
+    editor.load(QStringLiteral("left"), QString());
+    page->setFocus();
+    page->moveCursor(QTextCursor::End);
+    for (int n = 1; n <= 3; ++n) {
+      QTest::keyClick(page, Qt::Key_Return);
+      QCoreApplication::processEvents();
+      doc = page->document();
+      QCOMPARE(doc->blockCount(), n + 1);
+      QCOMPARE(doc->begin().text(), QStringLiteral("left"));
+      for (int i = 1; i < doc->blockCount(); ++i) {
+        const QTextBlock empty = doc->findBlockByNumber(i);
+        QVERIFY(empty.text().isEmpty());
+        QVERIFY(standardBody(empty));
+      }
+    }
+    page->insertPlainText(QStringLiteral("right"));
+    QCoreApplication::processEvents();
+    QCOMPARE(blockTexts(doc),
+             QStringList({QStringLiteral("left"), QStringLiteral(""),
+                          QStringLiteral(""), QStringLiteral("right")}));
+    // A newly typed line after the blank paragraphs keeps the standard
+    // body spacing as well.
+    QVERIFY(standardBody(doc->lastBlock()));
+    // Local Markdown treats blank lines as paragraph separators (empty
+    // paragraphs are not serialized as text); the surrounding
+    // paragraphs still reload with standard body spacing.
+    editor.load(Markdown::write(doc), QString());
+    QCoreApplication::processEvents();
+    const QStringList reloaded = blockTexts(page->document());
+    QVERIFY(reloaded.contains(QStringLiteral("left")));
+    QVERIFY(reloaded.contains(QStringLiteral("right")));
+    for (auto b = page->document()->begin(); b.isValid(); b = b.next())
+      if (!b.text().isEmpty())
+        QVERIFY(standardBody(b));
+
+    // Pasting HTML whose blocks only specify a line height must keep
+    // the default paragraph gap instead of flattening paragraphs.
+    editor.load(QString(), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    {
+      QMimeData mime;
+      mime.setHtml(QStringLiteral(
+          "<p>前文</p>"
+          "<div style=\"line-height:100%\">%1</div>"
+          "<div style=\"line-height:100%\">%2</div>"
+          "<p>末尾</p>")
+                       .arg(QStringLiteral("上一段正文").repeated(12),
+                            QStringLiteral("下一段正文").repeated(12)));
+      QVERIFY(page->pasteHtml(mime.html()));
+    }
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QVERIFY(doc->blockCount() >= 4);
+    {
+      const auto first = doc->find(QStringLiteral("上一段正文"));
+      const auto next = doc->find(QStringLiteral("下一段正文"));
+      QVERIFY(first.block().isValid() && next.block().isValid());
+      QVERIFY(first.block().next() == next.block());
+      for (const QTextBlock &b : {first.block(), next.block()}) {
+        const auto format = b.blockFormat();
+        QVERIFY2(format.bottomMargin() == 10.0,
+                 qPrintable(QStringLiteral("pasted lineHeight=%1 bottom=%2")
+                                .arg(format.lineHeight())
+                                .arg(format.bottomMargin())));
+      }
+      doc->documentLayout()->documentSize();
+      const qreal advance = next.block().layout()->position().y() -
+                            first.block().layout()->position().y();
+      const auto format = first.block().blockFormat();
+      const qreal factor = format.lineHeight() > 0
+                               ? format.lineHeight() / 100.0
+                               : 1.0;
+      const qreal gap =
+          advance - first.block().layout()->lineAt(0).height() * factor;
+      QVERIFY2(qAbs(gap - 10.0) < 0.5,
+               qPrintable(QStringLiteral("pasted gap %1 (lineHeight %2)")
+                              .arg(gap)
+                              .arg(format.lineHeight())));
+    }
+
+    // An explicitly compact paragraph stored in rich metadata survives
+    // reload (derived normalization must not overwrite user spacing).
+    editor.load(QStringLiteral("compact\n\nbody"), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    {
+      QTextBlockFormat compact;
+      compact.setBottomMargin(0);
+      QTextCursor cursor(doc->begin());
+      cursor.mergeBlockFormat(compact);
+    }
+    const QString compactMd = Markdown::write(doc);
+    editor.load(compactMd, RichDocument::write(doc));
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QCOMPARE(doc->begin().text(), QStringLiteral("compact"));
+    QCOMPARE(doc->begin().blockFormat().bottomMargin(), 0.0);
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }
