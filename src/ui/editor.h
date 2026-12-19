@@ -56,6 +56,7 @@ class Editor : public QFrame {
   qreal baseSize = QFontInfo(page->font()).pointSizeF();
   int zoomSteps = 0;
   int wheelDelta = 0;
+  quint64 zoomRevision = 0;
   QWidget *navPane = new QWidget;
   QListWidget *outline = new QListWidget;
 
@@ -68,7 +69,14 @@ class Editor : public QFrame {
   void applyMarginPreset();
   void customizeMarginPresets();
   void zoom(int steps);
+  // Re-apply the zoom factor (logical -> display) across the rich
+  // document as derived state: default font, explicit fragment/block
+  // point sizes and image sizes, recording their logical bases in
+  // ZoomMeta properties. factor 1.0 restores logical display sizes.
+  void applyDocumentZoom(double factor);
+  std::pair<QStringList, QString> defaultScriptFonts() const;
   void applyDefaultScriptFonts();
+  void applyListMarkerFonts(const QTextBlock &onlyBlock = QTextBlock());
   void applyGlobal();
 
 public:
@@ -76,13 +84,16 @@ public:
 
 private:
   void spaceParagraphs();
+  // Logical (unzoomed) point size of a heading at the current base size.
   double headingSize(int level) const;
   void normalizeHeadings();
   void updateOutline();
   void goToHeading(QListWidgetItem *item);
   void render();
   void showSource(bool raw);
-  void codeAppearance(QTextBlockFormat &format);
+  void codeAppearance(QTextBlockFormat &format) const;
+  QList<QPair<int, QTextBlockFormat>> normalizedCodeBlockChanges() const;
+  void normalizeCodeBlocks();
   bool hasInlineCode() const;
   void updateContext();
   QTextCursor codeRange();
@@ -91,7 +102,7 @@ private:
   void codeActions();
   void task();
   static void rememberInlineBase(QTextCharFormat &f);
-  static bool restoreInlineBase(QTextCharFormat &f);
+  static bool restoreInlineBase(QTextCharFormat &f, double zoomFactor);
   void setInlineCode(bool enable);
   void toggleInlineCode();
   void extraTools(QToolBar *bar);

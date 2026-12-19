@@ -15,8 +15,8 @@ GuidanceMarkdownHighlighter::GuidanceMarkdownHighlighter(
   applyGuidanceCodeFormats(12);
 }
 
-void GuidanceMarkdownHighlighter::refreshTextFormats(int defaultFontSize) {
-  MarkdownHighlighter::refreshTextFormats(defaultFontSize);
+void GuidanceMarkdownHighlighter::refreshTextFormats(double defaultFontSize) {
+  MarkdownHighlighter::refreshTextFormats(qMax(1, qRound(defaultFontSize)));
   applyGuidanceCodeFormats(defaultFontSize);
 }
 
@@ -25,7 +25,7 @@ void GuidanceMarkdownHighlighter::refreshTextFormats(int defaultFontSize) {
 // at every zoom level. (Moved out of the vendored initTextFormats;
 // see PATCHES.md.)
 void GuidanceMarkdownHighlighter::applyGuidanceCodeFormats(
-    int defaultFontSize) {
+    double defaultFontSize) {
   const HighlighterState states[] = {
       CodeBlock,         InlineCodeBlock, Table,       CodeKeyWord,
       CodeString,        CodeComment,     CodeType,    CodeOther,

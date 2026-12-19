@@ -1,10 +1,13 @@
 #include "markdown.h"
 #include <QDir>
+#include <QFontMetricsF>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QTextCursor>
+#include <QTextList>
+#include <cmath>
 
 QString safeAssetRelativePath(const QString &name) {
   if (name.isEmpty() || name.contains(QChar('\\')))
@@ -29,6 +32,82 @@ bool code(const QTextBlock &b) {
 bool special(const QTextCharFormat &f) {
   return f.isImageFormat() || f.fontFixedPitch() || f.isAnchor() ||
          f.objectType() != QTextFormat::NoObject;
+}
+
+bool hasImage(const QTextBlock &b) {
+  if (!b.isValid())
+    return false;
+  for (auto it = b.begin(); !it.atEnd(); ++it)
+    if (it.fragment().charFormat().isImageFormat())
+      return true;
+  return false;
+}
+
+QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &b) {
+  QTextBlockFormat format = b.blockFormat();
+  if (!b.isValid() || code(b))
+    return format;
+  const bool marked = format.hasProperty(BlockMeta::ImageLineHeight);
+  if (hasImage(b)) {
+    format.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+    format.setProperty(BlockMeta::ImageLineHeight, true);
+  } else if (marked) {
+    format.setLineHeight(format.headingLevel() ? 130 : 155,
+                         QTextBlockFormat::ProportionalHeight);
+    format.clearProperty(BlockMeta::ImageLineHeight);
+  }
+  return format;
+}
+
+qreal listIndentWidth(const QTextDocument *doc) {
+  constexpr qreal kDefaultIndentWidth = 40.0;
+  constexpr qreal kMarkerPadding = 4.0;
+  if (!doc)
+    return kDefaultIndentWidth;
+  qreal needed = kDefaultIndentWidth;
+  const QFont defaultFont = doc->defaultFont();
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    if (code(b) || !b.textList())
+      continue;
+    QTextList *list = b.textList();
+    const QTextBlockFormat bf = b.blockFormat();
+    const int indentUnits = bf.indent() + list->format().indent();
+    if (indentUnits <= 0)
+      continue;
+    int style = list->format().style();
+    if (bf.hasProperty(QTextFormat::ListStyle))
+      style = bf.intProperty(QTextFormat::ListStyle);
+    const bool bullet = style == QTextListFormat::ListDisc ||
+                        style == QTextListFormat::ListCircle ||
+                        style == QTextListFormat::ListSquare;
+    const bool undefined = style == QTextListFormat::ListStyleUndefined;
+    if (undefined)
+      continue;
+    QFont font = b.charFormat().font();
+    if (font.families().isEmpty() && font.family().isEmpty())
+      font = defaultFont;
+    const QFontMetricsF metrics(font);
+    const qreal space = metrics.horizontalAdvance(QLatin1Char(' '));
+    qreal markerWidth = 0.0;
+    if (bullet) {
+      const qreal box = metrics.lineSpacing() / 3.0;
+      markerWidth = box;
+      if (bf.marker() != QTextBlockFormat::MarkerType::NoMarker) {
+        // Qt draws task boxes as a centered outline around the bullet,
+        // extending the painted left edge by another lineSpacing()/3.
+        const qreal adj = metrics.lineSpacing() / 6.0;
+        markerWidth += 2.0 * adj;
+      }
+    } else {
+      markerWidth = metrics.horizontalAdvance(list->itemText(b));
+    }
+    const qreal required =
+        (space + markerWidth + kMarkerPadding - bf.leftMargin() -
+         bf.textIndent()) /
+        qreal(indentUnits);
+    needed = qMax(needed, required);
+  }
+  return std::ceil(needed);
 }
 
 QList<QTextTable *> tables(QTextDocument *doc) {
@@ -157,24 +236,55 @@ void restoreImageSizes(QTextDocument *doc) {
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
     for (auto it = b.begin(); !it.atEnd(); ++it) {
       const auto frag = it.fragment();
-      auto img = frag.charFormat().toImageFormat();
-      if (!frag.charFormat().isImageFormat() ||
-          (!img.hasProperty(ImageMeta::WantedWidth) &&
-           !img.hasProperty(ImageMeta::WantedHeight)))
+      if (!frag.charFormat().isImageFormat())
         continue;
-      if (img.hasProperty(ImageMeta::WantedWidth) &&
-          img.hasProperty(ImageMeta::WantedHeight)) {
-        const double wantedW =
-            img.property(ImageMeta::WantedWidth).toDouble();
-        const double wantedH =
-            img.property(ImageMeta::WantedHeight).toDouble();
-        if (storedImageSizeWithinBounds(wantedW, wantedH)) {
-          img.setWidth(wantedW);
-          img.setHeight(wantedH);
-        }
+      auto img = frag.charFormat().toImageFormat();
+      const bool hasWantedProps =
+          img.hasProperty(ImageMeta::WantedWidth) ||
+          img.hasProperty(ImageMeta::WantedHeight);
+      const bool hasZoomProps =
+          img.hasProperty(ZoomMeta::ImageWidth) ||
+          img.hasProperty(ZoomMeta::ImageHeight) ||
+          img.property(ZoomMeta::NaturalImage).toBool();
+      if (!hasWantedProps && !hasZoomProps)
+        continue;
+      double logicalW = 0, logicalH = 0;
+      bool restore = false;
+      if (ZoomMeta::validWantedSize(img, logicalW, logicalH)) {
+        restore = true;
+      } else if (img.property(ZoomMeta::NaturalImage).toBool()) {
+        // Both dimensions were unspecified: restore the natural state.
+        logicalW = 0;
+        logicalH = 0;
+        restore = true;
+      } else if (img.hasProperty(ZoomMeta::ImageWidth) ||
+                 img.hasProperty(ZoomMeta::ImageHeight)) {
+        logicalW = img.property(ZoomMeta::ImageWidth).toDouble();
+        logicalH = img.property(ZoomMeta::ImageHeight).toDouble();
+        if (!std::isfinite(logicalW) || logicalW <= 0 ||
+            logicalW > kMaxStoredImageDimension)
+          logicalW = 0;
+        if (!std::isfinite(logicalH) || logicalH <= 0 ||
+            logicalH > kMaxStoredImageDimension)
+          logicalH = 0;
+        if (logicalW > 0 || logicalH > 0)
+          restore = true;
+      }
+      if (restore) {
+        if (logicalW > 0)
+          img.setWidth(logicalW);
+        else
+          img.clearProperty(QTextFormat::ImageWidth);
+        if (logicalH > 0)
+          img.setHeight(logicalH);
+        else
+          img.clearProperty(QTextFormat::ImageHeight);
       }
       img.clearProperty(ImageMeta::WantedWidth);
       img.clearProperty(ImageMeta::WantedHeight);
+      img.clearProperty(ZoomMeta::ImageWidth);
+      img.clearProperty(ZoomMeta::ImageHeight);
+      img.clearProperty(ZoomMeta::NaturalImage);
       changes.append(
           {frag.position(), frag.position() + frag.length(), img});
     }
@@ -189,6 +299,158 @@ void restoreImageSizes(QTextDocument *doc) {
     cursor.setCharFormat(change.format);
   }
   cursor.endEditBlock();
+}
+
+void stripZoomState(QTextDocument *doc) {
+  if (!doc)
+    return;
+  double factor = ZoomMeta::factor(doc);
+  const bool hasFactorProperty =
+      (doc->property("guidanceZoomFactor").isValid() &&
+       doc->property("guidanceZoomFactor").toDouble() > 0.01) ||
+      (doc->begin().isValid() &&
+       doc->begin().charFormat().hasProperty(ZoomMeta::DocumentFactor)) ||
+      (doc->rootFrame() &&
+       doc->rootFrame()->frameFormat().hasProperty(ZoomMeta::DocumentFactor));
+  if (!hasFactorProperty) {
+    // QTextDocument::clone() does not copy dynamic properties. Infer
+    // the factor from the first zoomed explicit format so a cloned
+    // zoomed document still restores its default font logically even
+    // if a caller forgot to copy the property.
+    bool inferred = false;
+    for (auto b = doc->begin(); b.isValid() && !inferred; b = b.next()) {
+      const auto bcf = b.charFormat();
+      if (bcf.hasProperty(ZoomMeta::PointSize) &&
+          bcf.fontPointSize() > 0.01 &&
+          bcf.property(ZoomMeta::PointSize).toDouble() > 0.01) {
+        const double ratio =
+            bcf.fontPointSize() /
+            bcf.property(ZoomMeta::PointSize).toDouble();
+        if (std::isfinite(ratio) && ratio > 0.01) {
+          factor = ratio;
+          inferred = true;
+        }
+      }
+      for (auto it = b.begin(); !it.atEnd() && !inferred; ++it) {
+        const auto cf = it.fragment().charFormat();
+        if (cf.hasProperty(ZoomMeta::PointSize) &&
+            cf.fontPointSize() > 0.01 &&
+            cf.property(ZoomMeta::PointSize).toDouble() > 0.01) {
+          const double ratio =
+              cf.fontPointSize() /
+              cf.property(ZoomMeta::PointSize).toDouble();
+          if (std::isfinite(ratio) && ratio > 0.01) {
+            factor = ratio;
+            inferred = true;
+          }
+        }
+      }
+    }
+  }
+  const bool scaled = qAbs(factor - 1.0) > 1e-6;
+  struct FragmentChange {
+    int from, to;
+    QTextCharFormat format;
+  };
+  struct BlockChange {
+    int position;
+    QTextCharFormat format;
+  };
+  QList<FragmentChange> fragments;
+  QList<BlockChange> blocks;
+  bool hasZoom = scaled;
+  auto unzoomFormat = [&](QTextCharFormat f) {
+    if (f.hasProperty(ZoomMeta::DocumentFactor)) {
+      hasZoom = true;
+      f.clearProperty(ZoomMeta::DocumentFactor);
+    }
+    if (f.hasProperty(ZoomMeta::PointSize)) {
+      hasZoom = true;
+      const double base = f.property(ZoomMeta::PointSize).toDouble();
+      if (std::isfinite(base) && base > 0)
+        f.setFontPointSize(base);
+      else
+        f.clearProperty(QTextFormat::FontPointSize);
+      f.clearProperty(ZoomMeta::PointSize);
+    } else if (scaled && f.fontPointSize() > 0) {
+      f.setFontPointSize(f.fontPointSize() / factor);
+    }
+    return f;
+  };
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    auto bcf = b.charFormat();
+    if (bcf.hasProperty(ZoomMeta::PointSize) ||
+        bcf.hasProperty(ZoomMeta::ImageWidth) ||
+        bcf.hasProperty(ZoomMeta::ImageHeight) ||
+        bcf.hasProperty(ZoomMeta::DocumentFactor) ||
+        bcf.property(ZoomMeta::NaturalImage).toBool()) {
+      hasZoom = true;
+      auto nf = unzoomFormat(bcf);
+      if (nf != bcf)
+        blocks.append({b.position(), nf});
+    } else if (scaled && bcf.fontPointSize() > 0) {
+      hasZoom = true;
+      blocks.append({b.position(), unzoomFormat(bcf)});
+    }
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto frag = it.fragment();
+      auto cf = frag.charFormat();
+      const bool hasZoomProps =
+          cf.hasProperty(ZoomMeta::PointSize) ||
+          cf.hasProperty(ZoomMeta::ImageWidth) ||
+          cf.hasProperty(ZoomMeta::ImageHeight) ||
+          cf.hasProperty(ZoomMeta::DocumentFactor) ||
+          cf.property(ZoomMeta::NaturalImage).toBool();
+      if (hasZoomProps)
+        hasZoom = true;
+      auto nf = cf;
+      if (cf.isImageFormat()) {
+        // Images are restored by restoreImageSizes() below.
+        if (hasZoomProps) {
+          nf.clearProperty(ZoomMeta::PointSize);
+          nf.clearProperty(ZoomMeta::DocumentFactor);
+        }
+      } else {
+        nf = unzoomFormat(cf);
+      }
+      if (nf != cf)
+        fragments.append({frag.position(), frag.position() + frag.length(),
+                          nf});
+    }
+  }
+  if (!hasZoom)
+    return;
+  if (scaled) {
+    QFont font = doc->defaultFont();
+    if (font.pointSizeF() > 0)
+      font.setPointSizeF(font.pointSizeF() / factor);
+    doc->setDefaultFont(font);
+  }
+  const QVariant prop = doc->property("guidanceZoomFactor");
+  if (!prop.isValid() || qAbs(prop.toDouble() - 1.0) > 1e-6)
+    doc->setProperty("guidanceZoomFactor", 1.0);
+  if (QTextFrame *root = doc->rootFrame()) {
+    auto format = root->frameFormat();
+    if (format.hasProperty(ZoomMeta::DocumentFactor)) {
+      format.clearProperty(ZoomMeta::DocumentFactor);
+      root->setFrameFormat(format);
+    }
+  }
+  if (!fragments.isEmpty() || !blocks.isEmpty()) {
+    QTextCursor cursor(doc);
+    cursor.beginEditBlock();
+    for (const auto &change : fragments) {
+      cursor.setPosition(change.from);
+      cursor.setPosition(change.to, QTextCursor::KeepAnchor);
+      cursor.setCharFormat(change.format);
+    }
+    for (const auto &change : blocks) {
+      cursor.setPosition(change.position);
+      cursor.setBlockCharFormat(change.format);
+    }
+    cursor.endEditBlock();
+  }
+  restoreImageSizes(doc);
 }
 
 void layoutTable(QTextTable *table, const QList<int> &widths,
@@ -361,10 +623,13 @@ void stripMonoSpacing(QTextDocument *doc) {
 bool hasDerivedFontFamilies(const QTextDocument *doc) {
   if (!doc)
     return false;
-  for (auto b = doc->begin(); b.isValid(); b = b.next())
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    if (b.charFormat().property(FontMeta::AutoFamily).toBool())
+      return true;
     for (auto it = b.begin(); !it.atEnd(); ++it)
       if (it.fragment().charFormat().property(FontMeta::AutoFamily).toBool())
         return true;
+  }
   return false;
 }
 
@@ -376,7 +641,18 @@ void stripDerivedFontFamilies(QTextDocument *doc) {
     QTextCharFormat format;
   };
   QList<Range> ranges;
+  struct BlockChange {
+    int position;
+    QTextCharFormat format;
+  };
+  QList<BlockChange> blocks;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    auto bcf = b.charFormat();
+    if (bcf.property(FontMeta::AutoFamily).toBool()) {
+      bcf.clearProperty(QTextFormat::FontFamilies);
+      bcf.clearProperty(FontMeta::AutoFamily);
+      blocks.append({b.position(), bcf});
+    }
     for (auto it = b.begin(); !it.atEnd(); ++it) {
       const auto frag = it.fragment();
       auto cf = frag.charFormat();
@@ -387,7 +663,7 @@ void stripDerivedFontFamilies(QTextDocument *doc) {
       ranges.append({frag.position(), frag.position() + frag.length(), cf});
     }
   }
-  if (ranges.isEmpty())
+  if (ranges.isEmpty() && blocks.isEmpty())
     return;
   QTextCursor cursor(doc);
   cursor.beginEditBlock();
@@ -395,6 +671,10 @@ void stripDerivedFontFamilies(QTextDocument *doc) {
     cursor.setPosition(range.from);
     cursor.setPosition(range.to, QTextCursor::KeepAnchor);
     cursor.setCharFormat(range.format);
+  }
+  for (const auto &block : blocks) {
+    cursor.setPosition(block.position);
+    cursor.setBlockCharFormat(block.format);
   }
   cursor.endEditBlock();
 }
@@ -531,8 +811,9 @@ QString span(const QTextFragment &frag) {
     if (!family.isEmpty())
       css << "font-family:" + family.toHtmlEscaped();
   }
-  if (f.fontPointSize() > 0)
-    css << "font-size:" + QString::number(f.fontPointSize()) + "pt";
+  const double basePoints = ZoomMeta::basePointSize(f);
+  if (basePoints > 0)
+    css << "font-size:" + QString::number(basePoints) + "pt";
   if (f.fontUnderline())
     css << "text-decoration:underline";
   if (f.hasProperty(QTextFormat::BackgroundBrush))
@@ -579,20 +860,21 @@ QString write(QTextDocument *doc) {
         auto img = f.toImageFormat();
         QString alt = img.stringProperty(QTextFormat::ImageAltText);
         alt.replace(']', "&#93;").replace('|', "&#124;");
-        // Stored dimensions win over the display-fitted ones,
-        // exactly like storedWidths() for tables: a narrow-window
-        // compression must not shrink what gets saved.
-        double storedW = img.width(), storedH = img.height();
-        if (img.hasProperty(ImageMeta::WantedWidth) &&
-            img.hasProperty(ImageMeta::WantedHeight)) {
-          const double wantedW =
-              img.property(ImageMeta::WantedWidth).toDouble();
-          const double wantedH =
-              img.property(ImageMeta::WantedHeight).toDouble();
-          if (storedImageSizeWithinBounds(wantedW, wantedH)) {
-            storedW = wantedW;
-            storedH = wantedH;
-          }
+        // Stored logical dimensions win over the display-fitted and
+        // zoomed ones, exactly like storedWidths() for tables: neither
+        // a narrow-window compression nor the document zoom may shrink
+        // or grow what gets saved. A natural image that was only
+        // zoomed (never fitted) keeps its unspecified dimensions.
+        double storedW = 0, storedH = 0;
+        double wantedW = 0, wantedH = 0;
+        const bool hasWanted =
+            ZoomMeta::validWantedSize(img, wantedW, wantedH);
+        if (hasWanted) {
+          storedW = wantedW;
+          storedH = wantedH;
+        } else if (!ZoomMeta::isNaturalImage(img)) {
+          storedW = ZoomMeta::baseImageWidth(img);
+          storedH = ZoomMeta::baseImageHeight(img);
         }
         if (storedW > 0) {
           alt += "|" + QString::number(qRound(storedW));
@@ -616,22 +898,29 @@ QString write(QTextDocument *doc) {
   }
   QString result;
   if (replacements.isEmpty() && !hasMonoSpacing(doc) &&
-      !hasDerivedFontFamilies(doc))
+      !hasDerivedFontFamilies(doc) && !ZoomMeta::hasZoomState(doc))
     result = doc->toMarkdown();
   else if (replacements.isEmpty()) {
     // Markdown has no letter-spacing syntax, but serialize the
-    // cleaned clone anyway so no derived state (mono spacing or
-    // AutoFamily fonts) can leak through a future Qt writer change.
+    // cleaned clone anyway so no derived state (mono spacing,
+    // AutoFamily fonts or zoom display sizes) can leak through a
+    // future Qt writer change.
+    const double sourceFactor = ZoomMeta::factor(doc);
     std::unique_ptr<QTextDocument> copy(doc->clone());
+    copy->setProperty("guidanceZoomFactor", sourceFactor);
     stripMonoSpacing(copy.get());
     stripDerivedFontFamilies(copy.get());
     restoreImageSizes(copy.get());
+    stripZoomState(copy.get());
     result = copy->toMarkdown();
   } else {
+    const double sourceFactor = ZoomMeta::factor(doc);
     std::unique_ptr<QTextDocument> copy(doc->clone());
+    copy->setProperty("guidanceZoomFactor", sourceFactor);
     stripMonoSpacing(copy.get());
     stripDerivedFontFamilies(copy.get());
     restoreImageSizes(copy.get());
+    stripZoomState(copy.get());
     QTextCursor c(copy.get());
     QString prefix = QChar(0xe000);
     const auto raw = doc->toRawText();

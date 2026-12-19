@@ -1083,6 +1083,10 @@ private slots:
     richDoc->undo();
     richDoc->redo();
     QCoreApplication::processEvents();
+    // Restore the persisted zoom this test changed so later suites
+    // exercise the default 100% zoom.
+    preferences().setValue("zoom", 0);
+    preferences().sync();
   }
 
 

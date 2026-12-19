@@ -1,5 +1,340 @@
 #include "test_support.h"
+#include <QAbstractTextDocumentLayout>
+#include <QFontMetricsF>
+#include <QImage>
+#include <QPainter>
+#include <QTextList>
+#include <QTextTable>
 #include <QtTest>
+#include <QApplication>
+#include <QDialog>
+#include <QMenu>
+#include <QTimer>
+#include <memory>
+
+namespace {
+int imageCount(QTextDocument *doc) {
+  int count = 0;
+  for (auto b = doc->begin(); b.isValid(); b = b.next())
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto format = it.fragment().charFormat();
+      if (!format.isImageFormat())
+        continue;
+      count += it.fragment().text().count(QChar::ObjectReplacementCharacter);
+    }
+  return count;
+}
+
+int imagePositionIn(QTextDocument *doc) {
+  for (auto b = doc->begin(); b.isValid(); b = b.next())
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      if (it.fragment().charFormat().isImageFormat())
+        return it.fragment().position();
+    }
+  return -1;
+}
+
+QRect imageDisplayRect(QTextEdit *page, int pos) {
+  QTextCursor a(page->document()), b(page->document());
+  a.setPosition(pos);
+  b.setPosition(pos + 1);
+  const QRect r1 = page->cursorRect(a);
+  const QRect r2 = page->cursorRect(b);
+  const int width = qMax(1, r2.left() - r1.left());
+  const int height = qMax(1, qMax(r1.height(), r2.height()));
+  return QRect(r1.left(), r1.top(), width, height);
+}
+
+void dragMouse(QWidget *viewport, const QPoint &from, const QPoint &to,
+               int steps = 1) {
+  QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, from);
+  for (int i = 1; i <= steps; ++i) {
+    const QPoint p(
+        qRound(from.x() + (to.x() - from.x()) * double(i) / steps),
+        qRound(from.y() + (to.y() - from.y()) * double(i) / steps));
+    QTest::mouseMove(viewport, p);
+    QCoreApplication::processEvents();
+  }
+  QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, to);
+  QCoreApplication::processEvents();
+}
+
+// Hover shape for a point: send the move directly, because
+// QTest::mouseMove drives the real OS cursor and a window that is not
+// under it never sees the hover.
+Qt::CursorShape hoverCursorShape(QWidget *viewport, const QPoint &p) {
+  QMouseEvent move(QEvent::MouseMove, QPointF(p),
+                   QPointF(viewport->mapToGlobal(p)), Qt::NoButton,
+                   Qt::NoButton, Qt::NoModifier,
+                   QPointingDevice::primaryPointingDevice());
+  QCoreApplication::sendEvent(viewport, &move);
+  QCoreApplication::processEvents();
+  return viewport->cursor().shape();
+}
+
+bool isResizeShape(Qt::CursorShape shape) {
+  return shape == Qt::SizeHorCursor || shape == Qt::SizeVerCursor ||
+         shape == Qt::SizeFDiagCursor || shape == Qt::SizeBDiagCursor;
+}
+
+// Bounding box of the solid red test image as actually painted in
+// the viewport: independent of the widget's own geometry math.
+QRect paintedRedRect(QWidget *viewport) {
+  QImage shot(viewport->size(), QImage::Format_ARGB32);
+  shot.fill(Qt::white);
+  viewport->render(&shot);
+  int minX = shot.width(), minY = shot.height(), maxX = -1, maxY = -1;
+  for (int y = 0; y < shot.height(); ++y) {
+    for (int x = 0; x < shot.width(); ++x) {
+      const QColor color = shot.pixelColor(x, y);
+      if (color.red() > 180 && color.green() < 90 && color.blue() < 90) {
+        minX = qMin(minX, x);
+        minY = qMin(minY, y);
+        maxX = qMax(maxX, x);
+        maxY = qMax(maxY, y);
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY)
+    return {};
+  return QRect(minX, minY, maxX - minX + 1, maxY - minY + 1);
+}
+
+void scheduleAcceptNextDialog() {
+  auto *timer = new QTimer;
+  timer->setInterval(5);
+  QObject::connect(timer, &QTimer::timeout, timer, [timer] {
+    auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+    if (!dialog)
+      return;
+    timer->stop();
+    timer->deleteLater();
+    dialog->accept();
+  });
+  timer->start();
+  QTimer::singleShot(2000, timer, [timer] {
+    if (timer->isActive()) {
+      timer->stop();
+      timer->deleteLater();
+    }
+  });
+}
+
+bool triggerContextMenuAction(QWidget *target, const QPoint &pos,
+                              const QString &text) {
+  auto fired = std::make_shared<bool>(false);
+  auto *timer = new QTimer;
+  timer->setInterval(5);
+  QObject::connect(timer, &QTimer::timeout, timer,
+                   [timer, text, fired] {
+                     auto *menu = qobject_cast<QMenu *>(
+                         QApplication::activePopupWidget());
+                     if (!menu) {
+                       for (QWidget *widget : QApplication::allWidgets()) {
+                         auto *candidate = qobject_cast<QMenu *>(widget);
+                         if (candidate && candidate->isVisible()) {
+                           menu = candidate;
+                           break;
+                         }
+                       }
+                     }
+                     if (!menu)
+                       return;
+                     for (QAction *action : menu->actions()) {
+                       if (action->text() != text)
+                         continue;
+                       *fired = true;
+                       timer->stop();
+                       timer->deleteLater();
+                       action->trigger();
+                       menu->close();
+                       return;
+                     }
+                     timer->stop();
+                     timer->deleteLater();
+                     menu->close();
+                   });
+  timer->start();
+  const QPoint globalPos = target->mapToGlobal(pos);
+  QContextMenuEvent event(QContextMenuEvent::Mouse, pos, globalPos);
+  QApplication::sendEvent(target, &event);
+  if (!*fired) {
+    timer->stop();
+    timer->deleteLater();
+  }
+  return *fired;
+}
+} // namespace
+
+namespace {
+struct ColorPrefsGuard {
+  bool hadHighlight = preferences().contains("highlightColor");
+  QVariant highlight = preferences().value("highlightColor");
+  bool hadFont = preferences().contains("fontColor");
+  QVariant font = preferences().value("fontColor");
+  ~ColorPrefsGuard() {
+    if (hadHighlight)
+      preferences().setValue("highlightColor", highlight);
+    else
+      preferences().remove("highlightColor");
+    if (hadFont)
+      preferences().setValue("fontColor", font);
+    else
+      preferences().remove("fontColor");
+    preferences().sync();
+  }
+};
+
+QToolBar *formatToolbarOf(Editor &editor) {
+  for (auto *bar : editor.toolbars())
+    if (bar && bar->objectName() == QStringLiteral("formatToolbar"))
+      return bar;
+  return nullptr;
+}
+
+QAction *toolbarAction(QToolBar *bar, const QString &text) {
+  if (!bar)
+    return nullptr;
+  for (auto *action : bar->actions())
+    if (action && action->text() == text)
+      return action;
+  return nullptr;
+}
+} // namespace
+
+namespace {
+struct ListMarkerProbe {
+  qreal space = 0;
+  qreal width = 0;
+  QFontMetricsF metrics;
+  explicit ListMarkerProbe(const QTextBlock &b)
+      : metrics(b.charFormat().font()) {
+    space = metrics.horizontalAdvance(QLatin1Char(' '));
+    const QTextList *list = b.textList();
+    int style = list->format().style();
+    if (b.blockFormat().hasProperty(QTextFormat::ListStyle))
+      style = b.blockFormat().intProperty(QTextFormat::ListStyle);
+    const bool bullet = style == QTextListFormat::ListDisc ||
+                        style == QTextListFormat::ListCircle ||
+                        style == QTextListFormat::ListSquare;
+    if (bullet) {
+      width = metrics.lineSpacing() / 3.0;
+      if (b.blockFormat().marker() !=
+          QTextBlockFormat::MarkerType::NoMarker)
+        width += 2.0 * (metrics.lineSpacing() / 6.0);
+    } else {
+      width = metrics.horizontalAdvance(
+          const_cast<QTextList *>(list)->itemText(b));
+    }
+  }
+  // Qt draws a marker one space left of the item's first line.
+  qreal left(qreal textLeft) const { return textLeft - space - width; }
+};
+
+QStringList markerFontGuardKeys() {
+  return {QStringLiteral("fontQueue"),
+          QStringLiteral("englishFontOverride"),
+          QStringLiteral("font"),
+          QStringLiteral("fontSize"),
+          QStringLiteral("zoom")};
+}
+
+struct MarkerPrefsGuard {
+  QVariantMap saved;
+  MarkerPrefsGuard() {
+    for (const QString &key : markerFontGuardKeys())
+      if (preferences().contains(key))
+        saved.insert(key, preferences().value(key));
+  }
+  ~MarkerPrefsGuard() {
+    for (const QString &key : markerFontGuardKeys()) {
+      if (saved.contains(key))
+        preferences().setValue(key, saved.value(key));
+      else
+        preferences().remove(key);
+    }
+    preferences().sync();
+  }
+};
+
+QList<QTextBlock> blocksWithList(QTextDocument *doc) {
+  QList<QTextBlock> result;
+  for (auto b = doc->begin(); b.isValid(); b = b.next())
+    if (b.textList())
+      result << b;
+  return result;
+}
+
+QImage renderDocument(QTextDocument *doc, const QColor &text = Qt::black) {
+  const int width =
+      qCeil(qMax(doc->textWidth(), doc->size().width()) +
+            2.0 * doc->documentMargin()) +
+      8;
+  const int height = qCeil(doc->size().height()) + 8;
+  QImage image(qMax(1, width), qMax(1, height),
+               QImage::Format_ARGB32_Premultiplied);
+  image.fill(Qt::white);
+  QPainter painter(&image);
+  QAbstractTextDocumentLayout::PaintContext context;
+  context.palette = QPalette();
+  context.palette.setColor(QPalette::Text, text);
+  context.palette.setColor(QPalette::Base, Qt::white);
+  context.clip = QRectF(0, 0, image.width(), image.height());
+  doc->documentLayout()->draw(&painter, context);
+  painter.end();
+  return image;
+}
+
+bool nearColor(const QColor &a, const QColor &b, int tolerance = 3) {
+  return qAbs(a.red() - b.red()) <= tolerance &&
+         qAbs(a.green() - b.green()) <= tolerance &&
+         qAbs(a.blue() - b.blue()) <= tolerance;
+}
+} // namespace
+
+namespace {
+// Saves/restores the preferences the zoom tests override so later
+// suites see the original defaults.
+struct ZoomPrefsGuard {
+  QVariant fontSize, zoom;
+  bool hadFontSize = false, hadZoom = false;
+  ZoomPrefsGuard() {
+    hadFontSize = preferences().contains("fontSize");
+    if (hadFontSize)
+      fontSize = preferences().value("fontSize");
+    hadZoom = preferences().contains("zoom");
+    if (hadZoom)
+      zoom = preferences().value("zoom");
+  }
+  ~ZoomPrefsGuard() {
+    if (hadFontSize)
+      preferences().setValue("fontSize", fontSize);
+    else
+      preferences().remove("fontSize");
+    if (hadZoom)
+      preferences().setValue("zoom", zoom);
+    else
+      preferences().remove("zoom");
+    preferences().sync();
+  }
+};
+
+QAction *findEditorAction(Editor &editor, const QString &text) {
+  for (auto *action : editor.findChildren<QAction *>())
+    if (action->text() == text)
+      return action;
+  for (auto *bar : editor.toolbars() + editor.contextToolbars())
+    for (auto *action : bar->actions())
+      if (action->text() == text)
+        return action;
+  if (editor.officeWidget() && editor.officeWidget()->menuWidget())
+    for (auto *action :
+         editor.officeWidget()->menuWidget()->findChildren<QAction *>())
+      if (action->text() == text)
+        return action;
+  return nullptr;
+}
+} // namespace
 
 class EditorTests : public QObject {
   Q_OBJECT
@@ -351,6 +686,1093 @@ private slots:
   }
 
 
+  void highlightActionIsVisibleTogglesAndUndoesInOneStep() {
+    ColorPrefsGuard guard;
+    preferences().setValue("highlightColor", "#00ff00");
+    preferences().sync();
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QStringLiteral("alpha beta\n"), QString());
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = editor.activeDocument();
+    QVERIFY(doc);
+    auto *bar = formatToolbarOf(editor);
+    QVERIFY(bar);
+    auto *highlight = toolbarAction(bar, QStringLiteral("高亮"));
+    QVERIFY(highlight);
+    auto select = [&](int from, int to) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      page->setTextCursor(cursor);
+    };
+    auto alphaFormat = [&] { return charFormatAt(doc, 0); };
+
+    select(0, 5);
+    QVERIFY(page->textCursor().hasSelection());
+    highlight->trigger();
+    // Collapsing makes the applied background immediately visible
+    // instead of leaving it hidden under Qt's selection overlay.
+    QVERIFY(!page->textCursor().hasSelection());
+    QCOMPARE(page->textCursor().position(), 5);
+    QCOMPARE(alphaFormat().background().color(), QColor("#00ff00"));
+    QCOMPARE(alphaFormat().background().style(), Qt::SolidPattern);
+    QCOMPARE(alphaFormat().foreground().style(), Qt::NoBrush);
+    QCOMPARE(page->currentCharFormat().background().color(),
+             QColor("#00ff00"));
+    QVERIFY(highlight->isChecked());
+    // A single undo/redo step reverts/reapplies the whole selection edit.
+    page->undo();
+    QCOMPARE(alphaFormat().background().style(), Qt::NoBrush);
+    QCOMPARE(alphaFormat().foreground().style(), Qt::NoBrush);
+    page->redo();
+    QCOMPARE(alphaFormat().background().color(), QColor("#00ff00"));
+
+    // Re-selecting and triggering the same color toggles it off.
+    select(0, 5);
+    highlight->trigger();
+    QVERIFY(!page->textCursor().hasSelection());
+    QCOMPARE(page->textCursor().position(), 5);
+    QCOMPARE(alphaFormat().background().style(), Qt::NoBrush);
+    QCOMPARE(alphaFormat().foreground().style(), Qt::NoBrush);
+    QVERIFY(!highlight->isChecked());
+    // One undo restores the highlight; a second undoes the first apply.
+    page->undo();
+    QCOMPARE(alphaFormat().background().color(), QColor("#00ff00"));
+    page->undo();
+    QCOMPARE(alphaFormat().background().style(), Qt::NoBrush);
+  }
+
+  void colorControlsUseIndependentPreferencesAndPalette() {
+    ColorPrefsGuard guard;
+    preferences().remove("highlightColor");
+    preferences().remove("fontColor");
+    preferences().sync();
+    QCOMPARE(Formatting::textColor(true), QColor("#ffff00"));
+    QCOMPARE(Formatting::textColor(false), QColor("#ff0000"));
+    preferences().setValue("highlightColor", "#00ff00");
+    preferences().setValue("fontColor", "#0070c0");
+    preferences().sync();
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QStringLiteral("alpha beta\n"), QString());
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = editor.activeDocument();
+    auto *bar = formatToolbarOf(editor);
+    QVERIFY(bar);
+    auto *highlightButton =
+        bar->findChild<QToolButton *>("highlightColorButton");
+    auto *fontButton = bar->findChild<QToolButton *>("fontColorButton");
+    QVERIFY(highlightButton);
+    QVERIFY(fontButton);
+    QCOMPARE(highlightButton->popupMode(), QToolButton::MenuButtonPopup);
+    QCOMPARE(fontButton->popupMode(), QToolButton::MenuButtonPopup);
+    QVERIFY(highlightButton->toolTip().contains("#00ff00"));
+    QVERIFY(fontButton->toolTip().contains("#0070c0"));
+    auto *highlightAction = toolbarAction(bar, QStringLiteral("高亮"));
+    auto *fontAction = toolbarAction(bar, QStringLiteral("文字颜色"));
+    QVERIFY(highlightAction && highlightAction->isCheckable());
+    QVERIFY(fontAction && fontAction->isCheckable());
+
+    auto select = [&](int from, int to) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      page->setTextCursor(cursor);
+    };
+    // Main buttons reuse the stored preferences and toggle independently.
+    select(0, 5);
+    highlightAction->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().color(), QColor("#00ff00"));
+    QCOMPARE(charFormatAt(doc, 0).foreground().style(), Qt::NoBrush);
+    select(6, 10);
+    fontAction->trigger();
+    QCOMPARE(charFormatAt(doc, 6).foreground().color(), QColor("#0070c0"));
+    QCOMPARE(charFormatAt(doc, 6).background().style(), Qt::NoBrush);
+
+    auto paletteTile = [](QMenu *menu, const QString &hex) {
+      QWidget *palette = nullptr;
+      for (auto *action : menu->actions())
+        if (auto *widgetAction = qobject_cast<QWidgetAction *>(action))
+          palette = widgetAction->defaultWidget();
+      if (!palette)
+        return static_cast<QToolButton *>(nullptr);
+      for (auto *tile : palette->findChildren<QToolButton *>())
+        if (tile->toolTip() == hex)
+          return tile;
+      return static_cast<QToolButton *>(nullptr);
+    };
+    auto *highlightMenu = highlightButton->menu();
+    QVERIFY(highlightMenu);
+    bool hasClear = false, hasOther = false;
+    for (auto *action : highlightMenu->actions()) {
+      hasClear |= action->text() == QStringLiteral("无颜色");
+      hasOther |= action->text() == QStringLiteral("其他颜色…");
+    }
+    QVERIFY(hasClear);
+    QVERIFY(hasOther);
+    auto *tile = paletteTile(highlightMenu, QStringLiteral("#0070c0"));
+    QVERIFY(tile);
+    select(0, 5);
+    tile->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(preferences().value("highlightColor").toString(),
+             QStringLiteral("#0070c0"));
+    QCOMPARE(charFormatAt(doc, 0).background().color(), QColor("#0070c0"));
+    QVERIFY(highlightAction->toolTip().contains("#0070c0"));
+    QVERIFY(highlightAction->isChecked());
+
+    // The format menu retains the named custom-color entry and has
+    // explicit clear actions for each property.
+    auto *office = editor.officeWidget();
+    QVERIFY(office);
+    QAction *customHighlight = nullptr, *customFont = nullptr;
+    QAction *clearHighlight = nullptr, *clearFont = nullptr;
+    for (auto *action : office->findChildren<QAction *>()) {
+      if (action->text() == QStringLiteral("高亮颜色…"))
+        customHighlight = action;
+      else if (action->text() == QStringLiteral("字体颜色…"))
+        customFont = action;
+      else if (action->text() == QStringLiteral("清除高亮"))
+        clearHighlight = action;
+      else if (action->text() == QStringLiteral("清除文字颜色"))
+        clearFont = action;
+    }
+    QVERIFY(customHighlight);
+    QVERIFY(customFont);
+    QVERIFY(clearHighlight);
+    QVERIFY(clearFont);
+    QVERIFY(customHighlight->toolTip().contains("#0070c0"));
+
+    QAction *clearMenuAction = nullptr;
+    for (auto *action : highlightMenu->actions())
+      if (action->text() == QStringLiteral("无颜色"))
+        clearMenuAction = action;
+    QVERIFY(clearMenuAction);
+    select(0, 5);
+    clearMenuAction->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().style(), Qt::NoBrush);
+    QVERIFY(!highlightAction->isChecked());
+    // Clearing one property never touches the other.
+    select(0, 5);
+    highlightAction->trigger();
+    select(0, 5);
+    fontAction->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().color(), QColor("#0070c0"));
+    QCOMPARE(charFormatAt(doc, 0).foreground().color(), QColor("#0070c0"));
+    select(0, 5);
+    clearHighlight->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().style(), Qt::NoBrush);
+    QCOMPARE(charFormatAt(doc, 0).foreground().color(), QColor("#0070c0"));
+    select(0, 5);
+    highlightAction->trigger();
+    select(0, 5);
+    clearFont->trigger();
+    QCOMPARE(charFormatAt(doc, 0).background().color(), QColor("#0070c0"));
+    QCOMPARE(charFormatAt(doc, 0).foreground().style(), Qt::NoBrush);
+    QCOMPARE(preferences().value("highlightColor").toString(),
+             QStringLiteral("#0070c0"));
+    QCOMPARE(preferences().value("fontColor").toString(),
+             QStringLiteral("#0070c0"));
+  }
+
+  void colorIndependenceMixedToggleNoSelectionAndCodeGuards() {
+    ColorPrefsGuard guard;
+    WritingPage page;
+    page.resize(700, 500);
+    Formatting formatting(&page);
+    page.setPlainText(QStringLiteral("one two three\n\n"));
+    auto *doc = page.document();
+    auto select = [&](int from, int to) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      page.setTextCursor(cursor);
+    };
+    auto formatAt = [&](int pos) { return charFormatAt(doc, pos); };
+
+    select(0, 3);
+    formatting.applyColor(false, QColor("#112233"));
+    QCOMPARE(formatAt(0).foreground().color(), QColor("#112233"));
+    QCOMPARE(formatAt(0).background().style(), Qt::NoBrush);
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().position(), 3);
+
+    select(0, 3);
+    formatting.applyColor(true, QColor("#ffff00"));
+    QCOMPARE(formatAt(0).foreground().color(), QColor("#112233"));
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+
+    select(0, 3);
+    formatting.applyColor(false, QColor());
+    QCOMPARE(formatAt(0).foreground().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+
+    select(0, 3);
+    formatting.applyColor(false, QColor("#445566"));
+    formatting.applyColor(true, QColor());
+    QCOMPARE(formatAt(0).background().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(0).foreground().color(), QColor("#445566"));
+
+    // Explicit clear removes the property regardless of mixed values.
+    select(0, 3);
+    formatting.applyColor(true, QColor("#ffff00"));
+    select(4, 7);
+    formatting.applyColor(true, QColor("#00ff00"));
+    select(0, 7);
+    formatting.applyColor(true, QColor());
+    QCOMPARE(formatAt(0).background().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(4).background().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(0).foreground().color(), QColor("#445566"));
+
+    // Toggle on a mixed selection applies to all, then removes on the
+    // next toggle once every target fragment matches.
+    select(0, 3);
+    formatting.applyColor(true, QColor("#ffff00"));
+    select(4, 7);
+    formatting.applyColor(true, QColor("#00ff00"));
+    select(0, 7);
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+    QCOMPARE(formatAt(4).background().color(), QColor("#ffff00"));
+    // One undo restores the mixed pre-toggle state as a whole.
+    doc->undo();
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+    QCOMPARE(formatAt(4).background().color(), QColor("#00ff00"));
+    doc->redo();
+    QCOMPARE(formatAt(4).background().color(), QColor("#ffff00"));
+    select(0, 7);
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(0).background().style(), Qt::NoBrush);
+    QCOMPARE(formatAt(4).background().style(), Qt::NoBrush);
+
+    // Uniform different color: toggle applies the requested color.
+    select(0, 3);
+    formatting.applyColor(true, QColor("#00ff00"));
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(0).background().color(), QColor("#ffff00"));
+    // No selection: a plain word under the cursor is formatted and
+    // the selection is collapsed to its end.
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(5);
+      page.setTextCursor(cursor);
+    }
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(4).background().color(), QColor("#ffff00"));
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().position(), 7);
+    {
+      QTextCursor cursor(doc);
+      cursor.setPosition(5);
+      page.setTextCursor(cursor);
+    }
+    formatting.applyColor(true, QColor("#ffff00"), true);
+    QCOMPARE(formatAt(4).background().style(), Qt::NoBrush);
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().position(), 7);
+
+    // Empty paragraph: no word, so the insertion format is changed
+    // and toggling it again clears it.
+    page.setPlainText(QStringLiteral("word\n"));
+    QTextCursor empty(doc);
+    empty.movePosition(QTextCursor::End);
+    page.setTextCursor(empty);
+    formatting.applyColor(true, QColor("#ffff00"), false);
+    QTextCursor typed = page.textCursor();
+    typed.insertText(QStringLiteral("typed"));
+    page.setTextCursor(typed);
+    QVERIFY(charFormatAt(doc, 5).background().color() == QColor("#ffff00"));
+    {
+      WritingPage emptyPage;
+      emptyPage.resize(400, 300);
+      Formatting emptyFormatting(&emptyPage);
+      emptyPage.setPlainText(QString());
+      QTextCursor cursor(emptyPage.document());
+      cursor.movePosition(QTextCursor::End);
+      emptyPage.setTextCursor(cursor);
+      emptyFormatting.applyColor(true, QColor("#ffff00"), false);
+      QCOMPARE(emptyPage.currentCharFormat().background().color(),
+               QColor("#ffff00"));
+      emptyFormatting.applyColor(true, QColor("#ffff00"), true);
+      QCOMPARE(emptyPage.currentCharFormat().background().style(),
+               Qt::NoBrush);
+    }
+
+    // Code blocks are skipped; inline code keeps its fixed-pitch
+    // family while still allowing foreground/background colors.
+    page.setPlainText(QString());
+    WritingPage codePage;
+    codePage.resize(700, 500);
+    codePage.setPlainText(QStringLiteral("code\nplain inline\n"));
+    Formatting codeFormatting(&codePage);
+    auto *codeDoc = codePage.document();
+    auto codeSelect = [&](int from, int to) {
+      QTextCursor cursor(codeDoc);
+      cursor.setPosition(from);
+      cursor.setPosition(to, QTextCursor::KeepAnchor);
+      codePage.setTextCursor(cursor);
+    };
+    QTextCursor codeBlock(codeDoc);
+    codeBlock.setPosition(0);
+    QTextBlockFormat codeBlockFormat;
+    codeBlockFormat.setProperty(QTextFormat::BlockCodeLanguage,
+                                QStringLiteral("cpp"));
+    codeBlock.setBlockFormat(codeBlockFormat);
+    const int inlineStart =
+        codeDoc->toPlainText().indexOf(QStringLiteral("inline"));
+    QVERIFY(inlineStart >= 0);
+    {
+      QTextCursor inlineCursor(codeDoc);
+      inlineCursor.setPosition(inlineStart);
+      inlineCursor.setPosition(inlineStart + 6, QTextCursor::KeepAnchor);
+      QTextCharFormat inlineCode;
+      inlineCode.setFontFixedPitch(true);
+      inlineCode.setFontFamilies({QStringLiteral("Courier New")});
+      inlineCursor.setCharFormat(inlineCode);
+    }
+    codeSelect(0, 4);
+    codeFormatting.applyColor(true, QColor("#ffff00"));
+    QCOMPARE(charFormatAt(codeDoc, 0).background().style(), Qt::NoBrush);
+    QVERIFY(codePage.textCursor().hasSelection());
+    codeSelect(0, 0);
+    codeFormatting.applyColor(true, QColor("#ffff00"));
+    QCOMPARE(charFormatAt(codeDoc, 0).background().style(), Qt::NoBrush);
+    QVERIFY(!codePage.textCursor().hasSelection());
+    codeSelect(inlineStart, inlineStart + 6);
+    codeFormatting.applyColor(true, QColor("#ffff00"));
+    codeSelect(inlineStart, inlineStart + 6);
+    codeFormatting.applyColor(false, QColor("#112233"));
+    const auto inlineFormat = charFormatAt(codeDoc, inlineStart);
+    QCOMPARE(inlineFormat.background().color(), QColor("#ffff00"));
+    QCOMPARE(inlineFormat.foreground().color(), QColor("#112233"));
+    QVERIFY(inlineFormat.fontFixedPitch());
+    QCOMPARE(inlineFormat.fontFamilies().toStringList(),
+             QStringList{QStringLiteral("Courier New")});
+  }
+
+  void zoomScalesExplicitBlocksAndImagesAndRoundTrips() {
+    ZoomPrefsGuard prefsGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage wide(400, 200, QImage::Format_ARGB32);
+    wide.fill(Qt::green);
+    QVERIFY(wide.save(QDir(dir.path()).filePath("assets/wide.png"), "PNG"));
+
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    QStringList edited;
+    editor.edited = [&edited](const QString &, const QString &) {
+      edited << QStringLiteral("edit");
+    };
+    editor.load(QStringLiteral("plain text\n"), QString());
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const double base = doc->defaultFont().pointSizeF();
+    QCOMPARE(base, 12.0);
+
+    // One explicit-size fragment, one list block with an explicit
+    // block-char size (marker), and one explicitly sized image.
+    {
+      QTextCursor cursor(doc);
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertBlock();
+      QTextCharFormat explicitFormat;
+      explicitFormat.setFontPointSize(20);
+      cursor.insertText(QStringLiteral("explicit"), explicitFormat);
+      cursor.insertBlock();
+      cursor.insertText(QStringLiteral("listitem"));
+      cursor.createList(QTextListFormat::ListDisc);
+      QTextBlock listBlock = doc->findBlock(cursor.position());
+      QVERIFY(listBlock.isValid());
+      QTextCursor marker(listBlock);
+      QTextCharFormat markerFormat;
+      markerFormat.setFontPointSize(16);
+      marker.setBlockCharFormat(markerFormat);
+      QTextCursor imageCursor(doc);
+      imageCursor.movePosition(QTextCursor::End);
+      imageCursor.insertBlock();
+      QTextImageFormat imageFormat;
+      imageFormat.setName(QStringLiteral("assets/wide.png"));
+      imageFormat.setWidth(200);
+      imageFormat.setHeight(100);
+      imageCursor.insertImage(imageFormat);
+    }
+    int explicitPos = -1;
+    int imagePos = -1;
+    int listBlockNumber = -1;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (b.text() == QStringLiteral("explicit"))
+        explicitPos = b.position();
+      else if (b.text() == QStringLiteral("listitem"))
+        listBlockNumber = b.blockNumber();
+      else if (b.text().contains(QChar::ObjectReplacementCharacter)) {
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            imagePos = it.fragment().position();
+      }
+    }
+    QVERIFY(explicitPos >= 0);
+    QVERIFY(imagePos >= 0);
+    QVERIFY(listBlockNumber >= 0);
+    QVERIFY(editor.flushPendingEdits());
+    edited.clear();
+    const int stepsBefore = doc->availableUndoSteps();
+    const bool modifiedBefore = doc->isModified();
+
+    QAction *grow = findEditorAction(editor, QStringLiteral("放大"));
+    QAction *shrink = findEditorAction(editor, QStringLiteral("缩小"));
+    QAction *reset = findEditorAction(editor, QStringLiteral("恢复默认大小"));
+    QVERIFY(grow);
+    QVERIFY(shrink);
+    QVERIFY(reset);
+
+    const auto imageFmt = [&] {
+      return charFormatAt(doc, imagePos).toImageFormat();
+    };
+    const auto checkZoomed = [&](double factor) {
+      QVERIFY2(qAbs(doc->defaultFont().pointSizeF() - base * factor) < 1e-4,
+               qPrintable(QString::number(doc->defaultFont().pointSizeF())));
+      const auto explicitFmt = charFormatAt(doc, explicitPos);
+      QVERIFY2(qAbs(explicitFmt.fontPointSize() - 20.0 * factor) < 1e-4,
+               qPrintable(QString::number(explicitFmt.fontPointSize())));
+      QVERIFY(qAbs(ZoomMeta::basePointSize(explicitFmt) - 20.0) < 1e-6);
+      const auto blockFmt =
+          doc->findBlockByNumber(listBlockNumber).charFormat();
+      QVERIFY2(qAbs(blockFmt.fontPointSize() - 16.0 * factor) < 1e-4,
+               qPrintable(QString::number(blockFmt.fontPointSize())));
+      QVERIFY(qAbs(ZoomMeta::basePointSize(blockFmt) - 16.0) < 1e-6);
+      const auto img = imageFmt();
+      QVERIFY2(qAbs(img.width() - 200.0 * factor) < 1e-3,
+               qPrintable(QString::number(img.width())));
+      QVERIFY2(qAbs(img.height() - 100.0 * factor) < 1e-3,
+               qPrintable(QString::number(img.height())));
+      QVERIFY(qAbs(ZoomMeta::baseImageWidth(img) - 200.0) < 1e-6);
+      QVERIFY(qAbs(ZoomMeta::baseImageHeight(img) - 100.0) < 1e-6);
+    };
+
+    // Zoom in: every explicit size, block-char/list marker and image
+    // scales with the default font, without undo/dirty/edited side effects.
+    grow->trigger();
+    QCoreApplication::processEvents();
+    const double factorIn1 = (base + 1.0) / base;
+    checkZoomed(factorIn1);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    QCOMPARE(doc->isModified(), modifiedBefore);
+    QVERIFY(edited.isEmpty());
+
+    // Serialization while the live document is zoomed stays logical.
+    const QString markdown = Markdown::write(doc);
+    QVERIFY2(markdown.contains(QStringLiteral("font-size:20pt")),
+             qPrintable(markdown));
+    QVERIFY2(!markdown.contains(QStringLiteral("|217x")),
+             qPrintable(markdown));
+    QVERIFY2(markdown.contains(QStringLiteral("|200x100]")),
+             qPrintable(markdown));
+    const QString rich = RichDocument::write(doc);
+    {
+      QTextDocument restored;
+      QVERIFY(RichDocument::read(&restored, rich));
+      int restoredExplicit = -1, restoredImage = -1;
+      for (auto b = restored.begin(); b.isValid(); b = b.next()) {
+        if (b.text() == QStringLiteral("explicit"))
+          restoredExplicit = b.position();
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            restoredImage = it.fragment().position();
+      }
+      QVERIFY(restoredExplicit >= 0 && restoredImage >= 0);
+      QVERIFY(qAbs(charFormatAt(&restored, restoredExplicit).fontPointSize() -
+                   20.0) < 0.05);
+      const auto restoredImg =
+          charFormatAt(&restored, restoredImage).toImageFormat();
+      QVERIFY(qAbs(restoredImg.width() - 200.0) < 0.1);
+      QVERIFY(qAbs(restoredImg.height() - 100.0) < 0.1);
+    }
+    {
+      const auto cleaned = prepareOutputDocument(doc);
+      QVERIFY(cleaned);
+      QCOMPARE(ZoomMeta::factor(cleaned.get()), 1.0);
+      QVERIFY(qAbs(cleaned->defaultFont().pointSizeF() - base) < 1e-4);
+      int cleanedExplicit = -1, cleanedImage = -1;
+      for (auto b = cleaned->begin(); b.isValid(); b = b.next()) {
+        if (b.text() == QStringLiteral("explicit"))
+          cleanedExplicit = b.position();
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            cleanedImage = it.fragment().position();
+      }
+      QVERIFY(cleanedExplicit >= 0 && cleanedImage >= 0);
+      const auto cf = charFormatAt(cleaned.get(), cleanedExplicit);
+      QVERIFY(qAbs(cf.fontPointSize() - 20.0) < 1e-4);
+      QVERIFY(!cf.hasProperty(ZoomMeta::PointSize));
+      const auto bcf = cleaned->findBlockByNumber(listBlockNumber).charFormat();
+      QVERIFY(qAbs(bcf.fontPointSize() - 16.0) < 1e-4);
+      QVERIFY(!bcf.hasProperty(ZoomMeta::PointSize));
+      const auto img =
+          charFormatAt(cleaned.get(), cleanedImage).toImageFormat();
+      QVERIFY(qAbs(img.width() - 200.0) < 1e-4);
+      QVERIFY(qAbs(img.height() - 100.0) < 1e-4);
+      QVERIFY(!img.hasProperty(ZoomMeta::ImageWidth));
+      QVERIFY(!img.hasProperty(ZoomMeta::ImageHeight));
+    }
+
+    // Repeated zoom in/out then reset returns exact base sizes and
+    // keeps logical metadata stable (no cumulative scaling).
+    grow->trigger();
+    QCoreApplication::processEvents();
+    checkZoomed((base + 2.0) / base);
+    shrink->trigger();
+    QCoreApplication::processEvents();
+    checkZoomed(factorIn1);
+    reset->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - base) < 1e-4);
+    QCOMPARE(ZoomMeta::factor(doc), 1.0);
+    QVERIFY(!ZoomMeta::hasZoomState(doc));
+    const auto resetExplicit = charFormatAt(doc, explicitPos);
+    QVERIFY(qAbs(resetExplicit.fontPointSize() - 20.0) < 1e-4);
+    QVERIFY(!resetExplicit.hasProperty(ZoomMeta::PointSize));
+    const auto resetBlock =
+        doc->findBlockByNumber(listBlockNumber).charFormat();
+    QVERIFY(qAbs(resetBlock.fontPointSize() - 16.0) < 1e-4);
+    QVERIFY(!resetBlock.hasProperty(ZoomMeta::PointSize));
+    const auto resetImage = imageFmt();
+    QVERIFY(qAbs(resetImage.width() - 200.0) < 1e-4);
+    QVERIFY(qAbs(resetImage.height() - 100.0) < 1e-4);
+    QVERIFY(!resetImage.hasProperty(ZoomMeta::ImageWidth));
+    QVERIFY(!resetImage.hasProperty(ZoomMeta::ImageHeight));
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    QCOMPARE(doc->isModified(), modifiedBefore);
+    QVERIFY(edited.isEmpty());
+
+    // Creating a heading while zoomed stores the logical heading size
+    // (12pt * 2) and displays it scaled.
+    grow->trigger();
+    QCoreApplication::processEvents();
+    {
+      QTextCursor inside(doc);
+      inside.setPosition(0);
+      editor.setActiveCursor(inside);
+      QAction *heading1 = findEditorAction(editor, QStringLiteral("标题 1"));
+      QVERIFY(heading1);
+      heading1->trigger();
+      QCoreApplication::processEvents();
+      const auto headingBlock = doc->findBlockByNumber(0);
+      QCOMPARE(headingBlock.blockFormat().headingLevel(), 1);
+      const auto headingFmt = charFormatAt(doc, headingBlock.position());
+      QVERIFY2(qAbs(headingFmt.fontPointSize() - 24.0 * factorIn1) < 1e-4,
+               qPrintable(QString::number(headingFmt.fontPointSize())));
+      QVERIFY(qAbs(ZoomMeta::basePointSize(headingFmt) - 24.0) < 1e-4);
+    }
+  }
+
+  void pagedOutputFitsZoomedDocumentAtLogicalSizes() {
+    ZoomPrefsGuard prefsGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 1);
+    preferences().sync();
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage wide(400, 200, QImage::Format_ARGB32);
+    wide.fill(Qt::green);
+    QVERIFY(wide.save(QDir(dir.path()).filePath("assets/wide.png"), "PNG"));
+
+    QTextDocument saved;
+    QFont savedFont = saved.defaultFont();
+    savedFont.setPointSizeF(12.0);
+    saved.setDefaultFont(savedFont);
+    QTextCursor cursor(&saved);
+    cursor.insertText(QStringLiteral("plain "));
+    QTextCharFormat explicitFormat;
+    explicitFormat.setFontPointSize(20);
+    cursor.insertText(QStringLiteral("explicit"), explicitFormat);
+    cursor.insertBlock();
+    cursor.insertText(QStringLiteral("Heading"));
+    cursor.insertBlock();
+    QTextImageFormat savedImage;
+    savedImage.setName(QStringLiteral("assets/wide.png"));
+    savedImage.setWidth(200);
+    savedImage.setHeight(100);
+    cursor.insertImage(savedImage);
+    const QString savedRich = RichDocument::write(&saved);
+
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QString(), savedRich);
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const double factor = 13.0 / 12.0;
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 13.0) < 1e-3);
+    int explicitPos = -1, headingPos = -1, imagePos = -1;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (b.text().contains(QStringLiteral("explicit")))
+        explicitPos =
+            b.position() + b.text().indexOf(QStringLiteral("explicit"));
+      if (b.text() == QStringLiteral("Heading"))
+        headingPos = b.position();
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        if (it.fragment().charFormat().isImageFormat())
+          imagePos = it.fragment().position();
+    }
+    QVERIFY(explicitPos >= 0 && headingPos >= 0 && imagePos >= 0);
+    QAction *headingAction = findEditorAction(editor, QStringLiteral("标题 1"));
+    QVERIFY(headingAction);
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    {
+      QTextCursor headingCursor(doc);
+      headingCursor.setPosition(headingPos);
+      headingCursor.setPosition(headingPos + 7, QTextCursor::KeepAnchor);
+      page->setTextCursor(headingCursor);
+      headingAction->trigger();
+      QCoreApplication::processEvents();
+    }
+    QVERIFY(qAbs(charFormatAt(doc, explicitPos).fontPointSize() -
+                 20.0 * factor) < 1e-3);
+    const double liveHeadingSize = charFormatAt(doc, headingPos).fontPointSize();
+    QVERIFY2(qAbs(liveHeadingSize - 24.0 * factor) < 1e-3,
+             qPrintable(QStringLiteral("heading %1 expected %2")
+                            .arg(liveHeadingSize)
+                            .arg(24.0 * factor)));
+    const auto liveImage =
+        charFormatAt(doc, imagePos).toImageFormat();
+    QVERIFY(qAbs(liveImage.width() - 200.0 * factor) < 1e-2);
+    QVERIFY(qAbs(liveImage.height() - 100.0 * factor) < 1e-2);
+
+    auto cleaned = prepareOutputDocument(doc);
+    QVERIFY(cleaned);
+    fitOutputDocumentToPage(cleaned.get(), 150.0);
+    QCOMPARE(ZoomMeta::factor(cleaned.get()), 1.0);
+    QVERIFY(qAbs(cleaned->defaultFont().pointSizeF() - 12.0) < 1e-3);
+    const auto explicitFmt = charFormatAt(cleaned.get(), explicitPos);
+    QVERIFY(qAbs(explicitFmt.fontPointSize() - 20.0) < 1e-4);
+    QVERIFY(!explicitFmt.hasProperty(ZoomMeta::PointSize));
+    const auto headingFmt = charFormatAt(cleaned.get(), headingPos);
+    QVERIFY(qAbs(headingFmt.fontPointSize() - 24.0) < 1e-4);
+    QVERIFY(!headingFmt.hasProperty(ZoomMeta::PointSize));
+    const auto fittedImage =
+        charFormatAt(cleaned.get(), imagePos).toImageFormat();
+    QVERIFY(qAbs(fittedImage.width() - 150.0) < 1e-2);
+    QVERIFY(qAbs(fittedImage.height() - 75.0) < 1e-2);
+    QVERIFY(!fittedImage.hasProperty(ZoomMeta::ImageWidth));
+    QVERIFY(!fittedImage.hasProperty(ZoomMeta::ImageHeight));
+
+    // The live zoomed document stays untouched by paged fitting.
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 13.0) < 1e-3);
+    QVERIFY(qAbs(ZoomMeta::factor(doc) - factor) < 1e-4);
+    const auto liveAfter =
+        charFormatAt(doc, imagePos).toImageFormat();
+    QVERIFY(qAbs(liveAfter.width() - 200.0 * factor) < 1e-2);
+    QVERIFY(qAbs(liveAfter.height() - 100.0 * factor) < 1e-2);
+  }
+
+  void zoomLoadSavedBodyAppliesZoomAndCleansOutputs() {
+    ZoomPrefsGuard prefsGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 1);
+    preferences().sync();
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage wide(400, 200, QImage::Format_ARGB32);
+    wide.fill(Qt::green);
+    QVERIFY(wide.save(QDir(dir.path()).filePath("assets/wide.png"), "PNG"));
+
+    // Saved rich document at logical sizes (base 12pt).
+    QTextDocument saved;
+    QFont savedFont = saved.defaultFont();
+    savedFont.setPointSizeF(12.0);
+    saved.setDefaultFont(savedFont);
+    QTextCursor sc(&saved);
+    sc.insertText(QStringLiteral("plain "));
+    QTextCharFormat explicitFormat;
+    explicitFormat.setFontPointSize(20);
+    sc.insertText(QStringLiteral("explicit"), explicitFormat);
+    sc.insertBlock();
+    QTextImageFormat image;
+    image.setName(QStringLiteral("assets/wide.png"));
+    image.setWidth(200);
+    image.setHeight(100);
+    sc.insertImage(image);
+    const QString savedRich = RichDocument::write(&saved);
+    const QString savedMarkdown = Markdown::write(&saved);
+
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QString(), savedRich);
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const double factor = 13.0 / 12.0;
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 13.0) < 1e-3);
+    int explicitPos = -1;
+    int imagePos = -1;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (b.text().contains(QStringLiteral("explicit")))
+        explicitPos = b.position() + b.text().indexOf(QStringLiteral("explicit"));
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        if (it.fragment().charFormat().isImageFormat())
+          imagePos = it.fragment().position();
+    }
+    QVERIFY(explicitPos >= 0 && imagePos >= 0);
+    const auto loadedExplicit = charFormatAt(doc, explicitPos);
+    QVERIFY(qAbs(loadedExplicit.fontPointSize() - 20.0 * factor) < 1e-3);
+    QVERIFY(qAbs(ZoomMeta::basePointSize(loadedExplicit) - 20.0) < 1e-4);
+    const auto loadedImage =
+        charFormatAt(doc, imagePos).toImageFormat();
+    QVERIFY(qAbs(loadedImage.width() - 200.0 * factor) < 1e-2);
+    QVERIFY(qAbs(loadedImage.height() - 100.0 * factor) < 1e-2);
+    QVERIFY(qAbs(ZoomMeta::baseImageWidth(loadedImage) - 200.0) < 1e-4);
+
+    // Saving rich/markdown/export/copy output remains unzoomed logical.
+    const QString markdown = Markdown::write(doc);
+    QVERIFY2(markdown.contains(QStringLiteral("font-size:20pt")),
+             qPrintable(markdown));
+    QVERIFY2(markdown.contains(QStringLiteral("|200x100]")),
+             qPrintable(markdown));
+    const QString rich = RichDocument::write(doc);
+    {
+      QTextDocument restored;
+      QVERIFY(RichDocument::read(&restored, rich));
+      int rp = -1, ri = -1;
+      for (auto b = restored.begin(); b.isValid(); b = b.next()) {
+        if (b.text().contains(QStringLiteral("explicit")))
+          rp = b.position() +
+               b.text().indexOf(QStringLiteral("explicit"));
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            ri = it.fragment().position();
+      }
+      QVERIFY(rp >= 0 && ri >= 0);
+      QVERIFY(qAbs(charFormatAt(&restored, rp).fontPointSize() - 20.0) < 0.05);
+      const auto riImg = charFormatAt(&restored, ri).toImageFormat();
+      QVERIFY(qAbs(riImg.width() - 200.0) < 0.1);
+    }
+    {
+      const auto cleaned = prepareOutputDocument(doc);
+      QVERIFY(cleaned);
+      QCOMPARE(ZoomMeta::factor(cleaned.get()), 1.0);
+      QVERIFY(qAbs(cleaned->defaultFont().pointSizeF() - 12.0) < 1e-3);
+      int cp = -1, ci = -1;
+      for (auto b = cleaned->begin(); b.isValid(); b = b.next()) {
+        if (b.text().contains(QStringLiteral("explicit")))
+          cp = b.position() +
+               b.text().indexOf(QStringLiteral("explicit"));
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            ci = it.fragment().position();
+      }
+      QVERIFY(cp >= 0 && ci >= 0);
+      QVERIFY(qAbs(charFormatAt(cleaned.get(), cp).fontPointSize() - 20.0) <
+              0.05);
+      const auto ciImg = charFormatAt(cleaned.get(), ci).toImageFormat();
+      QVERIFY(qAbs(ciImg.width() - 200.0) < 0.1);
+    }
+    {
+      QTextCursor all(doc);
+      all.select(QTextCursor::Document);
+      editor.setActiveCursor(all);
+      auto *page = static_cast<WritingPage *>(
+          editor.findChild<QTextEdit *>());
+      QVERIFY(page);
+      page->copyRich();
+      QCoreApplication::processEvents();
+      const auto *mime = QApplication::clipboard()->mimeData();
+      if (mime && mime->hasFormat(QStringLiteral("application/x-guidance-rich"))) {
+        const QString htmlFlavor = mime->html();
+        const QString guidance = QString::fromUtf8(mime->data(
+            QStringLiteral("application/x-guidance-rich")));
+        for (const QString &flavor : {htmlFlavor, guidance}) {
+          QVERIFY2(flavor.contains(QStringLiteral("20pt")),
+                   qPrintable(flavor.left(200)));
+          QVERIFY2(!flavor.contains(QStringLiteral("21.66")),
+                   qPrintable(flavor.left(200)));
+          QVERIFY2(flavor.contains(QStringLiteral("width=\"200\"")),
+                   qPrintable(flavor.left(200)));
+        }
+      }
+    }
+
+    // Markdown/HTML fallback loading also applies the configured zoom.
+    editor.load(savedMarkdown, QString());
+    doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 13.0) < 1e-3);
+    int mdImagePos = -1;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      for (auto it = b.begin(); !it.atEnd(); ++it)
+        if (it.fragment().charFormat().isImageFormat())
+          mdImagePos = it.fragment().position();
+    QVERIFY(mdImagePos >= 0);
+    const auto mdImage =
+        charFormatAt(doc, mdImagePos).toImageFormat();
+    QVERIFY(qAbs(mdImage.width() - 200.0 * factor) < 1e-2);
+    QVERIFY(qAbs(ZoomMeta::baseImageWidth(mdImage) - 200.0) < 1e-4);
+
+    // A Markdown heading normalized while loading at a non-zero zoom
+    // stores its logical heading size and displays it scaled.
+    editor.load(QStringLiteral("# Loaded heading\n"), QString());
+    doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const auto headingBlock = doc->findBlockByNumber(0);
+    QCOMPARE(headingBlock.blockFormat().headingLevel(), 1);
+    const auto headingFmt = charFormatAt(doc, headingBlock.position());
+    QVERIFY(qAbs(ZoomMeta::basePointSize(headingFmt) - 24.0) < 0.05);
+    QVERIFY(qAbs(headingFmt.fontPointSize() - 24.0 * factor) < 0.05);
+    const QString headingMarkdown = Markdown::write(doc);
+    QVERIFY2(headingMarkdown.contains(QStringLiteral("font-size:24pt")),
+             qPrintable(headingMarkdown));
+    QVERIFY2(!headingMarkdown.contains(QStringLiteral("font-size:26")),
+             qPrintable(headingMarkdown));
+
+    // Pasting HTML while zoomed treats pasted explicit sizes/images as
+    // logical, scales them for display, and stores the logical bases
+    // in one undo step.
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    {
+      QTextCursor endCursor(doc);
+      endCursor.movePosition(QTextCursor::End);
+      page->setTextCursor(endCursor);
+      const int pasteSteps = doc->availableUndoSteps();
+      QVERIFY(page->pasteHtml(QStringLiteral(
+          "<p>plain pasted</p>"
+          "<p><span style=\"font-size:20pt\">sized pasted</span></p>"
+          "<img src=\"assets/wide.png\" width=\"200\" height=\"100\">")));
+      QCoreApplication::processEvents();
+      QVERIFY(doc->availableUndoSteps() > pasteSteps);
+      int plainPos = -1, sizedPos = -1, pastedImagePos = -1;
+      for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+        if (b.text().contains(QStringLiteral("plain pasted")))
+          plainPos =
+              b.position() + b.text().indexOf(QStringLiteral("plain pasted"));
+        if (b.text().contains(QStringLiteral("sized pasted")))
+          sizedPos =
+              b.position() + b.text().indexOf(QStringLiteral("sized pasted"));
+        for (auto it = b.begin(); !it.atEnd(); ++it)
+          if (it.fragment().charFormat().isImageFormat())
+            pastedImagePos = it.fragment().position();
+      }
+      QVERIFY(plainPos >= 0 && sizedPos >= 0 && pastedImagePos >= 0);
+      const auto plainFmt = charFormatAt(doc, plainPos);
+      QVERIFY2(plainFmt.fontPointSize() <= 0,
+               qPrintable(QString::number(plainFmt.fontPointSize())));
+      const auto sizedFmt = charFormatAt(doc, sizedPos);
+      QVERIFY(qAbs(sizedFmt.fontPointSize() - 20.0 * factor) < 1e-3);
+      QVERIFY(qAbs(ZoomMeta::basePointSize(sizedFmt) - 20.0) < 1e-4);
+      const auto pastedImg =
+          charFormatAt(doc, pastedImagePos).toImageFormat();
+      QVERIFY(qAbs(pastedImg.width() - 200.0 * factor) < 1e-2);
+      QVERIFY(qAbs(ZoomMeta::baseImageWidth(pastedImg) - 200.0) < 1e-4);
+    }
+  }
+
+  void zoomFitLargeImagesUsesDisplayWidthAndSavesLogicalOriginal() {
+    ZoomPrefsGuard prefsGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 1);
+    preferences().sync();
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage wide(1600, 800, QImage::Format_ARGB32);
+    wide.fill(Qt::green);
+    QVERIFY(wide.save(QDir(dir.path()).filePath("assets/wide.png"), "PNG"));
+
+    Editor editor;
+    editor.resize(500, 500);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.edited = [](const QString &, const QString &) {};
+    editor.load(QStringLiteral("![x|1600x800](assets/wide.png)\n"), QString());
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    const auto imageFmt = [doc] {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const auto format = it.fragment().charFormat();
+          if (format.isImageFormat())
+            return format.toImageFormat();
+        }
+      return QTextImageFormat();
+    };
+    const double factor = 13.0 / 12.0;
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 13.0) < 1e-3);
+    const int stepsAfterLoad = doc->availableUndoSteps();
+    const bool modifiedAfterLoad = doc->isModified();
+    // Display width fits the display width available at the zoomed
+    // window; WantedWidth/Height keep the logical original.
+    QVERIFY2(qRound(imageFmt().width()) == qRound(doc->textWidth()),
+             qPrintable(QStringLiteral("display %1 vs width %2")
+                            .arg(imageFmt().width())
+                            .arg(doc->textWidth())));
+    QVERIFY(doc->textWidth() < 1600.0 * factor);
+    QCOMPARE(imageFmt().property(ImageMeta::WantedWidth).toDouble(), 1600.0);
+    QCOMPARE(imageFmt().property(ImageMeta::WantedHeight).toDouble(), 800.0);
+    QCOMPARE(imageFmt().property(ZoomMeta::ImageWidth).toDouble(), 1600.0);
+    QCOMPARE(imageFmt().property(ZoomMeta::ImageHeight).toDouble(), 800.0);
+    const double narrowDisplay = imageFmt().width();
+    const QString markdown = Markdown::write(doc);
+    QVERIFY2(markdown.contains(QStringLiteral("|1600x800]")),
+             qPrintable(markdown));
+    const QString rich = RichDocument::write(doc);
+    QVERIFY2(rich.contains(QStringLiteral("width=\"1600\"")),
+             qPrintable(rich.left(300)));
+    QVERIFY2(rich.contains(QStringLiteral("height=\"800\"")),
+             qPrintable(rich.left(300)));
+    QCOMPARE(imageFmt().width(), narrowDisplay);
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+
+    // Widen past the scaled original: Wanted is cleared and the
+    // logical original is shown at the scaled display size.
+    editor.resize(3000, 900);
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs(imageFmt().width() - 1600.0 * factor) < 1.0);
+    QVERIFY(!imageFmt().hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!imageFmt().hasProperty(ImageMeta::WantedHeight));
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+
+    // Reset to 100% restores the exact logical original size.
+    QAction *reset = findEditorAction(editor, QStringLiteral("恢复默认大小"));
+    QVERIFY(reset);
+    reset->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 12.0) < 1e-3);
+    QVERIFY(qAbs(imageFmt().width() - 1600.0) < 1e-3);
+    QVERIFY(qAbs(imageFmt().height() - 800.0) < 1e-3);
+    QVERIFY(!imageFmt().hasProperty(ZoomMeta::ImageWidth));
+    QVERIFY(!imageFmt().hasProperty(ZoomMeta::ImageHeight));
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterLoad);
+    QCOMPARE(doc->isModified(), modifiedAfterLoad);
+  }
+
+  void zoomWheelPreservesAnchorCursorUndoAndHandlesHighResolution() {
+    ZoomPrefsGuard prefsGuard;
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+
+    Editor editor;
+    editor.resize(700, 420);
+    editor.show();
+    QCoreApplication::processEvents();
+    QStringList edited;
+    editor.edited = [&edited](const QString &, const QString &) {
+      edited << QStringLiteral("edit");
+    };
+    QString body;
+    for (int i = 0; i < 120; ++i)
+      body += QStringLiteral("line number %1 with some long text\n\n").arg(i);
+    editor.load(body, QString());
+    QCoreApplication::processEvents();
+    auto *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    // Put the cursor and viewport in the middle of the document.
+    QTextCursor cursor(doc);
+    const auto targetBlock = doc->findBlockByNumber(60);
+    QVERIFY(targetBlock.isValid());
+    cursor.setPosition(targetBlock.position() + 3);
+    editor.setActiveCursor(cursor);
+    page->verticalScrollBar()->setValue(
+        qBound(0, 500, page->verticalScrollBar()->maximum()));
+    QCoreApplication::processEvents();
+    const int cursorBefore = editor.activeCursor().position();
+    const int anchorBlockBefore =
+        page->cursorForPosition(QPoint(2, 2)).block().blockNumber();
+    const int stepsBefore = doc->availableUndoSteps();
+    const bool modifiedBefore = doc->isModified();
+    edited.clear();
+
+    auto sendWheel = [&](QWidget *target, int pixelDelta, int angleDelta,
+                         Qt::KeyboardModifiers modifiers) {
+      QWheelEvent event(QPointF(10, 10),
+                        target->mapToGlobal(QPoint(10, 10)),
+                        QPoint(0, pixelDelta), QPoint(0, angleDelta),
+                        Qt::NoButton, modifiers, Qt::NoScrollPhase, false);
+      QCoreApplication::sendEvent(target, &event);
+    };
+    // A partial high-resolution (pixelDelta) notch does not zoom yet;
+    // an ordinary wheel resets the stale accumulator, then two half
+    // notches produce exactly one zoom step.
+    sendWheel(page->viewport(), 60, 0, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 12.0) < 1e-3);
+    sendWheel(page->viewport(), 0, 0, Qt::NoModifier);
+    sendWheel(page->viewport(), 60, 0, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 12.0) < 1e-3);
+    sendWheel(page->viewport(), 60, 0, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs(doc->defaultFont().pointSizeF() - 13.0) < 1e-3);
+    QCOMPARE(editor.activeCursor().position(), cursorBefore);
+    QCOMPARE(page->cursorForPosition(QPoint(2, 2)).block().blockNumber(),
+             anchorBlockBefore);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    QCOMPARE(doc->isModified(), modifiedBefore);
+    QVERIFY(edited.isEmpty());
+
+    // Source-mode Ctrl+wheel keeps the source widget font in sync
+    // with the rich default size and preserves its anchor/cursor.
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    auto *source = editor.findChild<QMarkdownTextEdit *>();
+    QVERIFY(source);
+    const int sourceCursorBefore = editor.activeCursor().position();
+    const int sourceTop =
+        source->cursorForPosition(QPoint(2, 2)).position();
+    sendWheel(source->viewport(), 0, 120, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs(richDocumentOf(editor)->defaultFont().pointSizeF() - 14.0) <
+            1e-3);
+    QVERIFY(qAbs(source->font().pointSizeF() -
+                 richDocumentOf(editor)->defaultFont().pointSizeF()) < 1e-3);
+    QVERIFY(qAbs(source->document()->defaultFont().pointSizeF() -
+                 richDocumentOf(editor)->defaultFont().pointSizeF()) < 1e-3);
+    QCOMPARE(editor.activeCursor().position(), sourceCursorBefore);
+    QVERIFY(qAbs(source->cursorForPosition(QPoint(2, 2)).position() -
+                 sourceTop) <= 2);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    QCOMPARE(doc->isModified(), modifiedBefore);
+    QVERIFY(edited.isEmpty());
+  }
+
   void derivedAutoFamilyDoesNotLeakThroughEditorOutputs() {
     // With a configured font queue / English override, loading
     // marks the applied families AutoFamily-derived. That derived
@@ -484,6 +1906,2205 @@ private slots:
       QVERIFY(htmlFlavor.contains(QStringLiteral("ExplicitSerif")));
       QVERIFY(guidance.contains(QStringLiteral("ExplicitSerif")));
     }
+  }
+
+  void imageMoveDragPreservesFormatAndUndo() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(120, 80, QImage::Format_ARGB32);
+    pixels.fill(QColor("#336699"));
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/move.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    doc->setPlainText(QStringLiteral("Alpha\nBeta\nGamma"));
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/move.png"));
+    format.setWidth(120);
+    format.setHeight(80);
+    format.setProperty(QTextFormat::ImageAltText, QStringLiteral("alt text"));
+    format.setProperty(ImageMeta::Original, QStringLiteral("assets/move.png"));
+    format.setProperty(ImageMeta::Rotation, 90.0);
+    format.setProperty(ImageMeta::WantedWidth, 120.0);
+    format.setProperty(ImageMeta::WantedHeight, 80.0);
+    QTextCursor insert(doc->findBlockByNumber(0));
+    insert.movePosition(QTextCursor::EndOfBlock);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(imagePositionIn(doc), 5);
+    auto checkImage = [&]() {
+      const int pos = imagePositionIn(doc);
+      QVERIFY(pos >= 0);
+      const auto img = charFormatAt(doc, pos).toImageFormat();
+      QCOMPARE(img.name(), QStringLiteral("assets/move.png"));
+      QCOMPARE(img.width(), 120.0);
+      QCOMPARE(img.height(), 80.0);
+      QCOMPARE(img.stringProperty(QTextFormat::ImageAltText),
+               QStringLiteral("alt text"));
+      QCOMPARE(img.property(ImageMeta::Original).toString(),
+               QStringLiteral("assets/move.png"));
+      QCOMPARE(img.property(ImageMeta::Rotation).toDouble(), 90.0);
+      QCOMPARE(img.property(ImageMeta::WantedWidth).toDouble(), 120.0);
+      QCOMPARE(img.property(ImageMeta::WantedHeight).toDouble(), 80.0);
+      const QImage resource =
+          doc->resource(QTextDocument::ImageResource,
+                        QUrl(QStringLiteral("assets/move.png")))
+              .value<QImage>();
+      QCOMPARE(resource.size(), QSize(120, 80));
+    };
+    checkImage();
+    const int stepsBefore = doc->availableUndoSteps();
+
+    // A simple click without dragging selects the image only.
+    const QPoint imageCenter = imageDisplayRect(&page, 5).center();
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      imageCenter);
+    QCoreApplication::processEvents();
+    QVERIFY(page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().selectionStart(), 5);
+    QCOMPARE(page.textCursor().selectionEnd(), 6);
+    QCOMPARE(imagePositionIn(doc), 5);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+
+    // Move to the end of the Beta block.
+    QTextCursor betaEnd(doc->findBlockByNumber(1));
+    betaEnd.movePosition(QTextCursor::EndOfBlock);
+    const QPoint betaEndPoint =
+        page.cursorRect(betaEnd).center() + QPoint(3, 0);
+    dragMouse(page.viewport(), imageCenter, betaEndPoint, 3);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("Alpha"));
+    QCOMPARE(doc->findBlockByNumber(1).text(),
+             QStringLiteral("Beta") + QChar(QChar::ObjectReplacementCharacter));
+    checkImage();
+    QCOMPARE(page.textCursor().selectionStart(), imagePositionIn(doc));
+    QCOMPARE(page.textCursor().selectionEnd(), imagePositionIn(doc) + 1);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->findBlockByNumber(0).text(),
+             QStringLiteral("Alpha") + QChar(QChar::ObjectReplacementCharacter));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("Beta"));
+    QCOMPARE(imagePositionIn(doc), 5);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    checkImage();
+
+    // Move before the Gamma paragraph.
+    const QPoint centerNow = imageDisplayRect(&page, 5).center();
+    QTextCursor gammaStart(doc->findBlockByNumber(2));
+    const QRect gammaRect = page.cursorRect(gammaStart);
+    const QPoint gammaPoint(gammaRect.left() + 1, gammaRect.center().y());
+    dragMouse(page.viewport(), centerNow, gammaPoint, 2);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->findBlockByNumber(2).text(),
+             QString(QChar(QChar::ObjectReplacementCharacter)) +
+                 QStringLiteral("Gamma"));
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("Alpha"));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("Beta"));
+    checkImage();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imagePositionIn(doc), 5);
+    checkImage();
+
+    // Move to the end of the document (end of the last paragraph).
+    QTextCursor docEnd(doc->lastBlock());
+    docEnd.movePosition(QTextCursor::EndOfBlock);
+    const QRect endRect = page.cursorRect(docEnd);
+    const QPoint endPoint(endRect.left() + 3, endRect.center().y());
+    dragMouse(page.viewport(), imageDisplayRect(&page, 5).center(), endPoint,
+              3);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->lastBlock().text(),
+             QStringLiteral("Gamma") +
+                 QChar(QChar::ObjectReplacementCharacter));
+    checkImage();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imagePositionIn(doc), 5);
+    checkImage();
+
+    // Dragging into the blank area below the last block lands at the
+    // end of the document.
+    QTextCursor lastEnd(doc->lastBlock());
+    lastEnd.movePosition(QTextCursor::EndOfBlock);
+    const QRect lastEndRect = page.cursorRect(lastEnd);
+    const QPoint belowPoint(lastEndRect.left() + 3,
+                            lastEndRect.bottom() + 30);
+    QVERIFY(belowPoint.y() < page.viewport()->height());
+    dragMouse(page.viewport(), imageDisplayRect(&page, 5).center(),
+              belowPoint, 2);
+    QCOMPARE(doc->lastBlock().text(),
+             QStringLiteral("Gamma") +
+                 QChar(QChar::ObjectReplacementCharacter));
+    checkImage();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imagePositionIn(doc), 5);
+    checkImage();
+
+    // Escape cancels an in-progress move drag without editing.
+    const QPoint escapeStart = imageDisplayRect(&page, 5).center();
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      escapeStart);
+    QTest::mouseMove(page.viewport(), escapeStart + QPoint(40, 40));
+    QCoreApplication::processEvents();
+    QTest::keyClick(&page, Qt::Key_Escape);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        escapeStart + QPoint(40, 40));
+    QCoreApplication::processEvents();
+    QCOMPARE(imagePositionIn(doc), 5);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    checkImage();
+  }
+
+  void imageMoveRejectsCodeAndTableTargets() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(80, 60, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkCyan);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/move.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    doc->setPlainText(QStringLiteral("One\n\nTarget\n\n"));
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/move.png"));
+    format.setWidth(80);
+    format.setHeight(60);
+    QTextCursor insert(doc->findBlockByNumber(0));
+    insert.movePosition(QTextCursor::EndOfBlock);
+    insert.insertImage(format);
+    QTextBlockFormat codeFormat =
+        doc->findBlockByNumber(2).blockFormat();
+    codeFormat.setProperty(QTextFormat::BlockCodeLanguage,
+                           QStringLiteral("cpp"));
+    QTextCursor codeCursor(doc->findBlockByNumber(2));
+    codeCursor.setBlockFormat(codeFormat);
+    QCoreApplication::processEvents();
+    const int stepsBefore = doc->availableUndoSteps();
+    const QString textBefore = doc->toPlainText();
+    const int imageBefore = imagePositionIn(doc);
+    const QPoint imageCenter = imageDisplayRect(&page, imageBefore).center();
+
+    // Dropping into a code block is rejected without an edit.
+    QTextCursor codeTarget(doc->findBlockByNumber(2));
+    codeTarget.setPosition(codeTarget.position() + 2);
+    const QPoint codePoint = page.cursorRect(codeTarget).center();
+    dragMouse(page.viewport(), imageCenter, codePoint, 2);
+    QCOMPARE(imagePositionIn(doc), imageBefore);
+    QCOMPARE(doc->toPlainText(), textBefore);
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+
+    // Dropping into a table cell is rejected without an edit.
+    QTextCursor endCursor(doc);
+    endCursor.movePosition(QTextCursor::End);
+    QTextTable *table = endCursor.insertTable(1, 1);
+    QTextCursor cell = table->cellAt(0, 0).firstCursorPosition();
+    cell.insertText(QStringLiteral("cell text"));
+    QCoreApplication::processEvents();
+    const int stepsWithTable = doc->availableUndoSteps();
+    const QString textWithTable = doc->toPlainText();
+    const QPoint cellPoint =
+        page.cursorRect(table->cellAt(0, 0).firstCursorPosition()).center() +
+        QPoint(20, 0);
+    dragMouse(page.viewport(), imageDisplayRect(&page, imageBefore).center(),
+              cellPoint, 2);
+    QCOMPARE(imagePositionIn(doc), imageBefore);
+    QCOMPARE(doc->toPlainText(), textWithTable);
+    QCOMPARE(doc->availableUndoSteps(), stepsWithTable);
+  }
+
+  void imageResizeHandlesAnchorTopLeftAndUndoSingleStep() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(400, 200, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkGreen);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(800, 600);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/pic.png"));
+    format.setWidth(200);
+    format.setHeight(100);
+    format.setProperty(QTextFormat::ImageAltText, QStringLiteral("pic"));
+    format.setProperty(ImageMeta::Original, QStringLiteral("assets/pic.png"));
+    format.setProperty(ImageMeta::Rotation, 45.0);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+    const int baseSteps = doc->availableUndoSteps();
+    const QPoint originalTopLeft = imageDisplayRect(&page, 0).topLeft();
+    auto imageFormat = [&]() {
+      return charFormatAt(doc, 0).toImageFormat();
+    };
+    auto checkMeta = [&](const QTextImageFormat &img) {
+      QCOMPARE(img.name(), QStringLiteral("assets/pic.png"));
+      QCOMPARE(img.stringProperty(QTextFormat::ImageAltText),
+               QStringLiteral("pic"));
+      QCOMPARE(img.property(ImageMeta::Original).toString(),
+               QStringLiteral("assets/pic.png"));
+      QCOMPARE(img.property(ImageMeta::Rotation).toDouble(), 45.0);
+    };
+    QCOMPARE(imageDisplayRect(&page, 0).width(), 200);
+    QCOMPARE(imageDisplayRect(&page, 0).height(), 100);
+
+    // Right edge: width changes, height and top-left stay put.
+    QRect rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() + 50, rect.center().y()), 2);
+    auto resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 250.0);
+    QCOMPARE(resized.height(), 100.0);
+    QVERIFY(!resized.hasProperty(ImageMeta::WantedWidth));
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), originalTopLeft);
+    doc->undo();
+    QCoreApplication::processEvents();
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 200.0);
+    QCOMPARE(resized.height(), 100.0);
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+
+    // Bottom edge: height changes, width and top-left stay put.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.center().x(), rect.bottom()),
+              QPoint(rect.center().x(), rect.bottom() + 40), 2);
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 200.0);
+    QCOMPARE(resized.height(), 140.0);
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), originalTopLeft);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(charFormatAt(doc, 0).toImageFormat().height(), 100.0);
+
+    // Bottom-right corner keeps the aspect ratio; multiple moves are
+    // coalesced into one undo step.
+    rect = imageDisplayRect(&page, 0);
+    const QPoint corner = rect.bottomRight();
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      corner);
+    for (const QPoint &delta : {QPoint(10, 0), QPoint(25, 0),
+                                QPoint(60, 0)}) {
+      QTest::mouseMove(page.viewport(), corner + delta);
+      QCoreApplication::processEvents();
+    }
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        corner + QPoint(60, 0));
+    QCoreApplication::processEvents();
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 260.0);
+    QCOMPARE(resized.height(), 130.0);
+    QVERIFY(qAbs(resized.width() / resized.height() - 2.0) < 0.001);
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), originalTopLeft);
+    doc->undo();
+    QCoreApplication::processEvents();
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 200.0);
+    QCOMPARE(resized.height(), 100.0);
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+
+    // A vertical-dominant corner drag follows the vertical delta and
+    // still keeps the aspect ratio.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), rect.bottomRight(),
+              rect.bottomRight() + QPoint(10, 50), 2);
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 300.0);
+    QCOMPARE(resized.height(), 150.0);
+    QVERIFY(qAbs(resized.width() / resized.height() - 2.0) < 0.001);
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), originalTopLeft);
+    doc->undo();
+    QCoreApplication::processEvents();
+
+    // Minimum size stays 16.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() - 250, rect.center().y()));
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 16.0);
+    QCOMPARE(resized.height(), 100.0);
+    doc->undo();
+    QCoreApplication::processEvents();
+
+    // Only right/bottom/bottom-right produce resize cursors; left and
+    // top areas are not resize handles.
+    rect = imageDisplayRect(&page, 0);
+    auto hoverShape = [&](const QPoint &p) {
+      return hoverCursorShape(page.viewport(), p);
+    };
+    QCOMPARE(hoverShape(QPoint(rect.right(), rect.center().y())),
+             Qt::SizeHorCursor);
+    QCOMPARE(hoverShape(QPoint(rect.center().x(), rect.bottom())),
+             Qt::SizeVerCursor);
+    QCOMPARE(hoverShape(rect.bottomRight()), Qt::SizeFDiagCursor);
+    const auto notResize = [](Qt::CursorShape shape) {
+      return !isResizeShape(shape);
+    };
+    // Hits are centered on the painted handles, not the whole edge.
+    QCOMPARE(hoverShape(QPoint(rect.right(), rect.center().y()) + QPoint(0, 5)),
+             Qt::SizeHorCursor);
+    QCOMPARE(hoverShape(QPoint(rect.center().x(), rect.bottom()) + QPoint(5, 0)),
+             Qt::SizeVerCursor);
+    QCOMPARE(hoverShape(rect.bottomRight() + QPoint(-4, -4)),
+             Qt::SizeFDiagCursor);
+    QVERIFY(notResize(hoverShape(QPoint(rect.right(), rect.top() + 10))));
+    QVERIFY(notResize(hoverShape(QPoint(rect.left(), rect.center().y()))));
+    QVERIFY(notResize(hoverShape(QPoint(rect.center().x(), rect.top()))));
+    QVERIFY(notResize(hoverShape(rect.topLeft())));
+    QVERIFY(notResize(hoverShape(rect.bottomLeft())));
+    const int stepsBeforeNoResize = doc->availableUndoSteps();
+    const QPoint leftMid(rect.left(), rect.center().y());
+    dragMouse(page.viewport(), leftMid, leftMid + QPoint(2, 0));
+    const QPoint topMid(rect.center().x(), rect.top());
+    dragMouse(page.viewport(), topMid, topMid + QPoint(0, 2));
+    resized = imageFormat();
+    checkMeta(resized);
+    QCOMPARE(resized.width(), 200.0);
+    QCOMPARE(resized.height(), 100.0);
+    QCOMPARE(doc->availableUndoSteps(), stepsBeforeNoResize);
+  }
+
+  void imageResizeKeepsLogicalTargetWithFitOnAndOff() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(400, 200, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkBlue);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+    const QVariant savedFit = preferences().value("fitLargeImages", true);
+    struct FitRestore {
+      QVariant value;
+      ~FitRestore() {
+        preferences().setValue("fitLargeImages", value);
+        preferences().sync();
+      }
+    } fitGuard{savedFit};
+
+    WritingPage page;
+    page.resize(800, 600);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextCursor setup(doc);
+    QTextBlockFormat blockFormat;
+    blockFormat.setRightMargin(250);
+    setup.setBlockFormat(blockFormat);
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/pic.png"));
+    format.setWidth(800);
+    format.setHeight(400);
+    format.setProperty(QTextFormat::ImageAltText, QStringLiteral("wide"));
+    setup.insertImage(format);
+    page.setFitLargeImages(true);
+    QCoreApplication::processEvents();
+    const int available = qMax(
+        40, qRound(doc->textWidth() - 250));
+    QVERIFY(available < 600);
+    auto current = [&] { return charFormatAt(doc, 0).toImageFormat(); };
+    auto fitted = current();
+    QCOMPARE(fitted.property(ImageMeta::WantedWidth).toDouble(), 800.0);
+    QCOMPARE(fitted.property(ImageMeta::WantedHeight).toDouble(), 400.0);
+    QCOMPARE(qRound(fitted.width()), available);
+    const int fittedHeight = qRound(fitted.height());
+    QVERIFY(fittedHeight > 0);
+    QRect rect = imageDisplayRect(&page, 0);
+    QCOMPARE(rect.width(), available);
+    QCOMPARE(rect.height(), fittedHeight);
+    const QPoint topLeft = rect.topLeft();
+
+    // Shrinking a fitted image follows the pointer at once: the drag
+    // starts from the visible size, not from the hidden 800px target.
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() - 50, rect.center().y()), 2);
+    auto shrunk = current();
+    QCOMPARE(qRound(shrunk.width()), available - 50);
+    QCOMPARE(qRound(shrunk.height()), fittedHeight);
+    QVERIFY(!shrunk.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!shrunk.hasProperty(ImageMeta::WantedHeight));
+    QCOMPARE(imageDisplayRect(&page, 0).topLeft(), topLeft);
+    doc->undo();
+    QCoreApplication::processEvents();
+    auto restored = current();
+    QCOMPARE(restored.property(ImageMeta::WantedWidth).toDouble(), 800.0);
+    QCOMPARE(restored.property(ImageMeta::WantedHeight).toDouble(), 400.0);
+    QCOMPARE(qRound(restored.width()), available);
+
+    // Growing past the available width stops at the visible ceiling
+    // and commits exactly that visible size: no hidden larger target
+    // is stored for a later jump.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() + 300, rect.center().y()), 2);
+    auto capped = current();
+    QCOMPARE(qRound(capped.width()), available);
+    QVERIFY(!capped.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!capped.hasProperty(ImageMeta::WantedHeight));
+    // Shrinking from the cap also moves immediately.
+    rect = imageDisplayRect(&page, 0);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() - 50, rect.center().y()), 2);
+    QCOMPARE(qRound(current().width()), available - 50);
+    doc->undo();
+    QCoreApplication::processEvents();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(qRound(current().width()), available);
+
+    // Fit disabled: exact 1:1 size beyond the available width.
+    page.setFitLargeImages(false);
+    QCoreApplication::processEvents();
+    rect = imageDisplayRect(&page, 0);
+    const int unclamped = qRound(current().width());
+    QVERIFY(unclamped > available);
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() + 100, rect.center().y()), 2);
+    auto exact = current();
+    QCOMPARE(qRound(exact.width()), unclamped + 100);
+    QCOMPARE(qRound(exact.height()), 400);
+    QVERIFY(!exact.hasProperty(ImageMeta::WantedWidth));
+    QVERIFY(!exact.hasProperty(ImageMeta::WantedHeight));
+    QVERIFY(Markdown::write(doc).contains(QStringLiteral("|%1x400]")
+                                             .arg(unclamped + 100)));
+
+    // Zoom factor: display deltas stay 1:1 while the stored logical
+    // size is the display size divided by the factor.
+    doc->clear();
+    page.setFitLargeImages(false);
+    QTextCursor zoomSetup(doc);
+    QTextImageFormat zoomFormat;
+    zoomFormat.setName(QStringLiteral("assets/pic.png"));
+    zoomFormat.setWidth(200);
+    zoomFormat.setHeight(100);
+    zoomSetup.insertImage(zoomFormat);
+    doc->setProperty("guidanceZoomFactor", 2.0);
+    QCoreApplication::processEvents();
+    rect = imageDisplayRect(&page, 0);
+    QCOMPARE(rect.size(), QSize(200, 100));
+    dragMouse(page.viewport(), QPoint(rect.right(), rect.center().y()),
+              QPoint(rect.right() + 40, rect.center().y()), 2);
+    auto zoomed = current();
+    QCOMPARE(qRound(zoomed.width()), 240);
+    QCOMPARE(qRound(zoomed.height()), 100);
+    QCOMPARE(qRound(zoomed.property(ZoomMeta::ImageWidth).toDouble()), 120);
+    QCOMPARE(qRound(zoomed.property(ZoomMeta::ImageHeight).toDouble()), 50);
+  }
+
+  void imageHandleDragKeepsViewportScrollPosition() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(400, 200, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkMagenta);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/tall.png"), "PNG"));
+    const QVariant savedFit = preferences().value("fitLargeImages", true);
+    struct FitRestore {
+      QVariant value;
+      ~FitRestore() {
+        preferences().setValue("fitLargeImages", value);
+        preferences().sync();
+      }
+    } fitGuard{savedFit};
+
+    WritingPage page;
+    page.resize(700, 300);
+    page.show();
+    page.setFitLargeImages(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/tall.png"));
+    format.setWidth(400);
+    format.setHeight(800);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+
+    auto *vbar = page.verticalScrollBar();
+    auto imageFormat = [&]() { return charFormatAt(doc, 0).toImageFormat(); };
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 800.0);
+    QVERIFY(imageDisplayRect(&page, 0).height() > page.viewport()->height());
+
+    // Scroll until the lower handles are visible: the image is taller
+    // than the viewport, so pressing a lower handle used to select the
+    // image cursor and jump the view back to the image top.
+    const auto scrollToLowerHandle = [&]() {
+      QCoreApplication::processEvents();
+      // An undo can leave a pending cursor-visibility pass that resets
+      // the bar after it is first set; set it again once layout settled.
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        const QRect full = imageDisplayRect(&page, 0);
+        vbar->setValue(qMin(vbar->maximum(),
+                           full.bottom() - page.viewport()->height() + 30));
+        QCoreApplication::processEvents();
+        if (vbar->value() > 0)
+          break;
+      }
+    };
+    scrollToLowerHandle();
+    QVERIFY(vbar->value() > 0);
+    QRect rect = imageDisplayRect(&page, 0);
+    QVERIFY(rect.bottom() > 0);
+    QVERIFY(rect.bottom() < page.viewport()->height());
+
+    // Bottom edge: scroll position and image top stay put from press
+    // through move to release; height follows the pointer 1:1, width
+    // does not change, and one undo restores the original size.
+    const int scroll = vbar->value();
+    const int top = rect.top();
+    const QPoint bottomHandle(rect.center().x(), rect.bottom());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      bottomHandle);
+    QCOMPARE(vbar->value(), scroll);
+    QCOMPARE(imageDisplayRect(&page, 0).top(), top);
+    QTest::mouseMove(page.viewport(), bottomHandle - QPoint(0, 80));
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), scroll);
+    QCOMPARE(imageDisplayRect(&page, 0).top(), top);
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 720.0);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        bottomHandle - QPoint(0, 80));
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), scroll);
+    const QRect movedRect = imageDisplayRect(&page, 0);
+    QCOMPARE(movedRect.top(), top);
+    QCOMPARE(movedRect.height(), 720);
+    QCOMPARE(movedRect.bottom(), bottomHandle.y() - 80);
+    QCOMPARE(imageFormat().height(), 720.0);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 800.0);
+
+    // Bottom-right corner: same stable viewport, and the displayed
+    // aspect ratio is kept while both dimensions scale together.
+    scrollToLowerHandle();
+    rect = imageDisplayRect(&page, 0);
+    QVERIFY(vbar->value() > 0);
+    QVERIFY(rect.bottom() > 0);
+    QVERIFY(rect.bottom() < page.viewport()->height());
+    const int cornerScroll = vbar->value();
+    const int cornerTop = rect.top();
+    const QPoint corner = rect.bottomRight();
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, corner);
+    QCOMPARE(vbar->value(), cornerScroll);
+    QCOMPARE(imageDisplayRect(&page, 0).top(), cornerTop);
+    const QPoint cornerEnd = corner - QPoint(40, 80);
+    QTest::mouseMove(page.viewport(), cornerEnd);
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), cornerScroll);
+    QCOMPARE(imageDisplayRect(&page, 0).top(), cornerTop);
+    auto cornerFormat = imageFormat();
+    QCOMPARE(cornerFormat.width(), 360.0);
+    QCOMPARE(cornerFormat.height(), 720.0);
+    QVERIFY(qAbs(cornerFormat.width() / cornerFormat.height() - 0.5) < 0.001);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        cornerEnd);
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), cornerScroll);
+    const QRect cornerRect = imageDisplayRect(&page, 0);
+    QCOMPARE(cornerRect.top(), cornerTop);
+    QCOMPARE(cornerRect.size(), QSize(360, 720));
+    QVERIFY(qAbs(cornerRect.bottomRight().x() - cornerEnd.x()) <= 1);
+    QVERIFY(qAbs(cornerRect.bottomRight().y() - cornerEnd.y()) <= 1);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 800.0);
+
+    // A plain click on the image body selects it without scrolling
+    // either.
+    scrollToLowerHandle();
+    rect = imageDisplayRect(&page, 0);
+    const int clickScroll = vbar->value();
+    const QPoint body(rect.left() + 20, page.viewport()->height() / 2);
+    QVERIFY(body.y() > 0);
+    QVERIFY(body.y() < page.viewport()->height());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, body);
+    QCOMPARE(vbar->value(), clickScroll);
+    QVERIFY(page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().selectionStart(), 0);
+    QCOMPARE(page.textCursor().selectionEnd(), 1);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier, body);
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), clickScroll);
+    QCOMPARE(imageFormat().width(), 400.0);
+    QCOMPARE(imageFormat().height(), 800.0);
+  }
+
+  // During a resize the document must lay out after every move, not only
+  // when the mouse is released: the painted image has to follow the
+  // pointer while the button is still down. An edit block kept open
+  // across events freezes the line ascent, so a bottom drag paints the
+  // top edge moving while the bottom edge stays fixed.
+  void imageResizeRepaintsImmediatelyWhileDragging() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(200, 300, QImage::Format_ARGB32);
+    pixels.fill(Qt::red);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/red.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/red.png"));
+    format.setWidth(200);
+    format.setHeight(300);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+
+    auto imageFormat = [&]() {
+      return charFormatAt(doc, 0).toImageFormat();
+    };
+    // The image selection tint hides the red pixels; park the widget
+    // caret so the painted geometry stays measurable. The drag itself
+    // works from its own cursor and captured geometry.
+    auto parkCaret = [&] {
+      QTextCursor caret = page.textCursor();
+      caret.clearSelection();
+      page.setTextCursor(caret);
+      QCoreApplication::processEvents();
+    };
+    auto *vbar = page.verticalScrollBar();
+    QRect painted = paintedRedRect(page.viewport());
+    QCOMPARE(painted.size(), QSize(200, 300));
+    const int scroll = vbar->value();
+
+    // Bottom handle, mid-drag: the top edge stays anchored and the
+    // bottom edge follows the pointer. The selection overlay paints over
+    // the outer image pixel ring, so the mid-drag assertions compare
+    // against a baseline taken right after the press (same overlay);
+    // exact geometry is checked on the formats and on clean paints.
+    QPoint handle(painted.center().x(), painted.bottom());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, handle);
+    parkCaret();
+    const QRect baseline = paintedRedRect(page.viewport());
+    QVERIFY(!baseline.isEmpty());
+    QTest::mouseMove(page.viewport(), handle - QPoint(0, 40));
+    QCoreApplication::processEvents();
+    QRect during = paintedRedRect(page.viewport());
+    QCOMPARE(during.top(), baseline.top());
+    QCOMPARE(during.height(), baseline.height() - 40);
+    QCOMPARE(during.width(), baseline.width());
+    QCOMPARE(vbar->value(), scroll);
+    QCOMPARE(imageFormat().width(), 200.0);
+    QCOMPARE(imageFormat().height(), 260.0);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        handle - QPoint(0, 40));
+    QCoreApplication::processEvents();
+    page.clearImageSelection();
+    QCoreApplication::processEvents();
+    QCOMPARE(paintedRedRect(page.viewport()).top(), painted.top());
+    QCOMPARE(paintedRedRect(page.viewport()).height(), 260);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), 200.0);
+    QCOMPARE(imageFormat().height(), 300.0);
+    QCOMPARE(paintedRedRect(page.viewport()).size(), QSize(200, 300));
+
+    // Bottom-right corner, mid-drag: both edges follow the pointer
+    // while the top stays anchored (the 2:3 aspect ratio is kept).
+    painted = paintedRedRect(page.viewport());
+    QCOMPARE(painted.size(), QSize(200, 300));
+    const QPoint corner = painted.bottomRight();
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, corner);
+    parkCaret();
+    const QRect cornerBaseline = paintedRedRect(page.viewport());
+    QTest::mouseMove(page.viewport(), corner - QPoint(20, 30));
+    QCoreApplication::processEvents();
+    during = paintedRedRect(page.viewport());
+    QCOMPARE(during.top(), cornerBaseline.top());
+    QCOMPARE(during.width(), cornerBaseline.width() - 20);
+    QCOMPARE(during.height(), cornerBaseline.height() - 30);
+    // One overlay pixel ring: the measured interior grows back to the
+    // visible corner, which tracks the pointer.
+    QVERIFY((during.bottomRight() + QPoint(1, 1) - (corner - QPoint(20, 30)))
+                .manhattanLength() <= 2);
+    QCOMPARE(imageFormat().width(), 180.0);
+    QCOMPARE(imageFormat().height(), 270.0);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        corner - QPoint(20, 30));
+    QCoreApplication::processEvents();
+    page.clearImageSelection();
+    QCoreApplication::processEvents();
+    doc->undo();
+    QCoreApplication::processEvents();
+
+    // Right handle, mid-drag: only the width changes; the vertical
+    // geometry stays put.
+    painted = paintedRedRect(page.viewport());
+    QCOMPARE(painted.size(), QSize(200, 300));
+    handle = QPoint(painted.right(), painted.center().y());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, handle);
+    parkCaret();
+    const QRect rightBaseline = paintedRedRect(page.viewport());
+    QTest::mouseMove(page.viewport(), handle + QPoint(30, 0));
+    QCoreApplication::processEvents();
+    during = paintedRedRect(page.viewport());
+    QCOMPARE(during.top(), rightBaseline.top());
+    QCOMPARE(during.bottom(), rightBaseline.bottom());
+    QCOMPARE(during.width(), rightBaseline.width() + 30);
+    QCOMPARE(imageFormat().width(), 230.0);
+    QCOMPARE(imageFormat().height(), 300.0);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        handle + QPoint(30, 0));
+    QCoreApplication::processEvents();
+    page.clearImageSelection();
+    QCoreApplication::processEvents();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), 200.0);
+    QCOMPARE(imageFormat().height(), 300.0);
+  }
+
+  // Every move commits immediately, but the joined edit blocks still
+  // remain one undo action for the whole gesture.
+  void imageResizeMultiStepDragIsOneUndoStep() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(200, 300, QImage::Format_ARGB32);
+    pixels.fill(Qt::red);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/red.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/red.png"));
+    format.setWidth(200);
+    format.setHeight(300);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+
+    auto imageFormat = [&]() {
+      return charFormatAt(doc, 0).toImageFormat();
+    };
+    const int baseSteps = doc->availableUndoSteps();
+    const QRect painted = paintedRedRect(page.viewport());
+    const QPoint handle(painted.center().x(), painted.bottom());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, handle);
+    for (const QPoint &end : {handle - QPoint(0, 20), handle - QPoint(0, 40),
+                              handle - QPoint(0, 60)}) {
+      QTest::mouseMove(page.viewport(), end);
+      QCoreApplication::processEvents();
+    }
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        handle - QPoint(0, 60));
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 240.0);
+    // Qt counts raw undo commands, so the joined gesture can span
+    // several entries; one undo() must still consume the whole block.
+    const int stepsAfterDrag = doc->availableUndoSteps();
+    QVERIFY(stepsAfterDrag > baseSteps);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 300.0);
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+    doc->redo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 240.0);
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterDrag);
+    // A following ordinary edit is its own undo step and does not undo
+    // the image size.
+    QTextCursor tail(doc);
+    tail.movePosition(QTextCursor::End);
+    tail.insertText(QStringLiteral("later"));
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterDrag + 1);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 240.0);
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("later")));
+  }
+
+  // Escape rolls the committed moves back into the same undo command;
+  // no edit block may stay open, so later edits and undos keep working.
+  void imageResizeEscapeRestoresFormatAndKeepsHistoryUsable() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(200, 300, QImage::Format_ARGB32);
+    pixels.fill(Qt::red);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/red.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/red.png"));
+    format.setWidth(200);
+    format.setHeight(300);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+
+    auto imageFormat = [&]() {
+      return charFormatAt(doc, 0).toImageFormat();
+    };
+    const QTextImageFormat before = imageFormat();
+    const int baseSteps = doc->availableUndoSteps();
+    const QRect painted = paintedRedRect(page.viewport());
+    const QPoint handle(painted.center().x(), painted.bottom());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, handle);
+    QTest::mouseMove(page.viewport(), handle - QPoint(0, 60));
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 240.0);
+    page.setFocus();
+    QTest::keyClick(&page, Qt::Key_Escape);
+    QCoreApplication::processEvents();
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        handle - QPoint(0, 60));
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), before.width());
+    QCOMPARE(imageFormat().height(), before.height());
+    page.clearImageSelection();
+    QTextCursor caret = page.textCursor();
+    caret.clearSelection();
+    page.setTextCursor(caret);
+    QCoreApplication::processEvents();
+    QCOMPARE(paintedRedRect(page.viewport()).size(), QSize(200, 300));
+    // The rollback is joined to the resize command. Whether Qt keeps
+    // that now-empty command or drops it, a later edit must be a
+    // separate step and undo must leave the image intact.
+    const int stepsAfterCancel = doc->availableUndoSteps();
+    QVERIFY(stepsAfterCancel >= baseSteps);
+    QTextCursor tail(doc);
+    tail.movePosition(QTextCursor::End);
+    tail.insertText(QStringLiteral("after"));
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterCancel + 1);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("after")));
+    QCOMPARE(imageFormat().height(), before.height());
+    while (doc->availableUndoSteps() > baseSteps) {
+      doc->undo();
+      QCoreApplication::processEvents();
+      QCOMPARE(imageFormat().height(), before.height());
+    }
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+  }
+
+  void imageRectMatchesPaintedImageNotLineBox() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage tiny(24, 18, QImage::Format_ARGB32);
+    tiny.fill(Qt::red);
+    QVERIFY(tiny.save(QDir(dir.path()).filePath("assets/small.png"), "PNG"));
+    QImage zoomPixels(96, 72, QImage::Format_ARGB32);
+    zoomPixels.fill(Qt::red);
+    QVERIFY(zoomPixels.save(QDir(dir.path()).filePath("assets/zoom.png"), "PNG"));
+    const QVariant savedFit = preferences().value("fitLargeImages", true);
+    struct FitRestore {
+      QVariant value;
+      ~FitRestore() {
+        preferences().setValue("fitLargeImages", value);
+        preferences().sync();
+      }
+    } fitGuard{savedFit};
+
+    WritingPage page;
+    page.resize(700, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextCursor c(doc);
+    QTextCharFormat textFormat;
+    textFormat.setFontPointSize(36);
+    c.setCharFormat(textFormat);
+    c.insertText(QStringLiteral("Ag"));
+    const int imagePos = c.position();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/small.png"));
+    format.setWidth(24);
+    format.setHeight(18);
+    c.insertImage(format);
+    c.insertText(QStringLiteral("gj"));
+    QCoreApplication::processEvents();
+
+    // The 36pt text makes the line box much taller than the small
+    // inline image; the image sits on the baseline, not the line top.
+    const QRect painted = paintedRedRect(page.viewport());
+    QCOMPARE(painted.size(), QSize(24, 18));
+    QTextCursor at(doc);
+    at.setPosition(imagePos);
+    const QRect lineRect = page.cursorRect(at);
+    QVERIFY(lineRect.height() > painted.height() + 16);
+    QVERIFY(painted.top() > lineRect.top());
+    QVERIFY(painted.bottom() < lineRect.bottom());
+
+    // Handles are exactly the three painted ones, around the image.
+    QCOMPARE(hoverCursorShape(page.viewport(),
+                              QPoint(painted.center().x(), painted.bottom())),
+             Qt::SizeVerCursor);
+    QCOMPARE(hoverCursorShape(page.viewport(),
+                              QPoint(painted.right(), painted.center().y())),
+             Qt::SizeHorCursor);
+    QCOMPARE(hoverCursorShape(page.viewport(), painted.bottomRight()),
+             Qt::SizeFDiagCursor);
+    QVERIFY(!isResizeShape(hoverCursorShape(
+        page.viewport(), QPoint(painted.center().x(), lineRect.bottom()))));
+    QVERIFY(!isResizeShape(hoverCursorShape(
+        page.viewport(), QPoint(painted.center().x(), lineRect.top()))));
+
+    // A click high in the line box is text, not the image: the old
+    // whole-line rect would have selected the image there.
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(painted.center().x(), lineRect.top() + 2));
+    QCoreApplication::processEvents();
+    QVERIFY(!page.textCursor().hasSelection());
+
+    // Right handle: only the width follows the pointer.
+    const QRect before = paintedRedRect(page.viewport());
+    const QPoint rightCenter(before.right(), before.center().y());
+    dragMouse(page.viewport(), rightCenter, rightCenter + QPoint(20, 0), 2);
+    auto parkCaret = [&] {
+      QTextCursor away(doc);
+      away.setPosition(qMax(0, doc->characterCount() - 1));
+      page.setTextCursor(away);
+      page.clearImageSelection();
+      QCoreApplication::processEvents();
+    };
+    parkCaret();
+    auto resized = charFormatAt(doc, imagePos).toImageFormat();
+    QCOMPARE(qRound(resized.width()), 44);
+    QCOMPARE(qRound(resized.height()), 18);
+    QCOMPARE(paintedRedRect(page.viewport()).topLeft(), painted.topLeft());
+
+    // Zoomed standalone image: handles sit on the displayed edges and
+    // the stored logical size is the display size divided by zoom.
+    doc->clear();
+    page.setFitLargeImages(false);
+    QTextCursor zoomSetup(doc);
+    QTextImageFormat zoomFormat;
+    zoomFormat.setName(QStringLiteral("assets/zoom.png"));
+    zoomFormat.setWidth(96);
+    zoomFormat.setHeight(72);
+    zoomSetup.insertImage(zoomFormat);
+    doc->setProperty("guidanceZoomFactor", 2.0);
+    QCoreApplication::processEvents();
+    parkCaret();
+    const QRect zoomPainted = paintedRedRect(page.viewport());
+    QCOMPARE(zoomPainted.size(), QSize(96, 72));
+    QCOMPARE(hoverCursorShape(page.viewport(),
+                              QPoint(zoomPainted.right(),
+                                     zoomPainted.center().y())),
+             Qt::SizeHorCursor);
+    QCOMPARE(hoverCursorShape(page.viewport(),
+                              QPoint(zoomPainted.center().x(),
+                                     zoomPainted.bottom())),
+             Qt::SizeVerCursor);
+    QCOMPARE(hoverCursorShape(page.viewport(), zoomPainted.bottomRight()),
+             Qt::SizeFDiagCursor);
+    dragMouse(page.viewport(),
+              QPoint(zoomPainted.right(), zoomPainted.center().y()),
+              QPoint(zoomPainted.right() + 30, zoomPainted.center().y()), 2);
+    page.clearImageSelection();
+    QCoreApplication::processEvents();
+    auto zoomResized = charFormatAt(doc, 0).toImageFormat();
+    QCOMPARE(qRound(zoomResized.width()), 126);
+    QCOMPARE(qRound(zoomResized.height()), 72);
+    QCOMPARE(qRound(zoomResized.property(ZoomMeta::ImageWidth).toDouble()), 63);
+    QCOMPARE(qRound(zoomResized.property(ZoomMeta::ImageHeight).toDouble()), 36);
+  }
+
+  void pictureInsertionAddsParagraphBelowAtEnd() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(80, 40, QImage::Format_ARGB32);
+    image.fill(Qt::magenta);
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextCursor start(doc);
+    start.setPosition(0);
+    page.setTextCursor(start);
+    scheduleAcceptNextDialog();
+    Formatting formatting(&page);
+    formatting.picture(image);
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 1);
+    QVERIFY(doc->blockCount() >= 2);
+    QCOMPARE(imagePositionIn(doc), 0);
+    QCOMPARE(page.textCursor().blockNumber(), 1);
+    QVERIFY(!page.textCursor().hasSelection());
+    page.setFocus();
+    QCoreApplication::processEvents();
+    QTest::keyClicks(&page, QStringLiteral("below"));
+    QCOMPARE(doc->findBlockByNumber(0).text(),
+             QString(QChar(QChar::ObjectReplacementCharacter)));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("below"));
+    QCOMPARE(imageCount(doc), 1);
+
+    // Inline insertion in the middle of text does not force a break.
+    WritingPage inlinePage;
+    inlinePage.resize(700, 500);
+    inlinePage.show();
+    QCoreApplication::processEvents();
+    QTextDocument *inlineDoc = inlinePage.document();
+    inlineDoc->setPlainText(QStringLiteral("hello world"));
+    QTextCursor mid(inlineDoc);
+    mid.setPosition(5);
+    inlinePage.setTextCursor(mid);
+    scheduleAcceptNextDialog();
+    Formatting inlineFormatting(&inlinePage);
+    inlineFormatting.picture(image);
+    QCoreApplication::processEvents();
+    QCOMPARE(inlineDoc->blockCount(), 1);
+    QCOMPARE(imageCount(inlineDoc), 1);
+    QCOMPARE(inlineDoc->findBlockByNumber(0).text(),
+             QStringLiteral("hello") +
+                 QChar(QChar::ObjectReplacementCharacter) +
+                 QStringLiteral(" world"));
+    QVERIFY(inlinePage.textCursor().position() > 5);
+  }
+
+  void imageCaretBelowWideImageAndShiftClick() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(120, 100, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkYellow);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/wide.png"), "PNG"));
+    const QVariant savedFit = preferences().value("fitLargeImages", true);
+    struct FitRestore {
+      QVariant value;
+      ~FitRestore() {
+        preferences().setValue("fitLargeImages", value);
+        preferences().sync();
+      }
+    } fitGuard{savedFit};
+
+    WritingPage page;
+    page.resize(500, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    page.setFitLargeImages(false);
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/wide.png"));
+    format.setWidth(1200);
+    format.setHeight(100);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 1);
+    QRect imgRect = imageDisplayRect(&page, 0);
+    QVERIFY(imgRect.width() > 500);
+    const QPoint blankBelow(30, imgRect.bottom() + 25);
+    QVERIFY(blankBelow.y() < page.viewport()->height());
+    const int stepsBefore = doc->availableUndoSteps();
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      blankBelow);
+    QCoreApplication::processEvents();
+    QCOMPARE(page.textCursor().position(), doc->characterCount() - 1);
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(doc->availableUndoSteps(), stepsBefore);
+    QCOMPARE(imageCount(doc), 1);
+
+    // Far bottom blank area behaves the same.
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(30, page.viewport()->height() - 20));
+    QCoreApplication::processEvents();
+    QCOMPARE(page.textCursor().position(), doc->characterCount() - 1);
+    QVERIFY(!page.textCursor().hasSelection());
+
+    // Normal click selects the image; Shift+click bypasses the image
+    // selection overlay and places a plain caret.
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(60, imgRect.center().y()));
+    QCoreApplication::processEvents();
+    QVERIFY(page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().selectionStart(), 0);
+    QCOMPARE(page.textCursor().selectionEnd(), 1);
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::ShiftModifier,
+                      blankBelow);
+    QCoreApplication::processEvents();
+    QVERIFY(!page.textCursor().hasSelection());
+    QCOMPARE(imageCount(doc), 1);
+  }
+
+  void imageEnterAndContextActionInsertParagraphBelow() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(100, 60, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkRed);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(600, 400);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    auto resetDoc = [&]() {
+      doc->clear();
+      QTextImageFormat format;
+      format.setName(QStringLiteral("assets/pic.png"));
+      format.setWidth(100);
+      format.setHeight(60);
+      QTextCursor insert(doc);
+      insert.insertImage(format);
+      QCoreApplication::processEvents();
+    };
+
+    // Enter with the image character selected preserves the image and
+    // moves the caret into a new paragraph below.
+    resetDoc();
+    QRect rect = imageDisplayRect(&page, 0);
+    QTest::mouseClick(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      rect.center());
+    QCoreApplication::processEvents();
+    QVERIFY(page.textCursor().hasSelection());
+    QCOMPARE(page.textCursor().selectionStart(), 0);
+    QCOMPARE(page.textCursor().selectionEnd(), 1);
+    page.setFocus();
+    QTest::keyClick(&page, Qt::Key_Return);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 2);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->findBlockByNumber(0).text(),
+             QString(QChar(QChar::ObjectReplacementCharacter)));
+    QVERIFY(doc->findBlockByNumber(1).text().isEmpty());
+    QCOMPARE(page.textCursor().blockNumber(), 1);
+    QVERIFY(!page.textCursor().hasSelection());
+    QTest::keyClicks(&page, QStringLiteral("below"));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("below"));
+    QCOMPARE(imageCount(doc), 1);
+
+    // Context-menu action inserts a paragraph after the image block.
+    resetDoc();
+    doc = page.document();
+    rect = imageDisplayRect(&page, 0);
+    const QPoint contextPos = rect.center();
+    QVERIFY(triggerContextMenuAction(page.viewport(), contextPos,
+                                     QStringLiteral("在图片后插入段落")));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 2);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(imagePositionIn(doc), 0);
+    QCOMPARE(page.textCursor().blockNumber(), 1);
+    QVERIFY(!page.textCursor().hasSelection());
+    page.setFocus();
+    QCoreApplication::processEvents();
+    QTest::keyClicks(&page, QStringLiteral("after"));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("after"));
+    QCOMPARE(imageCount(doc), 1);
+  }
+
+  void listMarkerFontsFollowConfiguredAndFormatting() {
+    MarkerPrefsGuard prefsGuard;
+    const QString derivedPrimary = QStringLiteral("DerivedMarkerPrimary");
+    const QString derivedEnglish = QStringLiteral("DerivedMarkerEnglish");
+    preferences().setValue("fontQueue", QStringList{derivedPrimary});
+    preferences().setValue("englishFontOverride", derivedEnglish);
+    preferences().setValue("fontSize", 11.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QStringList bodies, riches;
+    editor.edited = [&bodies, &riches](const QString &body,
+                                       const QString &rich) {
+      bodies << body;
+      riches << rich;
+    };
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("1. alpha\n2. beta\n\n- gamma\n\nplain\n"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    auto findText = [doc](const QString &text) {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        if (b.text() == text)
+          return b;
+      return QTextBlock();
+    };
+    auto markerFormat = [](const QTextBlock &b) {
+      return QTextCursor(b).blockCharFormat();
+    };
+
+    QTextBlock firstOrdered = findText(QStringLiteral("alpha"));
+    QTextBlock secondOrdered = findText(QStringLiteral("beta"));
+    QTextBlock bullet = findText(QStringLiteral("gamma"));
+    QVERIFY(firstOrdered.isValid() && secondOrdered.isValid() &&
+            bullet.isValid());
+    QVERIFY(firstOrdered.textList()->format().style() ==
+            QTextListFormat::ListDecimal);
+    QCOMPARE(markerFormat(firstOrdered).fontFamilies().toStringList(),
+             QStringList{derivedEnglish});
+    QVERIFY(markerFormat(firstOrdered).property(FontMeta::AutoFamily).toBool());
+    QCOMPARE(markerFormat(bullet).fontFamilies().toStringList(),
+             QStringList{derivedPrimary});
+    QVERIFY(markerFormat(bullet).property(FontMeta::AutoFamily).toBool());
+    QVERIFY(qAbs(firstOrdered.charFormat().font().pointSizeF() - 11.0) < 0.01);
+
+    // Enter creates a new list item whose marker inherits the configured font.
+    QTextCursor endOfFirst(firstOrdered);
+    endOfFirst.movePosition(QTextCursor::EndOfBlock);
+    page->setTextCursor(endOfFirst);
+    page->setFocus();
+    QCoreApplication::processEvents();
+    QTest::keyClick(page, Qt::Key_Return);
+    QCoreApplication::processEvents();
+    QTextBlock newItem = page->textCursor().block();
+    QVERIFY(newItem.textList());
+    QCOMPARE(newItem.textList()->format().style(),
+             QTextListFormat::ListDecimal);
+    QCOMPARE(markerFormat(newItem).fontFamilies().toStringList(),
+             QStringList{derivedEnglish});
+    QVERIFY(markerFormat(newItem).property(FontMeta::AutoFamily).toBool());
+
+    // Font dialog "Save" on a selection updates the existing marker font/size.
+    Formatting formatting(page);
+    QTextBlock betaBlock = findText(QStringLiteral("beta"));
+    QVERIFY(betaBlock.isValid());
+    QTextCursor betaSelection(betaBlock);
+    betaSelection.movePosition(QTextCursor::EndOfBlock,
+                               QTextCursor::KeepAnchor);
+    page->setTextCursor(betaSelection);
+    formatting.applyFontConfig({QStringLiteral("ExplicitQueueFont")},
+                               QStringLiteral("ExplicitMarkerEnglish"), 18.0);
+    QTextBlock betaAfter = findText(QStringLiteral("beta"));
+    QCOMPARE(markerFormat(betaAfter).fontFamilies().toStringList(),
+             QStringList{QStringLiteral("ExplicitMarkerEnglish")});
+    QVERIFY(!markerFormat(betaAfter).property(FontMeta::AutoFamily).toBool());
+    QVERIFY(qAbs(markerFormat(betaAfter).fontPointSize() - 18.0) < 0.01);
+    // A default refresh must not overwrite this explicit marker font.
+    page->refreshListFormatting();
+    QCOMPARE(markerFormat(betaAfter).fontFamilies().toStringList(),
+             QStringList{QStringLiteral("ExplicitMarkerEnglish")});
+    QVERIFY(!markerFormat(betaAfter).property(FontMeta::AutoFamily).toBool());
+    // Enter after an explicitly formatted item keeps its marker font too.
+    {
+      QTextCursor betaEnd(betaAfter);
+      betaEnd.movePosition(QTextCursor::EndOfBlock);
+      page->setTextCursor(betaEnd);
+      QTest::keyClick(page, Qt::Key_Return);
+      QCoreApplication::processEvents();
+      QTextBlock inherited = page->textCursor().block();
+      QVERIFY(inherited.textList());
+      QCOMPARE(markerFormat(inherited).fontFamilies().toStringList(),
+               QStringList{QStringLiteral("ExplicitMarkerEnglish")});
+    }
+
+    // Toolbar-style selection formatting (Formatting::changeSelection).
+    QTextBlock gammaBlock = findText(QStringLiteral("gamma"));
+    QVERIFY(gammaBlock.isValid());
+    QTextCursor gammaSelection(gammaBlock);
+    gammaSelection.movePosition(QTextCursor::EndOfBlock,
+                                QTextCursor::KeepAnchor);
+    page->setTextCursor(gammaSelection);
+    formatting.changeSelection([](QTextCharFormat &f) {
+      f.setFontFamilies({QStringLiteral("ExplicitToolbarFont")});
+      f.clearProperty(FontMeta::Queue);
+      f.clearProperty(FontMeta::English);
+      f.clearProperty(FontMeta::AutoFamily);
+      f.setFontPointSize(22.0);
+    });
+    QTextBlock gammaAfter = findText(QStringLiteral("gamma"));
+    QCOMPARE(markerFormat(gammaAfter).fontFamilies().toStringList(),
+             QStringList{QStringLiteral("ExplicitToolbarFont")});
+    QVERIFY(!markerFormat(gammaAfter).property(FontMeta::AutoFamily).toBool());
+    QVERIFY(qAbs(markerFormat(gammaAfter).fontPointSize() - 22.0) < 0.01);
+    page->refreshListFormatting();
+    QCOMPARE(markerFormat(gammaAfter).fontFamilies().toStringList(),
+             QStringList{QStringLiteral("ExplicitToolbarFont")});
+
+    // A document default size/zoom-like change moves auto marker point sizes
+    // (which were never explicitly set) without fighting explicit sizes.
+    QFont larger = doc->defaultFont();
+    larger.setPointSizeF(31.0);
+    doc->setDefaultFont(larger);
+    page->applyMonoSpacing();
+    page->refreshListFormatting();
+    QCoreApplication::processEvents();
+    QTextBlock alphaAfter = findText(QStringLiteral("alpha"));
+    QVERIFY(alphaAfter.isValid());
+    QVERIFY(qAbs(alphaAfter.charFormat().font().pointSizeF() - 31.0) < 0.01);
+    QVERIFY(qAbs(markerFormat(betaAfter).fontPointSize() - 18.0) < 0.01);
+    QVERIFY(qAbs(markerFormat(gammaAfter).fontPointSize() - 22.0) < 0.01);
+
+    // Derived marker families must not leak into Markdown/rich/copy clones.
+    {
+      std::unique_ptr<QTextDocument> cleaned(doc->clone());
+      Markdown::stripDerivedFontFamilies(cleaned.get());
+      QVERIFY(!Markdown::hasDerivedFontFamilies(cleaned.get()));
+      for (auto b = cleaned->begin(); b.isValid(); b = b.next()) {
+        QVERIFY(!QTextCursor(b)
+                     .blockCharFormat()
+                     .property(FontMeta::AutoFamily)
+                     .toBool());
+        QVERIFY(!b.charFormat().property(FontMeta::AutoFamily).toBool());
+      }
+    }
+    QTextCursor tail(doc);
+    tail.movePosition(QTextCursor::End);
+    tail.insertText(QStringLiteral("!"));
+    editor.setActiveCursor(tail);
+    QVERIFY(editor.flushPendingEdits());
+    QVERIFY(!bodies.isEmpty());
+    const QString markdown = bodies.last();
+    const QString rich = riches.last();
+    for (const QString &derived : {derivedPrimary, derivedEnglish}) {
+      QVERIFY2(!markdown.contains(derived), qPrintable(derived));
+      QVERIFY2(!rich.contains(derived), qPrintable(derived));
+    }
+  }
+
+  void listGutterReservesSpaceForLargeMarkers() {
+    MarkerPrefsGuard prefsGuard;
+    const QStringList families = QFontDatabase::families();
+    QVERIFY2(!families.isEmpty(), "installed font required");
+    const QString primary = families.value(0);
+    const QString english =
+        families.size() > 1 ? families.value(1) : primary;
+    preferences().setValue("fontQueue", QStringList{primary});
+    preferences().setValue("englishFontOverride", english);
+    preferences().setValue("fontSize", 12.0);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    QStringList lines;
+    for (int i = 1; i <= 12; ++i)
+      lines << QStringLiteral("%1. item %2").arg(i).arg(i);
+    editor.load(lines.join(QLatin1Char('\n')) +
+                    QStringLiteral("\n\n- bullet\n\nplain\n"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    auto findText = [doc](const QString &text) {
+      for (auto b = doc->begin(); b.isValid(); b = b.next())
+        if (b.text() == text)
+          return b;
+      return QTextBlock();
+    };
+    // Add a level-2 nested list block manually.
+    {
+      QTextCursor c(doc);
+      c.movePosition(QTextCursor::End);
+      c.insertBlock();
+      c.insertText(QStringLiteral("nested item"));
+      QTextListFormat nested;
+      nested.setStyle(QTextListFormat::ListDisc);
+      nested.setIndent(2);
+      c.createList(nested);
+    }
+    // Turn the bullet into a task marker (wider painted box).
+    QTextBlock bullet = findText(QStringLiteral("bullet"));
+    QVERIFY(bullet.isValid() && bullet.textList());
+    {
+      QTextCursor bc(bullet);
+      auto bf = bullet.blockFormat();
+      bf.setMarker(QTextBlockFormat::MarkerType::Unchecked);
+      bc.setBlockFormat(bf);
+    }
+    QTextBlock nested = findText(QStringLiteral("nested item"));
+    QVERIFY(nested.isValid() && nested.textList());
+    QVERIFY(nested.textList()->format().indent() >= 2);
+
+    page->refreshListFormatting();
+    QCoreApplication::processEvents();
+    auto checkGeometry = [&](const char *tag) {
+      for (auto b : blocksWithList(doc)) {
+        if (Markdown::code(b))
+          continue;
+        const qreal textLeft = page->cursorRect(QTextCursor(b)).left();
+        const ListMarkerProbe probe(b);
+        const qreal markerLeft = probe.left(textLeft);
+        const int units =
+            b.blockFormat().indent() + b.textList()->format().indent();
+        QVERIFY(units >= 1);
+        QVERIFY2(markerLeft >= 0.0,
+                 qPrintable(QStringLiteral("%1: marker left %2 "
+                                           "(text %3 width %4 space %5)")
+                                .arg(tag)
+                                .arg(markerLeft)
+                                .arg(textLeft)
+                                .arg(probe.width)
+                                .arg(probe.space)));
+        QVERIFY(probe.space > 0);
+        // Marker right edge stays one space left of the item text.
+        QVERIFY(markerLeft + probe.width <= textLeft - probe.space + 0.01);
+      }
+    };
+    checkGeometry("12pt");
+
+    // Large default size (zoom-like font change) must grow the gutter.
+    QFont larger = doc->defaultFont();
+    larger.setPointSizeF(31.0);
+    doc->setDefaultFont(larger);
+    page->applyMonoSpacing();
+    page->refreshListFormatting();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->indentWidth() > 40.0);
+    checkGeometry("31pt");
+
+    // List starting at a large number (3-digit markers) and nested levels.
+    QTextBlock firstItem = findText(QStringLiteral("item 1"));
+    QVERIFY(firstItem.isValid() && firstItem.textList());
+    {
+      QTextList *list = firstItem.textList();
+      QTextListFormat listFormat = list->format();
+      listFormat.setStart(98);
+      list->setFormat(listFormat);
+      QVERIFY(list->itemText(firstItem).contains(QStringLiteral("98")));
+    }
+    page->applyMonoSpacing();
+    page->refreshListFormatting();
+    QCoreApplication::processEvents();
+    checkGeometry("start98");
+
+    // Pixel check: with a document margin the marker must not paint to the
+    // left of the content edge (it used to spill into the margin at 31pt).
+    doc->setDocumentMargin(20.0);
+    page->applyListLayout();
+    QCoreApplication::processEvents();
+    checkGeometry("margin20");
+    const QImage image = renderDocument(doc, Qt::black);
+    const int margin = qRound(doc->documentMargin());
+    QVERIFY(image.width() > margin + 10);
+    bool anyDark = false;
+    for (int y = 0; y < image.height(); ++y) {
+      for (int x = 0; x < image.width(); ++x) {
+        const QColor color = image.pixelColor(x, y);
+        if (color.red() < 130 && color.green() < 130 && color.blue() < 130)
+          anyDark = true;
+        if (x < margin) {
+          QVERIFY2(color.red() > 245 && color.green() > 245 &&
+                       color.blue() > 245,
+                   qPrintable(QStringLiteral("marker painted in left "
+                                             "margin at %1,%2 (%3)")
+                                  .arg(x)
+                                  .arg(y)
+                                  .arg(color.name())));
+        }
+      }
+    }
+    QVERIFY(anyDark);
+
+    // Export/print clone recomputes the list gutter after derived marker
+    // fonts are stripped, so PDF output keeps markers inside the page margin.
+    std::unique_ptr<QTextDocument> cleaned = prepareOutputDocument(doc, nullptr);
+    QVERIFY(cleaned);
+    QVERIFY(cleaned->indentWidth() >= 40.0);
+    cleaned->setDocumentMargin(20.0);
+    for (auto b = cleaned->begin(); b.isValid(); b = b.next()) {
+      if (Markdown::code(b) || !b.textList())
+        continue;
+      const int units =
+          b.blockFormat().indent() + b.textList()->format().indent();
+      const qreal textLeft =
+          cleaned->documentMargin() +
+          units * cleaned->indentWidth() + b.blockFormat().leftMargin() +
+          b.blockFormat().textIndent();
+      const ListMarkerProbe probe(b);
+      QVERIFY2(probe.left(textLeft) >= cleaned->documentMargin() - 0.01,
+               qPrintable(QStringLiteral("export marker left %1 margin %2")
+                              .arg(probe.left(textLeft))
+                              .arg(cleaned->documentMargin())));
+    }
+  }
+
+  void codeBlocksPaintContinuouslyAndNormalize() {
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    editor.load(QStringLiteral("before\n\n```cpp\nfirst\nsecond\n\nfourth\n"
+                               "```\n\nafter\n"),
+                QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    QList<QTextBlock> codeBlocks;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b))
+        codeBlocks << b;
+    QVERIFY2(codeBlocks.size() >= 4, qPrintable(QString::number(codeBlocks.size())));
+    QCOMPARE(codeBlocks.first().text(), QStringLiteral("first"));
+    bool sawEmpty = false;
+    for (const QTextBlock &b : codeBlocks)
+      if (b.text().isEmpty())
+        sawEmpty = true;
+    QVERIFY(sawEmpty);
+    for (int i = 0; i < codeBlocks.size(); ++i) {
+      const auto bf = codeBlocks.at(i).blockFormat();
+      QCOMPARE(bf.lineHeight(), 100.0);
+      QCOMPARE(bf.lineHeightType(), QTextBlockFormat::ProportionalHeight);
+      QCOMPARE(bf.background().color(), QColor(QStringLiteral("#edf1f6")));
+      QCOMPARE(bf.stringProperty(QTextFormat::BlockCodeLanguage),
+               QStringLiteral("cpp"));
+      QVERIFY(bf.nonBreakableLines());
+      QCOMPARE(bf.topMargin(), i == 0 ? 10.0 : 0.0);
+      QCOMPARE(bf.bottomMargin(),
+               i + 1 == codeBlocks.size() ? 10.0 : 0.0);
+    }
+
+    auto checkContinuous = [&](const QTextBlock &first,
+                               const QTextBlock &last, const char *tag) {
+      QCoreApplication::processEvents();
+      const QImage image = renderDocument(doc, Qt::black);
+      const int margin = qRound(doc->documentMargin());
+      const int x0 = qMax(0, margin + 14);
+      const int x1 = qMin(image.width() - 1,
+                          image.width() - margin - 14);
+      QVERIFY(x1 > x0 + 10);
+      const int y0 = qMax(0, page->cursorRect(QTextCursor(first)).top());
+      const int y1 =
+          qMin(image.height() - 1, page->cursorRect(QTextCursor(last)).bottom());
+      QVERIFY(y1 > y0);
+      for (int y = y0; y <= y1; ++y) {
+        int filled = 0;
+        for (int x = x0; x <= x1; ++x) {
+          const QColor color = image.pixelColor(x, y);
+          if (!(color.red() > 250 && color.green() > 250 &&
+                color.blue() > 250))
+            ++filled;
+        }
+        QVERIFY2(filled > (x1 - x0 + 1) * 3 / 4,
+                 qPrintable(QStringLiteral("%1: blank row inside code "
+                                           "background at y=%2 (%3/%4)")
+                                .arg(tag)
+                                .arg(y)
+                                .arg(filled)
+                                .arg(x1 - x0 + 1)));
+      }
+    };
+    checkContinuous(codeBlocks.first(), codeBlocks.last(), "code-run");
+
+    // Wrapped code lines: non-breakable is not required for a continuous
+    // background at 100% line height.
+    const QString longLine =
+        QStringLiteral("word ").repeated(90).trimmed();
+    editor.load(QStringLiteral("```text\n") + longLine +
+                    QStringLiteral("\n```\n"),
+                QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QTextBlock wrapped = doc->begin();
+    QVERIFY(Markdown::code(wrapped));
+    {
+      QTextCursor wc(wrapped);
+      auto wf = wrapped.blockFormat();
+      wf.setNonBreakableLines(false);
+      wc.setBlockFormat(wf);
+    }
+    QCoreApplication::processEvents();
+    QVERIFY(wrapped.layout()->lineCount() > 1);
+    checkContinuous(wrapped, wrapped, "wrapped-code");
+
+    // Old rich HTML with 145% code line height must normalize on load.
+    QTextDocument oldDoc;
+    oldDoc.setDefaultFont(doc->defaultFont());
+    {
+      QTextCursor c(&oldDoc);
+      c.insertText(QStringLiteral("before"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("c1"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("c2"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("after"));
+      int codeIndex = 0;
+      for (auto b = oldDoc.begin(); b.isValid(); b = b.next()) {
+        if (b.text() != QStringLiteral("c1") &&
+            b.text() != QStringLiteral("c2"))
+          continue;
+        QTextCursor bc(b);
+        auto bf = bc.blockFormat();
+        bf.setLineHeight(145, QTextBlockFormat::ProportionalHeight);
+        bf.setTopMargin(0);
+        bf.setBottomMargin(0);
+        bf.setLeftMargin(12);
+        bf.setRightMargin(12);
+        bf.setBackground(QColor(QStringLiteral("#edf1f6")));
+        bf.setNonBreakableLines(true);
+        bf.setProperty(QTextFormat::BlockCodeLanguage,
+                       QStringLiteral("cpp"));
+        bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+        bc.setBlockFormat(bf);
+        ++codeIndex;
+      }
+      QCOMPARE(codeIndex, 2);
+    }
+    const QString oldRich = RichDocument::write(&oldDoc);
+    editor.load(QString(), oldRich);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QList<QTextBlock> normalized;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b))
+        normalized << b;
+    QCOMPARE(normalized.size(), 2);
+    QCOMPARE(normalized.at(0).blockFormat().lineHeight(), 100.0);
+    QCOMPARE(normalized.at(1).blockFormat().lineHeight(), 100.0);
+    QCOMPARE(normalized.at(0).blockFormat().topMargin(), 10.0);
+    QCOMPARE(normalized.at(0).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(normalized.at(1).blockFormat().topMargin(), 0.0);
+    QCOMPARE(normalized.at(1).blockFormat().bottomMargin(), 10.0);
+    QCOMPARE(normalized.at(0).blockFormat().stringProperty(
+                 QTextFormat::BlockCodeLanguage),
+             QStringLiteral("cpp"));
+
+    // Turning code off restores standard paragraph spacing and alignment.
+    editor.load(QStringLiteral("```cpp\nkept\n```\n"), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QTextBlock codeBlock = doc->begin();
+    QVERIFY(Markdown::code(codeBlock));
+    {
+      QTextCursor ac(codeBlock);
+      auto af = ac.blockFormat();
+      af.setAlignment(Qt::AlignHCenter);
+      ac.setBlockFormat(af);
+    }
+    page->setTextCursor(QTextCursor(codeBlock));
+    QAction *codeAction = nullptr;
+    if (Office *office = editor.officeWidget()) {
+      for (QToolBar *bar : office->toolbars()) {
+        for (QAction *action : bar->actions()) {
+          if (action->text() == QStringLiteral("代码块")) {
+            codeAction = action;
+            break;
+          }
+        }
+        if (codeAction)
+          break;
+      }
+    }
+    QVERIFY(codeAction);
+    codeAction->trigger();
+    QCoreApplication::processEvents();
+    QTextBlock body = doc->findBlock(codeBlock.position());
+    QVERIFY(!Markdown::code(body));
+    const auto bodyFormat = body.blockFormat();
+    QCOMPARE(bodyFormat.lineHeight(), 155.0);
+    QCOMPARE(bodyFormat.lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QCOMPARE(bodyFormat.topMargin(), 0.0);
+    QCOMPARE(bodyFormat.bottomMargin(), 10.0);
+    QVERIFY(bodyFormat.alignment() & Qt::AlignHCenter);
+    QVERIFY(!bodyFormat.nonBreakableLines());
+    QCOMPARE(body.text(), QStringLiteral("kept"));
+  }
+
+  void codeBlocksRespectLanguageAndTableBoundaries() {
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    QFont baseFont = doc->defaultFont();
+    if (baseFont.families().isEmpty() && !QFontDatabase::families().isEmpty())
+      baseFont.setFamily(QFontDatabase::families().value(0));
+
+    auto makeCodeFormat = [](QTextBlockFormat &bf, const QString &lang) {
+      bf.setLineHeight(145, QTextBlockFormat::ProportionalHeight);
+      bf.setTopMargin(0);
+      bf.setBottomMargin(0);
+      bf.setLeftMargin(12);
+      bf.setRightMargin(12);
+      bf.setBackground(QColor(QStringLiteral("#edf1f6")));
+      bf.setNonBreakableLines(true);
+      bf.setProperty(QTextFormat::BlockCodeLanguage, lang);
+      bf.setProperty(QTextFormat::BlockCodeFence, QStringLiteral("`"));
+    };
+
+    QTextDocument oldDoc;
+    oldDoc.setDefaultFont(baseFont);
+    {
+      QTextCursor c(&oldDoc);
+      c.insertText(QStringLiteral("cpp1"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("cpp2"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("py1"));
+      c.insertBlock();
+      c.insertText(QStringLiteral("py2"));
+      const QStringList langs = {QStringLiteral("cpp"), QStringLiteral("cpp"),
+                                 QStringLiteral("python"),
+                                 QStringLiteral("python")};
+      int index = 0;
+      for (auto b = oldDoc.begin(); b.isValid(); b = b.next(), ++index) {
+        QTextCursor bc(b);
+        auto bf = bc.blockFormat();
+        makeCodeFormat(bf, langs.at(index));
+        bc.setBlockFormat(bf);
+      }
+    }
+    editor.load(QString(), RichDocument::write(&oldDoc));
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QList<QTextBlock> codeBlocks;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b))
+        codeBlocks << b;
+    QCOMPARE(codeBlocks.size(), 4);
+    QCOMPARE(codeBlocks.at(0).blockFormat().stringProperty(
+                 QTextFormat::BlockCodeLanguage),
+             QStringLiteral("cpp"));
+    QCOMPARE(codeBlocks.at(2).blockFormat().stringProperty(
+                 QTextFormat::BlockCodeLanguage),
+             QStringLiteral("python"));
+    QVERIFY(Markdown::sameCodeBlock(codeBlocks.at(0), codeBlocks.at(1)));
+    QVERIFY(!Markdown::sameCodeBlock(codeBlocks.at(1), codeBlocks.at(2)));
+    QVERIFY(Markdown::sameCodeBlock(codeBlocks.at(2), codeBlocks.at(3)));
+    QCOMPARE(codeBlocks.at(0).blockFormat().topMargin(), 10.0);
+    QCOMPARE(codeBlocks.at(0).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(codeBlocks.at(1).blockFormat().topMargin(), 0.0);
+    QCOMPARE(codeBlocks.at(1).blockFormat().bottomMargin(), 10.0);
+    QCOMPARE(codeBlocks.at(2).blockFormat().topMargin(), 10.0);
+    QCOMPARE(codeBlocks.at(2).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(codeBlocks.at(3).blockFormat().topMargin(), 0.0);
+    QCOMPARE(codeBlocks.at(3).blockFormat().bottomMargin(), 10.0);
+    for (const QTextBlock &b : codeBlocks)
+      QCOMPARE(b.blockFormat().lineHeight(), 100.0);
+
+    // Same-language code in adjacent table cells is not merged and each
+    // cell keeps its own outer spacing.
+    QTextDocument tableDoc;
+    tableDoc.setDefaultFont(baseFont);
+    {
+      QTextCursor tc(&tableDoc);
+      QTextTable *table = tc.insertTable(1, 2);
+      for (int col = 0; col < 2; ++col) {
+        QTextCursor cc = table->cellAt(0, col).firstCursorPosition();
+        cc.insertText(col == 0 ? QStringLiteral("cellA")
+                               : QStringLiteral("cellB"));
+        auto bf = cc.blockFormat();
+        makeCodeFormat(bf, QStringLiteral("cpp"));
+        cc.setBlockFormat(bf);
+      }
+    }
+    const QString tableRich = RichDocument::write(&tableDoc);
+    editor.load(QString(), tableRich);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QList<QTextBlock> cellBlocks;
+    for (auto b = doc->begin(); b.isValid(); b = b.next())
+      if (Markdown::code(b))
+        cellBlocks << b;
+    QVERIFY2(cellBlocks.size() >= 2,
+             qPrintable(tableRich.left(400)));
+    bool sawDistinctCells = false;
+    for (int i = 0; i < cellBlocks.size(); ++i)
+      for (int j = i + 1; j < cellBlocks.size(); ++j) {
+        QTextTable *aTable = QTextCursor(cellBlocks.at(i)).currentTable();
+        QTextTable *bTable = QTextCursor(cellBlocks.at(j)).currentTable();
+        if (!aTable || aTable != bTable)
+          continue;
+        if (aTable->cellAt(cellBlocks.at(i).position()) ==
+            aTable->cellAt(cellBlocks.at(j).position()))
+          continue;
+        sawDistinctCells = true;
+        QVERIFY(!Markdown::sameCodeBlock(cellBlocks.at(i),
+                                         cellBlocks.at(j)));
+        for (const QTextBlock &b : {cellBlocks.at(i), cellBlocks.at(j)}) {
+          QCOMPARE(b.blockFormat().lineHeight(), 100.0);
+          QCOMPARE(b.blockFormat().topMargin(), 10.0);
+          QCOMPARE(b.blockFormat().bottomMargin(), 10.0);
+        }
+      }
+    QVERIFY(sawDistinctCells);
+  }
+
+  void imageParagraphLineHeightNormalizedOnLoad() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(80, 40, QImage::Format_ARGB32);
+    pixels.fill(Qt::blue);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QStringList edits;
+    editor.edited = [&edits](const QString &, const QString &) {
+      edits << QStringLiteral("edit");
+    };
+    QCoreApplication::processEvents();
+    editor.load(
+        QStringLiteral("before\n\n![pic|80x40](assets/pic.png)\n\nafter\n"),
+        QString());
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+    const int imagePos = imagePositionIn(doc);
+    QVERIFY(imagePos >= 0);
+    const QTextBlock imageBlock = doc->findBlock(imagePos);
+    QCOMPARE(imageBlock.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(imageBlock.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(imageBlock.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    bool sawBody = false;
+    for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+      if (b.text() != QStringLiteral("before") &&
+          b.text() != QStringLiteral("after"))
+        continue;
+      sawBody = true;
+      QCOMPARE(b.blockFormat().lineHeight(), 155.0);
+      QCOMPARE(b.blockFormat().lineHeightType(),
+               QTextBlockFormat::ProportionalHeight);
+      QVERIFY(!b.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    }
+    QVERIFY(sawBody);
+    // Normalization is derived state: it never serializes itself back.
+    QTest::qWait(200);
+    QVERIFY(edits.isEmpty());
+
+    // An old Rich document that saved a 155% image paragraph is
+    // normalized on load too.
+    QTextDocument oldDoc;
+    oldDoc.setDefaultFont(doc->defaultFont());
+    {
+      QTextCursor c(&oldDoc);
+      c.insertText(QStringLiteral("text"));
+      c.insertBlock();
+      QTextImageFormat image;
+      image.setName(QStringLiteral("assets/pic.png"));
+      image.setWidth(80);
+      image.setHeight(40);
+      c.insertImage(image);
+      auto format = c.blockFormat();
+      format.setLineHeight(155, QTextBlockFormat::ProportionalHeight);
+      c.setBlockFormat(format);
+      QCOMPARE(c.blockFormat().lineHeight(), 155.0);
+    }
+    const QString oldRich = RichDocument::write(&oldDoc);
+    editor.load(QString(), oldRich);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    const int richImagePos = imagePositionIn(doc);
+    QVERIFY(richImagePos >= 0);
+    const QTextBlock richImageBlock = doc->findBlock(richImagePos);
+    QCOMPARE(richImageBlock.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(richImageBlock.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(richImageBlock.blockFormat().hasProperty(
+        BlockMeta::ImageLineHeight));
+  }
+
+  void pictureInsertionNormalizesImageParagraphFormat() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage image(80, 40, QImage::Format_ARGB32);
+    image.fill(Qt::magenta);
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    Formatting formatting(&page);
+    auto insertPicture = [&](const QTextCursor &where = QTextCursor()) {
+      if (!where.isNull())
+        page.setTextCursor(where);
+      scheduleAcceptNextDialog();
+      formatting.picture(image);
+      QCoreApplication::processEvents();
+    };
+
+    // Standalone insertion: the image paragraph is 100%, the writable
+    // paragraph created below it is a standard 155% body paragraph.
+    const int baseSteps = doc->availableUndoSteps();
+    QTextCursor start(doc);
+    start.setPosition(0);
+    insertPicture(start);
+    QCOMPARE(imageCount(doc), 1);
+    QTextBlock imageBlock = doc->findBlock(imagePositionIn(doc));
+    QVERIFY(imageBlock.isValid());
+    QCOMPARE(imageBlock.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(imageBlock.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(imageBlock.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    QTextBlock below = imageBlock.next();
+    QVERIFY(below.isValid());
+    QCOMPARE(below.blockFormat().lineHeight(), 155.0);
+    QCOMPARE(below.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(!below.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    // The whole insertion is one undo step: one undo removes the image
+    // and the paragraph created below it.
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 0);
+    QCOMPARE(doc->blockCount(), 1);
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+    doc->redo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 1);
+
+    // Appending after a text line starts the image on its own paragraph
+    // instead of sharing (and inflating) the text block.
+    doc->clear();
+    QTextCursor text(doc);
+    text.insertText(QStringLiteral("hello"));
+    insertPicture(text);
+    QCOMPARE(doc->blockCount(), 3);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("hello"));
+    QCOMPARE(imagePositionIn(doc), doc->findBlockByNumber(1).position());
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().lineHeight(), 100.0);
+    QCOMPARE(doc->findBlockByNumber(2).blockFormat().lineHeight(), 155.0);
+
+    // Inline insertion in the middle of text stays in the same block.
+    doc->clear();
+    QTextCursor inlineText(doc);
+    inlineText.insertText(QStringLiteral("hello world"));
+    inlineText.setPosition(5);
+    insertPicture(inlineText);
+    QCOMPARE(doc->blockCount(), 1);
+    QCOMPARE(imageCount(doc), 1);
+    QVERIFY(doc->begin().text().contains(
+        QChar(QChar::ObjectReplacementCharacter)));
+
+    // Editing an existing image keeps the block structure and leaves
+    // the image paragraph normalized.
+    const int editPos = imagePositionIn(doc);
+    QTextCursor selection(doc);
+    selection.setPosition(editPos);
+    selection.setPosition(editPos + 1, QTextCursor::KeepAnchor);
+    const int blocksBefore = doc->blockCount();
+    scheduleAcceptNextDialog();
+    formatting.picture(image, selection);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), blocksBefore);
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->findBlock(editPos).blockFormat().lineHeight(), 100.0);
+  }
+
+  void imageRemovalRestoresBodyLineHeightAsDerivedState() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(80, 40, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkGreen);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/pic.png"));
+    format.setWidth(80);
+    format.setHeight(40);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    // Old saved body line height on the image paragraph.
+    auto old = insert.blockFormat();
+    old.setLineHeight(155, QTextBlockFormat::ProportionalHeight);
+    insert.setBlockFormat(old);
+    QCoreApplication::processEvents();
+    QTextBlock block = doc->begin();
+    QCOMPARE(block.blockFormat().lineHeight(), 100.0);
+    QVERIFY(block.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    const int steps = doc->availableUndoSteps();
+    const bool modified = doc->isModified();
+    page.normalizeImageParagraphs();
+    QCOMPARE(doc->availableUndoSteps(), steps);
+    QCOMPARE(doc->isModified(), modified);
+
+    // Deleting the image restores the standard body height; the
+    // restoration adds no undo step of its own.
+    QTextCursor remove(doc);
+    remove.setPosition(0);
+    remove.setPosition(1, QTextCursor::KeepAnchor);
+    remove.removeSelectedText();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 0);
+    block = doc->begin();
+    QCOMPARE(block.blockFormat().lineHeight(), 155.0);
+    QCOMPARE(block.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(!block.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    QCOMPARE(doc->availableUndoSteps(), steps + 1);
+
+    // Undo brings back the image and its normalized height, redo drops
+    // them again; neither adds a derived undo step.
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 1);
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 100.0);
+    QCOMPARE(doc->availableUndoSteps(), steps);
+    doc->redo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageCount(doc), 0);
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 155.0);
+    QCOMPARE(doc->availableUndoSteps(), steps + 1);
+
+    // A heading that held an image returns to the heading height.
+    doc->clear();
+    QTextCursor heading(doc);
+    heading.insertImage(format);
+    auto headingFormat = heading.blockFormat();
+    headingFormat.setHeadingLevel(2);
+    heading.setBlockFormat(headingFormat);
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 100.0);
+    QTextCursor removeHeading(doc);
+    removeHeading.setPosition(0);
+    removeHeading.setPosition(1, QTextCursor::KeepAnchor);
+    removeHeading.removeSelectedText();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 130.0);
+    QVERIFY(!doc->begin().blockFormat().hasProperty(
+        BlockMeta::ImageLineHeight));
+  }
+
+
+  void imageParagraphHeightMatchesDisplayedImage() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(200, 100, QImage::Format_ARGB32);
+    pixels.fill(Qt::darkCyan);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/pic.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/pic.png"));
+    format.setWidth(200);
+    format.setHeight(100);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    insert.insertBlock();
+    insert.insertText(QStringLiteral("below"));
+    QCoreApplication::processEvents();
+    QTextBlock block = doc->begin();
+    QCOMPARE(block.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(block.blockFormat().lineHeightType(),
+             QTextBlockFormat::ProportionalHeight);
+    QVERIFY(block.blockFormat().hasProperty(BlockMeta::ImageLineHeight));
+    {
+      // Same bottom margin as a body paragraph, kept by the pass.
+      QTextCursor marginCursor(block);
+      auto marginFormat = block.blockFormat();
+      marginFormat.setBottomMargin(10);
+      marginCursor.setBlockFormat(marginFormat);
+    }
+    QCoreApplication::processEvents();
+    block = doc->begin();
+    QCOMPARE(block.blockFormat().lineHeight(), 100.0);
+    QCOMPARE(block.blockFormat().bottomMargin(), 10.0);
+    auto *layout = doc->documentLayout();
+    const QRectF imageBox = layout->blockBoundingRect(block);
+    const qreal height = imageBox.height();
+    // The image line box is the image itself (plus at most the block
+    // margin), not a proportional multiple of it.
+    QVERIFY2(height >= 100.0, qPrintable(QString::number(height)));
+    QVERIFY2(height <= 100.0 + 10.0 + 2.0,
+             qPrintable(QString::number(height)));
+    QVERIFY2(height < 130.0, qPrintable(QString::number(height)));
+    QCOMPARE(imageDisplayRect(&page, 0).size(), QSize(200, 100));
+
+    // The following paragraph starts right after the image, not after
+    // an extra 55% of the image height (155% proportional leading).
+    QTextBlock below = block.next();
+    QVERIFY(below.isValid());
+    const QRectF belowBox = layout->blockBoundingRect(below);
+    const qreal gap = belowBox.top() - (imageBox.top() + 100.0);
+    QVERIFY2(gap >= 0.0 && gap <= 12.0,
+             qPrintable(QStringLiteral("image-to-text gap %1").arg(gap)));
+
+    // The normalization is idempotent derived state.
+    const int steps = doc->availableUndoSteps();
+    page.normalizeImageParagraphs();
+    QCOMPARE(doc->availableUndoSteps(), steps);
+    QCOMPARE(doc->begin().blockFormat().lineHeight(), 100.0);
   }
 
 };

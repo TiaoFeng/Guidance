@@ -89,6 +89,32 @@ int stripImagesFailingExportValidation(QTextDocument *doc);
 std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
                                                      int *removed = nullptr);
 
+// Paged-output fitting pass, separate from the serialization
+// preparation above (HTML/Markdown/ODT exports keep their logical
+// stored sizes). Mutates the output clone `doc` for printing:
+//   * clears the root frame's top/bottom scroll margins (the live
+//     editor pads the document end with a viewport-height bottom
+//     margin so the caret can scroll past the end; printing that
+//     margin would leave a blank trailing page) while preserving
+//     left/right content margins;
+//   * fits every top-level table to pageContentWidth in document
+//     units: resolves the restored stored original column
+//     constraints (fixed/percentage/mixed) against the available
+//     column budget, accounts for the table frame overhead Qt adds
+//     around column constraints (borders, cell spacing, frame
+//     padding/margins), and compresses oversized tables
+//     proportionally with Markdown::fitTableWidths (falling back to
+//     a smaller minimum only when an extreme column count cannot
+//     fit the normal 30px readable floor). TableMeta::OriginalConstraints
+//     is never rewritten, so stored sizes stay intact;
+//   * fits every image fragment (including images inside table
+//     cells) whose logical/natural width exceeds the available
+//     block or cell width, scaling proportionally and preserving
+//     alt/original/rotation metadata while clearing derived fit and
+//     zoom properties. Images that already fit, natural images
+//     that fit, and unresolved width-0 images are left untouched.
+void fitOutputDocumentToPage(QTextDocument *doc, double pageContentWidth);
+
 // MIME type of a validated asset file, from the image plugin's
 // format name with a magic-byte fallback. Never assumed PNG:
 // assets written by older versions may be JPEG/GIF/etc.

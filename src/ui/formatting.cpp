@@ -5,7 +5,148 @@
 #include "monometrics.h"
 #include "path_utils.h"
 #include "preferences.h"
+#include "writing_page.h"
 #include <QtWidgets>
+
+namespace {
+QVariant formatProperty(const QTextCharFormat &f, int key) {
+  return f.hasProperty(key) ? f.property(key) : QVariant();
+}
+
+// Mirror font family / point size changes applied to list item text onto the
+// block char format, because Qt draws the list marker from it. Explicit user
+// families are recorded with FontMeta::Queue so a later default-font refresh
+// keeps the marker font instead of treating it as auto-derived.
+void syncMarkerFontFromCharFormat(QTextCharFormat &marker,
+                                  const QTextCharFormat &before,
+                                  const QTextCharFormat &after, bool *changed) {
+  const QStringList beforeFamilies = before.fontFamilies().toStringList();
+  const QStringList afterFamilies = after.fontFamilies().toStringList();
+  const bool familyChanged =
+      beforeFamilies != afterFamilies ||
+      formatProperty(before, FontMeta::AutoFamily) !=
+          formatProperty(after, FontMeta::AutoFamily) ||
+      formatProperty(before, FontMeta::Queue) !=
+          formatProperty(after, FontMeta::Queue) ||
+      formatProperty(before, FontMeta::English) !=
+          formatProperty(after, FontMeta::English);
+  if (familyChanged) {
+    if (afterFamilies.isEmpty()) {
+      marker.clearProperty(QTextFormat::FontFamilies);
+      marker.clearProperty(FontMeta::Queue);
+      marker.clearProperty(FontMeta::English);
+      marker.clearProperty(FontMeta::AutoFamily);
+    } else {
+      marker.setFontFamilies(afterFamilies);
+      if (after.property(FontMeta::AutoFamily).toBool()) {
+        marker.setProperty(FontMeta::AutoFamily, true);
+        marker.clearProperty(FontMeta::Queue);
+        marker.clearProperty(FontMeta::English);
+      } else if (after.hasProperty(FontMeta::Queue) ||
+                 after.hasProperty(FontMeta::English)) {
+        if (after.hasProperty(FontMeta::Queue))
+          marker.setProperty(FontMeta::Queue, after.property(FontMeta::Queue));
+        else
+          marker.clearProperty(FontMeta::Queue);
+        if (after.hasProperty(FontMeta::English))
+          marker.setProperty(FontMeta::English,
+                             after.property(FontMeta::English));
+        else
+          marker.clearProperty(FontMeta::English);
+        marker.clearProperty(FontMeta::AutoFamily);
+      } else {
+        marker.setProperty(FontMeta::Queue, afterFamilies);
+        marker.clearProperty(FontMeta::English);
+        marker.clearProperty(FontMeta::AutoFamily);
+      }
+    }
+    *changed = true;
+  }
+  const bool sizeChanged =
+      qAbs(before.fontPointSize() - after.fontPointSize()) > 0.01 ||
+      formatProperty(before, QTextFormat::FontSizeAdjustment) !=
+          formatProperty(after, QTextFormat::FontSizeAdjustment);
+  if (sizeChanged) {
+    if (after.fontPointSize() > 0)
+      marker.setFontPointSize(after.fontPointSize());
+    else
+      marker.clearProperty(QTextFormat::FontPointSize);
+    if (after.hasProperty(ZoomMeta::PointSize))
+      marker.setProperty(ZoomMeta::PointSize,
+                         after.property(ZoomMeta::PointSize));
+    else
+      marker.clearProperty(ZoomMeta::PointSize);
+    if (after.hasProperty(QTextFormat::FontSizeAdjustment))
+      marker.setProperty(QTextFormat::FontSizeAdjustment,
+                         after.property(QTextFormat::FontSizeAdjustment));
+    else
+      marker.clearProperty(QTextFormat::FontSizeAdjustment);
+    *changed = true;
+  }
+}
+
+bool listMarkerASCII(const QTextBlock &b) {
+  if (!b.isValid() || !b.textList())
+    return false;
+  int style = b.textList()->format().style();
+  if (b.blockFormat().hasProperty(QTextFormat::ListStyle))
+    style = b.blockFormat().intProperty(QTextFormat::ListStyle);
+  return style != QTextListFormat::ListDisc &&
+         style != QTextListFormat::ListCircle &&
+         style != QTextListFormat::ListSquare &&
+         style != QTextListFormat::ListStyleUndefined;
+}
+
+void setMarkerFromFontConfig(QTextCharFormat &marker, const QTextBlock &b,
+                             const QStringList &primary,
+                             const QString &english, double points,
+                             double zoomFactor) {
+  if (!primary.isEmpty() || !english.isEmpty()) {
+    marker.setProperty(FontMeta::Queue, primary);
+    marker.setProperty(FontMeta::English, english);
+    marker.clearProperty(FontMeta::AutoFamily);
+    QStringList wanted =
+        listMarkerASCII(b) && !english.isEmpty() ? QStringList{english}
+                                                 : primary;
+    if (wanted.isEmpty() && !english.isEmpty())
+      wanted = QStringList{english};
+    if (!wanted.isEmpty())
+      marker.setFontFamilies(wanted);
+    else
+      marker.clearProperty(QTextFormat::FontFamilies);
+  } else {
+    marker.clearProperty(QTextFormat::FontFamilies);
+    marker.clearProperty(FontMeta::Queue);
+    marker.clearProperty(FontMeta::English);
+    marker.clearProperty(FontMeta::AutoFamily);
+  }
+  if (points > 0) {
+    ZoomMeta::setDisplayPointSize(marker, points, zoomFactor);
+    marker.clearProperty(QTextFormat::FontSizeAdjustment);
+  } else {
+    marker.clearProperty(QTextFormat::FontPointSize);
+    marker.clearProperty(ZoomMeta::PointSize);
+    marker.clearProperty(QTextFormat::FontSizeAdjustment);
+  }
+}
+
+WritingPage *writingPageOf(QTextEdit *page) {
+  return dynamic_cast<WritingPage *>(page);
+}
+
+// Text a reader can see, ignoring image object characters: a paragraph
+// holding only an image does not need to be split before another image.
+bool blockHasVisibleText(const QTextBlock &block) {
+  for (auto it = block.begin(); !it.atEnd(); ++it) {
+    const auto fragment = it.fragment();
+    if (fragment.charFormat().isImageFormat())
+      continue;
+    if (!fragment.text().trimmed().isEmpty())
+      return true;
+  }
+  return false;
+}
+} // namespace
 
 QSpinBox *Formatting::number(int low, int high, int value, QString suffix) {
     auto *box = new QSpinBox;
@@ -28,6 +169,15 @@ QDialogButtonBox *Formatting::buttons(QDialog &dialog, QFormLayout *form) {
 
 Formatting::Formatting(QTextEdit *view) : page(view) {}
 
+QColor Formatting::textColor(bool highlight) {
+    const QColor fallback(highlight ? "#ffff00" : "#ff0000");
+    const QColor color(
+        preferences()
+            .value(highlight ? "highlightColor" : "fontColor", fallback.name())
+            .toString());
+    return color.isValid() ? color : fallback;
+}
+
 void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) {
     auto c = page->textCursor();
     if (!c.hasSelection())
@@ -38,10 +188,15 @@ void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) 
       QTextCharFormat format;
     };
     QList<Run> runs;
+    QList<QPair<int, QTextCharFormat>> markerChanges;
     for (auto b = page->document()->findBlock(start);
          b.isValid() && b.position() < end; b = b.next()) {
       if (Markdown::code(b))
         continue;
+      const bool listBlock = b.textList() != nullptr;
+      QTextCharFormat marker =
+          listBlock ? QTextCursor(b).blockCharFormat() : QTextCharFormat();
+      bool markerChanged = false;
       for (auto i = b.begin(); !i.atEnd(); ++i) {
         auto frag = i.fragment();
         auto f = frag.charFormat();
@@ -58,16 +213,118 @@ void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) 
           f.setFontFamilies(before.fontFamilies().toStringList());
           f.setFontFixedPitch(true);
         }
+        if (f == before)
+          continue;
+        if (listBlock)
+          syncMarkerFontFromCharFormat(marker, before, f, &markerChanged);
         runs.append({from, to, f});
       }
+      if (markerChanged)
+        markerChanges.append({b.position(), marker});
     }
+    if (runs.isEmpty())
+      return;
     c.beginEditBlock();
     for (const auto &run : runs) {
       c.setPosition(run.a);
       c.setPosition(run.b, QTextCursor::KeepAnchor);
       c.setCharFormat(run.format);
     }
+    for (const auto &marker : markerChanges) {
+      c.setPosition(marker.first);
+      c.setBlockCharFormat(marker.second);
+    }
     c.endEditBlock();
+    if (!markerChanges.isEmpty()) {
+      if (auto *wp = writingPageOf(page))
+        wp->refreshListFormatting();
+    }
+    page->viewport()->update();
+  }
+
+void Formatting::applyColor(bool highlight, const QColor &color, bool toggle) {
+    if (page->isReadOnly())
+      return;
+    const int property = highlight ? QTextFormat::BackgroundBrush
+                                   : QTextFormat::ForegroundBrush;
+    auto matches = [property, color](const QTextCharFormat &f) {
+      if (!color.isValid())
+        return false;
+      const QBrush brush = f.brushProperty(property);
+      return brush.style() != Qt::NoBrush && brush.color() == color;
+    };
+    const QTextCursor original = page->textCursor();
+    QTextCursor target = original;
+    bool wordSelected = false;
+    if (!target.hasSelection()) {
+      if (Markdown::code(target.block()))
+        return;
+      const auto current = page->currentCharFormat();
+      if (Markdown::special(current) && !current.fontFixedPitch())
+        return;
+      QTextCursor word = target;
+      word.select(QTextCursor::WordUnderCursor);
+      if (word.hasSelection()) {
+        target = word;
+        page->setTextCursor(target);
+        wordSelected = true;
+      } else {
+        // No word to select: update the insertion format for later
+        // typing, mirroring the old highlight fallback.
+        QTextCharFormat f = current;
+        const bool remove = !color.isValid() || (toggle && matches(f));
+        if (remove)
+          f.clearProperty(property);
+        else
+          f.setProperty(property, QBrush(color));
+        if (f != current) {
+          page->setCurrentCharFormat(f);
+          page->viewport()->update();
+        }
+        return;
+      }
+    }
+    const int start = target.selectionStart(), end = target.selectionEnd();
+    bool any = false;
+    bool allMatch = true;
+    for (auto b = page->document()->findBlock(start);
+         b.isValid() && b.position() < end; b = b.next()) {
+      if (Markdown::code(b))
+        continue;
+      for (auto i = b.begin(); !i.atEnd(); ++i) {
+        auto frag = i.fragment();
+        auto f = frag.charFormat();
+        const bool inlineCode = f.fontFixedPitch();
+        if (Markdown::special(f) && !inlineCode)
+          continue;
+        const int from = qMax(start, frag.position()),
+                  to = qMin(end, frag.position() + frag.length());
+        if (from >= to)
+          continue;
+        any = true;
+        if (!matches(f))
+          allMatch = false;
+      }
+    }
+    if (!any) {
+      if (wordSelected)
+        page->setTextCursor(original);
+      return;
+    }
+    const bool remove = !color.isValid() || (toggle && allMatch);
+    changeSelection([remove, color, property](QTextCharFormat &f) {
+      if (remove)
+        f.clearProperty(property);
+      else
+        f.setProperty(property, QBrush(color));
+    });
+    // Collapse to the end of the target so Qt's selection overlay no
+    // longer hides the applied background when the action fires.
+    QTextCursor collapsed = page->textCursor();
+    collapsed.setPosition(end);
+    page->setTextCursor(collapsed);
+    page->ensureCursorVisible();
+    page->viewport()->update();
   }
 
 bool Formatting::isWesternCharacter(QChar ch) {
@@ -87,12 +344,15 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
       QTextCharFormat format;
     };
     QList<Change> changes;
+    QList<QPair<int, QTextCharFormat>> markerChanges;
     auto *doc = page->document();
+    const double factor = ZoomMeta::factor(doc);
     const int start = original.selectionStart(), end = original.selectionEnd();
     for (auto b = doc->findBlock(start); b.isValid() && b.position() < end;
          b = b.next()) {
       if (Markdown::code(b))
         continue;
+      bool blockTouched = false;
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         auto frag = it.fragment();
         const bool inlineCode = frag.charFormat().fontFixedPitch();
@@ -121,7 +381,7 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
               f.clearProperty(QTextFormat::FontFamilies);
           }
           if (points > 0) {
-            f.setFontPointSize(points);
+            ZoomMeta::setDisplayPointSize(f, points, factor);
             f.clearProperty(QTextFormat::FontSizeAdjustment);
           }
           f.clearProperty(FontMeta::AutoFamily);
@@ -133,8 +393,14 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
             f.clearProperty(FontMeta::English);
           }
           changes.append({base + i, base + j, f});
+          blockTouched = true;
           i = j;
         }
+      }
+      if (blockTouched && b.textList()) {
+        auto marker = QTextCursor(b).blockCharFormat();
+        setMarkerFromFontConfig(marker, b, primary, english, points, factor);
+        markerChanges.append({b.position(), marker});
       }
     }
     QTextCursor edit(doc);
@@ -144,7 +410,15 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
       edit.setPosition(change.to, QTextCursor::KeepAnchor);
       edit.setCharFormat(change.format);
     }
+    for (const auto &marker : markerChanges) {
+      edit.setPosition(marker.first);
+      edit.setBlockCharFormat(marker.second);
+    }
     edit.endEditBlock();
+    if (!markerChanges.isEmpty()) {
+      if (auto *wp = writingPageOf(page))
+        wp->refreshListFormatting();
+    }
     QTextCursor restored = page->textCursor();
     restored.setPosition(original.anchor());
     restored.setPosition(original.position(), QTextCursor::KeepAnchor);
@@ -189,8 +463,11 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
         preferences()
             .value("fontSize", QFontInfo(QApplication::font()).pointSizeF())
             .toDouble();
-    if (selected && currentFormat.fontPointSize() > 0)
-      initialSize = currentFormat.fontPointSize();
+    if (selected) {
+      const double logicalSize = ZoomMeta::basePointSize(currentFormat);
+      if (logicalSize > 0)
+        initialSize = logicalSize;
+    }
 
     QDialog dialog(page);
     dialog.setWindowTitle("字体选项");
@@ -517,18 +794,40 @@ void Formatting::picture(QImage image, QTextCursor target) {
     auto rotatedAspect = [&](double degrees) {
       return rotatedImageAspect(originalImage.size(), degrees);
     };
+    const double factor = ZoomMeta::factor(page->document());
+    const bool zoomed = factor > 0.01 && qAbs(factor - 1.0) > 1e-6;
     double aspect = rotatedAspect(angle->value());
-    int initial =
-        format.width() > 0
-            ? qRound(format.width())
-            : qMin(originalImage.width(),
-                   qMax(100, page->viewport()->width() - 12));
+    int initial;
+    if (editing && zoomed) {
+      // Dialog values are logical dimensions: the live fragment holds
+      // display-scaled dimensions.
+      const double logical = format.width() > 0
+                                 ? format.width() / factor
+                                 : ZoomMeta::baseImageWidth(format);
+      initial = logical > 0
+                    ? qRound(logical)
+                    : qMin(originalImage.width(),
+                           qMax(100, qRound((page->viewport()->width() - 12) /
+                                            factor)));
+    } else {
+      initial =
+          format.width() > 0
+              ? qRound(format.width())
+              : qMin(originalImage.width(),
+                     qMax(100, page->viewport()->width() - 12));
+    }
     auto *w = number(1, 8192, initial, " px");
-    auto *h = number(1, 8192,
-                     format.height() > 0
-                         ? qRound(format.height())
-                         : qRound(initial / aspect),
-                     " px");
+    double initialHeight = aspect > 0 ? initial / aspect : 1.0;
+    if (editing && zoomed) {
+      const double logicalH = format.height() > 0
+                                  ? format.height() / factor
+                                  : ZoomMeta::baseImageHeight(format);
+      if (logicalH > 0)
+        initialHeight = logicalH;
+    } else if (format.height() > 0) {
+      initialHeight = format.height();
+    }
+    auto *h = number(1, 8192, qRound(initialHeight), " px");
     auto *ratio = new QCheckBox("保持宽高比");
     ratio->setChecked(true);
     auto *restoreAspect = new QPushButton("恢复长宽比");
@@ -624,11 +923,35 @@ void Formatting::picture(QImage image, QTextCursor target) {
       format.clearProperty(ImageMeta::Rotation);
     }
     format.setProperty(QTextFormat::ImageAltText, alt->text());
-    format.setWidth(w->value());
-    format.setHeight(h->value());
     format.clearProperty(ImageMeta::WantedWidth);
     format.clearProperty(ImageMeta::WantedHeight);
+    target.beginEditBlock();
+    format.clearProperty(ZoomMeta::NaturalImage);
+    ZoomMeta::setDisplayImageSize(format, w->value(), h->value(), factor);
+    const bool atBlockEnd = !editing && target.atBlockEnd();
+    // Appending an image after a text line would put both in the same
+    // paragraph: give the image its own paragraph first so the text
+    // keeps its formatting and the image gets an uninflated line box.
+    if (atBlockEnd && blockHasVisibleText(target.block()))
+      target.insertBlock(Markdown::standardParagraphFormat(page->document()),
+                         QTextCharFormat());
     target.insertImage(format);
+    // The image paragraph must not keep the 155% body line height; the
+    // marker lets the derived pass restore the body height once the
+    // image is gone.
+    auto imageParagraph = target.blockFormat();
+    imageParagraph.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+    imageParagraph.setProperty(BlockMeta::ImageLineHeight, true);
+    target.setBlockFormat(imageParagraph);
+    // A newly inserted image at the end of a block (standalone/empty
+    // paragraph, or appended to trailing text) gets a paragraph after
+    // it so the caret is already in a writable line below the image.
+    // Inline insertion before existing text stays inline; editing an
+    // existing image keeps the block structure untouched.
+    if (atBlockEnd)
+      target.insertBlock(Markdown::standardParagraphFormat(page->document()),
+                         QTextCharFormat());
+    target.endEditBlock();
     page->setTextCursor(target);
   }
 
