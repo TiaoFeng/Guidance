@@ -4421,6 +4421,7 @@ private slots:
         {QStringLiteral("`code`目标"), QStringLiteral("目标")},
         {QStringLiteral("甲目标乙"), QStringLiteral("目标")},
         {QStringLiteral("目标\n\n```\ncode\n```"), QStringLiteral("目标")},
+        {QStringLiteral("[链接](https://example.com)目标"), QStringLiteral("目标")},
         {QStringLiteral("目标"), QStringLiteral("目标")},
     };
     for (const auto &style : styles) {
@@ -4436,7 +4437,9 @@ private slots:
         QVERIFY2(!hit.isNull(), qPrintable(example.first));
         const int first = hit.selectionStart();
         const int last = hit.selectionEnd();
-        const bool selectAll = example.first.contains(QLatin1Char('`'));
+        const bool selectAll =
+            example.first.contains(QLatin1Char('`')) ||
+            example.first.contains(QStringLiteral("]("));
         for (bool reverse : {false, true}) {
           int a = selectAll ? 0 : first;
           int b = selectAll ? doc->characterCount() - 1 : last;
@@ -5350,6 +5353,22 @@ private slots:
     QVERIFY2(markdown.contains(QStringLiteral("font-size:30pt")),
              qPrintable(markdown));
     QVERIFY(!markdown.contains(QStringLiteral("font-size:24pt")));
+
+    // Converting an empty heading block back to body text must not leave
+    // a derived heading marker in the block character format.
+    editor.load(QString(), QString());
+    QCoreApplication::processEvents();
+    doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QAction *heading1 = findEditorAction(editor, QStringLiteral("标题 1"));
+    QAction *body = findEditorAction(editor, QStringLiteral("正文"));
+    QVERIFY(heading1 && body);
+    heading1->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->begin().charFormat().property(InlineMeta::HeadingSize).toBool());
+    body->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!doc->begin().charFormat().property(InlineMeta::HeadingSize).toBool());
   }
 
   void fontDialogSaveWithoutSizeChangePreservesInheritedSize() {
