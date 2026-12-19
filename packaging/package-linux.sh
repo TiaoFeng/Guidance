@@ -170,6 +170,23 @@ for relative in "${license_files[@]}"; do
     fi
 done
 
+# linuxdeploy copies the Debian copyright files of the bundled system
+# libraries into usr/share/doc/<package>/copyright, but those files
+# reference texts under /usr/share/common-licenses that the AppDir
+# does not otherwise contain. Copy them in before linuxdeploy packs
+# the AppDir so every referenced license stays available in the package.
+common_licenses="/usr/share/common-licenses"
+if [ ! -d "$common_licenses" ]; then
+    echo "Common license directory not found: $common_licenses" >&2
+    exit 1
+fi
+install -d "$license_doc_dir/common-licenses"
+cp -a "$common_licenses/." "$license_doc_dir/common-licenses/"
+if [ -z "$(ls -A "$license_doc_dir/common-licenses")" ]; then
+    echo "Common license texts missing from AppDir" >&2
+    exit 1
+fi
+
 export QMAKE="$qt_prefix/bin/qmake"
 export PATH="$qt_prefix/bin:$PATH"
 export LD_LIBRARY_PATH="$qt_prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -192,6 +209,10 @@ for relative in "${license_files[@]}"; do
         exit 1
     fi
 done
+if [ -z "$(ls -A "$license_doc_dir/common-licenses" 2>/dev/null)" ]; then
+    echo "Common license texts missing from AppDir after linuxdeploy" >&2
+    exit 1
+fi
 
 shopt -s nullglob
 appimages=("$output_dir"/*.AppImage)
