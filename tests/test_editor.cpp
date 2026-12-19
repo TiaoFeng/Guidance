@@ -4267,9 +4267,10 @@ private slots:
     const QStringList reloaded = blockTexts(page->document());
     QVERIFY(reloaded.contains(QStringLiteral("left")));
     QVERIFY(reloaded.contains(QStringLiteral("right")));
-    for (auto b = page->document()->begin(); b.isValid(); b = b.next())
-      if (!b.text().isEmpty())
-        QVERIFY(standardBody(b));
+    for (auto block = page->document()->begin(); block.isValid();
+         block = block.next())
+      if (!block.text().isEmpty())
+        QVERIFY(standardBody(block));
 
     // Pasting HTML whose blocks only specify a line height must keep
     // the default paragraph gap instead of flattening paragraphs.
@@ -4295,8 +4296,8 @@ private slots:
       const auto next = doc->find(QStringLiteral("下一段正文"));
       QVERIFY(first.block().isValid() && next.block().isValid());
       QVERIFY(first.block().next() == next.block());
-      for (const QTextBlock &b : {first.block(), next.block()}) {
-        const auto format = b.blockFormat();
+      for (const QTextBlock &pastedBlock : {first.block(), next.block()}) {
+        const auto format = pastedBlock.blockFormat();
         QVERIFY2(format.bottomMargin() == 10.0,
                  qPrintable(QStringLiteral("pasted lineHeight=%1 bottom=%2")
                                 .arg(format.lineHeight())
