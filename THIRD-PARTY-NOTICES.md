@@ -40,8 +40,9 @@ SOFTWARE.
 ## Qt 6.10.3
 - Component: Qt 6.10.3 (Core, Gui, Widgets, Svg, PrintSupport and deployed Qt plugins)
 - License: GNU Lesser General Public License v3.0 only (LGPL-3.0-only); Guidance uses Qt under the open-source LGPLv3 option. The LGPLv3 incorporates the GNU General Public License v3.0 only by reference, so both texts are included below.
+- Copyright: Copyright (C) The Qt Company Ltd. and other contributors.
 - Sources: https://github.com/qt/qtbase and https://github.com/qt/qtsvg; Qt 6.10.3 source release archives are available at https://download.qt.io/official_releases/qt/6.10/6.10.3/submodules/
-- Third-party notices: Qt itself includes third-party components; see https://doc.qt.io/qt-6/licenses-used-in-qt.html and the official Qt 6.10.3 SBOM snapshots in [third_party/qt-6.10.3/](third_party/qt-6.10.3/) (`qtbase-6.10.3.cdx.json` and `qtsvg-6.10.3.cdx.json`).
+- Third-party notices: Qt itself includes third-party components; see https://doc.qt.io/qt-6/licenses-used-in-qt.html and the official Qt 6.10.3 SBOM snapshots in [third_party/qt-6.10.3/](third_party/qt-6.10.3/) (`qtbase-6.10.3.cdx.json` and `qtsvg-6.10.3.cdx.json`, taken from the Windows MSVC 2022 x64 Qt 6.10.3 binary package).
 - Distribution notes: Guidance links against unmodified Qt 6.10.3 dynamic libraries under LGPL-3.0-only. The Qt DLLs/shared libraries remain replaceable: on Windows replace the DLLs in the application directory; on Linux extract and repack the AppImage, or rebuild against a modified Qt. Qt source code for the corresponding version is available from the source locations above.
 
 ```text
