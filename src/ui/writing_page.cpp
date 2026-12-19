@@ -546,26 +546,30 @@ void WritingPage::resizeImageTo(const QPoint &pos) {
       dragStartImageFormat, logical, available, fitEnabled, zoom);
   if (format == selected.charFormat())
     return;
-  if (!imageResizeEditOpen) {
-    QTextCursor(document()).beginEditBlock();
-    imageResizeEditOpen = true;
-  }
+  // Commit every move: an edit block held open across mouse events makes
+  // Qt defer the document layout, so the line ascent (and with it the
+  // painted image top) stays stale while the format height already
+  // changed. Joining the previous block keeps the whole gesture as one
+  // undo step without keeping anything open between events.
+  if (imageResizeEditStarted)
+    selected.joinPreviousEditBlock();
+  else
+    selected.beginEditBlock();
   selected.setCharFormat(format);
+  selected.endEditBlock();
+  imageResizeEditStarted = true;
   selectedImage = dragImagePos;
   viewport()->update();
 }
 
 void WritingPage::finishImageResize() {
-  if (imageResizeEditOpen) {
-    QTextCursor(document()).endEditBlock();
-    imageResizeEditOpen = false;
-  }
   dragMode = None;
   dragImagePos = -1;
   dragHandle = 0;
   dragStartImageFormat = QTextImageFormat();
   dragStartDisplaySize = QSizeF();
   dragStartZoom = 1.0;
+  imageResizeEditStarted = false;
   viewport()->setCursor(Qt::IBeamCursor);
   // Recompute derived display state after the gesture; the logical
   // size committed by the resize already matches the visible size, so
@@ -576,17 +580,20 @@ void WritingPage::finishImageResize() {
 
 void WritingPage::cancelImageDrag() {
   if (dragMode == ImageResize) {
-    if (imageResizeEditOpen && dragImagePos >= 0) {
+    // A gesture that already committed format edits is restored in a
+    // block joined to them, so the whole resize and its rollback stay a
+    // single undo step. Nothing is left open afterwards.
+    if (imageResizeEditStarted && dragImagePos >= 0) {
       QTextCursor selected(document());
       selected.setPosition(dragImagePos);
       selected.setPosition(dragImagePos + 1, QTextCursor::KeepAnchor);
-      if (selected.charFormat().isImageFormat())
+      if (selected.charFormat().isImageFormat()) {
+        selected.joinPreviousEditBlock();
         selected.setCharFormat(dragStartImageFormat);
+        selected.endEditBlock();
+      }
     }
-    if (imageResizeEditOpen) {
-      QTextCursor(document()).endEditBlock();
-      imageResizeEditOpen = false;
-    }
+    imageResizeEditStarted = false;
     fitLargeImages();
   }
   dragMode = None;
@@ -1164,8 +1171,8 @@ void WritingPage::fitLargeImages() {
     // Automatic fitting is display-derived state (the wanted
     // properties remember the original size): it must not leave
     // an undo step, a dirty mark, or an edited() callback behind.
-    // A manual resize by the user goes through its own edit block
-    // in resizeImageTo() and stays undoable.
+    // A manual resize by the user goes through its own joined edit
+    // blocks in resizeImageTo() and stays undoable.
     fittingImages = true;
     DerivedStateGuard guard(this);
     applyWithoutUndo(doc, [&] {
@@ -1888,17 +1895,21 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
       QRect rect;
       if (imageAt(pos, &imagePos, &rect)) {
         int handle = 0;
-        selectedImage = imagePos;
+        // Read the image format through a local cursor; the widget
+        // cursor is only moved for a body press below.
         QTextCursor c(document());
         c.setPosition(imagePos);
         c.setPosition(imagePos + 1, QTextCursor::KeepAnchor);
-        setImageCursorKeepingScroll(c);
         if (nearImageHandle(rect, pos, handle)) {
           const QTextImageFormat imageFormat =
               c.charFormat().toImageFormat();
           QSizeF display = imageDisplaySize(imageFormat);
           if (!(display.width() > 0) || !(display.height() > 0))
             display = QSizeF(rect.size());
+          // A handle drag must not select the image cursor: selecting a
+          // tall image scrolls it back to its top, and the drag works
+          // from the geometry captured here anyway.
+          selectedImage = imagePos;
           dragMode = ImageResize;
           dragImagePos = imagePos;
           dragHandle = handle;
@@ -1910,11 +1921,13 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
           dragStartDisplaySize =
               QSizeF(qMax(1.0, display.width()), qMax(1.0, display.height()));
           dragStartZoom = imageZoomFactor();
-          imageResizeEditOpen = false;
+          imageResizeEditStarted = false;
           imageMoveCandidate = false;
           imageDropPos = -1;
           imageDropIndicator = QRect();
         } else {
+          selectedImage = imagePos;
+          setImageCursorKeepingScroll(c);
           // Arm a move drag; it only starts after the drag threshold
           // so a plain click still just selects the image.
           dragMode = None;

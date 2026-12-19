@@ -2563,6 +2563,274 @@ private slots:
     QCOMPARE(imageFormat().height(), 800.0);
   }
 
+  // During a resize the document must lay out after every move, not only
+  // when the mouse is released: the painted image has to follow the
+  // pointer while the button is still down. An edit block kept open
+  // across events freezes the line ascent, so a bottom drag paints the
+  // top edge moving while the bottom edge stays fixed.
+  void imageResizeRepaintsImmediatelyWhileDragging() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(200, 300, QImage::Format_ARGB32);
+    pixels.fill(Qt::red);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/red.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/red.png"));
+    format.setWidth(200);
+    format.setHeight(300);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+
+    auto imageFormat = [&]() {
+      return charFormatAt(doc, 0).toImageFormat();
+    };
+    // The image selection tint hides the red pixels; park the widget
+    // caret so the painted geometry stays measurable. The drag itself
+    // works from its own cursor and captured geometry.
+    auto parkCaret = [&] {
+      QTextCursor caret = page.textCursor();
+      caret.clearSelection();
+      page.setTextCursor(caret);
+      QCoreApplication::processEvents();
+    };
+    auto *vbar = page.verticalScrollBar();
+    QRect painted = paintedRedRect(page.viewport());
+    QCOMPARE(painted.size(), QSize(200, 300));
+    const int scroll = vbar->value();
+
+    // Bottom handle, mid-drag: the top edge stays anchored and the
+    // bottom edge follows the pointer. The selection overlay paints over
+    // the outer image pixel ring, so the mid-drag assertions compare
+    // against a baseline taken right after the press (same overlay);
+    // exact geometry is checked on the formats and on clean paints.
+    QPoint handle(painted.center().x(), painted.bottom());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, handle);
+    parkCaret();
+    const QRect baseline = paintedRedRect(page.viewport());
+    QVERIFY(!baseline.isEmpty());
+    QTest::mouseMove(page.viewport(), handle - QPoint(0, 40));
+    QCoreApplication::processEvents();
+    QRect during = paintedRedRect(page.viewport());
+    QCOMPARE(during.top(), baseline.top());
+    QCOMPARE(during.height(), baseline.height() - 40);
+    QCOMPARE(during.width(), baseline.width());
+    QCOMPARE(vbar->value(), scroll);
+    QCOMPARE(imageFormat().width(), 200.0);
+    QCOMPARE(imageFormat().height(), 260.0);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        handle - QPoint(0, 40));
+    QCoreApplication::processEvents();
+    page.clearImageSelection();
+    QCoreApplication::processEvents();
+    QCOMPARE(paintedRedRect(page.viewport()).top(), painted.top());
+    QCOMPARE(paintedRedRect(page.viewport()).height(), 260);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), 200.0);
+    QCOMPARE(imageFormat().height(), 300.0);
+    QCOMPARE(paintedRedRect(page.viewport()).size(), QSize(200, 300));
+
+    // Bottom-right corner, mid-drag: both edges follow the pointer
+    // while the top stays anchored (the 2:3 aspect ratio is kept).
+    painted = paintedRedRect(page.viewport());
+    QCOMPARE(painted.size(), QSize(200, 300));
+    const QPoint corner = painted.bottomRight();
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, corner);
+    parkCaret();
+    const QRect cornerBaseline = paintedRedRect(page.viewport());
+    QTest::mouseMove(page.viewport(), corner - QPoint(20, 30));
+    QCoreApplication::processEvents();
+    during = paintedRedRect(page.viewport());
+    QCOMPARE(during.top(), cornerBaseline.top());
+    QCOMPARE(during.width(), cornerBaseline.width() - 20);
+    QCOMPARE(during.height(), cornerBaseline.height() - 30);
+    // One overlay pixel ring: the measured interior grows back to the
+    // visible corner, which tracks the pointer.
+    QVERIFY((during.bottomRight() + QPoint(1, 1) - (corner - QPoint(20, 30)))
+                .manhattanLength() <= 2);
+    QCOMPARE(imageFormat().width(), 180.0);
+    QCOMPARE(imageFormat().height(), 270.0);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        corner - QPoint(20, 30));
+    QCoreApplication::processEvents();
+    page.clearImageSelection();
+    QCoreApplication::processEvents();
+    doc->undo();
+    QCoreApplication::processEvents();
+
+    // Right handle, mid-drag: only the width changes; the vertical
+    // geometry stays put.
+    painted = paintedRedRect(page.viewport());
+    QCOMPARE(painted.size(), QSize(200, 300));
+    handle = QPoint(painted.right(), painted.center().y());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, handle);
+    parkCaret();
+    const QRect rightBaseline = paintedRedRect(page.viewport());
+    QTest::mouseMove(page.viewport(), handle + QPoint(30, 0));
+    QCoreApplication::processEvents();
+    during = paintedRedRect(page.viewport());
+    QCOMPARE(during.top(), rightBaseline.top());
+    QCOMPARE(during.bottom(), rightBaseline.bottom());
+    QCOMPARE(during.width(), rightBaseline.width() + 30);
+    QCOMPARE(imageFormat().width(), 230.0);
+    QCOMPARE(imageFormat().height(), 300.0);
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        handle + QPoint(30, 0));
+    QCoreApplication::processEvents();
+    page.clearImageSelection();
+    QCoreApplication::processEvents();
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), 200.0);
+    QCOMPARE(imageFormat().height(), 300.0);
+  }
+
+  // Every move commits immediately, but the joined edit blocks still
+  // remain one undo action for the whole gesture.
+  void imageResizeMultiStepDragIsOneUndoStep() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(200, 300, QImage::Format_ARGB32);
+    pixels.fill(Qt::red);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/red.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/red.png"));
+    format.setWidth(200);
+    format.setHeight(300);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+
+    auto imageFormat = [&]() {
+      return charFormatAt(doc, 0).toImageFormat();
+    };
+    const int baseSteps = doc->availableUndoSteps();
+    const QRect painted = paintedRedRect(page.viewport());
+    const QPoint handle(painted.center().x(), painted.bottom());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, handle);
+    for (const QPoint &end : {handle - QPoint(0, 20), handle - QPoint(0, 40),
+                              handle - QPoint(0, 60)}) {
+      QTest::mouseMove(page.viewport(), end);
+      QCoreApplication::processEvents();
+    }
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        handle - QPoint(0, 60));
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 240.0);
+    // Qt counts raw undo commands, so the joined gesture can span
+    // several entries; one undo() must still consume the whole block.
+    const int stepsAfterDrag = doc->availableUndoSteps();
+    QVERIFY(stepsAfterDrag > baseSteps);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 300.0);
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+    doc->redo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 240.0);
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterDrag);
+    // A following ordinary edit is its own undo step and does not undo
+    // the image size.
+    QTextCursor tail(doc);
+    tail.movePosition(QTextCursor::End);
+    tail.insertText(QStringLiteral("later"));
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterDrag + 1);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 240.0);
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("later")));
+  }
+
+  // Escape rolls the committed moves back into the same undo command;
+  // no edit block may stay open, so later edits and undos keep working.
+  void imageResizeEscapeRestoresFormatAndKeepsHistoryUsable() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    QVERIFY(QDir(dir.path()).mkpath("assets"));
+    QImage pixels(200, 300, QImage::Format_ARGB32);
+    pixels.fill(Qt::red);
+    QVERIFY(pixels.save(QDir(dir.path()).filePath("assets/red.png"), "PNG"));
+
+    WritingPage page;
+    page.resize(700, 500);
+    page.show();
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page.document();
+    QTextImageFormat format;
+    format.setName(QStringLiteral("assets/red.png"));
+    format.setWidth(200);
+    format.setHeight(300);
+    QTextCursor insert(doc);
+    insert.insertImage(format);
+    QCoreApplication::processEvents();
+
+    auto imageFormat = [&]() {
+      return charFormatAt(doc, 0).toImageFormat();
+    };
+    const QTextImageFormat before = imageFormat();
+    const int baseSteps = doc->availableUndoSteps();
+    const QRect painted = paintedRedRect(page.viewport());
+    const QPoint handle(painted.center().x(), painted.bottom());
+    QTest::mousePress(page.viewport(), Qt::LeftButton, Qt::NoModifier, handle);
+    QTest::mouseMove(page.viewport(), handle - QPoint(0, 60));
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().height(), 240.0);
+    page.setFocus();
+    QTest::keyClick(&page, Qt::Key_Escape);
+    QCoreApplication::processEvents();
+    QTest::mouseRelease(page.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        handle - QPoint(0, 60));
+    QCoreApplication::processEvents();
+    QCOMPARE(imageFormat().width(), before.width());
+    QCOMPARE(imageFormat().height(), before.height());
+    page.clearImageSelection();
+    QTextCursor caret = page.textCursor();
+    caret.clearSelection();
+    page.setTextCursor(caret);
+    QCoreApplication::processEvents();
+    QCOMPARE(paintedRedRect(page.viewport()).size(), QSize(200, 300));
+    // The rollback is joined to the resize command. Whether Qt keeps
+    // that now-empty command or drops it, a later edit must be a
+    // separate step and undo must leave the image intact.
+    const int stepsAfterCancel = doc->availableUndoSteps();
+    QVERIFY(stepsAfterCancel >= baseSteps);
+    QTextCursor tail(doc);
+    tail.movePosition(QTextCursor::End);
+    tail.insertText(QStringLiteral("after"));
+    QCOMPARE(doc->availableUndoSteps(), stepsAfterCancel + 1);
+    doc->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("after")));
+    QCOMPARE(imageFormat().height(), before.height());
+    while (doc->availableUndoSteps() > baseSteps) {
+      doc->undo();
+      QCoreApplication::processEvents();
+      QCOMPARE(imageFormat().height(), before.height());
+    }
+    QCOMPARE(doc->availableUndoSteps(), baseSteps);
+  }
+
   void imageRectMatchesPaintedImageNotLineBox() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

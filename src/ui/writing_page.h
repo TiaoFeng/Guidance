@@ -30,8 +30,11 @@ class WritingPage : public QTextEdit {
   //   removed; imageDropIndicator is the viewport-space caret line drawn
   //   while dragging.
   // - resize works from the display size captured at press (already
-  //   fitted and zoomed) and keeps the whole gesture in one undo
-  //   block (imageResizeEditOpen).
+  //   fitted and zoomed) and commits every mouse move immediately;
+  //   imageResizeEditStarted only records that this gesture already
+  //   produced an edit, so later moves join it into one undo step.
+  //   Never keep an edit block open across events: Qt defers layout
+  //   updates while one is open, which freezes the painted geometry.
   bool imageMoveCandidate = false;
   int imageDropPos = -1;
   QRect imageDropIndicator;
@@ -41,7 +44,7 @@ class WritingPage : public QTextEdit {
   // the zoom factor for the logical size actually stored.
   QSizeF dragStartDisplaySize;
   qreal dragStartZoom = 1.0;
-  bool imageResizeEditOpen = false;
+  bool imageResizeEditStarted = false;
   QTextTable *dragTable = nullptr;
   int dragColumn = 0;
   // Original-scale column widths at drag start, plus the
@@ -113,10 +116,11 @@ class WritingPage : public QTextEdit {
   static bool nearImageHandle(const QRect &r, const QPoint &p, int &handle);
   int imageAvailableWidth(const QTextBlock &block) const;
   bool selectedImageCursor(QTextCursor *cursor = nullptr) const;
-  // Selects an image cursor without moving the viewport. A press on a
-  // resize handle or image body must keep the scroll position: handle
-  // hit testing and drag deltas use the coordinates captured at press,
-  // and setTextCursor() would scroll a tall image back to its top.
+  // Selects an image cursor without moving the viewport. A press on an
+  // image body must keep the scroll position: drag deltas use the
+  // coordinates captured at press, and setTextCursor() would scroll a
+  // tall image back to its top. Resize-handle presses do not touch the
+  // widget cursor at all (the drag works on its own cursor).
   void setImageCursorKeepingScroll(const QTextCursor &cursor);
   void updateImageMoveTarget(const QPoint &pos);
   void moveImageTo(int fromPos, int toPos);
