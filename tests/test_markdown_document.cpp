@@ -1,4 +1,6 @@
 #include "test_support.h"
+#include <QAbstractTextDocumentLayout>
+#include <QPainter>
 #include <QtTest>
 
 class MarkdownDocumentTests : public QObject {
@@ -1576,6 +1578,67 @@ private slots:
       QVERIFY(!clone->rootFrame()->frameFormat().hasProperty(
           ZoomMeta::DocumentFactor));
     }
+  }
+
+  void tableBordersFormSingleCollapsedGrid() {
+    // Localized from upstream tests/probes/table-grid-probe.cpp: a
+    // collapsed table grid must draw one continuous black line per
+    // shared edge instead of doubled or gapped split borders.
+    QTextDocument doc;
+    Markdown::read(&doc,
+                   QStringLiteral("| 科目 | 日期 |\n|---|---|\n"
+                                  "| 操作系统原理 | 2027-1-3 |\n"
+                                  "| 模拟集成电路设计 | 2027-1-6 |\n"),
+                   QBrush(Qt::black));
+    const auto tables = Markdown::tables(&doc);
+    QCOMPARE(tables.size(), 1);
+    QTextTable *table = tables.first();
+    QCOMPARE(table->rows(), 3);
+    QCOMPARE(table->columns(), 2);
+    const auto format = table->format();
+    QVERIFY2(format.borderCollapse(), "collapsed grid");
+    QCOMPARE(format.cellSpacing(), 0.0);
+    QCOMPARE(format.borderBrush().color(), QColor(Qt::black));
+    QCOMPARE(format.borderStyle(), QTextFrameFormat::BorderStyle_Solid);
+
+    doc.setTextWidth(460);
+    QCoreApplication::processEvents();
+    const QSizeF docSize = doc.documentLayout()->documentSize();
+    QImage shot(qMax(480, qCeil(docSize.width()) + 8),
+                qCeil(docSize.height()) + 8, QImage::Format_ARGB32_Premultiplied);
+    shot.fill(Qt::white);
+    {
+      QPainter painter(&shot);
+      QAbstractTextDocumentLayout::PaintContext context;
+      context.palette.setColor(QPalette::Text, Qt::black);
+      context.clip = QRectF(0, 0, shot.width(), shot.height());
+      doc.documentLayout()->draw(&painter, context);
+    }
+    QList<int> ys, xs;
+    for (int y = 0; y < shot.height(); ++y) {
+      int count = 0;
+      for (int x = 0; x < shot.width(); ++x)
+        count += shot.pixel(x, y) == qRgb(0, 0, 0);
+      if (count > 200)
+        ys << y;
+    }
+    QCOMPARE(ys.size(), 4); // three rows: four horizontal borders
+    for (int x = 0; x < shot.width(); ++x) {
+      int count = 0;
+      for (int y = ys.first(); y <= ys.last(); ++y)
+        count += shot.pixel(x, y) == qRgb(0, 0, 0);
+      if (count > (ys.last() - ys.first()) * 0.95)
+        xs << x;
+    }
+    QCOMPARE(xs.size(), 3); // two columns: three vertical borders
+    for (int x : xs)
+      for (int y = ys.first(); y <= ys.last(); ++y)
+        QVERIFY2(shot.pixel(x, y) == qRgb(0, 0, 0),
+                 qPrintable(QStringLiteral("vertical gap at %1,%2").arg(x).arg(y)));
+    for (int y : ys)
+      for (int x = xs.first(); x <= xs.last(); ++x)
+        QVERIFY2(shot.pixel(x, y) == qRgb(0, 0, 0),
+                 qPrintable(QStringLiteral("horizontal gap at %1,%2").arg(x).arg(y)));
   }
 
 };

@@ -457,7 +457,9 @@ void layoutTable(QTextTable *table, const QList<int> &widths,
                         int padding, const QBrush &borderBrush) {
   auto f = table->format();
   f.setHeaderRowCount(1);
-  f.setBorderCollapse(false);
+  // Shared cell edges form one grid line: split borders leave gaps at
+  // intersections or duplicate the outer bottom and right edges.
+  f.setBorderCollapse(true);
   f.setBorder(1);
   f.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
   f.setBorderBrush(borderBrush);
@@ -474,9 +476,7 @@ void layoutTable(QTextTable *table, const QList<int> &widths,
       auto fmt = cell.format().toTableCellFormat();
       fmt.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
       fmt.setBorderBrush(borderBrush);
-      fmt.setBorder(0);
-      fmt.setRightBorder(1);
-      fmt.setBottomBorder(1);
+      fmt.setBorder(1);
       cell.setFormat(fmt);
     }
 }

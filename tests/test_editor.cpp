@@ -4107,6 +4107,565 @@ private slots:
     QCOMPARE(doc->begin().blockFormat().lineHeight(), 100.0);
   }
 
+  void bodyParagraphSpacingSurvivesEditingAndRoundTrip() {
+    // Localized from upstream tests/probes/body-line-probe.cpp:
+    // paragraph gaps stay visible after Return, joins, paste and
+    // Markdown/rich round trips without adding trailing whitespace.
+    MarkerPrefsGuard prefsGuard;
+    preferences().setValue("fontSize", 11);
+    preferences().setValue("zoom", 0);
+    preferences().sync();
+
+    Editor editor;
+    editor.resize(1200, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *doc = page->document();
+
+    auto standardBody = [](const QTextBlock &b) {
+      const auto format = b.blockFormat();
+      return format.lineHeight() == 155.0 &&
+             format.lineHeightType() ==
+                 QTextBlockFormat::ProportionalHeight &&
+             format.topMargin() == 0.0 && format.bottomMargin() == 10.0;
+    };
+    auto blockTexts = [](QTextDocument *document) {
+      QStringList texts;
+      for (auto b = document->begin(); b.isValid(); b = b.next())
+        texts << (b.text().isEmpty() ? QStringLiteral("") : b.text());
+      return texts;
+    };
+    auto verifyTwoLines = [&](const QString &a, const QString &b) {
+      QCoreApplication::processEvents();
+      doc = page->document();
+      QCOMPARE(doc->blockCount(), 2);
+      QCOMPARE(doc->begin().text(), a);
+      QCOMPARE(doc->lastBlock().text(), b);
+      QVERIFY(standardBody(doc->begin()));
+      QVERIFY(standardBody(doc->lastBlock()));
+      doc->documentLayout()->documentSize();
+      const auto first = doc->begin();
+      const qreal advance = doc->lastBlock().layout()->position().y() -
+                            first.layout()->position().y();
+      const qreal lineHeight = first.layout()->lineAt(0).height();
+      const qreal gap = advance - lineHeight * 1.55;
+      QVERIFY2(qAbs(gap - 10.0) < 0.5,
+               qPrintable(QStringLiteral("advance %1 lineHeight %2 gap %3")
+                              .arg(advance)
+                              .arg(lineHeight)
+                              .arg(gap)));
+      const QString markdown = Markdown::write(doc);
+      QVERIFY(markdown.contains(a) && markdown.contains(b));
+      QVERIFY(!markdown.contains(QStringLiteral(" \n")));
+      QVERIFY(!markdown.contains(QStringLiteral("\t")));
+    };
+
+    // A blank document's first Return must create the next paragraph
+    // instead of being swallowed by Qt's empty-paragraph format reset.
+    editor.load(QString(), QString());
+    page->setFocus();
+    QTest::keyClick(page, Qt::Key_Return);
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QCOMPARE(doc->blockCount(), 2);
+    QVERIFY(standardBody(doc->begin()));
+    QVERIFY(standardBody(doc->begin().next()));
+
+    const QString a = QStringLiteral("纯洁干净的Markdown");
+    const QString b = QStringLiteral("无添加，无污染");
+    editor.load(QString(), QString());
+    page->setFocus();
+    page->insertPlainText(a);
+    QTest::keyClick(page, Qt::Key_Return);
+    page->insertPlainText(b);
+    verifyTwoLines(a, b);
+
+    // Both the rich cache and a pure Markdown reload keep the gap.
+    const QString savedMd = Markdown::write(page->document());
+    const QString savedRich = RichDocument::write(page->document());
+    editor.load(savedMd, savedRich);
+    verifyTwoLines(a, b);
+    editor.load(savedMd, QString());
+    verifyTwoLines(a, b);
+
+    // Joining two paragraphs with Backspace or Delete keeps the
+    // paragraph gap and is a single undo step.
+    for (auto key : {Qt::Key_Backspace, Qt::Key_Delete}) {
+      editor.load(QStringLiteral("left\n\nright\n\nnext"), QString());
+      QCoreApplication::processEvents();
+      doc = page->document();
+      QCOMPARE(blockTexts(doc), QStringList({QStringLiteral("left"),
+                                             QStringLiteral("right"),
+                                             QStringLiteral("next")}));
+      QTextCursor join(doc);
+      join.setPosition(key == Qt::Key_Backspace ? 5 : 4);
+      page->setTextCursor(join);
+      QTest::keyClick(page, key);
+      QCoreApplication::processEvents();
+      QCOMPARE(blockTexts(doc), QStringList({QStringLiteral("leftright"),
+                                             QStringLiteral("next")}));
+      const auto format = doc->begin().blockFormat();
+      QVERIFY2(format.bottomMargin() > 0 && format.lineHeight() > 0,
+               key == Qt::Key_Backspace ? "backspace join" : "delete join");
+      page->undo();
+      QCoreApplication::processEvents();
+      QCOMPARE(blockTexts(doc), QStringList({QStringLiteral("left"),
+                                             QStringLiteral("right"),
+                                             QStringLiteral("next")}));
+      QVERIFY(standardBody(doc->begin()));
+    }
+
+    // Replacing a selection with Return leaves a real paragraph split
+    // and undo restores the text together with the split.
+    editor.load(QStringLiteral("leftRIGHTend"), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    page->setTextCursor(doc->find(QStringLiteral("RIGHT")));
+    QTest::keyClick(page, Qt::Key_Return);
+    QCoreApplication::processEvents();
+    QCOMPARE(blockTexts(doc), QStringList({QStringLiteral("left"),
+                                           QStringLiteral("end")}));
+    page->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(page->toPlainText(), QStringLiteral("leftRIGHTend"));
+
+    // Consecutive Return presses preserve empty paragraphs across a
+    // Markdown round trip. In particular, Qt's default Return on an
+    // empty paragraph resets its format instead of inserting a block;
+    // standard body spacing must not swallow the second Return.
+    editor.load(QStringLiteral("left"), QString());
+    page->setFocus();
+    page->moveCursor(QTextCursor::End);
+    for (int n = 1; n <= 3; ++n) {
+      QTest::keyClick(page, Qt::Key_Return);
+      QCoreApplication::processEvents();
+      doc = page->document();
+      QCOMPARE(doc->blockCount(), n + 1);
+      QCOMPARE(doc->begin().text(), QStringLiteral("left"));
+      for (int i = 1; i < doc->blockCount(); ++i) {
+        const QTextBlock empty = doc->findBlockByNumber(i);
+        QVERIFY(empty.text().isEmpty());
+        QVERIFY(standardBody(empty));
+      }
+    }
+    page->insertPlainText(QStringLiteral("right"));
+    QCoreApplication::processEvents();
+    QCOMPARE(blockTexts(doc),
+             QStringList({QStringLiteral("left"), QStringLiteral(""),
+                          QStringLiteral(""), QStringLiteral("right")}));
+    // A newly typed line after the blank paragraphs keeps the standard
+    // body spacing as well.
+    QVERIFY(standardBody(doc->lastBlock()));
+    // Local Markdown treats blank lines as paragraph separators (empty
+    // paragraphs are not serialized as text); the surrounding
+    // paragraphs still reload with standard body spacing.
+    editor.load(Markdown::write(doc), QString());
+    QCoreApplication::processEvents();
+    const QStringList reloaded = blockTexts(page->document());
+    QVERIFY(reloaded.contains(QStringLiteral("left")));
+    QVERIFY(reloaded.contains(QStringLiteral("right")));
+    for (auto block = page->document()->begin(); block.isValid();
+         block = block.next())
+      if (!block.text().isEmpty())
+        QVERIFY(standardBody(block));
+
+    // Pasting HTML whose blocks only specify a line height must keep
+    // the default paragraph gap instead of flattening paragraphs.
+    editor.load(QString(), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    {
+      QMimeData mime;
+      mime.setHtml(QStringLiteral(
+          "<p>前文</p>"
+          "<div style=\"line-height:100%\">%1</div>"
+          "<div style=\"line-height:100%\">%2</div>"
+          "<p>末尾</p>")
+                       .arg(QStringLiteral("上一段正文").repeated(12),
+                            QStringLiteral("下一段正文").repeated(12)));
+      QVERIFY(page->pasteHtml(mime.html()));
+    }
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QVERIFY(doc->blockCount() >= 4);
+    {
+      const auto first = doc->find(QStringLiteral("上一段正文"));
+      const auto next = doc->find(QStringLiteral("下一段正文"));
+      QVERIFY(first.block().isValid() && next.block().isValid());
+      QVERIFY(first.block().next() == next.block());
+      for (const QTextBlock &pastedBlock : {first.block(), next.block()}) {
+        const auto format = pastedBlock.blockFormat();
+        QVERIFY2(format.bottomMargin() == 10.0,
+                 qPrintable(QStringLiteral("pasted lineHeight=%1 bottom=%2")
+                                .arg(format.lineHeight())
+                                .arg(format.bottomMargin())));
+      }
+      doc->documentLayout()->documentSize();
+      const qreal advance = next.block().layout()->position().y() -
+                            first.block().layout()->position().y();
+      const auto format = first.block().blockFormat();
+      const qreal factor = format.lineHeight() > 0
+                               ? format.lineHeight() / 100.0
+                               : 1.0;
+      const qreal gap =
+          advance - first.block().layout()->lineAt(0).height() * factor;
+      QVERIFY2(qAbs(gap - 10.0) < 0.5,
+               qPrintable(QStringLiteral("pasted gap %1 (lineHeight %2)")
+                              .arg(gap)
+                              .arg(format.lineHeight())));
+    }
+
+    // Empty paragraphs inside table cells follow the same Return
+    // behavior instead of being swallowed by Qt's format reset.
+    editor.load(QStringLiteral("| A | B |\n|---|---|\n| x | y |\n"),
+                QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    {
+      QTextTable *table = Markdown::tables(doc).value(0);
+      QVERIFY(table);
+      QTextCursor cell = table->cellAt(1, 0).firstCursorPosition();
+      cell.movePosition(QTextCursor::EndOfBlock);
+      page->setTextCursor(cell);
+      QCoreApplication::processEvents();
+      const int before = doc->blockCount();
+      QTest::keyClick(page, Qt::Key_Return);
+      QCoreApplication::processEvents();
+      QCOMPARE(doc->blockCount(), before + 1);
+      QTest::keyClick(page, Qt::Key_Return);
+      QCoreApplication::processEvents();
+      QCOMPARE(doc->blockCount(), before + 2);
+      QVERIFY(standardBody(page->textCursor().block()));
+      table = Markdown::tables(doc).value(0);
+      QVERIFY(table);
+      QVERIFY(table->cellAt(1, 0).isValid());
+      QCOMPARE(table->cellAt(1, 0).firstCursorPosition().block().text(),
+               QStringLiteral("x"));
+    }
+
+    // An explicitly compact paragraph stored in rich metadata survives
+    // reload (derived normalization must not overwrite user spacing).
+    editor.load(QStringLiteral("compact\n\nbody"), QString());
+    QCoreApplication::processEvents();
+    doc = page->document();
+    {
+      QTextBlockFormat compact;
+      compact.setBottomMargin(0);
+      QTextCursor cursor(doc->begin());
+      cursor.mergeBlockFormat(compact);
+    }
+    const QString compactMd = Markdown::write(doc);
+    editor.load(compactMd, RichDocument::write(doc));
+    QCoreApplication::processEvents();
+    doc = page->document();
+    QCOMPARE(doc->begin().text(), QStringLiteral("compact"));
+    QCOMPARE(doc->begin().blockFormat().bottomMargin(), 0.0);
+  }
+
+  void styleTogglesAtSelectionBoundariesAndMixedSelections() {
+    // Localized from upstream tests/probes/style-shortcut-probe.cpp:
+    // character style actions apply across mixed selections as a whole,
+    // preserve selection direction, skip protected code/objects, and
+    // leave table columns outside the selection untouched.
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(1000, 700);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+
+    struct StyleCase {
+      const char *name;
+      std::function<bool(const QTextCharFormat &)> active;
+    };
+    const QList<StyleCase> styles = {
+        {"加粗", [](const QTextCharFormat &f) {
+           return f.fontWeight() >= QFont::Bold;
+         }},
+        {"斜体", [](const QTextCharFormat &f) { return f.fontItalic(); }},
+        {"下划线", [](const QTextCharFormat &f) {
+           return f.fontUnderline();
+         }},
+        {"删除线", [](const QTextCharFormat &f) {
+           return f.fontStrikeOut();
+         }},
+    };
+
+    auto fragmentIsActiveOutside = [&](QTextDocument *document, int first,
+                                       int last,
+                                       const std::function<bool(const QTextCharFormat &)> &active) {
+      for (auto b = document->begin(); b.isValid(); b = b.next()) {
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const auto frag = it.fragment();
+          const int from = frag.position();
+          const int to = from + frag.length();
+          if (from >= first && to <= last)
+            continue;
+          if (!frag.text().trimmed().isEmpty() && active(frag.charFormat()))
+            return true;
+        }
+      }
+      return false;
+    };
+
+    const QList<QPair<QString, QString>> examples = {
+        {QStringLiteral("aa目标bb"), QStringLiteral("目标")},
+        {QStringLiteral("目标\n\nnext"), QStringLiteral("目标")},
+        {QStringLiteral("目标`code`"), QStringLiteral("目标")},
+        {QStringLiteral("`code`目标"), QStringLiteral("目标")},
+        {QStringLiteral("甲目标乙"), QStringLiteral("目标")},
+        {QStringLiteral("目标\n\n```\ncode\n```"), QStringLiteral("目标")},
+        {QStringLiteral("目标"), QStringLiteral("目标")},
+    };
+    for (const auto &style : styles) {
+      QAction *action = findEditorAction(editor, QString::fromUtf8(style.name));
+      QVERIFY2(action, style.name);
+      QVERIFY2(action->isCheckable(), style.name);
+
+      for (const auto &example : examples) {
+        editor.load(example.first, QString());
+        QCoreApplication::processEvents();
+        QTextDocument *doc = page->document();
+        const QTextCursor hit = doc->find(example.second);
+        QVERIFY2(!hit.isNull(), qPrintable(example.first));
+        const int first = hit.selectionStart();
+        const int last = hit.selectionEnd();
+        const bool selectAll = example.first.contains(QLatin1Char('`'));
+        for (bool reverse : {false, true}) {
+          int a = selectAll ? 0 : first;
+          int b = selectAll ? doc->characterCount() - 1 : last;
+          if (reverse)
+            std::swap(a, b);
+          QTextCursor selection(doc);
+          selection.setPosition(a);
+          selection.setPosition(b, QTextCursor::KeepAnchor);
+          page->setTextCursor(selection);
+          QCoreApplication::processEvents();
+          const int anchor = page->textCursor().anchor();
+          const int position = page->textCursor().position();
+          const QString original = Markdown::write(doc);
+
+          action->trigger();
+          QCoreApplication::processEvents();
+          QVERIFY2(style.active(doc->find(example.second).charFormat()),
+                   qPrintable(QStringLiteral("%1 on %2")
+                                  .arg(style.name, example.first)));
+          QVERIFY2(!fragmentIsActiveOutside(doc, first, last, style.active),
+                   qPrintable(QStringLiteral("%1 leaked on %2")
+                                  .arg(style.name, example.first)));
+          QVERIFY2(action->isChecked(), style.name);
+          QCOMPARE(page->textCursor().anchor(), anchor);
+          QCOMPARE(page->textCursor().position(), position);
+
+          action->trigger();
+          QCoreApplication::processEvents();
+          QVERIFY2(!style.active(doc->find(example.second).charFormat()),
+                   qPrintable(QStringLiteral("%1 off %2")
+                                  .arg(style.name, example.first)));
+          QVERIFY2(!action->isChecked(), style.name);
+          QCOMPARE(Markdown::write(doc), original);
+        }
+
+        // Reverse selection cancels the style again.
+        QTextCursor forward(doc);
+        forward.setPosition(first);
+        forward.setPosition(last, QTextCursor::KeepAnchor);
+        page->setTextCursor(forward);
+        action->trigger();
+        QTextCursor backward(doc);
+        backward.setPosition(last);
+        backward.setPosition(first, QTextCursor::KeepAnchor);
+        page->setTextCursor(backward);
+        action->trigger();
+        QCoreApplication::processEvents();
+        QVERIFY(!style.active(doc->find(example.second).charFormat()));
+      }
+
+      // A mixed selection is unified first and cleared second.
+      editor.load(QStringLiteral("left 中间 right"), QString());
+      QCoreApplication::processEvents();
+      QTextDocument *doc = page->document();
+      QTextCursor middle = doc->find(QStringLiteral("中间"));
+      page->setTextCursor(middle);
+      action->trigger();
+      QCoreApplication::processEvents();
+      const QString mixed = Markdown::write(doc);
+      page->selectAll();
+      QCoreApplication::processEvents();
+      auto uniform = [&](bool on) {
+        if (!page->textCursor().hasSelection() ||
+            action->isChecked() != on)
+          return false;
+        for (auto b = doc->begin(); b.isValid(); b = b.next())
+          for (auto it = b.begin(); !it.atEnd(); ++it)
+            if (!it.fragment().text().trimmed().isEmpty() &&
+                style.active(it.fragment().charFormat()) != on)
+              return false;
+        return true;
+      };
+      action->trigger();
+      QCoreApplication::processEvents();
+      QVERIFY2(uniform(true), style.name);
+      action->trigger();
+      QCoreApplication::processEvents();
+      QVERIFY2(uniform(false), style.name);
+      page->undo();
+      QCoreApplication::processEvents();
+      page->selectAll();
+      QCoreApplication::processEvents();
+      QVERIFY2(uniform(true), style.name);
+      page->undo();
+      QCoreApplication::processEvents();
+      QCOMPARE(Markdown::write(doc), mixed);
+      page->redo();
+      QCoreApplication::processEvents();
+      page->selectAll();
+      QCoreApplication::processEvents();
+      QVERIFY2(uniform(true), style.name);
+      page->undo();
+      QCoreApplication::processEvents();
+
+      // Two presses with a collapsed caret at the end of a styled run
+      // keep the style active and leave the document text unchanged.
+      QTextCursor edge = doc->find(QStringLiteral("中间"));
+      edge.setPosition(edge.selectionEnd());
+      page->setTextCursor(edge);
+      QCoreApplication::processEvents();
+      action->trigger();
+      action->trigger();
+      QCoreApplication::processEvents();
+      QVERIFY2(style.active(page->currentCharFormat()), style.name);
+      QCOMPARE(Markdown::write(doc), mixed);
+
+      // Selecting a table column formats only that column.
+      editor.load(QStringLiteral("| a | b | c |\n|---|---|---|\n"
+                                 "| d | e | f |\n| g | h | i |"),
+                  QString());
+      QCoreApplication::processEvents();
+      doc = page->document();
+      QTextTable *table = Markdown::tables(doc).value(0);
+      QVERIFY(table);
+      QTextCursor column = table->cellAt(0, 1).firstCursorPosition();
+      column.setPosition(table->cellAt(2, 1).lastPosition(),
+                         QTextCursor::KeepAnchor);
+      page->setTextCursor(column);
+      QCoreApplication::processEvents();
+      bool before[3][3] = {};
+      for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col)
+          before[row][col] = style.active(
+              table->cellAt(row, col)
+                  .firstCursorPosition()
+                  .block()
+                  .begin()
+                  .fragment()
+                  .charFormat());
+      action->trigger();
+      QCoreApplication::processEvents();
+      table = Markdown::tables(doc).value(0);
+      QVERIFY(table);
+      for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+          const bool active =
+              style.active(table->cellAt(row, col)
+                               .firstCursorPosition()
+                               .block()
+                               .begin()
+                               .fragment()
+                               .charFormat());
+          if (col == 1)
+            QVERIFY2(active,
+                     qPrintable(QStringLiteral("%1 table cell %2,%3")
+                                    .arg(style.name)
+                                    .arg(row)
+                                    .arg(col)));
+          else
+            QVERIFY2(active == before[row][col],
+                     qPrintable(QStringLiteral("%1 table cell %2,%3")
+                                    .arg(style.name)
+                                    .arg(row)
+                                    .arg(col)));
+        }
+      }
+    }
+  }
+
+  void outlineShowsHierarchyAndAlignsJumpsToTop() {
+    // Localized from upstream tests/probes/outline-pane-probe.cpp:
+    // headings populate the outline with level indentation, a click
+    // selects the heading and puts its first line at the viewport top.
+    MarkerPrefsGuard prefsGuard;
+    Editor editor;
+    editor.resize(900, 420);
+    editor.show();
+    editor.edited = [](const QString &, const QString &) {};
+    QCoreApplication::processEvents();
+    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    QVERIFY(page);
+    auto *outline = editor.findChild<QListWidget *>();
+    QVERIFY(outline);
+    const bool hadNavigation = preferences().contains("navigation");
+    const QVariant savedNavigation = preferences().value("navigation");
+    QAction *navigation = findEditorAction(editor, QStringLiteral("导航窗格"));
+    QVERIFY(navigation);
+    navigation->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(outline->isVisible());
+
+    QString markdown = QStringLiteral("# 第一节\n\n## 小节\n\n");
+    for (int i = 0; i < 32; ++i)
+      markdown += QStringLiteral("正文 %1\n\n").arg(i);
+    markdown += QStringLiteral("# 末节\n\n");
+    for (int i = 0; i < 32; ++i)
+      markdown += QStringLiteral("尾段 %1\n\n").arg(i);
+    editor.load(markdown, QString());
+    QCoreApplication::processEvents();
+    QTextDocument *doc = page->document();
+    QCOMPARE(outline->count(), 3);
+    QCOMPARE(outline->item(0)->text(), QStringLiteral("第一节"));
+    QCOMPARE(outline->item(1)->text(),
+             QString(QChar(0x3000)) + QString(QChar(0x3000)) +
+                 QStringLiteral("小节"));
+    QCOMPARE(outline->item(2)->text(), QStringLiteral("末节"));
+    QCOMPARE(outline->item(0)->toolTip(), QStringLiteral("第一节"));
+    QCOMPARE(outline->item(1)->toolTip(), QStringLiteral("小节"));
+    QCOMPARE(outline->item(2)->toolTip(), QStringLiteral("末节"));
+
+    // The last heading starts below the fold; clicking its outline item
+    // selects it and scrolls its first line to the top of the viewport.
+    const QTextBlock lastHeading = doc->find(QStringLiteral("末节")).block();
+    QVERIFY(lastHeading.isValid());
+    QVERIFY(page->verticalScrollBar()->maximum() > 0);
+    const QRect itemRect = outline->visualItemRect(outline->item(2));
+    QVERIFY(itemRect.isValid());
+    QTest::mouseClick(outline->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      itemRect.center());
+    QCoreApplication::processEvents();
+    QCOMPARE(page->textCursor().block(), lastHeading);
+    QCOMPARE(page->textCursor().selectedText(), QStringLiteral("末节"));
+    QVERIFY(page->verticalScrollBar()->value() > 0);
+    const int top = page->cursorRect(QTextCursor(lastHeading)).top();
+    QVERIFY2(qAbs(top) <= 2,
+             qPrintable(QStringLiteral("heading top %1").arg(top)));
+
+    // An empty document shows a disabled placeholder instead of a fake
+    // heading.
+    editor.load(QString(), QString());
+    QCoreApplication::processEvents();
+    QCOMPARE(outline->count(), 1);
+    QVERIFY(!(outline->item(0)->flags() & Qt::ItemIsEnabled));
+    if (hadNavigation)
+      preferences().setValue("navigation", savedNavigation);
+    else
+      preferences().remove("navigation");
+    preferences().sync();
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }

@@ -718,9 +718,9 @@ private slots:
         QVERIFY(width >= 1);
         sum += width;
       }
-      // layoutTable(): border 1, cell spacing 0, zero frame margins/
-      // padding -> Qt adds 2*(columns+1) around the column widths.
-      const double overhead = 2.0 * double(columns + 1);
+      // layoutTable(): collapsed border 1, cell spacing 0, zero frame
+      // margins/padding -> Qt adds 4*border around the column widths.
+      const double overhead = 4.0 * table->format().border();
       QVERIFY2(double(sum) + overhead <= pageWidth + 0.5,
                qPrintable(QStringLiteral("sum %1 overhead %2 page %3")
                               .arg(sum)
@@ -788,7 +788,7 @@ private slots:
       QVERIFY(width >= 1);
       sum += width;
     }
-    const double overhead = 2.0 * double(columns + 1);
+    const double overhead = 4.0 * fitted->format().border();
     QVERIFY2(double(sum) + overhead <= 500.5,
              qPrintable(QStringLiteral("sum %1 overhead %2")
                             .arg(sum)
@@ -948,15 +948,15 @@ private slots:
     QCOMPARE(explicitSmall.height(), 40.0);
 
     // Natural image in a 300px cell: column 300 minus cell padding
-    // 2*5 and right border 1 -> 289.
+    // 2*5 and collapsed cell borders 2*1 -> 288.
     const auto cellNormal = fitted.value(QStringLiteral("cell-normal"));
-    QVERIFY(qAbs(cellNormal.width() - 289.0) < 0.01);
-    QVERIFY(qAbs(cellNormal.height() - 144.5) < 0.01);
+    QVERIFY(qAbs(cellNormal.width() - 288.0) < 0.01);
+    QVERIFY(qAbs(cellNormal.height() - 144.0) < 0.01);
     // Table column 800 on a 500px page fits to 500-4=496; the image
-    // inside gets 496 - 2*5 - 1 = 485.
+    // inside gets 496 - 2*5 - 2 = 484.
     const auto cellWide = fitted.value(QStringLiteral("cell-wide"));
-    QVERIFY(qAbs(cellWide.width() - 485.0) < 0.01);
-    QVERIFY(qAbs(cellWide.height() - 242.5) < 0.01);
+    QVERIFY(qAbs(cellWide.width() - 484.0) < 0.01);
+    QVERIFY(qAbs(cellWide.height() - 242.0) < 0.01);
     const auto outputTables = Markdown::tables(outputClone.get());
     QCOMPARE(Markdown::widths(outputTables.at(1)), QList<int>({496}));
 
@@ -1042,7 +1042,8 @@ private slots:
     qint64 widthSum = 0;
     for (int width : widths)
       widthSum += width;
-    QVERIFY2(double(widthSum) + 6.0 <= contentWidth + 0.5,
+    // Collapsed grid border 1 adds 4 units around the column widths.
+    QVERIFY2(double(widthSum) + 4.0 <= contentWidth + 0.5,
              qPrintable(QStringLiteral("sum %1 width %2")
                             .arg(widthSum)
                             .arg(contentWidth)));
