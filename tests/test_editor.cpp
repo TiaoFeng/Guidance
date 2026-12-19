@@ -4666,6 +4666,64 @@ private slots:
     preferences().sync();
   }
 
+  void cursorBlinkPreferenceRestoresFlashTimeAcrossEditors() {
+    // Localized from upstream alternatives to 2da137f/options-actions-probe:
+    // disabling cursor blink persists across a new editor/restart and
+    // enabling it again restores the remembered default interval.
+    const bool hadPref = preferences().contains("cursorBlink");
+    const QVariant savedPref = preferences().value("cursorBlink");
+    const int savedFlash = QApplication::cursorFlashTime();
+    preferences().setValue("cursorBlink", false);
+    preferences().sync();
+
+    Editor first;
+    QCoreApplication::processEvents();
+    QCOMPARE(QApplication::cursorFlashTime(), 0);
+    QAction *blink = findEditorAction(first, QStringLiteral("光标闪烁"));
+    QVERIFY(blink);
+    QVERIFY(blink->isCheckable());
+    QVERIFY(!blink->isChecked());
+
+    blink->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(preferences().value("cursorBlink").toBool());
+    QVERIFY(blink->isChecked());
+    const int restored = QApplication::cursorFlashTime();
+    QVERIFY(restored > 0);
+
+    blink->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!preferences().value("cursorBlink").toBool());
+    QCOMPARE(QApplication::cursorFlashTime(), 0);
+
+    blink->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(QApplication::cursorFlashTime(), restored);
+
+    // Reopen with the disabled preference: flash time is off at startup;
+    // toggling it on in the new editor uses the same remembered interval.
+    preferences().setValue("cursorBlink", false);
+    preferences().sync();
+    Editor second;
+    QCoreApplication::processEvents();
+    QCOMPARE(QApplication::cursorFlashTime(), 0);
+    QAction *secondBlink =
+        findEditorAction(second, QStringLiteral("光标闪烁"));
+    QVERIFY(secondBlink);
+    QVERIFY(!secondBlink->isChecked());
+    secondBlink->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(QApplication::cursorFlashTime() > 0);
+    QCOMPARE(QApplication::cursorFlashTime(), restored);
+
+    if (hadPref)
+      preferences().setValue("cursorBlink", savedPref);
+    else
+      preferences().remove("cursorBlink");
+    preferences().sync();
+    QApplication::setCursorFlashTime(savedFlash);
+  }
+
 };
 
 QObject *createEditorTests() { return new EditorTests; }

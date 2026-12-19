@@ -83,7 +83,10 @@ bool isStrikeStyle(const QTextCharFormat &f) { return f.fontStrikeOut(); }
 } // namespace
 
 int &Editor::cursorFlashDefault() {
-    static int value = QApplication::cursorFlashTime();
+    static int value = [] {
+      const int current = QApplication::cursorFlashTime();
+      return current > 0 ? current : 1000;
+    }();
     return value;
   }
 
@@ -126,12 +129,16 @@ void Editor::applyCursorOptions() {
     source->setCursorWidth(sourceWidth);
   }
 
+void Editor::applyCursorBlink(bool on) {
+    const int normal = cursorFlashDefault();
+    const int interval = on ? normal : 0;
+    if (QApplication::cursorFlashTime() != interval)
+      QApplication::setCursorFlashTime(interval);
+  }
+
 void Editor::setCursorBlink(bool on) {
     preferences().setValue("cursorBlink", on);
-    int normal = cursorFlashDefault();
-    if (normal <= 0)
-      normal = 1000;
-    QApplication::setCursorFlashTime(on ? normal : 0);
+    applyCursorBlink(on);
   }
 
 void Editor::trimUndoStacks() {
@@ -2079,8 +2086,7 @@ Editor::Editor() {
     connect(source, &QPlainTextEdit::selectionChanged, office, &Office::sync);
     connect(source, &QPlainTextEdit::textChanged, office, &Office::sync);
     navPane->setVisible(office->navAction && office->navAction->isChecked());
-    if (!preferences().value("cursorBlink", true).toBool())
-      QApplication::setCursorFlashTime(0);
+    applyCursorBlink(preferences().value("cursorBlink", true).toBool());
     applyCursorOptions();
     applyMarginPreset();
     connect(page->document(), &QTextDocument::undoCommandAdded, this,

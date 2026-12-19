@@ -62,6 +62,7 @@ class Editor : public QFrame {
 
   static int &cursorFlashDefault();
   void refreshSourceHighlightFormats();
+  void applyCursorBlink(bool on);
   void applyCursorOptions();
   void setCursorBlink(bool on);
   void trimUndoStacks();
