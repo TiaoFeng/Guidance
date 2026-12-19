@@ -24,7 +24,7 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。所有�
 - **Windows**：下载便携版 ZIP，解压后运行 `Guidance.exe`。
 - **Linux**：下载 AppImage 并赋予执行权限后运行（`chmod +x Guidance-*.AppImage`），或解压 `tar.gz` 后运行其中的 `AppRun`。
 
-当前发布包未签名，Windows 可能显示 SmartScreen 提示，AppImage 也未附带 GPG 签名。也可以从源码构建，步骤见[构建与运行](#构建与运行)与 `docs/development.md`。
+当前发布包未签名，Windows 可能显示 SmartScreen 提示，AppImage 也未附带 GPG 签名。发布包内的 `licenses/` 目录包含 `LICENSE`、`THIRD-PARTY-NOTICES.md`、本地第三方许可文件与 Qt 6.10.3 SBOM；AppImage 中的许可文件位于 `usr/share/doc/guidance/licenses/`（可用 `--appimage-extract` 查看）。也可以从源码构建，步骤见[构建与运行](#构建与运行)与 `docs/development.md`。
 
 ## 常用快捷键
 
@@ -105,7 +105,8 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 │       └── guidance_highlighter.{h,cpp}  # 应用侧源码高亮
 ├── tests/                        # Qt Test 回归测试（按领域拆分为 8 个套件）
 ├── third_party/qmarkdowntextedit/  # vendored 编辑器与高亮器（补丁见 PATCHES.md）
-├── packaging/                    # Windows ZIP / Linux AppImage、tar.gz 打包脚本与桌面集成文件
+├── third_party/qt-6.10.3/        # Qt 6.10.3 官方 SBOM（qtbase / qtsvg）
+├── packaging/                    # Windows ZIP / Linux AppImage、tar.gz 打包脚本、许可清单与桌面集成文件
 ├── resources/                    # 应用图标与 Windows 资源文件
 ├── docs/                         # 开发说明与上游分叉说明
 ├── .github/workflows/            # CI、发布与 lint 工作流

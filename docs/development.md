@@ -52,9 +52,12 @@ tests/
   test_naming.cpp             # 词条命名与分配
 third_party/qmarkdowntextedit/
   PATCHES.md                  # vendored 本地补丁清单与升级重放步骤
+third_party/qt-6.10.3/
+  *.cdx.json                  # Qt 官方 qtbase/qtsvg SBOM（随发布包分发）
 packaging/
   package-windows.ps1         # Windows 便携 ZIP 打包（CI 与本地 dry-run 共用）
   package-linux.sh            # Linux AppImage/tar.gz 打包（CI 调用）
+  license-files.txt           # 随发布包复制的许可文件清单（保持相对路径）
   Guidance.desktop            # Linux 桌面入口（AppImage 集成）
   guidance.png                # 应用图标（AppImage 集成）
 ```
@@ -207,7 +210,11 @@ ctest --test-dir build --output-on-failure
   （不打包 `build/Release` 里的测试程序与 PDB），再复制传入目录的
   `icu*.dll` 与 Visual Studio 的 `Microsoft.VC143.CRT` 运行库，
   两者缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
-  `Compress-Archive`。
+  `Compress-Archive`。脚本还按 `packaging/license-files.txt`
+  把 `LICENSE`、`THIRD-PARTY-NOTICES.md`、本地第三方许可文件与
+  `third_party/qt-6.10.3/` 的 Qt 官方 SBOM 复制到包内 `licenses/`，
+  保持仓库相对路径以便 notices 内的链接在包内仍可解析，缺失或空文件
+  时打包直接失败。
 - Linux：`Guidance-<version>-linux-x86_64.AppImage` 与
   `Guidance-<version>-linux-x86_64.tar.gz`（AppDir 归档，含 `AppRun`）。
   使用固定版本并校验 SHA-256 的 `linuxdeploy`
@@ -215,7 +222,9 @@ ctest --test-dir build --output-on-failure
   （`1-alpha-20250213-1`），设置 `APPIMAGE_EXTRACT_AND_RUN=1` 使其在
   runner 上无需 FUSE 运行；`EXTRA_QT_MODULES=svg;` 与
   `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于 offscreen 冒烟
-  测试，`AppRun` 超时退出码 124 视为启动成功）。Qt 6.10 预编译包面向
+  测试，`AppRun` 超时退出码 124 视为启动成功）。打包前按同一清单把
+  许可材料复制到 AppDir 的 `usr/share/doc/guidance/licenses/`，因此
+  AppImage 与 `tar.gz` 都携带完整许可声明。Qt 6.10 预编译包面向
   Ubuntu 22.04+，`ubuntu-latest` 构建出的包最低 glibc 随 runner 版本
   变化；需要兼容更旧发行版时把 Linux 作业固定到较旧的 runner。
 - `<version>` 在标签触发时为标签名（如 `v1.0.0`），手动在分支触发时

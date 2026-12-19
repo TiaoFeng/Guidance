@@ -1,0 +1,11 @@
+# Files copied into release-package licenses/ directories.
+# Paths are relative to the repository root and keep their relative layout
+# so links inside THIRD-PARTY-NOTICES.md resolve in the packaged copy.
+LICENSE
+THIRD-PARTY-NOTICES.md
+third_party/qmarkdowntextedit/LICENSE
+third_party/qmarkdowntextedit/PATCHES.md
+resources/icons/breeze/COPYING-ICONS
+resources/icons/oxygen/COPYING
+third_party/qt-6.10.3/qtbase-6.10.3.cdx.json
+third_party/qt-6.10.3/qtsvg-6.10.3.cdx.json
