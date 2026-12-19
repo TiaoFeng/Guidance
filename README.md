@@ -112,14 +112,19 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 ├── resources.qrc                 # Qt 资源清单
 ├── CMakeLists.txt
 ├── LICENSE
+├── THIRD-PARTY-NOTICES.md
 └── README.md
 ```
 
 ## 许可证
 
-本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance) 的 `4da01768bf`（Initial commit）演进而来，上游无许可证；本项目使用 [BSD 3-Clause License](LICENSE)。
+本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance) 的 `4da01768bf`（Initial commit）演进而来，上游无许可证；本项目使用 [BSD 3-Clause License](LICENSE)。第三方组件遵循各自许可证，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 ## 声明与鸣谢
 
 - 项目完全由 AI 构建；
-- 本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance)。
+- 本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance)；
+- 使用 [Qt 6](https://www.qt.io/) 开源版（LGPL-3.0）；
+- 源码高亮与编辑器组件来自 [qmarkdowntextedit](https://github.com/pbek/qmarkdowntextedit)（MIT）；
+- 图标来自 KDE 的 [Breeze](https://invent.kde.org/frameworks/breeze-icons) 与 [Oxygen](https://github.com/KDE/oxygen-icons) 图标主题（LGPL-3.0-or-later）；
+- 更多第三方组件的版权与许可证见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
