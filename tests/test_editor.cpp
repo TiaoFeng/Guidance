@@ -4766,6 +4766,16 @@ private slots:
     QCoreApplication::processEvents();
     QVERIFY(opened.isEmpty());
 
+    // A paired Ctrl click that drags past the move threshold cancels
+    // link activation even when the release lands on the same link.
+    QTest::mousePress(page->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                      linkPoint);
+    QTest::mouseMove(page->viewport(), linkPoint + QPoint(5, 0));
+    QTest::mouseRelease(page->viewport(), Qt::LeftButton,
+                        Qt::ControlModifier, linkPoint + QPoint(5, 0));
+    QCoreApplication::processEvents();
+    QVERIFY(opened.isEmpty());
+
     QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::ControlModifier,
                       linkPoint);
     QCoreApplication::processEvents();
@@ -4785,6 +4795,13 @@ private slots:
                       sourcePoint);
     QTest::mouseRelease(source->viewport(), Qt::LeftButton,
                         Qt::ControlModifier, sourcePoint);
+    QCoreApplication::processEvents();
+    QCOMPARE(opened.size(), 1);
+    QTest::mousePress(source->viewport(), Qt::LeftButton,
+                      Qt::ControlModifier, sourcePoint);
+    QTest::mouseMove(source->viewport(), sourcePoint + QPoint(5, 0));
+    QTest::mouseRelease(source->viewport(), Qt::LeftButton,
+                        Qt::ControlModifier, sourcePoint + QPoint(5, 0));
     QCoreApplication::processEvents();
     QCOMPARE(opened.size(), 1);
     QTest::mouseClick(source->viewport(), Qt::LeftButton,
