@@ -560,6 +560,10 @@ private slots:
     const int stepsBeforeZoom = doc->availableUndoSteps();
     QVERIFY(stepsBeforeZoom > 0);
     QVERIFY(doc->isModified());
+    // Drain the edit's debounced serialization before watching for new
+    // callbacks from zoom; otherwise the 120 ms timer can fire during
+    // processEvents() below and make edited.clear() look ineffective.
+    QVERIFY(editor.flushPendingEdits());
     edited.clear();
 
     auto triggerAction = [&editor](const QString &text) {
@@ -595,6 +599,8 @@ private slots:
     // not report an edit of its own.
     QCOMPARE(doc->availableUndoSteps(), stepsBeforeZoom);
     QVERIFY(doc->isModified());
+    // Check synchronously instead of depending on the debounce timer.
+    QVERIFY(!editor.flushPendingEdits());
     QVERIFY(edited.isEmpty());
 
     QVERIFY(triggerAction(QStringLiteral("恢复默认大小")));
