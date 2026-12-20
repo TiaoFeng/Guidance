@@ -120,9 +120,9 @@ cmake --build --preset local-dev
 ctest --preset local-dev
 ```
 
-已安装 `just` 时可简写为 `just build`、`just test`、`just clean`，Windows 上另有 `just run`。
+已安装 `just` 时可简写为 `just build`、`just test`、`just clean`，Windows 与 Linux/WSL 上另有 `just run`；Linux/WSL 的 `just test` 按 CI 设置 `QT_QPA_PLATFORM=offscreen` 与 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1`，`just run` 会从 CMake 缓存补齐 Qt 的 `bin` 目录到 `PATH`。
 `CMakePresets.json` 中的 `dev`、`debug`、`package` 从环境变量
-`QT_ROOT` 取路径，`local-*` 用户预设继承它们并注入本机
+`QT_ROOT` 取路径（Linux/WSL 始终使用它们），`local-*` 用户预设仅在 Windows 继承它们并注入本机
 路径；不指定生成器，Windows 使用 Visual Studio 多配置、Linux 使用
 Unix Makefiles，可用 `CMAKE_GENERATOR` 改选 Ninja。构建目录为
 `build/dev`、`build/debug`、`build/package`；`package` 开启
@@ -165,7 +165,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
 从 `Qt6::qmake` 导入目标推导并写入 CTest 属性
-（CMake ≥ 3.22），无需手动设置。直接运行 `guidance_tests` 仍需 Qt 的
+（CMake ≥ 3.22），无需手动设置。Linux/WSL 上通过 `just test` 运行时由 `justfile` 设置同样的 offscreen 与严格符号链接开关（`QT_PLUGIN_PATH` 等其余项由 Qt 安装前缀自动解析）；直接运行 `ctest` 前需自行导出这两个变量。直接运行 `guidance_tests` 仍需 Qt 的
 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
 
