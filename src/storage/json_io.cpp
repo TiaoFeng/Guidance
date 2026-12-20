@@ -26,9 +26,26 @@ bool writeJson(const QString &filePath, const QJsonObject &object,
 bool readAllWithinLimit(QFile &file, qint64 limit, QByteArray *out) {
   if (!out || limit < 0)
     return false;
-  const QByteArray data = file.read(limit + 1);
-  if (file.error() != QFileDevice::NoError || data.size() > limit)
-    return false;
+  // Read in small chunks: QIODevice::read(maxSize) preallocates a
+  // buffer of maxSize bytes first, which is wasteful for the 64 MiB
+  // per-file caps used by callers.
+  constexpr qint64 kChunkSize = 64 * 1024;
+  QByteArray data;
+  while (true) {
+    const qint64 remaining = limit - static_cast<qint64>(data.size());
+    if (remaining < 0)
+      return false;
+    const qint64 request =
+        remaining >= kChunkSize ? kChunkSize : remaining + 1;
+    const QByteArray chunk = file.read(request);
+    if (file.error() != QFileDevice::NoError)
+      return false;
+    data.append(chunk);
+    if (data.size() > limit)
+      return false;
+    if (chunk.size() < request)
+      break;
+  }
   *out = data;
   return true;
 }

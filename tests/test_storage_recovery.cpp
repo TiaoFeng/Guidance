@@ -442,6 +442,17 @@ private slots:
     QCOMPARE(bytes.size(), exact);
     QVERIFY(file.seek(0));
     QVERIFY(!readAllWithinLimit(file, exact - 1, &bytes));
+
+    // Content spanning several internal read chunks round-trips at the
+    // exact limit and is rejected one byte short.
+    const QByteArray multiChunk(70 * 1024, 'x');
+    QVERIFY(writeRaw(QStringLiteral("large.bin"), multiChunk));
+    QFile large(QDir(dir.path()).filePath("entries/large.bin"));
+    QVERIFY(large.open(QIODevice::ReadOnly));
+    QVERIFY(readAllWithinLimit(large, large.size(), &bytes));
+    QCOMPARE(bytes, multiChunk);
+    QVERIFY(large.seek(0));
+    QVERIFY(!readAllWithinLimit(large, large.size() - 1, &bytes));
   }
 
 
