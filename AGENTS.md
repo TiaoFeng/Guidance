@@ -8,20 +8,20 @@
 - 更详细的模块、分支与 CI 说明见 `docs/development.md` 和 `docs/upstream.md`。
 
 ## 构建与测试
-- 依赖：Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、ICU、CMake ≥ 3.22；Windows 本地验证环境为 MSVC 2022（预设默认 Visual Studio 多配置，Ninja 需 Developer PowerShell 提供 `cl.exe` 环境）。
-- 标准流程（预设）：复制 `CMakeUserPresets.json.example` 为 `CMakeUserPresets.json` 填入本机路径，再 `cmake --preset local-dev` / `cmake --build --preset local-dev` / `ctest --preset local-dev`，或 `just build` / `just test` / `just run`。仓库预设 `dev`/`debug`/`package` 读 `QT_ROOT`、`ICU_ROOT`。
+- 依赖：Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、CMake ≥ 3.22；Windows 本地验证环境为 MSVC 2022（预设默认 Visual Studio 多配置，Ninja 需 Developer PowerShell 提供 `cl.exe` 环境）。
+- 标准流程（预设）：复制 `CMakeUserPresets.json.example` 为 `CMakeUserPresets.json` 填入本机路径，再 `cmake --preset local-dev` / `cmake --build --preset local-dev` / `ctest --preset local-dev`，或 `just build` / `just test` / `just run`。仓库预设 `dev`/`debug`/`package` 读 `QT_ROOT`。
 - 不使用预设的标准流程：
   ```bash
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DGUIDANCE_BUILD_TESTS=ON \
-        -DCMAKE_PREFIX_PATH="<Qt prefix>;<ICU prefix>"
+        -DCMAKE_PREFIX_PATH="<Qt prefix>"
   cmake --build build
   ctest --test-dir build --output-on-failure
   ```
-- 运行 `guidance_tests` 需要 Qt 与 ICU 的 `bin` 在 `PATH`；无头环境设置 `QT_QPA_PLATFORM=offscreen`。通过 `ctest` 运行时，Windows 上这些变量及 `QT_PLUGIN_PATH`、`QT_QPA_FONTDIR`、`QT_FORCE_STDERR_LOGGING` 由 CMake 从导入目标推导（CMake ≥ 3.22），无需手动设置。
+- 运行 `guidance_tests` 需要 Qt 的 `bin` 在 `PATH`；无头环境设置 `QT_QPA_PLATFORM=offscreen`。通过 `ctest` 运行时，Windows 上这些变量及 `QT_PLUGIN_PATH`、`QT_QPA_FONTDIR`、`QT_FORCE_STDERR_LOGGING` 由 CMake 从导入目标推导（CMake ≥ 3.22），无需手动设置。
 - Visual Studio 等多配置生成器使用 `cmake --build build --config Release` 与 `ctest --test-dir build -C Release --output-on-failure`。
 - `./build/guidance_tests -functions` 列出全部测试槽；`-o file,txt` 为每个套件写独立日志。
-- 测试基线：185 个槽中 175 通过、10 个环境性跳过（详见 `docs/development.md`）；MSVC `/W4` 基线为 7 条既有警告。新增代码不得引入新警告。
+- 测试基线：190 个槽中 180 通过、10 个环境性跳过（详见 `docs/development.md`）；MSVC `/W4` 基线为 7 条既有警告。新增代码不得引入新警告。
 - CI（`.github/workflows/ci.yml`、`build.yml`、`release.yml`、`lint.yml`）要求 Windows 与 Linux 作业通过，并用 actionlint 检查 workflow；推送 `v*` 标签会打包并发布 GitHub Release；workflow 环境细节见 `docs/development.md`。
 
 ## 代码与安全约束

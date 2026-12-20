@@ -23,9 +23,6 @@ jobs:
     env:
       # QT_ROOT is resolved in a step below: the runner context is not
       # available in job-level env.
-      # windows-latest ships vcpkg at C:\vcpkg and exports
-      # VCPKG_INSTALLATION_ROOT; VCPKG_ROOT itself is not set.
-      VCPKG_ROOT: C:\vcpkg
       QT_VERSION: "6.10.3"
     steps:
       - uses: actions/checkout@v6
@@ -71,36 +68,12 @@ jobs:
           path: ${{ runner.temp }}\Qt
           key: ${{ steps.qt-cache.outputs.cache-primary-key }}
 
-      - name: Restore ICU (vcpkg)
-        id: icu-cache
-        uses: actions/cache/restore@v5
-        with:
-          # Matches VCPKG_ROOT at job level (windows-latest ships vcpkg at
-          # C:\vcpkg and exports VCPKG_INSTALLATION_ROOT instead).
-          path: C:\vcpkg\installed
-          key: vcpkg-icu-x64-windows-v2
-
-      - name: Install ICU via vcpkg
-        if: steps.icu-cache.outputs.cache-matched-key == ''
-        shell: pwsh
-        run: |
-          & $env:VCPKG_ROOT\vcpkg install icu:x64-windows
-
-      - name: Save ICU (vcpkg)
-        if: steps.icu-cache.outputs.cache-matched-key == ''
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: C:\vcpkg\installed
-          key: ${{ steps.icu-cache.outputs.cache-primary-key }}
-
       - name: Configure (Release, tests on)
         shell: pwsh
         run: |
-          $icu = "$env:VCPKG_ROOT\installed\x64-windows"
           $configure = @("-S", ".", "-B", "build",
                          "-DGUIDANCE_BUILD_TESTS=ON",
-                         "-DCMAKE_PREFIX_PATH=$env:QT_INSTALL_DIR;$icu")
+                         "-DCMAKE_PREFIX_PATH=$env:QT_INSTALL_DIR")
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $configure += "-DGUIDANCE_VERSION=$($env:GITHUB_REF_NAME.TrimStart('v'))"
           }
@@ -129,8 +102,7 @@ jobs:
           # Set here rather than in step-level env: values written to
           # GITHUB_ENV are not visible to step-level `env:` expressions.
           $env:QT_PLUGIN_PATH = "$env:QT_INSTALL_DIR\plugins"
-          $icuBin = "$env:VCPKG_ROOT\installed\x64-windows\bin"
-          $env:PATH = "$env:QT_INSTALL_DIR\bin;$icuBin;$env:PATH"
+          $env:PATH = "$env:QT_INSTALL_DIR\bin;$env:PATH"
           ctest --test-dir build -C Release --output-on-failure
 
       # Packaging logic lives in packaging/package-windows.ps1 (also
@@ -142,11 +114,9 @@ jobs:
         shell: pwsh
         run: |
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
-          $icuBin = Join-Path $env:VCPKG_ROOT "installed\x64-windows\bin"
           pwsh -NoProfile -ExecutionPolicy Bypass -File ./packaging/package-windows.ps1 `
             -Executable "build\Release\Guidance.exe" `
             -QtDir $env:QT_INSTALL_DIR `
-            -IcuBinDir $icuBin `
             -Version $version `
             -OutputDir dist `
             -StageRoot $env:RUNNER_TEMP `
@@ -187,7 +157,7 @@ jobs:
           # release packaging makes linuxdeploy-plugin-qt deploy libqxcb.so
           # and resolve its NEEDED libraries; without these runtime packages
           # deployment fails (e.g. missing libxkbcommon-x11.so.0).
-          sudo apt-get install -y libicu-dev fonts-dejavu-core ninja-build \
+          sudo apt-get install -y fonts-dejavu-core ninja-build \
             libgl1 libegl1 libgl-dev libglx-dev libopengl-dev libegl-dev \
             libxkbcommon0 libxkbcommon-dev libdbus-1-3 \
             libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \

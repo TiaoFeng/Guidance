@@ -7,8 +7,8 @@
     directory, re-runs windeployqt there (so test binaries and PDBs
     from the build tree never reach the package; unused generic touch
     plugin, Mesa software OpenGL and D3D/DXC compilers are skipped),
-    adds the ICU runtime DLLs, the Microsoft.VC143.CRT redistributable
-    and the license/notice bundle listed in packaging/license-files.txt, and
+    adds the Microsoft.VC143.CRT redistributable and the
+    license/notice bundle listed in packaging/license-files.txt, and
     archives the staging directory as
     Guidance-<Version>-windows-x64.zip in OutputDir.
 
@@ -21,8 +21,6 @@
     the multi-config CI generator, build\Guidance.exe with Ninja).
 .PARAMETER QtDir
     Qt install directory containing bin\windeployqt.exe.
-.PARAMETER IcuBinDir
-    Directory containing the icu*.dll runtime libraries.
 .PARAMETER Version
     Package version string, e.g. a tag name or dev-<short sha>.
     Only [A-Za-z0-9._-] is accepted: the version becomes part of
@@ -50,8 +48,6 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$QtDir,
     [Parameter(Mandatory = $true)]
-    [string]$IcuBinDir,
-    [Parameter(Mandatory = $true)]
     [string]$Version,
     [string]$OutputDir = "dist",
     [string]$StageRoot = "",
@@ -76,13 +72,6 @@ if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
 $windeployqt = Join-Path $QtDir "bin\windeployqt.exe"
 if (-not (Test-Path -LiteralPath $windeployqt -PathType Leaf)) {
     throw "windeployqt.exe not found: $windeployqt"
-}
-if (-not (Test-Path -LiteralPath $IcuBinDir -PathType Container)) {
-    throw "ICU runtime directory not found: $IcuBinDir"
-}
-$icuDlls = @(Get-ChildItem -LiteralPath $IcuBinDir -Filter "icu*.dll" -File)
-if ($icuDlls.Count -eq 0) {
-    throw "ICU runtime DLLs not found in $IcuBinDir"
 }
 
 if ([string]::IsNullOrWhiteSpace($VcRedistDir)) {
@@ -159,10 +148,6 @@ Copy-Item -LiteralPath $Executable -Destination (Join-Path $stage "Guidance.exe"
     --skip-plugin-types generic (Join-Path $stage "Guidance.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
 
-$icuDlls | Copy-Item -Destination $stage
-if (@(Get-ChildItem -LiteralPath $stage -Filter "icu*.dll" -File).Count -eq 0) {
-    throw "ICU DLLs missing from staging directory $stage after copy"
-}
 $crtDlls | Copy-Item -Destination $stage
 foreach ($required in @("vcruntime140.dll", "msvcp140.dll")) {
     if (-not (Test-Path -LiteralPath (Join-Path $stage $required))) {

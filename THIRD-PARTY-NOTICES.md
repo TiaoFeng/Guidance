@@ -891,7 +891,7 @@ Public License instead of this License.  But first, please read
 ```
 
 ## ICU (International Components for Unicode)
-- Component: ICU runtime (bundled `icu*.dll` in the Windows package and `libicu*.so` in the Linux packages, as well as a source-build dependency). The Windows CI build installs `icu:x64-windows` via vcpkg; the Linux artifacts contain ICU 73 shipped with the Qt 6.10.3 binaries and ICU 78 linked by Guidance. The license text below is from ICU 78.3, the version used for the local reference build.
+- Component: data tables derived from ICU 78.3 (Unicode 17.0) data: `src/ui/pinyin_readings.inc` (Han-Latin full pinyin syllables) and `src/core/eaw_wide_ranges.inc` (East Asian Width W/F ranges). Guidance no longer links ICU; the Windows package contains no ICU 79 runtime or data (`windeployqt` still deploys the small Windows `icuuc.dll` forwarder required by Qt6Core), and the Linux artifacts contain ICU 73 shipped with the Qt 6.10.3 binaries. The license text below is from ICU 78.3.
 - License: Unicode License V3, including the third-party notices reproduced in its LICENSE file
 - Source: https://github.com/unicode-org/icu
 
@@ -1550,7 +1550,7 @@ the following terms:
 - D-Bus (`libdbus-1`): GPL-2.0-or-later or AFL-2.1; `libsystemd`: LGPL-2.1-or-later.
 - Printing chain pulled in by the CUPS plugin: `libcups` (Apache-2.0), `libgnutls` (LGPL-2.1-or-later), `libavahi-client`/`libavahi-common` (LGPL-2.1-or-later), Kerberos libraries (MIT), `libnettle`/`libhogweed` (LGPL-3.0-or-later or GPL-2.0-or-later), `libp11-kit` (BSD-3-Clause), `libtasn1` (LGPL-2.1-or-later), `libidn2`/`libunistring` (LGPL-3.0-or-later), `libkeyutils` (LGPL-2.1-or-later), `libbrotli` (MIT), `libbz2` (bzip2-1.0.6), `libpng` (libpng), `libzstd` (BSD-3-Clause or GPL-2.0).
 - `libatomic`: GPL-3.0-or-later with the GCC Runtime Library Exception.
-- ICU: see the ICU section above for the bundled ICU 73 and ICU 78 copies.
+- ICU: see the ICU section above for the ICU 73 copies bundled with Qt 6.10.3 on Linux.
 
 ## Microsoft Visual C++ Redistributable
 - Component: Microsoft Visual C++ 2015-2022 Redistributable (`Microsoft.VC143.CRT`, Windows package only)
