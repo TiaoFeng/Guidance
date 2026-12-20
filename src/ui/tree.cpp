@@ -4,28 +4,110 @@
 #include "preferences.h"
 #include <QCryptographicHash>
 #include <QtWidgets>
-#include <memory>
-#include <unicode/translit.h>
+#include <cstdint>
 
+namespace {
+
+#include "pinyin_readings.inc"
+
+constexpr char32_t kHanFirst = 0x3400;
+constexpr char32_t kHanLast = 0x9FFF;
+
+const char *hanSyllable(char32_t cp) {
+  if (cp < kHanFirst || cp > kHanLast)
+    return nullptr;
+  const uint16_t index = kPinyinIndex[cp - kHanFirst];
+  return index == 0 ? nullptr : kPinyinSyllables[index - 1];
+}
+
+// Letters that "Latin-ASCII" folds but Unicode NFKD does not decompose.
+QString latinFold(char32_t cp) {
+  if (cp >= 'A' && cp <= 'Z')
+    return QString(QChar(cp));
+  if (cp >= 'a' && cp <= 'z')
+    return QString(QChar(cp - 'a' + 'A'));
+  switch (cp) {
+  case 0x00C6:
+  case 0x00E6:
+    return QStringLiteral("AE"); // Æ æ
+  case 0x0152:
+  case 0x0153:
+    return QStringLiteral("OE"); // Œ œ
+  case 0x00D8:
+  case 0x00F8:
+    return QStringLiteral("O"); // Ø ø
+  case 0x0141:
+  case 0x0142:
+    return QStringLiteral("L"); // Ł ł
+  case 0x00D0:
+  case 0x00F0:
+  case 0x0110:
+  case 0x0111:
+    return QStringLiteral("D"); // Ð ð Đ đ
+  case 0x00DE:
+  case 0x00FE:
+    return QStringLiteral("TH"); // Þ þ
+  case 0x00DF:
+    return QStringLiteral("SS"); // ß
+  case 0x0131:
+    return QStringLiteral("I"); // ı
+  case 0x014A:
+  case 0x014B:
+    return QStringLiteral("N"); // Ŋ ŋ
+  case 0x0166:
+  case 0x0167:
+    return QStringLiteral("T"); // Ŧ ŧ
+  case 0x0126:
+  case 0x0127:
+    return QStringLiteral("H"); // Ħ ħ
+  case 0x017F:
+    return QStringLiteral("S"); // ſ
+  case 0x0192:
+    return QStringLiteral("F"); // ƒ
+  default:
+    return {};
+  }
+}
+
+} // namespace
+
+// Sort key: space-separated uppercase pinyin syllables for Han
+// characters and folded uppercase Latin for other letters. Each Han
+// character uses its default reading; polyphonic words are not
+// disambiguated (e.g. 重庆 and 重要 both use ZHONG for 重). Titles whose
+// first character is neither a Han character in the table nor a
+// foldable Latin letter go to the bottom bucket.
 QString pronunciation(const QString &title) {
-  static const auto converter = [] {
-    UErrorCode status = U_ZERO_ERROR;
-    auto result = std::unique_ptr<icu::Transliterator>(
-        icu::Transliterator::createInstance("Han-Latin; Latin-ASCII; Upper",
-                                            UTRANS_FORWARD, status));
-    if (U_FAILURE(status))
-      return std::unique_ptr<icu::Transliterator>();
-    return result;
-  }();
   const QString name = title.trimmed();
-  if (!converter)
+  // NFKD folds accented Latin letters to base + combining mark,
+  // compatibility ideographs to unified Han, and fullwidth forms to
+  // their ASCII equivalents before the reading lookup.
+  const QList<uint> codePoints =
+      name.normalized(QString::NormalizationForm_KD).toUcs4();
+  if (codePoints.isEmpty())
     return QStringLiteral("~") + name.simplified().toUpper();
-  icu::UnicodeString str(name.utf16(), name.size());
-  converter->transliterate(str);
-  QString key = QString::fromUtf16(str.getBuffer(), str.length()).simplified();
-  if (key.isEmpty() || key.front() < 'A' || key.front() > 'Z')
-    key.prepend('~');
-  return key;
+  const uint first = codePoints.first();
+  if (!hanSyllable(first) && latinFold(first).isEmpty())
+    return QStringLiteral("~") + name.simplified().toUpper();
+
+  QStringList tokens;
+  QString latin;
+  const auto flushLatin = [&] {
+    if (!latin.isEmpty()) {
+      tokens.append(latin);
+      latin.clear();
+    }
+  };
+  for (const uint cp : codePoints) {
+    if (const char *syllable = hanSyllable(cp)) {
+      flushLatin();
+      tokens.append(QString::fromLatin1(syllable));
+    } else {
+      latin.append(latinFold(cp));
+    }
+  }
+  flushLatin();
+  return tokens.join(QLatin1Char(' '));
 }
 
 Entry::Entry(Item *parent, const QString &title) : Item(parent) {

@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
       {"SearchTablesTests", createSearchTablesTests},
       {"StorageRecoveryTests", createStorageRecoveryTests},
       {"NamingTests", createNamingTests},
+      {"TreeOrderTests", createTreeOrderTests},
   };
 
   // QTest::qExec exits the process when asked to list functions, so

@@ -180,3 +180,4 @@ QObject *createEditorTests();
 QObject *createSearchTablesTests();
 QObject *createStorageRecoveryTests();
 QObject *createNamingTests();
+QObject *createTreeOrderTests();

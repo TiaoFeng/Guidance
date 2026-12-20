@@ -146,7 +146,8 @@ if(GUIDANCE_BUILD_TESTS)
         tests/test_mono_undo.cpp
         tests/test_naming.cpp
         tests/test_search_tables.cpp
-        tests/test_storage_recovery.cpp)
+        tests/test_storage_recovery.cpp
+        tests/test_tree_order.cpp)
     guidance_target_defaults(guidance_tests)
     target_precompile_headers(guidance_tests PRIVATE
         <QtCore>
