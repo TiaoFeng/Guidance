@@ -3,7 +3,7 @@ project(Guidance LANGUAGES CXX)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
-find_package(Qt6 6.10 REQUIRED COMPONENTS Widgets Svg PrintSupport GuiPrivate)
+find_package(Qt6 6.10.3 REQUIRED COMPONENTS Widgets Svg PrintSupport GuiPrivate)
 find_package(ICU REQUIRED COMPONENTS i18n uc)
 
 # https://github.com/pbek/qmarkdowntextedit @ 1cf4547b33ab3dbb29f4cf76a3a0ecbf3f8e2a98 (MIT)
@@ -11,7 +11,9 @@ find_package(ICU REQUIRED COMPONENTS i18n uc)
 set(md third_party/qmarkdowntextedit)
 
 function(guidance_target_defaults target)
-    set_target_properties(${target} PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
+    set_target_properties(${target} PROPERTIES
+        AUTOMOC ON AUTOUIC ON AUTORCC ON
+        CXX_EXTENSIONS OFF)
     target_compile_features(${target} PRIVATE cxx_std_17)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4
@@ -19,30 +21,41 @@ function(guidance_target_defaults target)
     endif()
 endfunction()
 
-# Qt module headers dominate compile time; precompile them per target.
-# Only public module headers go here, never Qt private headers.
-function(guidance_precompile target)
-    target_precompile_headers(${target} PRIVATE
-        <QtCore>
-        <QtGui>
-        <QtWidgets>
-        <QtSvg>
-        <QtPrintSupport>)
-endfunction()
-
-# Shared core/storage library used by both the application and the tests.
-# The vendored Markdown sources are compiled exactly once, here.
+# Layer boundaries are enforced by target visibility:
+#   app -> ui -> storage -> core
+# core has no UI/storage/vendored dependencies and no QtWidgets.
+# The vendored Markdown editor is compiled exactly once, in guidance_ui.
 add_library(guidance_core STATIC
     src/core/document.cpp
     src/core/image_utils.cpp
-    src/core/size_limits.h
-    src/core/stale_lock.h
     src/core/markdown.cpp
+    src/core/monometrics.cpp
     src/core/path_utils.cpp
     src/core/preferences.cpp
     src/core/undohistory.cpp
+    src/core/size_limits.h
+    src/core/stale_lock.h)
+guidance_target_defaults(guidance_core)
+target_include_directories(guidance_core PUBLIC
+    ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(guidance_core
+    PUBLIC Qt6::Gui
+    PRIVATE Qt6::GuiPrivate ICU::i18n ICU::uc)
+target_precompile_headers(guidance_core PRIVATE <QtCore> <QtGui>)
+
+# Storage currently models entries as QTreeWidgetItem nodes (Item alias in
+# diary_store.h), so it exposes QtWidgets until that data model is decoupled.
+add_library(guidance_storage STATIC
     src/storage/assetrefs.cpp
     src/storage/diary_store.cpp
+    src/storage/json_io.cpp)
+guidance_target_defaults(guidance_storage)
+target_include_directories(guidance_storage PUBLIC
+    ${CMAKE_SOURCE_DIR}/src/storage)
+target_link_libraries(guidance_storage PUBLIC
+    guidance_core Qt6::Widgets)
+
+add_library(guidance_ui STATIC
     src/ui/editor.cpp
     src/ui/formatting.cpp
     src/ui/guidance_highlighter.cpp
@@ -55,30 +68,37 @@ add_library(guidance_core STATIC
     ${md}/linenumberarea.h
     ${md}/qplaintexteditsearchwidget.cpp
     ${md}/qplaintexteditsearchwidget.ui)
-guidance_target_defaults(guidance_core)
-guidance_precompile(guidance_core)
-target_include_directories(guidance_core PUBLIC
-    ${CMAKE_SOURCE_DIR}/src/core
-    ${CMAKE_SOURCE_DIR}/src/storage
+guidance_target_defaults(guidance_ui)
+target_include_directories(guidance_ui PUBLIC
     ${CMAKE_SOURCE_DIR}/src/ui
-    ${CMAKE_SOURCE_DIR}/src/app
-    ${CMAKE_SOURCE_DIR}
-    ${md})
-target_link_libraries(guidance_core PUBLIC
-    Qt6::Widgets Qt6::Svg Qt6::PrintSupport Qt6::GuiPrivate ICU::i18n ICU::uc)
+    ${CMAKE_SOURCE_DIR}/${md})
+target_link_libraries(guidance_ui
+    PUBLIC guidance_storage Qt6::Widgets Qt6::PrintSupport
+    PRIVATE Qt6::Svg ICU::i18n ICU::uc)
+target_precompile_headers(guidance_ui PRIVATE
+    <QtCore>
+    <QtGui>
+    <QtWidgets>
+    <QtSvg>
+    <QtPrintSupport>)
 
-# Qt resources as an OBJECT library so the static guidance_core cannot
+add_library(guidance_app STATIC src/app/diary_window.cpp)
+guidance_target_defaults(guidance_app)
+target_include_directories(guidance_app PUBLIC
+    ${CMAKE_SOURCE_DIR}/src/app)
+target_link_libraries(guidance_app PUBLIC guidance_ui)
+
+# Qt resources as an OBJECT library so the static libraries cannot
 # cause the linker to drop .qrc initialisers from either final binary.
 add_library(guidance_res OBJECT resources.qrc ${md}/media.qrc)
 guidance_target_defaults(guidance_res)
 
-add_executable(Guidance WIN32 src/app/main.cpp src/app/diary_window.cpp)
+add_executable(Guidance WIN32 src/app/main.cpp)
 guidance_target_defaults(Guidance)
-guidance_precompile(Guidance)
 if(WIN32)
     target_sources(Guidance PRIVATE resources/Guidance.rc)
 endif()
-target_link_libraries(Guidance PRIVATE guidance_core guidance_res)
+target_link_libraries(Guidance PRIVATE guidance_app guidance_res)
 if(MSVC)
     target_link_options(Guidance PRIVATE
         $<$<CONFIG:Release>:/DEBUG>)
@@ -99,7 +119,7 @@ endif()
 option(GUIDANCE_BUILD_TESTS "Build guidance regression tests" OFF)
 if(GUIDANCE_BUILD_TESTS)
     enable_testing()
-    find_package(Qt6 6.10 REQUIRED COMPONENTS Test)
+    find_package(Qt6 6.10.3 REQUIRED COMPONENTS Test)
     add_executable(guidance_tests
         tests/test_main.cpp
         tests/test_assets_export.cpp
@@ -111,12 +131,18 @@ if(GUIDANCE_BUILD_TESTS)
         tests/test_search_tables.cpp
         tests/test_storage_recovery.cpp)
     guidance_target_defaults(guidance_tests)
-    guidance_precompile(guidance_tests)
-    target_precompile_headers(guidance_tests PRIVATE <QtTest>)
-    target_link_libraries(guidance_tests PRIVATE Qt6::Test guidance_core guidance_res)
-    add_custom_command(TARGET guidance_tests POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:Qt6::Test> $<TARGET_FILE_DIR:guidance_tests>)
+    target_precompile_headers(guidance_tests PRIVATE
+        <QtCore>
+        <QtGui>
+        <QtWidgets>
+        <QtTest>)
+    target_link_libraries(guidance_tests PRIVATE
+        Qt6::Test Qt6::GuiPrivate guidance_app guidance_res)
+    if(WIN32)
+        add_custom_command(TARGET guidance_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:Qt6::Test> $<TARGET_FILE_DIR:guidance_tests>)
+    endif()
     add_test(NAME guidance_tests COMMAND guidance_tests)
 
     if(WIN32 AND TARGET Qt6::qmake)

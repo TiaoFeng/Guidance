@@ -1,15 +1,13 @@
 #pragma once
 #include <QColor>
 #include <QImage>
-#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <functional>
 
-class QTextEdit;
-class QTextDocument;
+class WritingPage;
 class QTextTable;
 class QSpinBox;
 class QDialog;
@@ -18,11 +16,11 @@ class QFormLayout;
 
 
 class Formatting {
-  QTextEdit *page;
+  WritingPage *page;
   static QSpinBox *number(int low, int high, int value, QString suffix = {});
   static QDialogButtonBox *buttons(QDialog &dialog, QFormLayout *form);
 public:
-  explicit Formatting(QTextEdit *view);
+  explicit Formatting(WritingPage *view);
 
   void changeSelection(std::function<void(QTextCharFormat &)> update);
 

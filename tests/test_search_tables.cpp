@@ -594,6 +594,10 @@ private slots:
     // at the average width before proportional shrinking.
     QCOMPARE(Markdown::fitTableWidths({0, 300}, 150),
              QList<int>({75, 75}));
+    // Paged export can relax the readable floor to one pixel per
+    // column; the relaxed minimum still hits the exact target.
+    QCOMPARE(Markdown::fitTableWidths({30, 30, 30}, 31, 1),
+             QList<int>({11, 10, 10}));
   }
 
 
@@ -1021,7 +1025,7 @@ private slots:
     QVERIFY(narrowAvailable < 2 * wideAvailable);
 
     auto *page =
-        static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+        writingPageOf(editor);
     QVERIFY(page);
     const int pad = qRound(table->format().cellPadding());
     const QPoint boundary(
@@ -1138,7 +1142,7 @@ private slots:
     // Clipboard path: the Guidance payload goes through
     // RichDocument::write, so it carries the originals too.
     {
-      auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+      auto *page = writingPageOf(editor);
       QVERIFY(page);
       QTextCursor all(doc);
       all.select(QTextCursor::Document);
@@ -1185,7 +1189,7 @@ private slots:
     // Loaded through the editor, the table carries the page
     // palette's midtone border brush (not the headless default).
     auto *page =
-        static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+        writingPageOf(editor);
     QVERIFY(page);
     QCOMPARE(table->format().borderBrush().color(),
              page->palette().mid().color());
@@ -1216,7 +1220,7 @@ private slots:
                                "| a | b |\n|---|---|\n| c | d |\n"),
                 QString());
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     QTextDocument *doc = page->document();
     const QString initialText = doc->toPlainText();

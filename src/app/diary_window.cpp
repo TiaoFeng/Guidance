@@ -1,7 +1,6 @@
 #include "diary_window.h"
 #include "assetrefs.h"
 #include "entry_files.h"
-#include "image_utils.h"
 #include "path_utils.h"
 #include "preferences.h"
 #include "stale_lock.h"
@@ -19,6 +18,9 @@ bool Diary::save() {
     // edited callback marks the diary dirty, so the flushed edit
     // is included below instead of being lost.
     text->flushPendingEdits();
+    // Flushing may emit edited() -> changed() and restart the timer;
+    // save() owns the write from here on.
+    timer.stop();
     if (!dirty)
       return true;
     QSignalBlocker block(tree);
@@ -75,6 +77,8 @@ void Diary::remove(Item *item) {
     const bool top = !item->parent();
     auto *parent = top ? tree->invisibleRootItem() : item->parent();
     int index = parent->indexOfChild(item);
+    if (active == item)
+      active = nullptr;
     if (selectedInTree)
       tree->setCurrentItem(nullptr);
     else
@@ -494,106 +498,112 @@ bool Diary::start() {
         return false;
       }
     }
-    if (QFile::exists(store.indexPath())) {
-      QString loadFailure;
-      if (!store.loadIndexFile(tree->invisibleRootItem(),
-                                 store.indexPath(), &loadFailure)) {
-        const QString dir = store.directory();
-        QSet<QString> triedBackups;
-        bool recovered = false;
-        while (!recovered) {
-          const QString backup = store.latestBackup(triedBackups);
-          QMessageBox box(this);
-          box.setIcon(QMessageBox::Critical);
-          box.setWindowTitle("读取失败");
-          box.setText("日记索引损坏或无法读取：\n" + store.indexPath());
-          box.setInformativeText(
-              QStringLiteral(
-                  "原文件不会被删除。可以恢复最近备份，或仅根据 entries/ "
-                  "中的词条文件重建索引（会丢失嵌套层级）。%1")
-                  .arg(loadFailure.isEmpty()
-                           ? QString()
-                           : QStringLiteral("\n具体原因：") + loadFailure));
-          QPushButton *restoreButton = nullptr;
-          if (!backup.isEmpty()) {
-            const QString when = backupTimestampText(backup);
-            restoreButton = box.addButton(
-                when.isEmpty()
-                    ? QStringLiteral("恢复最近备份")
-                    : QStringLiteral("恢复最近备份（%1）").arg(when),
-                QMessageBox::AcceptRole);
-          }
-          auto *rebuildButton =
-              box.addButton("从词条文件重建", QMessageBox::AcceptRole);
-          box.addButton("取消", QMessageBox::RejectRole);
-          box.exec();
-          if (box.clickedButton() == restoreButton && restoreButton) {
-            triedBackups.insert(backup);
-            // Verify the backup read-only first. Only once it loads
-            // may the corrupt index move aside; on failure (or if
-            // the user later cancels) diary.json stays in place so
-            // the next start offers recovery again.
-            QString backupFailure;
-            const auto attempt = recoverThenPreserve(
-                [&] {
-                  return store.loadIndexFile(tree->invisibleRootItem(),
-                                               backup, &backupFailure);
-                },
-                [&] { return preserveCorruptIndex(); });
-            if (attempt.recovered && !attempt.preserved)
-              return false;
-            recovered = attempt.recovered;
-            if (!recovered) {
-              loadFailure = backupFailure;
-              QMessageBox::warning(
-                  this, "恢复备份失败",
-                  QStringLiteral("备份无法恢复：\n%1\n%2被引用的词条文件可能"
-                                 "已不存在。可尝试更早的备份，或从词条文件"
-                                 "重建。")
-                      .arg(backup,
-                           backupFailure.isEmpty()
-                               ? QString()
-                               : QStringLiteral("原因：") + backupFailure +
-                                     QStringLiteral("\n")));
-            } else {
-              // Entries created after this backup are not in its
-              // index: surface how many there are (they are kept,
-              // never deleted) instead of silently ignoring them.
-              const int untracked = store.countUntrackedEntryFiles();
-              if (untracked > 0)
-                QMessageBox::information(
-                    this, "恢复备份",
-                    QStringLiteral("已从备份恢复索引。\n备份之后新建的 %1 "
-                                   "个词条文件未被该备份索引引用，它们不会"
-                                   "被删除；如需恢复它们，可在下次启动时"
-                                   "选择“从词条文件重建”。")
-                        .arg(untracked));
+    {
+      // Loading populates item roles and may create the initial entry;
+      // neither is a user edit and must not dirty the diary/start autosave.
+      // A recovered index still marks itself dirty explicitly below.
+      QSignalBlocker block(tree);
+      if (QFile::exists(store.indexPath())) {
+        QString loadFailure;
+        if (!store.loadIndexFile(tree->invisibleRootItem(),
+                                   store.indexPath(), &loadFailure)) {
+          const QString dir = store.directory();
+          QSet<QString> triedBackups;
+          bool recovered = false;
+          while (!recovered) {
+            const QString backup = store.latestBackup(triedBackups);
+            QMessageBox box(this);
+            box.setIcon(QMessageBox::Critical);
+            box.setWindowTitle("读取失败");
+            box.setText("日记索引损坏或无法读取：\n" + store.indexPath());
+            box.setInformativeText(
+                QStringLiteral(
+                    "原文件不会被删除。可以恢复最近备份，或仅根据 entries/ "
+                    "中的词条文件重建索引（会丢失嵌套层级）。%1")
+                    .arg(loadFailure.isEmpty()
+                             ? QString()
+                             : QStringLiteral("\n具体原因：") + loadFailure));
+            QPushButton *restoreButton = nullptr;
+            if (!backup.isEmpty()) {
+              const QString when = backupTimestampText(backup);
+              restoreButton = box.addButton(
+                  when.isEmpty()
+                      ? QStringLiteral("恢复最近备份")
+                      : QStringLiteral("恢复最近备份（%1）").arg(when),
+                  QMessageBox::AcceptRole);
             }
-          } else if (box.clickedButton() == rebuildButton) {
-            // Same ordering as backup restore: rebuild fully first,
-            // preserve the corrupt index only on success. A failed
-            // rebuild leaves diary.json untouched for the next loop
-            // iteration and the next start.
-            const auto attempt = recoverThenPreserve(
-                [&] {
-                  return store.rebuildFromEntries(
-                      tree->invisibleRootItem());
-                },
-                [&] { return preserveCorruptIndex(); });
-            if (attempt.recovered && !attempt.preserved)
+            auto *rebuildButton =
+                box.addButton("从词条文件重建", QMessageBox::AcceptRole);
+            box.addButton("取消", QMessageBox::RejectRole);
+            box.exec();
+            if (box.clickedButton() == restoreButton && restoreButton) {
+              triedBackups.insert(backup);
+              // Verify the backup read-only first. Only once it loads
+              // may the corrupt index move aside; on failure (or if
+              // the user later cancels) diary.json stays in place so
+              // the next start offers recovery again.
+              QString backupFailure;
+              const auto attempt = recoverThenPreserve(
+                  [&] {
+                    return store.loadIndexFile(tree->invisibleRootItem(),
+                                                 backup, &backupFailure);
+                  },
+                  [&] { return preserveCorruptIndex(); });
+              if (attempt.recovered && !attempt.preserved)
+                return false;
+              recovered = attempt.recovered;
+              if (!recovered) {
+                loadFailure = backupFailure;
+                QMessageBox::warning(
+                    this, "恢复备份失败",
+                    QStringLiteral("备份无法恢复：\n%1\n%2被引用的词条文件可能"
+                                   "已不存在。可尝试更早的备份，或从词条文件"
+                                   "重建。")
+                        .arg(backup,
+                             backupFailure.isEmpty()
+                                 ? QString()
+                                 : QStringLiteral("原因：") + backupFailure +
+                                       QStringLiteral("\n")));
+              } else {
+                // Entries created after this backup are not in its
+                // index: surface how many there are (they are kept,
+                // never deleted) instead of silently ignoring them.
+                const int untracked = store.countUntrackedEntryFiles();
+                if (untracked > 0)
+                  QMessageBox::information(
+                      this, "恢复备份",
+                      QStringLiteral("已从备份恢复索引。\n备份之后新建的 %1 "
+                                     "个词条文件未被该备份索引引用，它们不会"
+                                     "被删除；如需恢复它们，可在下次启动时"
+                                     "选择“从词条文件重建”。")
+                          .arg(untracked));
+              }
+            } else if (box.clickedButton() == rebuildButton) {
+              // Same ordering as backup restore: rebuild fully first,
+              // preserve the corrupt index only on success. A failed
+              // rebuild leaves diary.json untouched for the next loop
+              // iteration and the next start.
+              const auto attempt = recoverThenPreserve(
+                  [&] {
+                    return store.rebuildFromEntries(
+                        tree->invisibleRootItem());
+                  },
+                  [&] { return preserveCorruptIndex(); });
+              if (attempt.recovered && !attempt.preserved)
+                return false;
+              recovered = attempt.recovered;
+              if (!recovered)
+                QMessageBox::warning(this, "重建失败",
+                                     "entries/ 中没有可用的词条文件。");
+            } else {
               return false;
-            recovered = attempt.recovered;
-            if (!recovered)
-              QMessageBox::warning(this, "重建失败",
-                                   "entries/ 中没有可用的词条文件。");
-          } else {
-            return false;
+            }
           }
+          changed();
         }
-        changed();
+      } else {
+        store.createEntry(tree->invisibleRootItem(), "今天");
       }
-    } else {
-      store.createEntry(tree->invisibleRootItem(), "今天");
     }
     tree->sortAbout();
     tree->expandAll();

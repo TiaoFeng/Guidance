@@ -1,15 +1,20 @@
 #pragma once
 #include "formatting.h"
 #include "guidance_highlighter.h"
-#include "office.h"
 #include "writing_page.h"
+#include <QFontInfo>
 #include <QFrame>
 #include <QIcon>
 #include <QKeySequence>
+#include <QList>
+#include <QListWidget>
+#include <QStackedWidget>
 #include <QStringList>
 #include <QTextCursor>
 #include <QTextFormat>
 #include <QTimer>
+#include <QToolBar>
+#include <QToolButton>
 #include <functional>
 #include <qmarkdowntextedit.h>
 
@@ -17,11 +22,12 @@ class QMenuBar;
 class QListWidgetItem;
 class QTextDocument;
 class QAction;
+class Office;
 
 class Editor : public QFrame {
   WritingPage *page = new WritingPage;
   Formatting formatting{page};
-  Office *office = new Office(page, &formatting);
+  Office *office = nullptr;
   QMarkdownTextEdit *source = new GuidanceSourceEdit;
   QStackedWidget *pages = new QStackedWidget;
   QToolBar *tools = new QToolBar;
@@ -150,6 +156,7 @@ public:
   void matchMenuBarStyle();
   void refreshContext();
   explicit Editor();
+  ~Editor() override;
   bool isSourceMode() const;
   void setSourceMode(bool raw);
   // The currently visible editor's document and cursor. Office uses

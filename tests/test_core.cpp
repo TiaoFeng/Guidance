@@ -637,6 +637,31 @@ private slots:
     QCOMPARE(after.readAll(), QByteArrayLiteral("outside-bytes"));
   }
 
+  void storeImageAssetRejectsEncodedImageOverLimit() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    // Incompressible RGB noise of this size encodes to PNG larger than
+    // the asset byte cap, so the writer must reject it before saving:
+    // an asset written here could never be loaded back under the same cap.
+    QImage image(4096, 4096, QImage::Format_RGB32);
+    QVERIFY(!image.isNull());
+    quint32 state = 0x9e3779b9u;
+    for (int y = 0; y < image.height(); ++y) {
+      auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+      for (int x = 0; x < image.width(); ++x) {
+        state = state * 1664525u + 1013904223u;
+        line[x] =
+            qRgb(state >> 24, (state >> 16) & 0xff, (state >> 8) & 0xff);
+      }
+    }
+    QCOMPARE(storeImageAsset(image), QString());
+    QVERIFY(QDir(QDir(dir.path()).filePath("assets"))
+                .entryList(QStringList() << "*.png", QDir::Files)
+                .isEmpty());
+  }
+
 };
 
 QObject *createCoreTests() { return new CoreTests; }

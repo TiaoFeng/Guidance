@@ -516,8 +516,7 @@ private slots:
       editor.resize(900, 600);
       editor.edited = [](const QString &, const QString &) {};
       editor.load(QStringLiteral("start\n"), QString());
-      auto *page = static_cast<WritingPage *>(
-          editor.findChild<QTextEdit *>());
+      auto *page = writingPageOf(editor);
       QVERIFY(page);
       auto *office = editor.officeWidget();
       QVERIFY(office);
@@ -659,8 +658,7 @@ private slots:
     // debounced outline rebuild run: the indent must come out at
     // the level-6 width, not an allocation sized by the raw value.
     {
-      auto *page = static_cast<WritingPage *>(
-          editor.findChild<QTextEdit *>());
+      auto *page = writingPageOf(editor);
       QVERIFY(page);
       QTextCursor cursor(page->document());
       cursor.setPosition(doc->findBlockByNumber(0).position());
@@ -732,7 +730,7 @@ private slots:
     editor.resize(900, 600);
     editor.edited = [](const QString &, const QString &) {};
     editor.load(QStringLiteral("alpha beta\n"), QString());
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = editor.activeDocument();
     QVERIFY(doc);
@@ -798,7 +796,7 @@ private slots:
     editor.resize(900, 600);
     editor.edited = [](const QString &, const QString &) {};
     editor.load(QStringLiteral("alpha beta\n"), QString());
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = editor.activeDocument();
     auto *bar = formatToolbarOf(editor);
@@ -1377,7 +1375,7 @@ private slots:
     QVERIFY(explicitPos >= 0 && headingPos >= 0 && imagePos >= 0);
     QAction *headingAction = findEditorAction(editor, QStringLiteral("标题 1"));
     QVERIFY(headingAction);
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     {
       QTextCursor headingCursor(doc);
@@ -1537,8 +1535,7 @@ private slots:
       QTextCursor all(doc);
       all.select(QTextCursor::Document);
       editor.setActiveCursor(all);
-      auto *page = static_cast<WritingPage *>(
-          editor.findChild<QTextEdit *>());
+      auto *page = writingPageOf(editor);
       QVERIFY(page);
       page->copyRich();
       QCoreApplication::processEvents();
@@ -1593,7 +1590,7 @@ private slots:
     // Pasting HTML while zoomed treats pasted explicit sizes/images as
     // logical, scales them for display, and stores the logical bases
     // in one undo step.
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     {
       QTextCursor endCursor(doc);
@@ -1738,7 +1735,7 @@ private slots:
     QCoreApplication::processEvents();
     auto *doc = richDocumentOf(editor);
     QVERIFY(doc);
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     // Put the cursor and viewport in the middle of the document.
     QTextCursor cursor(doc);
@@ -1920,7 +1917,7 @@ private slots:
     // Clipboard: neither the HTML flavor nor the Guidance payload
     // may carry a derived family.
     auto *page =
-        static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+        writingPageOf(editor);
     QVERIFY(page);
     {
       QTextCursor all(doc);
@@ -3212,7 +3209,7 @@ private slots:
     editor.load(QStringLiteral("1. alpha\n2. beta\n\n- gamma\n\nplain\n"),
                 QString());
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
     auto findText = [doc](const QString &text) {
@@ -3378,7 +3375,7 @@ private slots:
                     QStringLiteral("\n\n- bullet\n\nplain\n"),
                 QString());
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
     auto findText = [doc](const QString &text) {
@@ -3525,7 +3522,7 @@ private slots:
                                "```\n\nafter\n"),
                 QString());
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
     QList<QTextBlock> codeBlocks;
@@ -3707,7 +3704,7 @@ private slots:
     editor.show();
     editor.edited = [](const QString &, const QString &) {};
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
     QFont baseFont = doc->defaultFont();
@@ -3846,7 +3843,7 @@ private slots:
         QStringLiteral("before\n\n![pic|80x40](assets/pic.png)\n\nafter\n"),
         QString());
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
     const int imagePos = imagePositionIn(doc);
@@ -4159,7 +4156,7 @@ private slots:
     editor.show();
     editor.edited = [](const QString &, const QString &) {};
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
 
@@ -4414,7 +4411,7 @@ private slots:
     editor.show();
     editor.edited = [](const QString &, const QString &) {};
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
 
     struct StyleCase {
@@ -4647,7 +4644,7 @@ private slots:
     editor.show();
     editor.edited = [](const QString &, const QString &) {};
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *outline = editor.findChild<QListWidget *>();
     QVERIFY(outline);
@@ -4760,7 +4757,7 @@ private slots:
     QStringList opened;
     editor.linkOpened = [&opened](const QString &url) { opened << url; };
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     const QString url = QStringLiteral("https://example.com/a");
     editor.load(QStringLiteral("before [example](%1) after\n\nsecond\n").arg(url),
@@ -4843,7 +4840,7 @@ private slots:
     editor.show();
     editor.edited = [](const QString &, const QString &) {};
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     editor.load(QStringLiteral("source\n\nplain body text\n"), QString());
     QCoreApplication::processEvents();
@@ -4946,7 +4943,7 @@ private slots:
     editor.edited = [](const QString &, const QString &) {};
     editor.show();
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
     QAction *exit = findEditorAction(editor, QStringLiteral("退出行内代码"));
@@ -5003,7 +5000,7 @@ private slots:
     editor.edited = [](const QString &, const QString &) {};
     editor.show();
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
     QAction *exit = findEditorAction(editor, QStringLiteral("退出行内代码"));
@@ -5078,7 +5075,7 @@ private slots:
     editor.show();
     editor.edited = [](const QString &, const QString &) {};
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     editor.load(QStringLiteral(
                     "# 标题\n\n**粗体** *斜体* ~~删除~~ `inline` "
@@ -5198,7 +5195,7 @@ private slots:
     editor.show();
     editor.edited = [](const QString &, const QString &) {};
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     QTextDocument *doc = page->document();
 
@@ -5306,7 +5303,7 @@ private slots:
 
     QAction *fontOptions = findEditorAction(editor, QStringLiteral("字体和字号"));
     QVERIFY(fontOptions);
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
 
     // Saving a selection without touching the size spin must keep the
@@ -5409,7 +5406,7 @@ private slots:
     QCoreApplication::processEvents();
     editor.load(QStringLiteral("**bold** inherited\n"), QString());
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     QTextDocument *doc = page->document();
     const QTextCursor inherited = doc->find(QStringLiteral("inherited"));
@@ -5480,7 +5477,7 @@ private slots:
     editor.show();
     editor.edited = [](const QString &, const QString &) {};
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
     auto baselineOf = [&](const QTextBlock &block) {

@@ -8,6 +8,15 @@ QString normalizedPathSeparators(QString path);
 // cleaned absolute path. Separators are normalized for prefix compares.
 QString containmentPath(const QString &path);
 
+// Canonical path with separators normalized; empty when the target does
+// not exist. Callers use this when both sides must actually resolve.
+QString canonicalPath(const QString &path);
+
+// True when both paths resolve canonically and `path` is strictly inside
+// `dir` (either may be a user-chosen symlink path; trailing separators on
+// the directory are ignored). Empty/non-resolving paths never match.
+bool pathInsideCanonicalDirectory(const QString &dir, const QString &path);
+
 bool pathInsideDirectory(const QString &dir, const QString &path);
 
 bool isAllowedExternalUrl(const QUrl &url);

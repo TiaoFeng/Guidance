@@ -1,9 +1,11 @@
 #pragma once
-#include "size_limits.h"
-#include "markdown.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QString>
+
+class QTextBlock;
+class QTextDocument;
 
 
 // HTML carries the rich formatting. A trailing comment preserves Qt properties
@@ -33,11 +35,6 @@ bool metadataFiniteDouble(const QJsonValue &value, double &out);
 inline constexpr int kMaxHeadingLevel = 6;
 inline constexpr int kMaxQuoteLevel = 32;
 inline constexpr double kMaxInlinePointSize = 400.0;
-// Alias of the shared stored-image bound in markdown.h, kept so
-// existing qualified references keep working; the pixel-product
-// half of the bound lives in Markdown::storedImageSizeWithinBounds.
-inline constexpr double kMaxImageDimension =
-    Markdown::kMaxStoredImageDimension;
 inline constexpr int kMaxFontNameLength = 256;
 inline constexpr int kMaxFontQueueLength = 128;
 inline constexpr int kMaxCodeLanguageLength = 64;

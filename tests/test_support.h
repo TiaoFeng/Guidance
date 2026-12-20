@@ -8,9 +8,13 @@
 #include "entry_files.h"
 #include "formatting.h"
 #include "image_utils.h"
+#include "json_io.h"
+#include "markdown.h"
 #include "monometrics.h"
+#include "office.h"
 #include "path_utils.h"
 #include "preferences.h"
+#include "size_limits.h"
 #include "stale_lock.h"
 #include "tree.h"
 #include "undohistory.h"
@@ -19,6 +23,7 @@
 #include <QJsonObject>
 #include <QMimeData>
 #include <QTemporaryDir>
+#include <utility>
 #if defined(Q_OS_WIN)
 #define NOMINMAX
 #include <windows.h>
@@ -41,8 +46,11 @@ inline bool writeAssetFile(const QString &dir, const QString &name) {
   QFile file(QDir(QDir(dir).filePath("assets")).filePath(name));
   return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
 }
+inline WritingPage *writingPageOf(Editor &editor) {
+  return static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+}
 inline QTextDocument *richDocumentOf(Editor &editor) {
-  auto *view = editor.findChild<QTextEdit *>();
+  auto *view = writingPageOf(editor);
   return view ? view->document() : nullptr;
 }
 inline QTextDocument *sourceDocumentOf(Editor &editor) {
@@ -98,7 +106,7 @@ inline bool createSymlinkFile(const QString &target, const QString &linkPath,
 // CI and opt-in local runs require symlink coverage: a missing
 // capability becomes a failure instead of a silent QSKIP.
 inline bool requireSymlinkTests() {
-  return qEnvironmentVariableIsSet("GUIDANCE_REQUIRE_SYMLINK_TESTS");
+  return qEnvironmentVariable("GUIDANCE_REQUIRE_SYMLINK_TESTS") == "1";
 }
 
 #define SYMLINK_STRICT_FAIL()                                              \

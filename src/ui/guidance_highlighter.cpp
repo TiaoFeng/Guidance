@@ -1,6 +1,6 @@
 #include "guidance_highlighter.h"
+#include "markdown.h"
 #include "monometrics.h"
-#include "preferences.h"
 #include <QFont>
 #include <QHash>
 #include <QString>

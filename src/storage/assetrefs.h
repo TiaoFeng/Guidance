@@ -1,5 +1,4 @@
 #pragma once
-#include "size_limits.h"
 #include <QSet>
 #include <QStringList>
 

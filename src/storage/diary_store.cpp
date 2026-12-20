@@ -1,14 +1,13 @@
 #include "diary_store.h"
-#include "assetrefs.h"
 #include "entry_files.h"
+#include "json_io.h"
 #include "path_utils.h"
-#include "preferences.h"
+#include "size_limits.h"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
-#include <QRegularExpression>
 
 namespace {
 // The default entry node: a plain tree item (tests and any
@@ -66,20 +65,10 @@ bool DiaryStore::validateEntriesDirectory(QString *error) const {
       return fail(QStringLiteral("词条目录不是目录：\n") + entriesPath);
     if (!info.exists())
       return true;
-    // Canonical containment: the data directory itself may be a
-    // user-chosen symlink, but the entries directory must resolve
-    // to somewhere inside its canonical form.
-    const QString canonicalData =
-        normalizedPathSeparators(QFileInfo(dataDir_).canonicalFilePath());
-    const QString canonicalEntries =
-        normalizedPathSeparators(info.canonicalFilePath());
-    QString dataPrefix = canonicalData;
-    while (dataPrefix.size() > 1 && dataPrefix.endsWith(QChar('/')))
-      dataPrefix.chop(1);
-    if (!dataPrefix.endsWith(QChar('/')))
-      dataPrefix += QChar('/');
-    if (canonicalData.isEmpty() || canonicalEntries.isEmpty() ||
-        !canonicalEntries.startsWith(dataPrefix))
+    // The entries directory must resolve canonically inside the data
+    // directory (the data directory itself may be a user-chosen
+    // symlink, but not entries/).
+    if (!pathInsideCanonicalDirectory(dataDir_, entriesPath))
       return fail(QStringLiteral("词条目录越界，已拒绝访问：\n") + entriesPath);
     return true;
   }
@@ -211,7 +200,7 @@ bool DiaryStore::backupIndex(const QDateTime &now) {
       if (latest.isValid() && now < latest.addSecs(kBackupIntervalSeconds))
         return true;
     }
-    const QString stamp = now.toString("yyyyMMdd-HHmmss-zzz");
+    const QString stamp = now.toString(QLatin1String(kBackupStampFormat));
     // Two saves in the same millisecond must not collide on (or
     // fail because of) an existing backup name.
     const QString dest =
@@ -261,21 +250,19 @@ bool DiaryStore::rebuildFromEntries(Item *parent) {
       if (!doc.isObject())
         continue;
       const auto entry = doc.object();
-      if (!entry["body"].isString() ||
-          (entry.contains("rich") && !entry["rich"].isString()))
+      EntryPayload payload;
+      if (!parseEntryPayload(entry, &payload))
         continue;
-      QString title = entry["title"].toString();
+      QString title = payload.title;
       if (title.isEmpty())
         title = name.left(name.size() - 5);
-      auto *item = createEntry(parent, title, entry["body"].toString());
-      item->setData(0, Rich, entry["rich"].toString());
+      auto *item = createEntry(parent, title, payload.body);
+      item->setData(0, Rich, payload.rich);
       item->setData(0, EntryFile, "entries/" + name);
       item->setData(0, EntryTitle, title);
       loaded.insert(QStringLiteral("entries/") + name);
-      const QJsonObject canonical{{"title", title},
-                                  {"body", entry["body"].toString()},
-                                  {"rich", entry["rich"].toString()}};
-      const QByteArray normalized = normalizedEntryBytes(canonical);
+      const QByteArray normalized = canonicalEntryBytes({title, payload.body,
+                                                        payload.rich});
       if (diskBytes == normalized)
         cache.insert(QStringLiteral("entries/") + name,
                      entryHash(normalized));
@@ -297,10 +284,6 @@ void DiaryStore::clearItems(Item *parent) {
       auto *item = parent->takeChild(0);
       delete item;
     }
-  }
-
-QByteArray DiaryStore::normalizedEntryBytes(const QJsonObject &entry) {
-    return QJsonDocument(entry).toJson();
   }
 
 QByteArray DiaryStore::entryHash(const QByteArray &normalized) {
@@ -361,33 +344,28 @@ QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
     const QString cleanRel = QDir::cleanPath(rel);
     const QString entriesDir = QDir(dataDir_).filePath("entries");
     const QFileInfo targetInfo(absolute);
-    const QString canonicalEntries = normalizedPathSeparators(
-        QFileInfo(entriesDir).canonicalFilePath());
-    const QString canonicalParent = normalizedPathSeparators(
-        QFileInfo(targetInfo.absolutePath()).canonicalFilePath());
+    const QString canonicalEntries = canonicalPath(entriesDir);
+    const QString canonicalParent = canonicalPath(targetInfo.absolutePath());
     const bool parentIsEntries =
         !canonicalEntries.isEmpty() && canonicalParent == canonicalEntries;
-    if (!cleanRel.startsWith(QStringLiteral("entries/")) ||
-        cleanRel.size() <= QStringLiteral("entries/").size() ||
-        cleanRel.mid(QStringLiteral("entries/").size())
-            .contains(QChar('/')) ||
-        !parentIsEntries || targetInfo.isSymLink() ||
+    if (!isValidEntryRelPath(cleanRel) || !parentIsEntries ||
+        targetInfo.isSymLink() ||
         (targetInfo.exists() && !targetInfo.isFile()) ||
         QFileInfo(targetInfo.absolutePath()).isSymLink())
       return fail(QStringLiteral("词条文件路径非法或为符号链接，已拒绝写入：\n") +
                   absolute);
     if (!QDir().mkpath(QFileInfo(absolute).absolutePath()))
       return fail(QStringLiteral("无法创建目录：\n") + absolute);
-    const QJsonObject entry{{"title", title},
-                            {"body", item->data(0, Body).toString()},
-                            {"rich", item->data(0, Rich).toString()}};
+    const EntryPayload payload{title, item->data(0, Body).toString(),
+                               item->data(0, Rich).toString()};
+    const QJsonObject entry = entryPayloadJson(payload);
     // Incremental write: skip entries whose normalized bytes still
     // match the cache (and whose file is still there at that size).
     // The cache is updated only after a successful write, so a
     // failed save never marks unwritten content as saved; entries
     // written before a later failure (or a failed index write)
     // stay cached and are skipped by the retry.
-    const QByteArray normalized = normalizedEntryBytes(entry);
+    const QByteArray normalized = canonicalEntryBytes(payload);
     // Write-side mirror of the load cap in decodeFiles(): refuse
     // here, before anything reaches disk, instead of writing a
     // file the next load would reject as oversized.
@@ -444,13 +422,15 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
           !obj["children"].isArray())
         return fail(QStringLiteral("索引中的词条记录格式非法"));
       const QString rel = QDir::cleanPath(obj["file"].toString());
-      if (rel.isEmpty() || QDir::isAbsolutePath(rel) || rel == ".." ||
-          rel.startsWith("../") || !rel.startsWith(QStringLiteral("entries/")))
+      if (rel.isEmpty() || QDir::isAbsolutePath(rel) ||
+          rel == QStringLiteral("..") ||
+          rel.startsWith(QStringLiteral("../")) ||
+          !rel.startsWith(QStringLiteral("entries/")))
         return fail(QStringLiteral("索引引用了词条目录外的文件：%1").arg(rel));
       // Entry files are a single level under entries/; a nested
       // reference would let a planted entries/sub symlink steer
       // reads outside, so refuse it like any other bad path.
-      if (rel.mid(QStringLiteral("entries/").size()).contains(QChar('/')))
+      if (!isValidEntryRelPath(rel))
         return fail(QStringLiteral("索引引用了嵌套词条文件：%1").arg(rel));
       const QString absolute = QDir(dir).filePath(rel);
       if (!pathInsideDirectory(dir, absolute))
@@ -468,13 +448,13 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
       if (!doc.isObject())
         return fail(QStringLiteral("词条文件 JSON 非法：%1").arg(rel));
       const auto entry = doc.object();
-      if (!entry["body"].isString() ||
-          (entry.contains("rich") && !entry["rich"].isString()))
+      EntryPayload payload;
+      if (!parseEntryPayload(entry, &payload))
         return fail(QStringLiteral("词条文件内容格式非法：%1").arg(rel));
       auto *item = makeEntryWithFactory(factory, parent,
                                         obj["title"].toString());
-      item->setData(0, Body, entry["body"].toString());
-      item->setData(0, Rich, entry["rich"].toString());
+      item->setData(0, Body, payload.body);
+      item->setData(0, Rich, payload.rich);
       item->setData(0, EntryFile, rel);
       item->setData(0, EntryTitle, obj["title"].toString());
       if (tracked)
@@ -484,10 +464,8 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
         // canonical form a save would write, so the first save
         // after an upgrade does not rewrite every entry. The cache
         // is provisional until the whole load succeeds.
-        const QJsonObject canonical{{"title", obj["title"].toString()},
-                                    {"body", entry["body"].toString()},
-                                    {"rich", entry["rich"].toString()}};
-        const QByteArray normalized = normalizedEntryBytes(canonical);
+        const QByteArray normalized = canonicalEntryBytes(
+            {obj["title"].toString(), payload.body, payload.rich});
         if (diskBytes == normalized)
           cache->insert(rel, entryHash(normalized));
       }
