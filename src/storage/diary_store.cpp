@@ -9,31 +9,9 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 
-namespace {
-// The default entry node: a plain tree item (tests and any
-// headless use). The Diary window installs a factory instead so
-// loaded/created entries are its UI Entry subclass.
-Item *makePlainEntry(Item *parent, const QString &title) {
-  auto *item = new Item(parent);
-  item->setText(0, title);
-  return item;
-}
-
-Item *makeEntryWithFactory(const DiaryStore::EntryFactory *factory,
-                           Item *parent, const QString &title) {
-  Item *item = factory && *factory ? (*factory)(parent, title) : nullptr;
-  return item ? item : makePlainEntry(parent, title);
-}
-} // namespace
-
-DiaryStore::DiaryStore(const QString &dir, EntryFactory factory)
+DiaryStore::DiaryStore(const QString &dir)
     : dataDir_(QDir(dir).absolutePath()),
-      indexPath_(QDir(dataDir_).filePath("diary.json")),
-      entryFactory_(std::move(factory)) {}
-
-void DiaryStore::setEntryFactory(EntryFactory factory) {
-  entryFactory_ = std::move(factory);
-}
+      indexPath_(QDir(dataDir_).filePath("diary.json")) {}
 
 const QString &DiaryStore::directory() const { return dataDir_; }
 
@@ -42,13 +20,6 @@ const QString &DiaryStore::indexPath() const { return indexPath_; }
 const QSet<QString> &DiaryStore::trackedEntryFiles() const { return tracked_; }
 
 int DiaryStore::cachedEntryCount() const { return entryHashCache_.size(); }
-
-Item *DiaryStore::createEntry(Item *parent, const QString &title,
-                              const QString &body) const {
-  auto *item = makeEntryWithFactory(&entryFactory_, parent, title);
-  item->setData(0, Body, body);
-  return item;
-}
 
 bool DiaryStore::validateEntriesDirectory(QString *error) const {
     auto fail = [error](const QString &message) {
@@ -73,18 +44,18 @@ bool DiaryStore::validateEntriesDirectory(QString *error) const {
     return true;
   }
 
-bool DiaryStore::loadIndexFile(Item *parent, QString *failure) {
-    return loadIndexFile(parent, indexPath_, failure);
+bool DiaryStore::loadIndexFile(EntryRecord *root, QString *failure) {
+    return loadIndexFile(root, indexPath_, failure);
   }
 
-bool DiaryStore::loadIndexFile(Item *parent, const QString &indexPath,
+bool DiaryStore::loadIndexFile(EntryRecord *root, const QString &indexPath,
                      QString *failure) {
     auto fail = [failure](const QString &reason) {
       if (failure)
         *failure = reason;
       return false;
     };
-    if (!parent)
+    if (!root)
       return fail(QStringLiteral("无词条树"));
     // A symlinked index is never followed, here or in backups:
     // reading it would pull an outside file into the diary, and
@@ -94,7 +65,7 @@ bool DiaryStore::loadIndexFile(Item *parent, const QString &indexPath,
     QString entriesError;
     if (!validateEntriesDirectory(&entriesError))
       return fail(entriesError);
-    clearItems(parent);
+    clearEntries(root);
     QFile file(indexPath);
     if (file.size() > kMaxIndexJsonBytes || !file.open(QIODevice::ReadOnly))
       return fail(QStringLiteral("无法读取索引文件（不存在、过大或不可读）"));
@@ -106,9 +77,9 @@ bool DiaryStore::loadIndexFile(Item *parent, const QString &indexPath,
     QSet<QString> loaded;
     QHash<QString, QByteArray> cache;
     QString decodeFailure;
-    if (!decodeFiles(parent, obj["about"].toArray(), dataDir_, 0, &loaded,
-                     &decodeFailure, &cache, &entryFactory_)) {
-      clearItems(parent);
+    if (!decodeFiles(root, obj["about"].toArray(), dataDir_, 0, &loaded,
+                     &decodeFailure, &cache)) {
+      clearEntries(root);
       qWarning("Failed to load index %s: %s", qPrintable(indexPath),
                qPrintable(decodeFailure));
       return fail(decodeFailure);
@@ -118,7 +89,7 @@ bool DiaryStore::loadIndexFile(Item *parent, const QString &indexPath,
     return true;
   }
 
-bool DiaryStore::save(Item *root, SaveStats *stats,
+bool DiaryStore::save(EntryRecord *root, SaveStats *stats,
             QString *error) {
     if (stats)
       *stats = SaveStats{};
@@ -158,9 +129,9 @@ bool DiaryStore::save(Item *root, SaveStats *stats,
     QSet<QString> used, written;
     bool ok = true;
     QJsonArray about;
-    for (int i = 0; i < root->childCount() && ok; ++i)
-      about.append(saveEntry(root->child(i), used, existingOnDisk, ok, error,
-                             stats, 0, &written));
+    for (int i = 0; i < root->children.size() && ok; ++i)
+      about.append(saveEntry(root->children[i], used, existingOnDisk, ok,
+                             error, stats, 0, &written));
     if (!ok)
       return false;
     const QJsonObject index{{"format", 2}, {"about", about}};
@@ -220,12 +191,12 @@ bool DiaryStore::preserveCorruptIndex(QString *error) {
     return moveCorruptIndexAside(dataDir_, indexPath_, nullptr, error);
   }
 
-bool DiaryStore::rebuildFromEntries(Item *parent) {
-    if (!parent)
+bool DiaryStore::rebuildFromEntries(EntryRecord *root) {
+    if (!root)
       return false;
     if (!validateEntriesDirectory())
       return false;
-    clearItems(parent);
+    clearEntries(root);
     QDir entries(QDir(dataDir_).filePath("entries"));
     const QFileInfoList infos =
         entries.entryInfoList({"*.json"}, QDir::AllEntries, QDir::Name);
@@ -256,16 +227,19 @@ bool DiaryStore::rebuildFromEntries(Item *parent) {
       QString title = payload.title;
       if (title.isEmpty())
         title = name.left(name.size() - 5);
-      auto *item = createEntry(parent, title, payload.body);
-      item->setData(0, Rich, payload.rich);
-      item->setData(0, EntryFile, "entries/" + name);
-      item->setData(0, EntryTitle, title);
-      loaded.insert(QStringLiteral("entries/") + name);
-      const QByteArray normalized = canonicalEntryBytes({title, payload.body,
-                                                        payload.rich});
+      const QString rel = QStringLiteral("entries/") + name;
+      EntryRecord record;
+      record.title = title;
+      record.body = payload.body;
+      record.rich = payload.rich;
+      record.file = rel;
+      record.savedTitle = title;
+      root->children.append(record);
+      loaded.insert(rel);
+      const QByteArray normalized =
+          canonicalEntryBytes({title, payload.body, payload.rich});
       if (diskBytes == normalized)
-        cache.insert(QStringLiteral("entries/") + name,
-                     entryHash(normalized));
+        cache.insert(rel, entryHash(normalized));
       ++created;
     }
     tracked_ = loaded;
@@ -277,13 +251,9 @@ int DiaryStore::countUntrackedEntryFiles() const {
     return ::countUntrackedEntryFiles(dataDir_, tracked_);
   }
 
-void DiaryStore::clearItems(Item *parent) {
-    if (!parent)
-      return;
-    while (parent->childCount()) {
-      auto *item = parent->takeChild(0);
-      delete item;
-    }
+void DiaryStore::clearEntries(EntryRecord *root) {
+    if (root)
+      root->children.clear();
   }
 
 QByteArray DiaryStore::entryHash(const QByteArray &normalized) {
@@ -296,7 +266,7 @@ void DiaryStore::pruneBackups() const {
       QFile::remove(backups.at(i));
   }
 
-QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
+QJsonObject DiaryStore::saveEntry(EntryRecord &entry, QSet<QString> &used,
                         const QSet<QString> &existingOnDisk, bool &ok,
                         QString *error, SaveStats *stats, int depth,
                         QSet<QString> *written) {
@@ -310,9 +280,9 @@ QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
     };
     if (depth > 64)
       return fail(QStringLiteral("词条嵌套层级过深。"));
-    const QString title = item->text(0);
-    const QString storedFile = item->data(0, EntryFile).toString();
-    const QString storedTitle = item->data(0, EntryTitle).toString();
+    const QString title = entry.title;
+    const QString storedFile = entry.file;
+    const QString storedTitle = entry.savedTitle;
     QString rel;
     // storedFile reuse deliberately ignores existingOnDisk: it is
     // this entry's own already-tracked file. Only fresh allocations
@@ -356,9 +326,8 @@ QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
                   absolute);
     if (!QDir().mkpath(QFileInfo(absolute).absolutePath()))
       return fail(QStringLiteral("无法创建目录：\n") + absolute);
-    const EntryPayload payload{title, item->data(0, Body).toString(),
-                               item->data(0, Rich).toString()};
-    const QJsonObject entry = entryPayloadJson(payload);
+    const EntryPayload payload{title, entry.body, entry.rich};
+    const QJsonObject entryJson = entryPayloadJson(payload);
     // Incremental write: skip entries whose normalized bytes still
     // match the cache (and whose file is still there at that size).
     // The cache is updated only after a successful write, so a
@@ -382,7 +351,7 @@ QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
         ++stats->entriesSkipped;
     } else {
       QString writeError;
-      if (!writeJson(absolute, entry, &writeError))
+      if (!writeJson(absolute, entryJson, &writeError))
         return fail(absolute + QStringLiteral("\n") + writeError);
       entryHashCache_.insert(rel, hash);
       if (stats) {
@@ -390,25 +359,24 @@ QJsonObject DiaryStore::saveEntry(Item *item, QSet<QString> &used,
         stats->bytesWritten += normalized.size();
       }
     }
-    item->setData(0, EntryFile, rel);
-    item->setData(0, EntryTitle, title);
+    entry.file = rel;
+    entry.savedTitle = title;
     QJsonArray children;
-    for (int i = 0; i < item->childCount(); ++i) {
-      const auto child = saveEntry(item->child(i), used, existingOnDisk, ok,
-                                   error, stats, depth + 1, written);
+    for (EntryRecord &child : entry.children) {
+      const auto childJson = saveEntry(child, used, existingOnDisk, ok,
+                                       error, stats, depth + 1, written);
       if (!ok)
         return {};
-      children.append(child);
+      children.append(childJson);
     }
     return QJsonObject{{"title", title}, {"file", rel}, {"children", children}};
   }
 
-bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
+bool DiaryStore::decodeFiles(EntryRecord *parent, const QJsonArray &array,
                           const QString &dir, int depth,
                           QSet<QString> *tracked,
                           QString *failure,
-                          QHash<QString, QByteArray> *cache,
-                          const EntryFactory *factory) {
+                          QHash<QString, QByteArray> *cache) {
     auto fail = [failure](const QString &reason) {
       if (failure)
         *failure = reason;
@@ -451,12 +419,14 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
       EntryPayload payload;
       if (!parseEntryPayload(entry, &payload))
         return fail(QStringLiteral("词条文件内容格式非法：%1").arg(rel));
-      auto *item = makeEntryWithFactory(factory, parent,
-                                        obj["title"].toString());
-      item->setData(0, Body, payload.body);
-      item->setData(0, Rich, payload.rich);
-      item->setData(0, EntryFile, rel);
-      item->setData(0, EntryTitle, obj["title"].toString());
+      const QString title = obj["title"].toString();
+      EntryRecord record;
+      record.title = title;
+      record.body = payload.body;
+      record.rich = payload.rich;
+      record.file = rel;
+      record.savedTitle = title;
+      parent->children.append(record);
       if (tracked)
         tracked->insert(rel);
       if (cache) {
@@ -465,12 +435,12 @@ bool DiaryStore::decodeFiles(Item *parent, const QJsonArray &array,
         // after an upgrade does not rewrite every entry. The cache
         // is provisional until the whole load succeeds.
         const QByteArray normalized = canonicalEntryBytes(
-            {obj["title"].toString(), payload.body, payload.rich});
+            {title, payload.body, payload.rich});
         if (diskBytes == normalized)
           cache->insert(rel, entryHash(normalized));
       }
-      if (!decodeFiles(item, obj["children"].toArray(), dir, depth + 1,
-                       tracked, failure, cache, factory))
+      if (!decodeFiles(&parent->children.last(), obj["children"].toArray(),
+                       dir, depth + 1, tracked, failure, cache))
         return false;
     }
     return true;

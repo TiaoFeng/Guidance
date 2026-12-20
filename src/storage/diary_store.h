@@ -1,26 +1,18 @@
 #pragma once
+#include "entry_record.h"
 #include <QDateTime>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSet>
 #include <QString>
-#include <QTreeWidgetItem>
-#include <functional>
 
-using Item = QTreeWidgetItem;
-// Tree item data roles (shared by storage and UI).
-enum { Body = Qt::UserRole, Pinyin, Rich, EntryFile, EntryTitle };
-
-
-// On-disk diary storage, extracted from the Diary window so save,
-// backup, recovery and rebuild can be tested end to end without
-// dialogs. DiaryStore owns the data directory, the index path, the
-// set of entry files this session has loaded or written, and the
-// cache of normalized entry hashes known to match disk; the Diary
-// window keeps only dialogs and UI dispatch. Failures are reported
-// through return values and error strings (for Diary to show),
-// never through message boxes here.
+// On-disk diary storage, independent of UI item types. DiaryStore owns
+// the data directory, the index path, the set of entry files this
+// session has loaded or written, and the cache of normalized entry
+// hashes known to match disk; the Diary window keeps dialogs and UI
+// dispatch. Failures are reported through return values and error strings
+// (for Diary to show), never through message boxes here.
 // The storage format is unchanged by this extraction.
 class DiaryStore {
 public:
@@ -30,39 +22,26 @@ public:
     int entriesSkipped = 0;
   };
 
-  // Node factory for entry items. Storage stays below UI in the
-  // layering (app -> ui -> storage), so it must not construct the
-  // UI's Entry subclass itself: the Diary window installs a
-  // factory that creates Entry nodes, and the default (and the
-  // tests) use plain tree items. The factory must return a new
-  // item parented as requested; a null return falls back to a
-  // plain item.
-  using EntryFactory =
-      std::function<Item *(Item *parent, const QString &title)>;
-
-  explicit DiaryStore(const QString &dir, EntryFactory factory = {});
-
-  void setEntryFactory(EntryFactory factory);
+  explicit DiaryStore(const QString &dir);
 
   const QString &directory() const;
   const QString &indexPath() const;
   const QSet<QString> &trackedEntryFiles() const;
   int cachedEntryCount() const;
 
-  // Create one entry node through the installed factory (plain
-  // item by default) with its Body role preset.
-  Item *createEntry(Item *parent, const QString &title,
-                    const QString &body = {}) const;
+  // Load the index into `root->children`; the root itself is only a
+  // container. On failure the output is cleared and `failure` explains why.
+  bool loadIndexFile(EntryRecord *root, QString *failure = nullptr);
 
-  bool loadIndexFile(Item *parent, QString *failure = nullptr);
-
-  bool loadIndexFile(Item *parent, const QString &indexPath,
+  bool loadIndexFile(EntryRecord *root, const QString &indexPath,
                      QString *failure = nullptr);
 
-  // Save the whole entry tree: back up the existing index first,
-  // write every entry file, then the index, then delete stale
-  // tracked files. Untracked files under entries/ are never touched.
-  bool save(Item *root, SaveStats *stats = nullptr,
+  // Save the whole entry tree: back up the existing index first, write
+  // every entry file, then the index, then delete stale tracked files.
+  // Untracked files under entries/ are never touched. On success (and
+  // for entries written before a later failure) `file`/`savedTitle` on
+  // the records are updated with the allocated path and stored title.
+  bool save(EntryRecord *root, SaveStats *stats = nullptr,
             QString *error = nullptr);
 
   // Copy the current index aside before it is overwritten, at most
@@ -85,14 +64,14 @@ public:
   // abort recovery instead of destroying the original file.
   bool preserveCorruptIndex(QString *error = nullptr);
 
-  bool rebuildFromEntries(Item *parent);
+  // Rebuild a flat entry index from entries/*.json into `root->children`.
+  bool rebuildFromEntries(EntryRecord *root);
 
   int countUntrackedEntryFiles() const;
 
 private:
   QString dataDir_;
   QString indexPath_;
-  EntryFactory entryFactory_;
   // Entry files this session has loaded or written (original case).
   QSet<QString> tracked_;
   // Normalized-content hashes of entry files known to match disk
@@ -102,7 +81,7 @@ private:
   // a fresh load/rebuild.
   QHash<QString, QByteArray> entryHashCache_;
 
-  static void clearItems(Item *parent);
+  static void clearEntries(EntryRecord *root);
 
   // The entries directory must be a real directory: when it
   // exists it may not be a symlink, and its canonical path must
@@ -116,15 +95,14 @@ private:
 
   void pruneBackups() const;
 
-  QJsonObject saveEntry(Item *item, QSet<QString> &used,
+  QJsonObject saveEntry(EntryRecord &entry, QSet<QString> &used,
                         const QSet<QString> &existingOnDisk, bool &ok,
                         QString *error, SaveStats *stats, int depth = 0,
                         QSet<QString> *written = nullptr);
 
-  static bool decodeFiles(Item *parent, const QJsonArray &array,
+  static bool decodeFiles(EntryRecord *parent, const QJsonArray &array,
                           const QString &dir, int depth = 0,
                           QSet<QString> *tracked = nullptr,
                           QString *failure = nullptr,
-                          QHash<QString, QByteArray> *cache = nullptr,
-                          const EntryFactory *factory = nullptr);
+                          QHash<QString, QByteArray> *cache = nullptr);
 };

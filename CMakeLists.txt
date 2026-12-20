@@ -43,8 +43,7 @@ target_link_libraries(guidance_core
     PRIVATE Qt6::GuiPrivate ICU::i18n ICU::uc)
 target_precompile_headers(guidance_core PRIVATE <QtCore> <QtGui>)
 
-# Storage currently models entries as QTreeWidgetItem nodes (Item alias in
-# diary_store.h), so it exposes QtWidgets until that data model is decoupled.
+# Storage owns the UI-independent EntryRecord tree; it depends only on core.
 add_library(guidance_storage STATIC
     src/storage/assetrefs.cpp
     src/storage/diary_store.cpp
@@ -53,7 +52,7 @@ guidance_target_defaults(guidance_storage)
 target_include_directories(guidance_storage PUBLIC
     ${CMAKE_SOURCE_DIR}/src/storage)
 target_link_libraries(guidance_storage PUBLIC
-    guidance_core Qt6::Widgets)
+    guidance_core)
 
 add_library(guidance_ui STATIC
     src/ui/editor.cpp

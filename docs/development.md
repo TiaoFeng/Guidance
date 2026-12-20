@@ -27,7 +27,8 @@ src/
     size_limits.h             # 共享大小上限（JSON/粘贴/Rich 元数据/备份）
     stale_lock.h              # 锁文件过期判定（纯函数）
   storage/
-    diary_store.{h,cpp}       # DiaryStore：索引/词条读写、备份与恢复（Entry 节点经工厂回调创建）
+    entry_record.h            # UI 无关的 EntryRecord 词条记录树
+    diary_store.{h,cpp}       # DiaryStore：基于 EntryRecord 的索引/词条读写、备份与恢复
     assetrefs.{h,cpp}         # 素材引用收集与清理
     json_io.{h,cpp}           # JSON 原子写入（QSaveFile + 权限）
   ui/
@@ -36,7 +37,7 @@ src/
     editor.{h,cpp}            # Editor（模式切换、缩放、序列化去抖、操作接线）
     office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步、分页输出适配
     formatting.{h,cpp}        # Formatting 对话框、格式/颜色操作
-    tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、恢复选择
+    tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、EntryRecord ↔ 树节点适配、恢复选择
     guidance_highlighter.{h,cpp}
                               # 应用侧源码高亮子类（承接 vendored 钩子）
 tests/
@@ -65,8 +66,8 @@ packaging/
 
 构建按层拆成静态库，依赖由 CMake 目标边界强制执行：
 `guidance_core`（仅 `src/core`，PUBLIC `Qt6::Gui`，PRIVATE
-`Qt6::GuiPrivate` 与 ICU）、`guidance_storage`（`src/storage`，当前因
-`Item = QTreeWidgetItem` 仍公开 `Qt6::Widgets`）、`guidance_ui`
+`Qt6::GuiPrivate` 与 ICU）、`guidance_storage`（`src/storage`，只依赖
+`guidance_core`，不依赖 QtWidgets）、`guidance_ui`
 （`src/ui` 与 vendored qmarkdowntextedit，PUBLIC `guidance_storage`/
 `Qt6::Widgets`/`Qt6::PrintSupport`，PRIVATE `Qt6::Svg` 与 ICU）与
 `guidance_app`（`diary_window`，主程序与测试共用）；`Guidance` 只含

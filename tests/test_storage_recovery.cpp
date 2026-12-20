@@ -2,6 +2,17 @@
 #include "diary_window.h"
 #include <QtTest>
 
+namespace {
+EntryRecord makeEntry(const QString &title, const QString &body = {},
+                      const QString &rich = {}) {
+  EntryRecord record;
+  record.title = title;
+  record.body = body;
+  record.rich = rich;
+  return record;
+}
+} // namespace
+
 class StorageRecoveryTests : public QObject {
   Q_OBJECT
 
@@ -244,20 +255,18 @@ private slots:
     QVERIFY(writeEntryFile(dir.path(), "untracked.json",
                            QStringLiteral("keep me")));
     DiaryStore store(dir.path());
-    QTreeWidget tree;
-    auto *root = tree.invisibleRootItem();
-    auto *alpha =
-        store.createEntry(root, QStringLiteral("关于 Alpha"),
-                                QStringLiteral("body-a"));
-    alpha->setData(0, Rich, QStringLiteral("<p>a</p>"));
-    auto *child = store.createEntry(alpha, QStringLiteral("Child"),
-                                          QStringLiteral("body-child"));
-    child->setData(0, Rich, QStringLiteral("<p>child</p>"));
-    auto *beta = store.createEntry(root, QStringLiteral("Beta"),
-                                         QStringLiteral("body-b"));
+    EntryRecord root;
+    root.children.append(makeEntry(QStringLiteral("关于 Alpha"),
+                                   QStringLiteral("body-a"),
+                                   QStringLiteral("<p>a</p>")));
+    root.children[0].children.append(makeEntry(
+        QStringLiteral("Child"), QStringLiteral("body-child"),
+        QStringLiteral("<p>child</p>")));
+    root.children.append(makeEntry(QStringLiteral("Beta"),
+                                   QStringLiteral("body-b")));
     DiaryStore::SaveStats stats;
     QString error;
-    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QVERIFY2(store.save(&root, &stats, &error), qPrintable(error));
     QCOMPARE(stats.entriesWritten, 3);
     QVERIFY(stats.bytesWritten > 0);
     QCOMPARE(store.countUntrackedEntryFiles(), 1);
@@ -274,29 +283,24 @@ private slots:
     QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Alpha.json")));
     QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Child.json")));
 
-    // Round trip through a fresh store and tree.
+    // Round trip through a fresh store and record tree.
     DiaryStore store2(dir.path());
-    QTreeWidget tree2;
-    QVERIFY2(store2.loadIndexFile(tree2.invisibleRootItem(), &error),
-             qPrintable(error));
-    auto *root2 = tree2.invisibleRootItem();
-    QCOMPARE(root2->childCount(), 2);
-    QCOMPARE(root2->child(0)->text(0), QStringLiteral("关于 Alpha"));
-    QCOMPARE(root2->child(0)->data(0, Body).toString(),
-             QStringLiteral("body-a"));
-    QCOMPARE(root2->child(0)->data(0, Rich).toString(),
-             QStringLiteral("<p>a</p>"));
-    QCOMPARE(root2->child(0)->childCount(), 1);
-    QCOMPARE(root2->child(0)->child(0)->data(0, Body).toString(),
+    EntryRecord root2;
+    QVERIFY2(store2.loadIndexFile(&root2, &error), qPrintable(error));
+    QCOMPARE(root2.children.size(), 2);
+    QCOMPARE(root2.children.at(0).title, QStringLiteral("关于 Alpha"));
+    QCOMPARE(root2.children.at(0).body, QStringLiteral("body-a"));
+    QCOMPARE(root2.children.at(0).rich, QStringLiteral("<p>a</p>"));
+    QCOMPARE(root2.children.at(0).children.size(), 1);
+    QCOMPARE(root2.children.at(0).children.at(0).body,
              QStringLiteral("body-child"));
 
     // Renaming writes the new file and deletes the stale tracked
     // one; deleting the child does the same; the untracked file and
     // the untouched entry survive.
-    beta->setText(0, QStringLiteral("Gamma"));
-    auto *taken = alpha->takeChild(0);
-    delete taken;
-    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    root.children[1].title = QStringLiteral("Gamma");
+    root.children[0].children.clear();
+    QVERIFY2(store.save(&root, &stats, &error), qPrintable(error));
     QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Beta.json")));
     QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Child.json")));
     QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Gamma.json")));
@@ -305,11 +309,10 @@ private slots:
     QCOMPARE(store.countUntrackedEntryFiles(), 1);
 
     DiaryStore store3(dir.path());
-    QTreeWidget tree3;
-    QVERIFY2(store3.loadIndexFile(tree3.invisibleRootItem(), &error),
-             qPrintable(error));
-    QCOMPARE(tree3.invisibleRootItem()->childCount(), 2);
-    QCOMPARE(tree3.invisibleRootItem()->child(0)->childCount(), 0);
+    EntryRecord root3;
+    QVERIFY2(store3.loadIndexFile(&root3, &error), qPrintable(error));
+    QCOMPARE(root3.children.size(), 2);
+    QCOMPARE(root3.children.at(0).children.size(), 0);
   }
 
 
@@ -318,14 +321,13 @@ private slots:
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     DiaryStore store(dir.path());
-    QTreeWidget tree;
-    auto *root = tree.invisibleRootItem();
-    store.createEntry(root, QStringLiteral("Alpha"),
-                            QStringLiteral("body-a"));
-    store.createEntry(root, QStringLiteral("Beta"),
-                            QStringLiteral("body-b"));
+    EntryRecord root;
+    root.children.append(makeEntry(QStringLiteral("Alpha"),
+                                   QStringLiteral("body-a")));
+    root.children.append(makeEntry(QStringLiteral("Beta"),
+                                   QStringLiteral("body-b")));
     QString error;
-    QVERIFY2(store.save(root, nullptr, &error), qPrintable(error));
+    QVERIFY2(store.save(&root, nullptr, &error), qPrintable(error));
 
     // Five ancient backups with the same stamp: the plain name is
     // the oldest (not the -1 sibling), so rotation removes it first
@@ -358,9 +360,9 @@ private slots:
       QVERIFY(index.write("not json{") > 0);
     }
     DiaryStore store2(dir.path());
-    QTreeWidget tree2;
+    EntryRecord root2;
     QString failure;
-    QVERIFY(!store2.loadIndexFile(tree2.invisibleRootItem(), &failure));
+    QVERIFY(!store2.loadIndexFile(&root2, &failure));
     QVERIFY(!failure.isEmpty());
     {
       QFile index(store.indexPath());
@@ -375,17 +377,15 @@ private slots:
       QVERIFY(bad.open(QIODevice::WriteOnly | QIODevice::Truncate));
       QVERIFY(bad.write("broken[") > 0);
     }
-    QVERIFY(!store2.loadIndexFile(tree2.invisibleRootItem(), badBackup,
-                                  &failure));
+    QVERIFY(!store2.loadIndexFile(&root2, badBackup, &failure));
     QVERIFY(QFile::exists(store.indexPath()));
 
     // The newest good backup loads; only then may the corrupt index
     // be moved aside, contents intact.
-    QTreeWidget tree3;
-    QVERIFY2(store2.loadIndexFile(tree3.invisibleRootItem(), newest,
-                                  &failure),
+    EntryRecord root3;
+    QVERIFY2(store2.loadIndexFile(&root3, newest, &failure),
              qPrintable(failure));
-    QCOMPARE(tree3.invisibleRootItem()->childCount(), 2);
+    QCOMPARE(root3.children.size(), 2);
     QVERIFY2(store2.preserveCorruptIndex(&error), qPrintable(error));
     QVERIFY(!QFile::exists(store.indexPath()));
     const QStringList corrupt =
@@ -399,9 +399,9 @@ private slots:
 
     // Rebuild flattens the entries that remain on disk.
     DiaryStore store3(dir.path());
-    QTreeWidget tree4;
-    QVERIFY(store3.rebuildFromEntries(tree4.invisibleRootItem()));
-    QCOMPARE(tree4.invisibleRootItem()->childCount(), 2);
+    EntryRecord root4;
+    QVERIFY(store3.rebuildFromEntries(&root4));
+    QCOMPARE(root4.children.size(), 2);
     QCOMPARE(store3.countUntrackedEntryFiles(), 0);
     QVERIFY(!store3.rebuildFromEntries(nullptr));
   }
@@ -412,47 +412,44 @@ private slots:
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     DiaryStore store(dir.path());
-    QTreeWidget tree;
-    auto *root = tree.invisibleRootItem();
-    store.createEntry(root, QStringLiteral("Alpha"),
-                            QStringLiteral("body-a"));
-    auto *beta = store.createEntry(root, QStringLiteral("Beta"),
-                                         QStringLiteral("body-b"));
-    store.createEntry(root, QStringLiteral("Gamma"),
-                            QStringLiteral("body-c"));
+    EntryRecord root;
+    root.children.append(makeEntry(QStringLiteral("Alpha"),
+                                   QStringLiteral("body-a")));
+    root.children.append(makeEntry(QStringLiteral("Beta"),
+                                   QStringLiteral("body-b")));
+    root.children.append(makeEntry(QStringLiteral("Gamma"),
+                                   QStringLiteral("body-c")));
     DiaryStore::SaveStats stats;
     QString error;
-    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QVERIFY2(store.save(&root, &stats, &error), qPrintable(error));
     QCOMPARE(stats.entriesWritten, 3);
     QCOMPARE(stats.entriesSkipped, 0);
     QVERIFY(stats.bytesWritten > 0);
     QCOMPARE(store.cachedEntryCount(), 3);
 
     // Unchanged: nothing rewritten, index still written.
-    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QVERIFY2(store.save(&root, &stats, &error), qPrintable(error));
     QCOMPARE(stats.entriesWritten, 0);
     QCOMPARE(stats.entriesSkipped, 3);
     QCOMPARE(stats.bytesWritten, qint64(0));
 
     // One changed entry: only it is written.
-    beta->setData(0, Body, QStringLiteral("body-b2"));
-    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    root.children[1].body = QStringLiteral("body-b2");
+    QVERIFY2(store.save(&root, &stats, &error), qPrintable(error));
     QCOMPARE(stats.entriesWritten, 1);
     QCOMPARE(stats.entriesSkipped, 2);
 
     // Rename: new file written, old tracked file and its cache entry gone.
-    beta->setText(0, QStringLiteral("Beta2"));
-    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    root.children[1].title = QStringLiteral("Beta2");
+    QVERIFY2(store.save(&root, &stats, &error), qPrintable(error));
     QCOMPARE(stats.entriesWritten, 1);
     QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Beta.json")));
     QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Beta2.json")));
     QCOMPARE(store.cachedEntryCount(), 3);
 
     // Delete Gamma: no writes, stale file and cache entry removed.
-    auto *gamma = root->child(2);
-    root->takeChild(2);
-    delete gamma;
-    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    root.children.removeAt(2);
+    QVERIFY2(store.save(&root, &stats, &error), qPrintable(error));
     QCOMPARE(stats.entriesWritten, 0);
     QCOMPARE(stats.entriesSkipped, 2);
     QVERIFY(!QFile::exists(QDir(dir.path()).filePath("entries/Gamma.json")));
@@ -462,17 +459,14 @@ private slots:
     // bytes, so its first save rewrites nothing; an externally
     // deleted entry file is rewritten despite the cache hit.
     DiaryStore store2(dir.path());
-    QTreeWidget tree2;
-    QVERIFY2(store2.loadIndexFile(tree2.invisibleRootItem(), &error),
-             qPrintable(error));
+    EntryRecord root2;
+    QVERIFY2(store2.loadIndexFile(&root2, &error), qPrintable(error));
     QCOMPARE(store2.cachedEntryCount(), 2);
-    QVERIFY2(store2.save(tree2.invisibleRootItem(), &stats, &error),
-             qPrintable(error));
+    QVERIFY2(store2.save(&root2, &stats, &error), qPrintable(error));
     QCOMPARE(stats.entriesWritten, 0);
     QCOMPARE(stats.entriesSkipped, 2);
     QVERIFY(QFile::remove(QDir(dir.path()).filePath("entries/Alpha.json")));
-    QVERIFY2(store2.save(tree2.invisibleRootItem(), &stats, &error),
-             qPrintable(error));
+    QVERIFY2(store2.save(&root2, &stats, &error), qPrintable(error));
     QCOMPARE(stats.entriesWritten, 1);
     QCOMPARE(stats.entriesSkipped, 1);
     QVERIFY(QFile::exists(QDir(dir.path()).filePath("entries/Alpha.json")));
@@ -480,16 +474,13 @@ private slots:
     // A failed entry write must not pollute the cache: after the
     // blocker (a directory squatting on the target path) is
     // removed, the entry is written, not skipped.
-    auto *delta = store2.createEntry(tree2.invisibleRootItem(),
-                                          QStringLiteral("Delta"),
-                                          QStringLiteral("body-d"));
-    Q_UNUSED(delta);
+    root2.children.append(makeEntry(QStringLiteral("Delta"),
+                                    QStringLiteral("body-d")));
     QVERIFY(QDir(dir.path()).mkpath("entries/Delta.json"));
-    QVERIFY(!store2.save(tree2.invisibleRootItem(), &stats, &error));
+    QVERIFY(!store2.save(&root2, &stats, &error));
     QCOMPARE(store2.cachedEntryCount(), 2);
     QVERIFY(QDir(dir.path()).rmdir(QStringLiteral("entries/Delta.json")));
-    QVERIFY2(store2.save(tree2.invisibleRootItem(), &stats, &error),
-             qPrintable(error));
+    QVERIFY2(store2.save(&root2, &stats, &error), qPrintable(error));
     QCOMPARE(stats.entriesWritten, 1);
     QCOMPARE(store2.cachedEntryCount(), 3);
   }
@@ -584,19 +575,15 @@ private slots:
       QTemporaryDir dir;
       QVERIFY(dir.isValid());
       DiaryStore store(dir.path());
-      QTreeWidget tree;
-      store.createEntry(tree.invisibleRootItem(),
-                              QStringLiteral("Alpha"),
-                              QStringLiteral("body"));
+      EntryRecord root;
+      root.children.append(makeEntry(QStringLiteral("Alpha"),
+                                     QStringLiteral("body")));
       QString error;
-      QVERIFY2(store.save(tree.invisibleRootItem(), nullptr, &error),
-               qPrintable(error));
+      QVERIFY2(store.save(&root, nullptr, &error), qPrintable(error));
       QCOMPARE(countBackups(dir.path()), 0);
-      QVERIFY2(store.save(tree.invisibleRootItem(), nullptr, &error),
-               qPrintable(error));
+      QVERIFY2(store.save(&root, nullptr, &error), qPrintable(error));
       QCOMPARE(countBackups(dir.path()), 1);
-      QVERIFY2(store.save(tree.invisibleRootItem(), nullptr, &error),
-               qPrintable(error));
+      QVERIFY2(store.save(&root, nullptr, &error), qPrintable(error));
       QCOMPARE(countBackups(dir.path()), 1);
     }
   }
@@ -785,16 +772,14 @@ private slots:
     QVERIFY(dir.isValid());
     {
       DiaryStore store(dir.path());
-      QTreeWidget tree;
-      auto *root = tree.invisibleRootItem();
-      auto *item = store.createEntry(root, QStringLiteral("Alpha"),
-                                           QStringLiteral("body-a"));
-      item->setData(0, EntryFile,
-                    QStringLiteral("entries/sub/deep.json"));
-      item->setData(0, EntryTitle, QStringLiteral("Alpha"));
+      EntryRecord root;
+      root.children.append(makeEntry(QStringLiteral("Alpha"),
+                                     QStringLiteral("body-a")));
+      root.children[0].file = QStringLiteral("entries/sub/deep.json");
+      root.children[0].savedTitle = QStringLiteral("Alpha");
       DiaryStore::SaveStats stats;
       QString error;
-      QVERIFY2(!store.save(root, &stats, &error), "nested save must fail");
+      QVERIFY2(!store.save(&root, &stats, &error), "nested save must fail");
       QVERIFY(!error.isEmpty());
       QVERIFY(!QFile::exists(
           QDir(dir.path()).filePath("entries/sub/deep.json")));
@@ -817,9 +802,9 @@ private slots:
                          &writeError),
                qPrintable(writeError));
       DiaryStore fresh(dir.path());
-      QTreeWidget tree;
+      EntryRecord root;
       QString failure;
-      QVERIFY(!fresh.loadIndexFile(tree.invisibleRootItem(), &failure));
+      QVERIFY(!fresh.loadIndexFile(&root, &failure));
       QVERIFY(failure.contains(QStringLiteral("嵌套")));
     }
   }
@@ -833,13 +818,12 @@ private slots:
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     DiaryStore store(dir.path());
-    QTreeWidget tree;
-    auto *root = tree.invisibleRootItem();
-    store.createEntry(root, QStringLiteral("Alpha"),
-                            QStringLiteral("body-a"));
+    EntryRecord root;
+    root.children.append(makeEntry(QStringLiteral("Alpha"),
+                                   QStringLiteral("body-a")));
     DiaryStore::SaveStats stats;
     QString error;
-    QVERIFY2(store.save(root, &stats, &error), qPrintable(error));
+    QVERIFY2(store.save(&root, &stats, &error), qPrintable(error));
     const QString indexPath = store.indexPath();
     const QString entriesDir = QDir(dir.path()).filePath("entries");
     const QString entryFile = QDir(entriesDir).filePath("Alpha.json");
@@ -852,9 +836,9 @@ private slots:
     QVERIFY(QFileInfo(indexPath).isSymLink());
     {
       DiaryStore fresh(dir.path());
-      QTreeWidget freshTree;
+      EntryRecord freshRoot;
       QString failure;
-      QVERIFY(!fresh.loadIndexFile(freshTree.invisibleRootItem(), &failure));
+      QVERIFY(!fresh.loadIndexFile(&freshRoot, &failure));
       QVERIFY(failure.contains(QStringLiteral("符号链接")));
       QVERIFY(!fresh.backupIndex());
     }
@@ -873,9 +857,9 @@ private slots:
     CREATE_SYMLINK_OR_SKIP(outsideEntry, entryFile, false);
     {
       DiaryStore fresh(dir.path());
-      QTreeWidget freshTree;
+      EntryRecord freshRoot;
       QString failure;
-      QVERIFY(!fresh.loadIndexFile(freshTree.invisibleRootItem(), &failure));
+      QVERIFY(!fresh.loadIndexFile(&freshRoot, &failure));
       QVERIFY(failure.contains(QStringLiteral("符号链接")));
     }
     QVERIFY(QFile::remove(entryFile));
@@ -889,15 +873,14 @@ private slots:
     SymlinkCleanup entriesCleanup(entriesDir, true);
     {
       DiaryStore fresh(dir.path());
-      QTreeWidget freshTree;
-      fresh.createEntry(freshTree.invisibleRootItem(),
-                              QStringLiteral("Beta"),
-                              QStringLiteral("body-b"));
-      QVERIFY(!fresh.save(freshTree.invisibleRootItem(), &stats, &error));
+      EntryRecord freshRoot;
+      freshRoot.children.append(makeEntry(QStringLiteral("Beta"),
+                                          QStringLiteral("body-b")));
+      QVERIFY(!fresh.save(&freshRoot, &stats, &error));
       QVERIFY(QDir(outsideDir.path())
                   .entryList(QStringList() << "*.json", QDir::Files)
                   .isEmpty());
-      QVERIFY(!fresh.rebuildFromEntries(freshTree.invisibleRootItem()));
+      QVERIFY(!fresh.rebuildFromEntries(&freshRoot));
     }
     QVERIFY(entriesCleanup.removeNow());
 
@@ -912,11 +895,11 @@ private slots:
                            QDir(entriesDir).filePath("link.json"), false);
     {
       DiaryStore fresh(dir.path());
-      QTreeWidget freshTree;
-      QVERIFY(!fresh.rebuildFromEntries(freshTree.invisibleRootItem()));
+      EntryRecord freshRoot;
+      QVERIFY(!fresh.rebuildFromEntries(&freshRoot));
       QVERIFY(QFile::remove(QDir(entriesDir).filePath("link.json")));
-      QVERIFY(fresh.rebuildFromEntries(freshTree.invisibleRootItem()));
-      QCOMPARE(freshTree.invisibleRootItem()->childCount(), 2);
+      QVERIFY(fresh.rebuildFromEntries(&freshRoot));
+      QCOMPARE(freshRoot.children.size(), 2);
     }
 
     // (e) The data directory itself may be a symlink (user-chosen
@@ -932,20 +915,17 @@ private slots:
     SymlinkCleanup dataLinkCleanup(dataLink, true);
     {
       DiaryStore linked(dataLink);
-      QTreeWidget linkedTree;
-      linked.createEntry(linkedTree.invisibleRootItem(),
-                              QStringLiteral("Linked"),
-                              QStringLiteral("body-linked"));
-      QVERIFY2(linked.save(linkedTree.invisibleRootItem(), &stats, &error),
-               qPrintable(error));
+      EntryRecord linkedRoot;
+      linkedRoot.children.append(makeEntry(QStringLiteral("Linked"),
+                                           QStringLiteral("body-linked")));
+      QVERIFY2(linked.save(&linkedRoot, &stats, &error), qPrintable(error));
       QVERIFY(QFileInfo(QDir(realDir.path())
                             .filePath("entries/Linked.json"))
                   .isFile());
       DiaryStore fresh(realDir.path());
-      QTreeWidget freshTree;
-      QVERIFY2(fresh.loadIndexFile(freshTree.invisibleRootItem(), &error),
-               qPrintable(error));
-      QCOMPARE(freshTree.invisibleRootItem()->childCount(), 1);
+      EntryRecord freshRoot;
+      QVERIFY2(fresh.loadIndexFile(&freshRoot, &error), qPrintable(error));
+      QCOMPARE(freshRoot.children.size(), 1);
     }
     {
       const QString realEntries =
@@ -956,11 +936,10 @@ private slots:
       CREATE_SYMLINK_OR_SKIP(outside2.path(), realEntries, true);
       SymlinkCleanup realEntriesCleanup(realEntries, true);
       DiaryStore linked(dataLink);
-      QTreeWidget blockedTree;
-      linked.createEntry(blockedTree.invisibleRootItem(),
-                              QStringLiteral("Blocked"),
-                              QStringLiteral("body-blocked"));
-      QVERIFY(!linked.save(blockedTree.invisibleRootItem(), &stats, &error));
+      EntryRecord blockedRoot;
+      blockedRoot.children.append(makeEntry(QStringLiteral("Blocked"),
+                                            QStringLiteral("body-blocked")));
+      QVERIFY(!linked.save(&blockedRoot, &stats, &error));
       QVERIFY(QDir(outside2.path())
                   .entryList(QStringList() << "*.json", QDir::Files)
                   .isEmpty());
@@ -978,13 +957,12 @@ private slots:
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     DiaryStore store(dir.path());
-    QTreeWidget tree;
-    auto *root = tree.invisibleRootItem();
-    store.createEntry(
-        root, QStringLiteral("Huge"),
-        QString(12 * 1024 * 1024, QChar(0x01)));
+    EntryRecord root;
+    root.children.append(
+        makeEntry(QStringLiteral("Huge"),
+                  QString(12 * 1024 * 1024, QChar(0x01))));
     QString error;
-    QVERIFY(!store.save(root, nullptr, &error));
+    QVERIFY(!store.save(&root, nullptr, &error));
     QVERIFY2(error.contains(QStringLiteral("上限")), qPrintable(error));
     QVERIFY(!QFile::exists(store.indexPath()));
     QVERIFY(QDir(QDir(dir.path()).filePath("entries"))
@@ -1003,19 +981,14 @@ private slots:
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     DiaryStore store(dir.path());
-    QTreeWidget tree;
-    auto *root = tree.invisibleRootItem();
+    EntryRecord root;
     const QString longTitle(80000, QChar('t'));
-    // Plain items, not Entry: Entry derives a pronunciation key
-    // through ICU for every title, which is exactly the cost
-    // this fixture must avoid at 1000 x 80000 characters.
-    for (int i = 0; i < 1000; ++i) {
-      auto *item = new QTreeWidgetItem(root);
-      item->setText(0, longTitle);
-      item->setData(0, Body, QStringLiteral("body"));
-    }
+    // Records share the long title implicitly; no Pronunciation/ICU
+    // work is involved at this layer.
+    for (int i = 0; i < 1000; ++i)
+      root.children.append(makeEntry(longTitle, QStringLiteral("body")));
     QString error;
-    QVERIFY(!store.save(root, nullptr, &error));
+    QVERIFY(!store.save(&root, nullptr, &error));
     QVERIFY2(error.contains(QStringLiteral("索引")), qPrintable(error));
     QVERIFY2(error.contains(QStringLiteral("上限")), qPrintable(error));
     QVERIFY(!QFile::exists(store.indexPath()));
@@ -1044,59 +1017,70 @@ private slots:
   }
 
 
-  void diaryStoreUsesEntryFactoryForLoadedItems() {
-    // Storage must not construct the UI's Entry type: load and
-    // rebuild create nodes only through the installed factory,
-    // while the default factory yields plain items.
-    class FactoryEntry : public Item {
-    public:
-      FactoryEntry(Item *parent, const QString &title) : Item(parent) {
-        setText(0, title);
-      }
-    };
-
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    DiaryStore store(dir.path());
-    QTreeWidget tree;
+  void entryRecordAdapterRoundTripsTree() {
+    Tree tree;
     auto *root = tree.invisibleRootItem();
-    auto *alpha = store.createEntry(root, QStringLiteral("Alpha"),
-                                    QStringLiteral("body-a"));
-    QVERIFY(dynamic_cast<FactoryEntry *>(alpha) == nullptr);
-    store.createEntry(alpha, QStringLiteral("Child"),
-                      QStringLiteral("body-child"));
-    QString error;
-    QVERIFY2(store.save(root, nullptr, &error), qPrintable(error));
+    auto *alpha = new Entry(root, QStringLiteral("关于 Alpha"));
+    alpha->setData(0, Body, QStringLiteral("body-a"));
+    alpha->setData(0, Rich, QStringLiteral("<p>a</p>"));
+    alpha->setData(0, EntryFile, QStringLiteral("entries/Alpha.json"));
+    alpha->setData(0, EntryTitle, QStringLiteral("关于 Alpha"));
+    auto *child = new Entry(alpha, QStringLiteral("Child"));
+    child->setData(0, Body, QStringLiteral("body-child"));
+    child->setData(0, EntryFile, QStringLiteral("entries/Child.json"));
+    child->setData(0, EntryTitle, QStringLiteral("Child"));
+    auto *beta = new Entry(root, QStringLiteral("Beta"));
+    beta->setData(0, EntryFile, QStringLiteral("entries/Beta.json"));
+    beta->setData(0, EntryTitle, QStringLiteral("Beta"));
 
-    const DiaryStore::EntryFactory factory =
-        [](Item *parent, const QString &title) {
-          return new FactoryEntry(parent, title);
-        };
-    DiaryStore loaded(dir.path(), factory);
-    QTreeWidget loadedTree;
-    QVERIFY2(loaded.loadIndexFile(loadedTree.invisibleRootItem(), &error),
-             qPrintable(error));
-    auto *loadedAlpha = loadedTree.invisibleRootItem()->child(0);
-    QVERIFY(dynamic_cast<FactoryEntry *>(loadedAlpha) != nullptr);
-    QCOMPARE(loadedAlpha->text(0), QStringLiteral("Alpha"));
-    QCOMPARE(loadedAlpha->data(0, Body).toString(),
-             QStringLiteral("body-a"));
-    auto *loadedChild = loadedAlpha->child(0);
-    QVERIFY(dynamic_cast<FactoryEntry *>(loadedChild) != nullptr);
+    const EntryRecord records = collectEntryRecords(root);
+    QCOMPARE(records.children.size(), 2);
+    QCOMPARE(records.children.at(0).title, QStringLiteral("关于 Alpha"));
+    QCOMPARE(records.children.at(0).body, QStringLiteral("body-a"));
+    QCOMPARE(records.children.at(0).rich, QStringLiteral("<p>a</p>"));
+    QCOMPARE(records.children.at(0).file, QStringLiteral("entries/Alpha.json"));
+    QCOMPARE(records.children.at(0).savedTitle, QStringLiteral("关于 Alpha"));
+    QCOMPARE(records.children.at(0).children.size(), 1);
+    QCOMPARE(records.children.at(0).children.at(0).title,
+             QStringLiteral("Child"));
+    QCOMPARE(records.children.at(1).title, QStringLiteral("Beta"));
 
-    // Rebuild goes through the same factory, and a factory
-    // installed after construction (the Diary window's path)
-    // applies to loads and later creations alike.
-    DiaryStore rebuilt(dir.path());
-    rebuilt.setEntryFactory(factory);
-    QTreeWidget rebuiltTree;
-    QVERIFY(rebuilt.rebuildFromEntries(rebuiltTree.invisibleRootItem()));
-    QCOMPARE(rebuiltTree.invisibleRootItem()->childCount(), 2);
-    QVERIFY(dynamic_cast<FactoryEntry *>(
-                rebuiltTree.invisibleRootItem()->child(0)) != nullptr);
-    auto *later = rebuilt.createEntry(rebuiltTree.invisibleRootItem(),
-                                      QStringLiteral("Later"));
-    QVERIFY(dynamic_cast<FactoryEntry *>(later) != nullptr);
+    // Simulate save() assigning a renamed file, then sync back.
+    EntryRecord saved = records;
+    saved.children[0].title = QStringLiteral("Renamed Alpha");
+    saved.children[0].file = QStringLiteral("entries/Renamed.json");
+    saved.children[0].savedTitle = QStringLiteral("Renamed Alpha");
+    syncSavedEntryFields(saved, root);
+    QCOMPARE(alpha->data(0, EntryFile).toString(),
+             QStringLiteral("entries/Renamed.json"));
+    QCOMPARE(alpha->data(0, EntryTitle).toString(),
+             QStringLiteral("Renamed Alpha"));
+
+    // Populate a fresh tree: Entry subclass, roles and children survive.
+    Tree copy;
+    populateTreeFromRecords(saved, copy.invisibleRootItem());
+    QCOMPARE(copy.topLevelItemCount(), 2);
+    auto *copyAlpha = copy.topLevelItem(0);
+    QVERIFY(dynamic_cast<Entry *>(copyAlpha) != nullptr);
+    QCOMPARE(copyAlpha->text(0), QStringLiteral("Renamed Alpha"));
+    QCOMPARE(copyAlpha->data(0, Body).toString(), QStringLiteral("body-a"));
+    QCOMPARE(copyAlpha->data(0, Rich).toString(), QStringLiteral("<p>a</p>"));
+    QCOMPARE(copyAlpha->data(0, EntryFile).toString(),
+             QStringLiteral("entries/Renamed.json"));
+    QCOMPARE(copyAlpha->data(0, EntryTitle).toString(),
+             QStringLiteral("Renamed Alpha"));
+    QVERIFY(!copyAlpha->data(0, Pinyin).toString().isEmpty());
+    QCOMPARE(copyAlpha->childCount(), 1);
+    auto *copyChild = copyAlpha->child(0);
+    QVERIFY(dynamic_cast<Entry *>(copyChild) != nullptr);
+    QCOMPARE(copyChild->text(0), QStringLiteral("Child"));
+    QCOMPARE(copyChild->data(0, Body).toString(), QStringLiteral("body-child"));
+    QCOMPARE(copyChild->data(0, EntryFile).toString(),
+             QStringLiteral("entries/Child.json"));
+
+    // Populating an existing tree replaces its old contents.
+    populateTreeFromRecords(EntryRecord{}, copy.invisibleRootItem());
+    QCOMPARE(copy.topLevelItemCount(), 0);
   }
 
   void startupLoadDoesNotDirtyOrAutoSave() {

@@ -106,14 +106,16 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 │   │   ├── stale_lock.h          # 锁文件过期判定
 │   │   └── undohistory.{h,cpp}   # 撤销栈裁剪与无撤销派生编辑
 │   ├── storage/
+│   │   ├── entry_record.h         # UI 无关的 EntryRecord 词条记录树
 │   │   ├── assetrefs.{h,cpp}     # 素材引用收集与清理
-│   │   └── diary_store.{h,cpp}   # 索引/词条读写、备份与恢复
+│   │   ├── diary_store.{h,cpp}   # 基于 EntryRecord 的索引/词条读写、备份与恢复
+│   │   └── json_io.{h,cpp}       # JSON 原子写入
 │   └── ui/
 │       ├── writing_page.{h,cpp}  # 编辑画布：拖拽、图片/表格、列表与派生状态
 │       ├── editor.{h,cpp}        # 模式切换、缩放与操作接线
 │       ├── office.{h,cpp}        # 菜单/工具栏、搜索、导出与打印适配
 │       ├── formatting.{h,cpp}    # 格式、颜色、图片与表格对话框
-│       ├── tree.{h,cpp}          # 词条树与选择恢复
+│       ├── tree.{h,cpp}          # 词条树、记录适配与选择恢复
 │       └── guidance_highlighter.{h,cpp}  # 应用侧源码高亮
 ├── tests/                        # Qt Test 回归测试（按领域拆分为 8 个套件）
 ├── third_party/qmarkdowntextedit/  # vendored 编辑器与高亮器（补丁见 PATCHES.md）

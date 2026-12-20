@@ -24,8 +24,13 @@ bool Diary::save() {
     if (!dirty)
       return true;
     QSignalBlocker block(tree);
+    EntryRecord root = collectEntryRecords(tree->invisibleRootItem());
     QString error;
-    if (!store.save(tree->invisibleRootItem(), nullptr, &error)) {
+    const bool saved = store.save(&root, nullptr, &error);
+    // Propagate any file/savedTitle assigned before a later failure too:
+    // the old UI items kept those assignments, and a retry relies on them.
+    syncSavedEntryFields(root, tree->invisibleRootItem());
+    if (!saved) {
       QMessageBox::critical(this, "保存失败", error);
       return false;
     }
@@ -46,8 +51,7 @@ void Diary::select(Item *item) {
   }
 
 void Diary::add(Item *parent) {
-    auto *item =
-        store.createEntry(parent ? parent : tree->invisibleRootItem(), "");
+    auto *item = new Entry(parent ? parent : tree->invisibleRootItem(), "");
     if (parent) {
       tree->expandItem(parent);
       tree->scrollToItem(item);
@@ -241,11 +245,6 @@ void Diary::closeEvent(QCloseEvent *event) {
 
 Diary::Diary(const QString &dir)
       : store(dir), lock(dir + "/diary.lock") {
-    // Entry nodes belong to the UI layer; storage creates them
-    // only through this factory (app -> ui -> storage).
-    store.setEntryFactory([](Item *parent, const QString &title) {
-      return new Entry(parent, title);
-    });
     setWindowTitle("Guidance");
     resize(1150, 680);
     setMenuBar(text->takeMenuBar());
@@ -504,9 +503,11 @@ bool Diary::start() {
       // A recovered index still marks itself dirty explicitly below.
       QSignalBlocker block(tree);
       if (QFile::exists(store.indexPath())) {
+        EntryRecord root;
         QString loadFailure;
-        if (!store.loadIndexFile(tree->invisibleRootItem(),
-                                   store.indexPath(), &loadFailure)) {
+        const bool loadedOk =
+            store.loadIndexFile(&root, store.indexPath(), &loadFailure);
+        if (!loadedOk) {
           const QString dir = store.directory();
           QSet<QString> triedBackups;
           bool recovered = false;
@@ -542,15 +543,18 @@ bool Diary::start() {
               // may the corrupt index move aside; on failure (or if
               // the user later cancels) diary.json stays in place so
               // the next start offers recovery again.
+              EntryRecord backupRoot;
               QString backupFailure;
               const auto attempt = recoverThenPreserve(
                   [&] {
-                    return store.loadIndexFile(tree->invisibleRootItem(),
-                                                 backup, &backupFailure);
+                    return store.loadIndexFile(&backupRoot, backup,
+                                               &backupFailure);
                   },
                   [&] { return preserveCorruptIndex(); });
               if (attempt.recovered && !attempt.preserved)
                 return false;
+              if (attempt.recovered)
+                root = backupRoot;
               recovered = attempt.recovered;
               if (!recovered) {
                 loadFailure = backupFailure;
@@ -583,14 +587,14 @@ bool Diary::start() {
               // preserve the corrupt index only on success. A failed
               // rebuild leaves diary.json untouched for the next loop
               // iteration and the next start.
+              EntryRecord rebuiltRoot;
               const auto attempt = recoverThenPreserve(
-                  [&] {
-                    return store.rebuildFromEntries(
-                        tree->invisibleRootItem());
-                  },
+                  [&] { return store.rebuildFromEntries(&rebuiltRoot); },
                   [&] { return preserveCorruptIndex(); });
               if (attempt.recovered && !attempt.preserved)
                 return false;
+              if (attempt.recovered)
+                root = rebuiltRoot;
               recovered = attempt.recovered;
               if (!recovered)
                 QMessageBox::warning(this, "重建失败",
@@ -601,8 +605,9 @@ bool Diary::start() {
           }
           changed();
         }
+        populateTreeFromRecords(root, tree->invisibleRootItem());
       } else {
-        store.createEntry(tree->invisibleRootItem(), "今天");
+        new Entry(tree->invisibleRootItem(), "今天");
       }
     }
     tree->sortAbout();
