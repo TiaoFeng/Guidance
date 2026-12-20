@@ -69,7 +69,7 @@ cmake --build --preset local-dev
 ctest --preset local-dev
 ```
 
-安装了 `just` 时也可用 `just build`、`just test`、`just clean`，Windows 上另有 `just run`（见 `justfile`）；Linux 直接运行 `build/<preset>/Guidance`。仓库自带的 `dev` / `debug` / `package` 预设从环境变量 `QT_ROOT` 读取路径，`local-*` 预设继承它们并注入本机路径。预设不指定生成器，沿用平台默认（Windows 为 Visual Studio 多配置，Linux 为 Unix Makefiles）；可用 `CMAKE_GENERATOR` 环境变量改选 Ninja。`package` 预设开启 `GUIDANCE_DEPLOY_RUNTIME`，把 Qt 运行时部署到可执行文件旁；开发构建不部署，`just run` 会从 CMake 缓存补齐 Qt 的运行时 `PATH`。`guidance_core` 只预编译 `<QtCore>/<QtGui>`，`guidance_ui` 与测试按需补充 Qt 模块头。
+安装了 `just` 时也可用 `just build`、`just test`、`just clean`，Windows 与 Linux/WSL 上另有 `just run`（见 `justfile`）；Linux/WSL 的 `just test` 按 CI 设置 `QT_QPA_PLATFORM=offscreen` 与 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1`。仓库自带的 `dev` / `debug` / `package` 预设从环境变量 `QT_ROOT` 读取路径（Linux/WSL 始终使用这些预设），`local-*` 预设仅在 Windows 继承它们并注入本机路径。预设不指定生成器，沿用平台默认（Windows 为 Visual Studio 多配置，Linux 为 Unix Makefiles）；可用 `CMAKE_GENERATOR` 环境变量改选 Ninja。`package` 预设开启 `GUIDANCE_DEPLOY_RUNTIME`，把 Qt 运行时部署到可执行文件旁；开发构建不部署，`just run` 会从 CMake 缓存补齐 Qt 的运行时 `PATH`。`guidance_core` 只预编译 `<QtCore>/<QtGui>`，`guidance_ui` 与测试按需补充 Qt 模块头。
 
 不使用预设时也可直接指定参数：
 

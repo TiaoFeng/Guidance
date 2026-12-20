@@ -1,4 +1,5 @@
 #include "markdown.h"
+#include "document.h"
 #include <QDir>
 #include <QFontMetricsF>
 #include <QJsonArray>
@@ -29,6 +30,40 @@ bool hasZoomDerivedProperties(const QTextCharFormat &format) {
          format.hasProperty(ZoomMeta::ImageHeight) ||
          format.hasProperty(ZoomMeta::DocumentFactor) ||
          format.property(ZoomMeta::NaturalImage).toBool();
+}
+
+bool hasOutOfRangeHeading(QTextDocument *doc) {
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    const int level = b.blockFormat().headingLevel();
+    if (level < 0 || level > RichDocument::kMaxHeadingLevel)
+      return true;
+  }
+  return false;
+}
+
+// Qt's Markdown writer sizes heading prefixes from the raw block heading
+// level. Metadata parsing rejects out-of-range levels, but a format set
+// programmatically must not be able to make serialization allocate
+// gigabytes, so clamp them on the private clone handed to Qt.
+void clampHeadingLevels(QTextDocument *doc) {
+  struct Change {
+    int position;
+    int level;
+  };
+  QList<Change> changes;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    const int level = b.blockFormat().headingLevel();
+    if (level < 0 || level > RichDocument::kMaxHeadingLevel)
+      changes.append({b.position(),
+                      qBound(0, level, RichDocument::kMaxHeadingLevel)});
+  }
+  for (const auto &change : changes) {
+    auto b = doc->findBlock(change.position);
+    QTextBlockFormat format = b.blockFormat();
+    format.setHeadingLevel(change.level);
+    QTextCursor cursor(b);
+    cursor.setBlockFormat(format);
+  }
 }
 
 } // namespace
@@ -921,7 +956,8 @@ QString write(QTextDocument *doc) {
   }
   QString result;
   if (replacements.isEmpty() && !hasMonoSpacing(doc) &&
-      !hasDerivedFontFamilies(doc) && !ZoomMeta::hasZoomState(doc))
+      !hasDerivedFontFamilies(doc) && !ZoomMeta::hasZoomState(doc) &&
+      !hasOutOfRangeHeading(doc))
     result = doc->toMarkdown();
   else if (replacements.isEmpty()) {
     // Markdown has no letter-spacing syntax, but serialize the
@@ -935,6 +971,7 @@ QString write(QTextDocument *doc) {
     stripDerivedFontFamilies(copy.get());
     restoreImageSizes(copy.get());
     stripZoomState(copy.get());
+    clampHeadingLevels(copy.get());
     result = copy->toMarkdown();
   } else {
     const double sourceFactor = ZoomMeta::factor(doc);
@@ -944,6 +981,7 @@ QString write(QTextDocument *doc) {
     stripDerivedFontFamilies(copy.get());
     restoreImageSizes(copy.get());
     stripZoomState(copy.get());
+    clampHeadingLevels(copy.get());
     QTextCursor c(copy.get());
     QString prefix = QChar(0xe000);
     const auto raw = doc->toRawText();
