@@ -269,12 +269,25 @@ ctest --test-dir build --output-on-failure
   （`1-alpha-20251107-1`）与 `linuxdeploy-plugin-qt`
   （`1-alpha-20250213-1`），设置 `APPIMAGE_EXTRACT_AND_RUN=1` 使其在
   runner 上无需 FUSE 运行；`EXTRA_QT_MODULES=svg;` 与
-  `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于 offscreen 冒烟
-  测试，`AppRun` 超时退出码 124 视为启动成功）。打包前按同一清单把
+  `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于不加载 xcb 的
+  offscreen 冒烟测试，`AppRun` 与生成的 AppImage 均须运行至超时
+  退出码 124）。打包分两阶段调用 `linuxdeploy`：第一阶段只部署
+  可执行文件、Qt 插件与桌面集成，不生成 AppImage；随后删除无用的
+  Qt 翻译 `usr/translations/`、6 个未被包内 ELF 引用的孤儿运行库
+  （`libXau`、`libXdmcp`、`libbrotlicommon`、`libbrotlidec`、
+  `libbz2`、`libpng`）及其 Debian copyright 目录，第二阶段再把裁剪后
+  的 AppDir 打成 AppImage。两次调用都传入 `--exclude-library` 并导出
+  `LINUXDEPLOY_EXCLUDED_LIBRARIES`；但固定版本的
+  `linuxdeploy-plugin-qt` 自带的旧版 liblinuxdeploy 不识别这两个
+  排除项，仍可能复制这些库，因此裁剪步骤会显式删除，并在裁剪后、
+  AppImage 输出后以及解包检查时断言这些路径不存在且剩余 ELF 不再
+  NEEDED 这些库，从而保证 AppImage 与 `tar.gz` 都来自同一个裁剪后的
+  AppDir。打包前按同一清单把
   许可材料复制到 AppDir 的 `usr/share/doc/guidance/licenses/`，并把
   `/usr/share/common-licenses` 放入其 `common-licenses/` 子目录
   （linuxdeploy 为捆绑的系统库附带 Debian copyright，这些文件引用的
-  完整文本由此补齐），因此 AppImage 与 `tar.gz` 都携带完整许可声明。
+  完整文本由此补齐）；脚本还会对 AppDir、AppImage 与 `tar.gz`
+  校验清单文件及 `common-licenses/` 仍然完整存在。
   Qt 6.10 预编译包面向
   Ubuntu 22.04+，`ubuntu-latest` 构建出的包最低 glibc 随 runner 版本
   变化；需要兼容更旧发行版时把 Linux 作业固定到较旧的 runner。
