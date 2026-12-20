@@ -212,7 +212,8 @@ int boundedTableColumnWidth(double raw);
 // rewritten unconditionally. Shrinking keeps every column at or
 // above minimumColumnWidth (which wins when the available width
 // cannot hold even the minimums) and lands exactly on the available
-// width otherwise.
+// width otherwise. minimumColumnWidth is clamped to
+// [1, kMaxTableColumnWidth].
 QList<int> fitTableWidths(QList<int> widths, int availableWidth,
                           int minimumColumnWidth = kMinimumTableColumnWidth);
 // Remove image fragments whose name is not a plain assets/ file.

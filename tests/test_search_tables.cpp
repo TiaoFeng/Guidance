@@ -594,6 +594,10 @@ private slots:
     // at the average width before proportional shrinking.
     QCOMPARE(Markdown::fitTableWidths({0, 300}, 150),
              QList<int>({75, 75}));
+    // Paged export can relax the readable floor to one pixel per
+    // column; the relaxed minimum still hits the exact target.
+    QCOMPARE(Markdown::fitTableWidths({30, 30, 30}, 31, 1),
+             QList<int>({11, 10, 10}));
   }
 
 
