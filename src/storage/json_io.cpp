@@ -22,3 +22,13 @@ bool writeJson(const QString &filePath, const QJsonObject &object,
   }
   return true;
 }
+
+bool readAllWithinLimit(QFile &file, qint64 limit, QByteArray *out) {
+  if (!out || limit < 0)
+    return false;
+  const QByteArray data = file.read(limit + 1);
+  if (file.error() != QFileDevice::NoError || data.size() > limit)
+    return false;
+  *out = data;
+  return true;
+}

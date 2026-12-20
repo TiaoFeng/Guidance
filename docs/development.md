@@ -30,7 +30,7 @@ src/
     entry_record.h            # UI 无关的 EntryRecord 词条记录树
     diary_store.{h,cpp}       # DiaryStore：基于 EntryRecord 的索引/词条读写、备份与恢复
     assetrefs.{h,cpp}         # 素材引用收集与清理
-    json_io.{h,cpp}           # JSON 原子写入（QSaveFile + 权限）
+    json_io.{h,cpp}           # JSON 原子写入（QSaveFile + 权限）与有界读取
   ui/
     writing_page.{h,cpp}      # WritingPage（拖拽、表格/图片移动与缩放、CJK 派生状态、
                               #   列表缩进、图片段落归一化）
@@ -149,7 +149,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 184 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 185 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt/ICU `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -161,7 +161,7 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 184 个槽中 174 通过、10 跳过（另有 QtTest 自动生成的
+当前基线为 185 个槽中 175 通过、10 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux

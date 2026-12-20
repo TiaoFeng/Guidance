@@ -65,7 +65,10 @@ public:
   bool preserveCorruptIndex(QString *error = nullptr);
 
   // Rebuild a flat entry index from entries/*.json into `root->children`.
-  bool rebuildFromEntries(EntryRecord *root);
+  // Unreadable/malformed entry files are skipped and counted in `skipped`
+  // when given; a symlinked entries directory or entry file still fails
+  // the rebuild outright.
+  bool rebuildFromEntries(EntryRecord *root, int *skipped = nullptr);
 
   int countUntrackedEntryFiles() const;
 

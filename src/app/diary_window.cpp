@@ -588,8 +588,9 @@ bool Diary::start() {
               // rebuild leaves diary.json untouched for the next loop
               // iteration and the next start.
               EntryRecord rebuiltRoot;
+              int skipped = 0;
               const auto attempt = recoverThenPreserve(
-                  [&] { return store.rebuildFromEntries(&rebuiltRoot); },
+                  [&] { return store.rebuildFromEntries(&rebuiltRoot, &skipped); },
                   [&] { return preserveCorruptIndex(); });
               if (attempt.recovered && !attempt.preserved)
                 return false;
@@ -597,8 +598,22 @@ bool Diary::start() {
                 root = rebuiltRoot;
               recovered = attempt.recovered;
               if (!recovered)
-                QMessageBox::warning(this, "重建失败",
-                                     "entries/ 中没有可用的词条文件。");
+                QMessageBox::warning(
+                    this, "重建失败",
+                    skipped > 0
+                        ? QStringLiteral(
+                              "entries/ 中没有可用的词条文件（跳过了 %1 "
+                              "个无法读取或格式非法的文件）。")
+                              .arg(skipped)
+                        : QStringLiteral("entries/ 中没有可用的词条文件。"));
+              else if (skipped > 0)
+                QMessageBox::warning(
+                    this, "重建部分完成",
+                    QStringLiteral("已恢复 %1 个词条，但跳过了 %2 "
+                                   "个无法读取或格式非法的文件；跳过的文件仍"
+                                   "保留在 entries/ 中。")
+                        .arg(rebuiltRoot.children.size())
+                        .arg(skipped));
             } else {
               return false;
             }

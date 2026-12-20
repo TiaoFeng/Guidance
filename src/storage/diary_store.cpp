@@ -69,7 +69,10 @@ bool DiaryStore::loadIndexFile(EntryRecord *root, const QString &indexPath,
     QFile file(indexPath);
     if (file.size() > kMaxIndexJsonBytes || !file.open(QIODevice::ReadOnly))
       return fail(QStringLiteral("无法读取索引文件（不存在、过大或不可读）"));
-    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    QByteArray indexBytes;
+    if (!readAllWithinLimit(file, kMaxIndexJsonBytes, &indexBytes))
+      return fail(QStringLiteral("无法读取索引文件（不存在、过大或不可读）"));
+    const QJsonDocument doc = QJsonDocument::fromJson(indexBytes);
     const auto obj = doc.object();
     if (!doc.isObject() || obj["format"].toInt() != 2 ||
         !obj["about"].isArray())
@@ -191,7 +194,9 @@ bool DiaryStore::preserveCorruptIndex(QString *error) {
     return moveCorruptIndexAside(dataDir_, indexPath_, nullptr, error);
   }
 
-bool DiaryStore::rebuildFromEntries(EntryRecord *root) {
+bool DiaryStore::rebuildFromEntries(EntryRecord *root, int *skippedOut) {
+    if (skippedOut)
+      *skippedOut = 0;
     if (!root)
       return false;
     if (!validateEntriesDirectory())
@@ -207,6 +212,7 @@ bool DiaryStore::rebuildFromEntries(EntryRecord *root) {
       if (info.isSymLink())
         return false;
     int created = 0;
+    int skipped = 0;
     QSet<QString> loaded;
     QHash<QString, QByteArray> cache;
     for (const QFileInfo &info : infos) {
@@ -214,16 +220,26 @@ bool DiaryStore::rebuildFromEntries(EntryRecord *root) {
         continue;
       const QString name = info.fileName();
       QFile file(entries.filePath(name));
-      if (file.size() > kMaxEntryJsonBytes || !file.open(QIODevice::ReadOnly))
+      if (file.size() > kMaxEntryJsonBytes || !file.open(QIODevice::ReadOnly)) {
+        ++skipped;
         continue;
-      const QByteArray diskBytes = file.readAll();
+      }
+      QByteArray diskBytes;
+      if (!readAllWithinLimit(file, kMaxEntryJsonBytes, &diskBytes)) {
+        ++skipped;
+        continue;
+      }
       const QJsonDocument doc = QJsonDocument::fromJson(diskBytes);
-      if (!doc.isObject())
+      if (!doc.isObject()) {
+        ++skipped;
         continue;
+      }
       const auto entry = doc.object();
       EntryPayload payload;
-      if (!parseEntryPayload(entry, &payload))
+      if (!parseEntryPayload(entry, &payload)) {
+        ++skipped;
         continue;
+      }
       QString title = payload.title;
       if (title.isEmpty())
         title = name.left(name.size() - 5);
@@ -244,6 +260,8 @@ bool DiaryStore::rebuildFromEntries(EntryRecord *root) {
     }
     tracked_ = loaded;
     entryHashCache_ = cache;
+    if (skippedOut)
+      *skippedOut = skipped;
     return created > 0;
   }
 
@@ -411,7 +429,9 @@ bool DiaryStore::decodeFiles(EntryRecord *parent, const QJsonArray &array,
       QFile file(absolute);
       if (file.size() > kMaxEntryJsonBytes || !file.open(QIODevice::ReadOnly))
         return fail(QStringLiteral("词条文件缺失或无法读取：%1").arg(rel));
-      const QByteArray diskBytes = file.readAll();
+      QByteArray diskBytes;
+      if (!readAllWithinLimit(file, kMaxEntryJsonBytes, &diskBytes))
+        return fail(QStringLiteral("词条文件缺失或无法读取：%1").arg(rel));
       const auto doc = QJsonDocument::fromJson(diskBytes);
       if (!doc.isObject())
         return fail(QStringLiteral("词条文件 JSON 非法：%1").arg(rel));

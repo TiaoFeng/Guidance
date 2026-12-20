@@ -1,6 +1,7 @@
 #include "assetrefs.h"
 #include "document.h"
 #include "entry_files.h"
+#include "json_io.h"
 #include "markdown.h"
 #include "size_limits.h"
 #include <QDir>
@@ -82,8 +83,8 @@ bool collectAssetRefsFromEntryFiles(const QString &dataDir,
     QFile file(info.absoluteFilePath());
     if (!file.open(QIODevice::ReadOnly))
       return false;
-    const QByteArray data = file.readAll();
-    if (file.error() != QFileDevice::NoError)
+    QByteArray data;
+    if (!readAllWithinLimit(file, kMaxEntryJsonBytes, &data))
       return false;
     file.close();
     QJsonParseError parseError;
@@ -152,8 +153,9 @@ bool removeUnreferencedAssets(const QString &dataDir,
           foldedSource.contains(candidate.folded))
         candidate.referenced = true;
   }
+  bool removedAll = true;
   for (const Candidate &candidate : candidates)
-    if (!candidate.referenced)
-      QFile::remove(candidate.path);
-  return true;
+    if (!candidate.referenced && !QFile::remove(candidate.path))
+      removedAll = false;
+  return removedAll;
 }

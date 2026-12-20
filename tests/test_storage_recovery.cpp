@@ -400,10 +400,48 @@ private slots:
     // Rebuild flattens the entries that remain on disk.
     DiaryStore store3(dir.path());
     EntryRecord root4;
-    QVERIFY(store3.rebuildFromEntries(&root4));
+    QVERIFY2(store3.rebuildFromEntries(&root4), qPrintable(error));
     QCOMPARE(root4.children.size(), 2);
     QCOMPARE(store3.countUntrackedEntryFiles(), 0);
     QVERIFY(!store3.rebuildFromEntries(nullptr));
+  }
+
+  void rebuildReportsSkippedInvalidEntriesAndReadsUseBoundedLimit() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath("entries"));
+    QVERIFY(writeEntryFile(dir.path(), QStringLiteral("good.json"),
+                           QStringLiteral("good")));
+    auto writeRaw = [&](const QString &name, const QByteArray &content) {
+      QFile file(QDir(dir.path()).filePath("entries/" + name));
+      return file.open(QIODevice::WriteOnly) &&
+             file.write(content) == content.size();
+    };
+    QVERIFY(writeRaw(QStringLiteral("bad-json.json"),
+                     QByteArrayLiteral("not json{")));
+    QVERIFY(writeRaw(QStringLiteral("bad-shape.json"),
+                     QByteArrayLiteral("[1,2,3]")));
+    QVERIFY(writeRaw(QStringLiteral("bad-body.json"),
+                     QByteArrayLiteral("{\"body\":7}")));
+
+    DiaryStore store(dir.path());
+    EntryRecord root;
+    int skipped = -1;
+    QVERIFY(store.rebuildFromEntries(&root, &skipped));
+    QCOMPARE(root.children.size(), 1);
+    QCOMPARE(root.children.at(0).title, QStringLiteral("t"));
+    QCOMPARE(skipped, 3);
+
+    // The public bounded-read helper rejects content over its limit and
+    // succeeds exactly at the limit, independent of a prior size check.
+    QFile file(QDir(dir.path()).filePath("entries/good.json"));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const qint64 exact = file.size();
+    QByteArray bytes;
+    QVERIFY(readAllWithinLimit(file, exact, &bytes));
+    QCOMPARE(bytes.size(), exact);
+    QVERIFY(file.seek(0));
+    QVERIFY(!readAllWithinLimit(file, exact - 1, &bytes));
   }
 
 
