@@ -1,7 +1,6 @@
 #include "diary_window.h"
 #include "assetrefs.h"
 #include "entry_files.h"
-#include "image_utils.h"
 #include "path_utils.h"
 #include "preferences.h"
 #include "stale_lock.h"

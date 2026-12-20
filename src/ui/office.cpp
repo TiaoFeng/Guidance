@@ -40,6 +40,15 @@ double printableContentWidthDocUnits(const QPrinter &printer) {
                                        printer.resolution());
 }
 
+namespace {
+QString &systemStyleNameStorage() {
+  static QString name;
+  return name;
+}
+} // namespace
+
+QString &systemStyleName() { return systemStyleNameStorage(); }
+
 void applyInterfaceStyle(const QString &key) {
     preferences().setValue("style", key);
     preferences().sync();

@@ -1,4 +1,6 @@
 #include "document.h"
+#include "markdown.h"
+#include "size_limits.h"
 #include <QCryptographicHash>
 #include <QHash>
 #include <QJsonDocument>

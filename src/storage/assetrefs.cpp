@@ -1,8 +1,7 @@
 #include "assetrefs.h"
 #include "document.h"
-#include "entry_files.h"
-#include "path_utils.h"
-#include "preferences.h"
+#include "markdown.h"
+#include "size_limits.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>

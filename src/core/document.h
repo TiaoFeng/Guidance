@@ -1,9 +1,11 @@
 #pragma once
-#include "size_limits.h"
-#include "markdown.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QString>
+
+class QTextBlock;
+class QTextDocument;
 
 
 // HTML carries the rich formatting. A trailing comment preserves Qt properties

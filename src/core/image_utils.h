@@ -1,9 +1,6 @@
 #pragma once
-#include "markdown.h"
-#include "path_utils.h"
-#include "preferences.h"
 #include <QImage>
-#include <QSet>
+#include <QString>
 #include <QTextDocument>
 #include <QUrl>
 #include <memory>

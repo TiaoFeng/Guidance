@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include <QApplication>
 #include <QFile>
+#include <cstdio>
 #include <QMetaMethod>
 #include <QStandardPaths>
 #include <QTest>

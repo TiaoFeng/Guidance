@@ -1,14 +1,14 @@
 #include "diary_store.h"
 #include "assetrefs.h"
 #include "entry_files.h"
+#include "json_io.h"
 #include "path_utils.h"
-#include "preferences.h"
+#include "size_limits.h"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
-#include <QRegularExpression>
 
 namespace {
 // The default entry node: a plain tree item (tests and any

@@ -2035,6 +2035,7 @@ void Editor::matchMenuBarStyle() { office->matchMenuBarStyle(); }
 void Editor::refreshContext() { updateContext(); }
 
 Editor::Editor() {
+    office = new Office(page, &formatting);
     setFrameShape(QFrame::StyledPanel);
     setFrameShadow(QFrame::Sunken);
     QFont codeFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);

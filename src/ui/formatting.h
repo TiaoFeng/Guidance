@@ -1,7 +1,6 @@
 #pragma once
 #include <QColor>
 #include <QImage>
-#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTextCharFormat>

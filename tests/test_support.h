@@ -8,9 +8,13 @@
 #include "entry_files.h"
 #include "formatting.h"
 #include "image_utils.h"
+#include "json_io.h"
+#include "markdown.h"
 #include "monometrics.h"
+#include "office.h"
 #include "path_utils.h"
 #include "preferences.h"
+#include "size_limits.h"
 #include "stale_lock.h"
 #include "tree.h"
 #include "undohistory.h"
@@ -19,6 +23,7 @@
 #include <QJsonObject>
 #include <QMimeData>
 #include <QTemporaryDir>
+#include <utility>
 #if defined(Q_OS_WIN)
 #define NOMINMAX
 #include <windows.h>

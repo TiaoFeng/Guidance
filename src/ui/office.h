@@ -1,22 +1,38 @@
 #pragma once
+#include <QAction>
+#include <QActionGroup>
+#include <QCheckBox>
+#include <QColor>
+#include <QComboBox>
+#include <QFont>
 #include <QHash>
+#include <QIcon>
+#include <QLabel>
 #include <QLineEdit>
+#include <QList>
+#include <QMenu>
+#include <QMenuBar>
+#include <QPageLayout>
+#include <QPrinter>
 #include <QTextCharFormat>
+#include <QTextCursor>
+#include <QToolBar>
 #include <QToolButton>
 #include <QWidget>
-#include <QtPrintSupport>
-#include <QtWidgets>
 #include <functional>
 #include <memory>
 
 class QTextEdit;
 class Formatting;
+class QVBoxLayout;
 
 // Apply the persisted interface style (empty key = the system
 // style recorded in systemStyleName()). UI-layer behavior:
 // defined in office.cpp so core never depends on QApplication
 // or QStyleFactory.
 void applyInterfaceStyle(const QString &key);
+
+QString &systemStyleName();
 
 // Width in QTextDocument logical units available for page content
 // when printing through QTextDocument::print() on an unpaginated

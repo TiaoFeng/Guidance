@@ -4,6 +4,7 @@
 #include "tree.h"
 #include <QLockFile>
 #include <QMainWindow>
+#include <QSplitter>
 #include <QTimer>
 
 class QSplitter;

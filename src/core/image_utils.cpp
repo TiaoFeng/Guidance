@@ -1,4 +1,7 @@
 #include "image_utils.h"
+#include "markdown.h"
+#include "path_utils.h"
+#include "preferences.h"
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QFile>
