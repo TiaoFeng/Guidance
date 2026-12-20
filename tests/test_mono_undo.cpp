@@ -16,14 +16,41 @@ private slots:
     QVERIFY(!MonoMetrics::isWideCodePoint(U'a'));
     QVERIFY(!MonoMetrics::isWideCodePoint(U'1'));
     QVERIFY(!MonoMetrics::isWideCodePoint(0x00E9)); // e-acute, narrow
+    QVERIFY(!MonoMetrics::isWideCodePoint(0x00A1)); // inverted !, narrow
     QVERIFY(MonoMetrics::isWideCodePoint(0x4E2D));  // CJK ideograph
     QVERIFY(MonoMetrics::isWideCodePoint(0x3042));  // hiragana
+    QVERIFY(MonoMetrics::isWideCodePoint(0x3000));  // ideographic space
     QVERIFY(MonoMetrics::isWideCodePoint(0x3002));  // fullwidth full stop
+    QVERIFY(MonoMetrics::isWideCodePoint(0x1100));  // Hangul Jamo (W)
+    QVERIFY(!MonoMetrics::isWideCodePoint(0x1160)); // Hangul Jamo medial (N)
+    QVERIFY(MonoMetrics::isWideCodePoint(0xAC00));  // Hangul syllable
     QVERIFY(MonoMetrics::isWideCodePoint(0xFF21));  // fullwidth A
     QVERIFY(!MonoMetrics::isWideCodePoint(0xFF71)); // halfwidth kana
     QVERIFY(MonoMetrics::isWideCodePoint(0x1F600)); // emoji
+    QVERIFY(MonoMetrics::isWideCodePoint(0x1F004)); // mahjong tile fallback
+    QVERIFY(MonoMetrics::isWideCodePoint(0x1F1E6)); // regional indicator
+    QVERIFY(MonoMetrics::isWideCodePoint(0x20000)); // CJK extension B
+    QVERIFY(!MonoMetrics::isWideCodePoint(0x10FFFF)); // noncharacter
     QVERIFY(!MonoMetrics::isWideCodePoint(0));
     QVERIFY(!MonoMetrics::isWideCodePoint(0xD83D)); // lone surrogate half
+  }
+
+  void monoMetricsCombiningMarksJoinBase() {
+    auto fromCps = [](std::initializer_list<char32_t> cps) {
+      return QString::fromUcs4(cps.begin(), int(cps.size()));
+    };
+    // Spacing combining mark (Mc) and enclosing mark (Me) stay with
+    // their base, matching the general categories Qt classifies.
+    const auto spacing = MonoMetrics::clusters(fromCps({0x0915, 0x093E}));
+    QCOMPARE(spacing.size(), 1);
+    QCOMPARE(spacing.at(0).length, 2);
+    QVERIFY(!spacing.at(0).wide);
+    const auto enclosing = MonoMetrics::clusters(fromCps({U'a', 0x20DD}));
+    QCOMPARE(enclosing.size(), 1);
+    QCOMPARE(enclosing.at(0).length, 2);
+    // Non-mark symbols are separate clusters.
+    const auto symbols = MonoMetrics::clusters(QStringLiteral("a\u00A9"));
+    QCOMPARE(symbols.size(), 2);
   }
 
 
