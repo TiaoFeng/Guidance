@@ -17,7 +17,6 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 find_package(Qt6 6.10.3 REQUIRED COMPONENTS Widgets Svg PrintSupport GuiPrivate)
-find_package(ICU REQUIRED COMPONENTS i18n uc)
 
 # https://github.com/pbek/qmarkdowntextedit @ 1cf4547b33ab3dbb29f4cf76a3a0ecbf3f8e2a98 (MIT)
 # Local changes are documented in third_party/qmarkdowntextedit/PATCHES.md.
@@ -54,7 +53,7 @@ target_include_directories(guidance_core PUBLIC
     ${CMAKE_SOURCE_DIR}/src/core)
 target_link_libraries(guidance_core
     PUBLIC Qt6::Gui
-    PRIVATE Qt6::GuiPrivate ICU::i18n ICU::uc)
+    PRIVATE Qt6::GuiPrivate)
 target_precompile_headers(guidance_core PRIVATE <QtCore> <QtGui>)
 
 # Storage owns the UI-independent EntryRecord tree; it depends only on core.
@@ -87,7 +86,7 @@ target_include_directories(guidance_ui PUBLIC
     ${CMAKE_SOURCE_DIR}/${md})
 target_link_libraries(guidance_ui
     PUBLIC guidance_storage Qt6::Widgets Qt6::PrintSupport
-    PRIVATE Qt6::Svg ICU::i18n ICU::uc)
+    PRIVATE Qt6::Svg)
 target_precompile_headers(guidance_ui PRIVATE
     <QtCore>
     <QtGui>
@@ -146,7 +145,8 @@ if(GUIDANCE_BUILD_TESTS)
         tests/test_mono_undo.cpp
         tests/test_naming.cpp
         tests/test_search_tables.cpp
-        tests/test_storage_recovery.cpp)
+        tests/test_storage_recovery.cpp
+        tests/test_tree_order.cpp)
     guidance_target_defaults(guidance_tests)
     target_precompile_headers(guidance_tests PRIVATE
         <QtCore>
@@ -163,21 +163,11 @@ if(GUIDANCE_BUILD_TESTS)
     add_test(NAME guidance_tests COMMAND guidance_tests)
 
     if(WIN32 AND TARGET Qt6::qmake)
-        # Derive the Qt/ICU runtime locations from imported targets so the
+        # Derive the Qt runtime location from the imported target so the
         # source tree never contains machine-specific paths.
         get_target_property(_guidance_test_qmake Qt6::qmake IMPORTED_LOCATION)
         get_filename_component(_guidance_qt_bin "${_guidance_test_qmake}" DIRECTORY)
         get_filename_component(_guidance_qt_prefix "${_guidance_qt_bin}" DIRECTORY)
-
-        get_target_property(_guidance_icu_uc ICU::uc IMPORTED_LOCATION_RELEASE)
-        if(NOT _guidance_icu_uc)
-            get_target_property(_guidance_icu_uc ICU::uc IMPORTED_LOCATION)
-        endif()
-        if(_guidance_icu_uc)
-            get_filename_component(_guidance_icu_lib_dir "${_guidance_icu_uc}" DIRECTORY)
-            get_filename_component(_guidance_icu_prefix "${_guidance_icu_lib_dir}" DIRECTORY)
-            set(_guidance_icu_bin "${_guidance_icu_prefix}/bin")
-        endif()
 
         set(_guidance_font_dir "C:/Windows/Fonts")
         if(DEFINED ENV{WINDIR})
@@ -186,12 +176,6 @@ if(GUIDANCE_BUILD_TESTS)
 
         set(_guidance_test_env "")
 
-        # ENVIRONMENT_MODIFICATION applies entries in order; prepend ICU first
-        # so Qt stays ahead of it on PATH, matching the CI environment.
-        if(_guidance_icu_bin AND EXISTS "${_guidance_icu_bin}")
-            list(APPEND _guidance_test_env
-                "PATH=path_list_prepend:${_guidance_icu_bin}")
-        endif()
         list(APPEND _guidance_test_env
             "PATH=path_list_prepend:${_guidance_qt_bin}"
             "QT_PLUGIN_PATH=set:${_guidance_qt_prefix}/plugins"

@@ -7,14 +7,14 @@
       "hidden": true,
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
-        "CMAKE_PREFIX_PATH": "$env{QT_ROOT};$env{ICU_ROOT}",
+        "CMAKE_PREFIX_PATH": "$env{QT_ROOT}",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
     },
     {
       "name": "dev",
       "displayName": "Release + tests",
-      "description": "Default development build. QT_ROOT and ICU_ROOT come from the environment or from a local CMakeUserPresets.json (see CMakeUserPresets.json.example).",
+      "description": "Default development build. QT_ROOT comes from the environment or from a local CMakeUserPresets.json (see CMakeUserPresets.json.example).",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",

@@ -1,8 +1,8 @@
 # Convenience wrapper around the CMake presets (optional; plain cmake works too).
 #
 # If a local CMakeUserPresets.json exists (copy CMakeUserPresets.json.example
-# and fill in the Qt/ICU prefixes), the machine-specific local-* presets are
-# used automatically; otherwise the repository presets read QT_ROOT/ICU_ROOT
+# and fill in the Qt prefix), the machine-specific local-* presets are
+# used automatically; otherwise the repository presets read QT_ROOT
 # from the environment.
 
 set shell := ["sh", "-cu"]
@@ -27,7 +27,7 @@ clean:
 
 # just writes this recipe to a local temp .ps1; RemoteSigned permits that local
 # script for this process without weakening the machine-wide execution policy.
-# Build and run Guidance on Windows (resolves Qt/ICU bin directories from the CMake cache).
+# Build and run Guidance on Windows (resolves the Qt bin directory from the CMake cache).
 [windows]
 [script("powershell", "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-Command")]
 run: build
@@ -43,7 +43,7 @@ run: build
         $bin = Join-Path $root 'bin'
         if (Test-Path -LiteralPath $bin -PathType Container) { $binDirs += $bin }
     }
-    if ($binDirs.Count -eq 0) { Write-Error "No Qt/ICU bin directory found in CMAKE_PREFIX_PATH"; exit 1 }
+    if ($binDirs.Count -eq 0) { Write-Error "No Qt bin directory found in CMAKE_PREFIX_PATH"; exit 1 }
     $env:PATH = ($binDirs -join ';') + ';' + $env:PATH
     & $exe.FullName
     exit $LASTEXITCODE

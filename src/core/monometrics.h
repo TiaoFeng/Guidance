@@ -7,8 +7,9 @@ class QTextCharFormat;
 
 // Pure monospace metrics for mixed ASCII/CJK code text. Nothing here
 // depends on editor state: callers pass a font (and text), and the
-// answers are derived from font metrics plus the Unicode tables in
-// ICU (already a build dependency). The editor side (segment 2)
+// answers are derived from font metrics plus the Unicode tables
+// compiled into Qt and the local East Asian Width range table. The
+// editor side (segment 2)
 // applies the resulting letter spacing at runtime only; these
 // functions never write documents.
 //

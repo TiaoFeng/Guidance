@@ -5,9 +5,25 @@
 #include <QTextCharFormat>
 #include <algorithm>
 #include <cmath>
-#include <unicode/uchar.h>
 
 namespace {
+
+#include "eaw_wide_ranges.inc"
+
+bool inWideRange(char32_t cp) {
+  size_t lo = 0;
+  size_t hi = sizeof(kWideRanges) / sizeof(kWideRanges[0]);
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (cp < kWideRanges[mid].first)
+      hi = mid;
+    else if (cp > kWideRanges[mid].last)
+      lo = mid + 1;
+    else
+      return true;
+  }
+  return false;
+}
 
 bool sane(double value) { return std::isfinite(value) && value > 0; }
 
@@ -33,18 +49,18 @@ bool isRegionalIndicator(char32_t cp) {
   return cp >= 0x1F1E6 && cp <= 0x1F1FF;
 }
 
-// Combining marks (Mn/Mc/Me) per ICU, plus the grapheme extenders
-// ICU classifies differently: skin-tone modifiers and tag bytes.
+// Combining marks (Mn/Mc/Me) per Qt's Unicode tables, plus the grapheme
+// extenders that are not general-category marks: skin-tone modifiers
+// and tag bytes.
 bool isExtendCodePoint(char32_t cp) {
   if (cp >= 0x1F3FB && cp <= 0x1F3FF)
     return true;
   if (cp >= 0xE0020 && cp <= 0xE007F)
     return true;
-  const UCharCategory category =
-      UCharCategory(u_getIntPropertyValue(UChar32(cp), UCHAR_GENERAL_CATEGORY));
-  return category == U_NON_SPACING_MARK ||
-         category == U_COMBINING_SPACING_MARK ||
-         category == U_ENCLOSING_MARK;
+  const QChar::Category category = QChar::category(cp);
+  return category == QChar::Mark_NonSpacing ||
+         category == QChar::Mark_SpacingCombining ||
+         category == QChar::Mark_Enclosing;
 }
 
 } // namespace
@@ -56,9 +72,7 @@ bool isWideCodePoint(char32_t cp) {
     return false;
   if (cp >= 0xD800 && cp <= 0xDFFF)
     return false;
-  const UEastAsianWidth width = UEastAsianWidth(
-      u_getIntPropertyValue(UChar32(cp), UCHAR_EAST_ASIAN_WIDTH));
-  if (width == U_EA_WIDE || width == U_EA_FULLWIDTH)
+  if (inWideRange(cp))
     return true;
   // Pictographic blocks whose East Asian Width is still neutral in
   // some Unicode versions; terminals render these two cells wide.
