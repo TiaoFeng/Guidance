@@ -140,8 +140,8 @@ void Diary::layoutDefaultToolbars() {
   }
 
 void Diary::saveLayoutState() {
-    preferences().setValue("toolbars", QMainWindow::saveState());
-    preferences().setValue("columns", split->saveState());
+    preferences().setValue(PreferenceKey::kToolbars, QMainWindow::saveState());
+    preferences().setValue(PreferenceKey::kColumns, split->saveState());
     preferences().sync();
   }
 
@@ -185,7 +185,7 @@ bool Diary::switchDataLocation(const QString &key) {
     const QString target = dataDirForLocationKey(key);
     if (!save())
       return false;
-    preferences().setValue("dataLocation", key);
+    preferences().setValue(PreferenceKey::kDataLocation, key);
     preferences().sync();
     QMessageBox::information(
         this, "数据保存位置",
@@ -227,7 +227,7 @@ void Diary::cleanupUnusedAssets() {
 
 void Diary::closeEvent(QCloseEvent *event) {
     tree->setFocus(); // Commit an in-progress rename before writing.
-    preferences().setValue("window", saveGeometry());
+    preferences().setValue(PreferenceKey::kWindow, saveGeometry());
     saveLayoutState();
     if (!save()) {
       event->ignore();
@@ -280,9 +280,9 @@ Diary::Diary(const QString &dir)
     split->setSizes({180, 160, 810});
     split->setStretchFactor(2, 1);
     split->setChildrenCollapsible(false);
-    restoreGeometry(preferences().value("window").toByteArray());
-    QMainWindow::restoreState(preferences().value("toolbars").toByteArray());
-    split->restoreState(preferences().value("columns").toByteArray());
+    restoreGeometry(preferences().value(PreferenceKey::kWindow).toByteArray());
+    QMainWindow::restoreState(preferences().value(PreferenceKey::kToolbars).toByteArray());
+    split->restoreState(preferences().value(PreferenceKey::kColumns).toByteArray());
     const auto restoredSizes = split->sizes();
     if (restoredSizes.size() == 3 && qAbs(restoredSizes[0] - 225) <= 8 &&
         qAbs(restoredSizes[1] - 200) <= 8) {

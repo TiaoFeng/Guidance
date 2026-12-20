@@ -7,7 +7,7 @@
 #include <QMessageBox>
 
 static QString resolveDataDirectory() {
-  const QString key = preferences().value("dataLocation", "home").toString();
+  const QString key = preferences().value(PreferenceKey::kDataLocation, PreferenceDefault::kDataLocation).toString();
   const QString dir = dataDirForLocationKey(key);
   QDir().mkpath(dir);
   return dir;
@@ -18,7 +18,7 @@ int main(int argc, char **argv) {
   QImageReader::setAllocationLimit(128);
   systemStyleName() = QApplication::style()->objectName();
   app.setApplicationName("Guidance");
-  applyInterfaceStyle(preferences().value("style", "Fusion").toString());
+  applyInterfaceStyle(preferences().value(PreferenceKey::kStyle, PreferenceDefault::kStyle).toString());
   dataDirectory() = resolveDataDirectory();
   const QString dir = dataDirectory();
   if (!QDir().mkpath(dir)) {

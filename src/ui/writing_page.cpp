@@ -486,7 +486,7 @@ void WritingPage::resizeImageTo(const QPoint &pos) {
   const double maxDim = kMaxResizeImageSize;
   const double maxPixels = Markdown::kMaxStoredImagePixels;
   const bool fitEnabled =
-      preferences().value("fitLargeImages", true).toBool();
+      preferences().value(PreferenceKey::kFitLargeImages, PreferenceDefault::kFitLargeImages).toBool();
   const int available = imageAvailableWidth(selected.block());
   double newW = baseW, newH = baseH;
   if (right && bottom) {
@@ -1029,7 +1029,7 @@ void WritingPage::setSideLayout(int maxWidth, int minMargin) {
   }
 
 void WritingPage::setFitLargeImages(bool on) {
-    preferences().setValue("fitLargeImages", on);
+    preferences().setValue(PreferenceKey::kFitLargeImages, on);
     preferences().sync();
     fitLargeImages();
   }
@@ -1040,7 +1040,7 @@ void WritingPage::fitLargeImages() {
     auto *doc = document();
     if (!doc || doc->textWidth() <= 1)
       return;
-    const bool fit = preferences().value("fitLargeImages", true).toBool();
+    const bool fit = preferences().value(PreferenceKey::kFitLargeImages, PreferenceDefault::kFitLargeImages).toBool();
     const double factor = ZoomMeta::factor(doc);
     const bool zoomed = qAbs(factor - 1.0) > 1e-6;
     struct Change {
@@ -1542,7 +1542,7 @@ bool WritingPage::pasteHtml(const QString &html) {
     auto c = textCursor();
     const int startPos = c.hasSelection() ? c.selectionStart() : c.position();
     QString normalized = normalizeClipboardHtml(html);
-    if (preferences().value("copyPastedImages", true).toBool())
+    if (preferences().value(PreferenceKey::kCopyPastedImages, PreferenceDefault::kCopyPastedImages).toBool())
       normalized = localizeEmbeddedImagesInHtml(normalized);
     c.beginEditBlock();
     c.insertHtml(normalized);
@@ -1703,14 +1703,14 @@ void WritingPage::keyPressEvent(QKeyEvent *event) {
     const bool ctrlOnly =
         (event->modifiers() & ~Qt::KeypadModifier) == Qt::ControlModifier;
     if (ctrlOnly && event->key() == Qt::Key_C) {
-      if (preferences().value("copyRichByDefault", true).toBool())
+      if (preferences().value(PreferenceKey::kCopyRichByDefault, PreferenceDefault::kCopyRichByDefault).toBool())
         copyRich();
       else
         copyPlain();
       return;
     }
     if (ctrlOnly && event->key() == Qt::Key_V) {
-      if (preferences().value("pasteRichByDefault", true).toBool())
+      if (preferences().value(PreferenceKey::kPasteRichByDefault, PreferenceDefault::kPasteRichByDefault).toBool())
         pasteRich();
       else
         pastePlain();
@@ -1722,7 +1722,7 @@ void WritingPage::keyPressEvent(QKeyEvent *event) {
         event->ignore();
         return;
       }
-      const bool rich = preferences().value("copyRichByDefault", true).toBool();
+      const bool rich = preferences().value(PreferenceKey::kCopyRichByDefault, PreferenceDefault::kCopyRichByDefault).toBool();
       if (rich)
         copyRich();
       else

@@ -101,6 +101,7 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 │   │   ├── entry_files.h         # 词条命名、分配与恢复辅助
 │   │   ├── monometrics.{h,cpp}   # CJK 纯度量（实现依赖 ICU）
 │   │   ├── path_utils.{h,cpp}    # 路径与 URL 策略
+│   │   ├── preference_keys.h     # 集中定义的偏好键与默认值
 │   │   ├── preferences.{h,cpp}   # 偏好设置与数据目录
 │   │   ├── size_limits.h         # 共享大小上限
 │   │   ├── stale_lock.h          # 锁文件过期判定

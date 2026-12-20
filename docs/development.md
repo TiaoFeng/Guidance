@@ -12,6 +12,7 @@ src/
     main.cpp                  # 参数解析、资源初始化、启动
     diary_window.{h,cpp}      # Diary 主窗口（对话框与 UI 调度）
   core/
+    preference_keys.h         # 集中定义的偏好键与默认值
     preferences.{h,cpp}       # preferences()/dataDirectory()/数据目录策略与偏好存储
     path_utils.{h,cpp}        # 路径规范化、目录包含检查（含 canonical 辅助）、外部 URL 策略
     monometrics.{h,cpp}       # 纯 CJK 度量（声明与实现分离，实现依赖 ICU）

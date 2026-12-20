@@ -31,6 +31,7 @@ add_library(guidance_core STATIC
     src/core/markdown.cpp
     src/core/monometrics.cpp
     src/core/path_utils.cpp
+    src/core/preference_keys.h
     src/core/preferences.cpp
     src/core/undohistory.cpp
     src/core/size_limits.h
