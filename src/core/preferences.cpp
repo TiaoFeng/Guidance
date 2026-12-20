@@ -18,7 +18,7 @@ QString dataDirForLocationKey(const QString &key) {
   if (key == "portable")
     return QDir::current().filePath(".Guidance");
   if (key == "custom") {
-    const QString custom = preferences().value("customDataLocation").toString();
+    const QString custom = preferences().value(PreferenceKey::kCustomDataLocation).toString();
     if (!custom.isEmpty())
       return custom;
   }

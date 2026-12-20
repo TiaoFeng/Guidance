@@ -82,7 +82,7 @@ ctest --test-dir build --output-on-failure
 ./build/Guidance
 ```
 
-开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（184 个测试槽，按领域拆分；测试进程检查 `:/icons`、`:/media` 资源链接成功；完整基线见 `docs/development.md`）。符号链接测试默认在无权限环境中按环境跳过；设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1` 后建链失败直接失败（Windows 可先尝试开发者模式下的非提权建链，CI 的 Windows/Linux 测试步骤均开启严格模式），部分 Unix 权限用例在 Windows 上跳过。
+开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（185 个测试槽，按领域拆分；测试进程检查 `:/icons`、`:/media` 资源链接成功；完整基线见 `docs/development.md`）。符号链接测试默认在无权限环境中按环境跳过；设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1` 后建链失败直接失败（Windows 可先尝试开发者模式下的非提权建链，CI 的 Windows/Linux 测试步骤均开启严格模式），部分 Unix 权限用例在 Windows 上跳过。
 
 GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和测试（`.github/workflows/ci.yml` → `.github/workflows/build.yml`）。向 `origin` 推送 `v*` 标签会触发 `.github/workflows/release.yml`，打包并发布 Windows 便携 ZIP、Linux AppImage 与 tar.gz 到 GitHub Releases；也可在 Actions 页面手动运行 `Release` 且不勾选 `publish`，只下载打包产物做验证。Windows/Linux 的打包逻辑分别在 `packaging/package-windows.ps1` 与 `packaging/package-linux.sh` 中（workflow 只传参调用），Windows 便携 ZIP 在干净暂存目录里重新部署 Qt 并附带 ICU 与 MSVC CRT，不含测试程序与 PDB。
 
@@ -101,25 +101,28 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 │   │   ├── entry_files.h         # 词条命名、分配与恢复辅助
 │   │   ├── monometrics.{h,cpp}   # CJK 纯度量（实现依赖 ICU）
 │   │   ├── path_utils.{h,cpp}    # 路径与 URL 策略
+│   │   ├── preference_keys.h     # 集中定义的偏好键与默认值
 │   │   ├── preferences.{h,cpp}   # 偏好设置与数据目录
 │   │   ├── size_limits.h         # 共享大小上限
 │   │   ├── stale_lock.h          # 锁文件过期判定
 │   │   └── undohistory.{h,cpp}   # 撤销栈裁剪与无撤销派生编辑
 │   ├── storage/
+│   │   ├── entry_record.h         # UI 无关的 EntryRecord 词条记录树
 │   │   ├── assetrefs.{h,cpp}     # 素材引用收集与清理
-│   │   └── diary_store.{h,cpp}   # 索引/词条读写、备份与恢复
+│   │   ├── diary_store.{h,cpp}   # 基于 EntryRecord 的索引/词条读写、备份与恢复
+│   │   └── json_io.{h,cpp}       # JSON 原子写入
 │   └── ui/
 │       ├── writing_page.{h,cpp}  # 编辑画布：拖拽、图片/表格、列表与派生状态
 │       ├── editor.{h,cpp}        # 模式切换、缩放与操作接线
 │       ├── office.{h,cpp}        # 菜单/工具栏、搜索、导出与打印适配
 │       ├── formatting.{h,cpp}    # 格式、颜色、图片与表格对话框
-│       ├── tree.{h,cpp}          # 词条树与选择恢复
+│       ├── tree.{h,cpp}          # 词条树、记录适配与选择恢复
 │       └── guidance_highlighter.{h,cpp}  # 应用侧源码高亮
 ├── tests/                        # Qt Test 回归测试（按领域拆分为 8 个套件）
 ├── third_party/qmarkdowntextedit/  # vendored 编辑器与高亮器（补丁见 PATCHES.md）
 ├── third_party/qt-6.10.3/        # Qt 6.10.3 官方 SBOM（qtbase / qtsvg）
 ├── packaging/                    # Windows ZIP / Linux AppImage、tar.gz 打包脚本、许可清单与桌面集成文件
-├── resources/                    # 工具栏图标与许可文件、Windows 版本资源（应用图标由 packaging/guidance.png 提供 Linux 集成）
+├── resources/                    # 工具栏图标与许可文件、Windows 版本资源模板（应用图标由 packaging/guidance.png 提供 Linux 集成）
 ├── docs/                         # 开发说明与上游分叉说明
 ├── .github/workflows/            # CI、发布与 lint 工作流
 ├── resources.qrc                 # Qt 资源清单

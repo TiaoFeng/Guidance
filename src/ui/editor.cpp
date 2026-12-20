@@ -117,7 +117,7 @@ void Editor::refreshSourceHighlightFormats() {
   }
 
 void Editor::applyCursorOptions() {
-    const bool block = preferences().value("blockCursor", false).toBool();
+    const bool block = preferences().value(PreferenceKey::kBlockCursor, PreferenceDefault::kBlockCursor).toBool();
     int pageWidth = 1, sourceWidth = 1;
     if (block) {
       pageWidth = qMax(
@@ -137,7 +137,7 @@ void Editor::applyCursorBlink(bool on) {
   }
 
 void Editor::setCursorBlink(bool on) {
-    preferences().setValue("cursorBlink", on);
+    preferences().setValue(PreferenceKey::kCursorBlink, on);
     applyCursorBlink(on);
   }
 
@@ -149,7 +149,7 @@ void Editor::trimUndoStacks() {
     if (page->isApplyingDerivedState())
       return;
     const int limit =
-        qBound(1, preferences().value("undoLimit", 50).toInt(), 2000);
+        qBound(1, preferences().value(PreferenceKey::kUndoLimit, PreferenceDefault::kUndoLimit).toInt(), 2000);
     trimUndoHistory(page->document(), limit);
     trimUndoHistory(source->document(), limit);
   }
@@ -157,19 +157,19 @@ void Editor::trimUndoStacks() {
 void Editor::configureUndoLimit() {
     bool ok = false;
     const int current =
-        qBound(1, preferences().value("undoLimit", 50).toInt(), 2000);
+        qBound(1, preferences().value(PreferenceKey::kUndoLimit, PreferenceDefault::kUndoLimit).toInt(), 2000);
     const int value = QInputDialog::getInt(this, "撤销历史次数", "保留的撤销步数：",
                                            current, 1, 2000, 1, &ok);
     if (!ok)
       return;
-    preferences().setValue("undoLimit", value);
+    preferences().setValue(PreferenceKey::kUndoLimit, value);
     preferences().sync();
     trimUndoStacks();
   }
 
 void Editor::applyMarginPreset() {
     const int index =
-        qBound(0, preferences().value("editorMarginPreset", 0).toInt(), 2);
+        qBound(0, preferences().value(PreferenceKey::kEditorMarginPreset, PreferenceDefault::kEditorMarginPreset).toInt(), 2);
     static const int defaultWidths[3] = {0, 860, 680};
     static const int defaultMargins[3] = {16, 30, 40};
     const int width =
@@ -460,7 +460,7 @@ void Editor::zoom(int steps) {
     const double factor = (base + next) / base;
     applyDocumentZoom(factor);
     zoomSteps = next;
-    preferences().setValue("zoom", next);
+    preferences().setValue(PreferenceKey::kZoom, next);
     refreshSourceHighlightFormats();
     applyCursorOptions();
     page->fitLargeImages();
@@ -485,16 +485,16 @@ void Editor::zoom(int steps) {
   }
 
 std::pair<QStringList, QString> Editor::defaultScriptFonts() const {
-    QStringList primary = preferences().value("fontQueue").toStringList();
-    if (primary.isEmpty() && preferences().contains("font"))
-      primary << preferences().value("font").toString();
+    QStringList primary = preferences().value(PreferenceKey::kFontQueue).toStringList();
+    if (primary.isEmpty() && preferences().contains(PreferenceKey::kFont))
+      primary << preferences().value(PreferenceKey::kFont).toString();
     if (primary.isEmpty()) {
       auto *doc = page->document();
       if (doc)
         primary = doc->defaultFont().families();
     }
     const QString english =
-        preferences().value("englishFontOverride").toString();
+        preferences().value(PreferenceKey::kEnglishFontOverride).toString();
     return {primary, english};
   }
 
@@ -665,21 +665,21 @@ void Editor::applyGlobal() {
     // stay at their logical bases and the new zoom is applied once.
     applyDocumentZoom(1.0);
     QFont font = QApplication::font();
-    QStringList queue = preferences().value("fontQueue").toStringList();
-    if (queue.isEmpty() && preferences().contains("font"))
-      queue << preferences().value("font").toString();
+    QStringList queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
+    if (queue.isEmpty() && preferences().contains(PreferenceKey::kFont))
+      queue << preferences().value(PreferenceKey::kFont).toString();
     if (!queue.isEmpty())
       font.setFamilies(queue);
     baseSize =
         qBound(5.0, preferences()
-                        .value("fontSize", QFontInfo(font).pointSizeF())
+                        .value(PreferenceKey::kFontSize, QFontInfo(font).pointSizeF())
                         .toDouble(),
                200.0);
     font.setPointSizeF(baseSize);
     page->document()->setDefaultFont(font);
     applyDefaultScriptFonts();
     refreshDerivedHeadingSizes();
-    zoom(preferences().value("zoom", 0).toInt());
+    zoom(preferences().value(PreferenceKey::kZoom, PreferenceDefault::kZoom).toInt());
   }
 
 void Editor::refreshDerivedHeadingSizes() {
@@ -2102,7 +2102,7 @@ Editor::Editor() {
       office->flashStatus(
           QStringLiteral("粘贴：有 %1 张图片未保存到素材目录，已丢弃%2")
               .arg(count)
-              .arg(preferences().value("copyPastedImages", true).toBool()
+              .arg(preferences().value(PreferenceKey::kCopyPastedImages, PreferenceDefault::kCopyPastedImages).toBool()
                        ? QString()
                        : QStringLiteral("（可在「视图」开启粘贴保存内嵌图"
                                         "片后重试）")));
@@ -2220,7 +2220,7 @@ Editor::Editor() {
       page->applyMonoSpacing();
     };
     office->setMarginPreset = [this](int index) {
-      preferences().setValue("editorMarginPreset", index);
+      preferences().setValue(PreferenceKey::kEditorMarginPreset, index);
       preferences().sync();
       applyMarginPreset();
     };
@@ -2233,7 +2233,7 @@ Editor::Editor() {
     office->pastePlain = [this] { page->pastePlain(); };
     office->cursorBlink = [this](bool on) { setCursorBlink(on); };
     office->blockCursor = [this](bool on) {
-      preferences().setValue("blockCursor", on);
+      preferences().setValue(PreferenceKey::kBlockCursor, on);
       applyCursorOptions();
     };
     office->build(layout, tools, extra, tableTools, codeTools, inlineTools,
@@ -2245,7 +2245,7 @@ Editor::Editor() {
     connect(source, &QPlainTextEdit::selectionChanged, office, &Office::sync);
     connect(source, &QPlainTextEdit::textChanged, office, &Office::sync);
     navPane->setVisible(office->navAction && office->navAction->isChecked());
-    applyCursorBlink(preferences().value("cursorBlink", true).toBool());
+    applyCursorBlink(preferences().value(PreferenceKey::kCursorBlink, PreferenceDefault::kCursorBlink).toBool());
     applyCursorOptions();
     applyMarginPreset();
     connect(page->document(), &QTextDocument::undoCommandAdded, this,

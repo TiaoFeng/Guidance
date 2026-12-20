@@ -1,11 +1,14 @@
 #pragma once
-#include "diary_store.h"
+#include "entry_record.h"
 #include <QStyledItemDelegate>
 #include <QTreeView>
 #include <QTreeWidget>
 #include <QWidget>
 #include <functional>
 
+using Item = QTreeWidgetItem;
+// Tree item data roles used only by the UI layer.
+enum { Body = Qt::UserRole, Pinyin, Rich, EntryFile, EntryTitle };
 
 QString pronunciation(const QString &title);
 
@@ -15,6 +18,15 @@ public:
   void setData(int column, int role, const QVariant &value) override;
   bool operator<(const Item &other) const override;
 };
+
+// Conversion between the UI item tree and the storage entry records.
+// collectEntryRecords() returns a synthetic root whose children are the
+// top-level items; populateTreeFromRecords() clears rootItem and recreates
+// Entry children with their roles; syncSavedEntryFields() copies the
+// file/savedTitle assigned by DiaryStore::save() back into the item roles.
+EntryRecord collectEntryRecords(const Item *rootItem);
+void populateTreeFromRecords(const EntryRecord &root, Item *rootItem);
+void syncSavedEntryFields(const EntryRecord &root, Item *rootItem);
 
 // The last selected entry is recorded by its stable relative file
 // path (entries/...), never by an absolute local path. Records are

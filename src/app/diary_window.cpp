@@ -24,8 +24,13 @@ bool Diary::save() {
     if (!dirty)
       return true;
     QSignalBlocker block(tree);
+    EntryRecord root = collectEntryRecords(tree->invisibleRootItem());
     QString error;
-    if (!store.save(tree->invisibleRootItem(), nullptr, &error)) {
+    const bool saved = store.save(&root, nullptr, &error);
+    // Propagate any file/savedTitle assigned before a later failure too:
+    // the old UI items kept those assignments, and a retry relies on them.
+    syncSavedEntryFields(root, tree->invisibleRootItem());
+    if (!saved) {
       QMessageBox::critical(this, "保存失败", error);
       return false;
     }
@@ -46,8 +51,7 @@ void Diary::select(Item *item) {
   }
 
 void Diary::add(Item *parent) {
-    auto *item =
-        store.createEntry(parent ? parent : tree->invisibleRootItem(), "");
+    auto *item = new Entry(parent ? parent : tree->invisibleRootItem(), "");
     if (parent) {
       tree->expandItem(parent);
       tree->scrollToItem(item);
@@ -136,8 +140,8 @@ void Diary::layoutDefaultToolbars() {
   }
 
 void Diary::saveLayoutState() {
-    preferences().setValue("toolbars", QMainWindow::saveState());
-    preferences().setValue("columns", split->saveState());
+    preferences().setValue(PreferenceKey::kToolbars, QMainWindow::saveState());
+    preferences().setValue(PreferenceKey::kColumns, split->saveState());
     preferences().sync();
   }
 
@@ -181,7 +185,7 @@ bool Diary::switchDataLocation(const QString &key) {
     const QString target = dataDirForLocationKey(key);
     if (!save())
       return false;
-    preferences().setValue("dataLocation", key);
+    preferences().setValue(PreferenceKey::kDataLocation, key);
     preferences().sync();
     QMessageBox::information(
         this, "数据保存位置",
@@ -223,7 +227,7 @@ void Diary::cleanupUnusedAssets() {
 
 void Diary::closeEvent(QCloseEvent *event) {
     tree->setFocus(); // Commit an in-progress rename before writing.
-    preferences().setValue("window", saveGeometry());
+    preferences().setValue(PreferenceKey::kWindow, saveGeometry());
     saveLayoutState();
     if (!save()) {
       event->ignore();
@@ -241,11 +245,6 @@ void Diary::closeEvent(QCloseEvent *event) {
 
 Diary::Diary(const QString &dir)
       : store(dir), lock(dir + "/diary.lock") {
-    // Entry nodes belong to the UI layer; storage creates them
-    // only through this factory (app -> ui -> storage).
-    store.setEntryFactory([](Item *parent, const QString &title) {
-      return new Entry(parent, title);
-    });
     setWindowTitle("Guidance");
     resize(1150, 680);
     setMenuBar(text->takeMenuBar());
@@ -281,9 +280,9 @@ Diary::Diary(const QString &dir)
     split->setSizes({180, 160, 810});
     split->setStretchFactor(2, 1);
     split->setChildrenCollapsible(false);
-    restoreGeometry(preferences().value("window").toByteArray());
-    QMainWindow::restoreState(preferences().value("toolbars").toByteArray());
-    split->restoreState(preferences().value("columns").toByteArray());
+    restoreGeometry(preferences().value(PreferenceKey::kWindow).toByteArray());
+    QMainWindow::restoreState(preferences().value(PreferenceKey::kToolbars).toByteArray());
+    split->restoreState(preferences().value(PreferenceKey::kColumns).toByteArray());
     const auto restoredSizes = split->sizes();
     if (restoredSizes.size() == 3 && qAbs(restoredSizes[0] - 225) <= 8 &&
         qAbs(restoredSizes[1] - 200) <= 8) {
@@ -504,9 +503,11 @@ bool Diary::start() {
       // A recovered index still marks itself dirty explicitly below.
       QSignalBlocker block(tree);
       if (QFile::exists(store.indexPath())) {
+        EntryRecord root;
         QString loadFailure;
-        if (!store.loadIndexFile(tree->invisibleRootItem(),
-                                   store.indexPath(), &loadFailure)) {
+        const bool loadedOk =
+            store.loadIndexFile(&root, store.indexPath(), &loadFailure);
+        if (!loadedOk) {
           const QString dir = store.directory();
           QSet<QString> triedBackups;
           bool recovered = false;
@@ -542,15 +543,18 @@ bool Diary::start() {
               // may the corrupt index move aside; on failure (or if
               // the user later cancels) diary.json stays in place so
               // the next start offers recovery again.
+              EntryRecord backupRoot;
               QString backupFailure;
               const auto attempt = recoverThenPreserve(
                   [&] {
-                    return store.loadIndexFile(tree->invisibleRootItem(),
-                                                 backup, &backupFailure);
+                    return store.loadIndexFile(&backupRoot, backup,
+                                               &backupFailure);
                   },
                   [&] { return preserveCorruptIndex(); });
               if (attempt.recovered && !attempt.preserved)
                 return false;
+              if (attempt.recovered)
+                root = backupRoot;
               recovered = attempt.recovered;
               if (!recovered) {
                 loadFailure = backupFailure;
@@ -583,26 +587,42 @@ bool Diary::start() {
               // preserve the corrupt index only on success. A failed
               // rebuild leaves diary.json untouched for the next loop
               // iteration and the next start.
+              EntryRecord rebuiltRoot;
+              int skipped = 0;
               const auto attempt = recoverThenPreserve(
-                  [&] {
-                    return store.rebuildFromEntries(
-                        tree->invisibleRootItem());
-                  },
+                  [&] { return store.rebuildFromEntries(&rebuiltRoot, &skipped); },
                   [&] { return preserveCorruptIndex(); });
               if (attempt.recovered && !attempt.preserved)
                 return false;
+              if (attempt.recovered)
+                root = rebuiltRoot;
               recovered = attempt.recovered;
               if (!recovered)
-                QMessageBox::warning(this, "重建失败",
-                                     "entries/ 中没有可用的词条文件。");
+                QMessageBox::warning(
+                    this, "重建失败",
+                    skipped > 0
+                        ? QStringLiteral(
+                              "entries/ 中没有可用的词条文件（跳过了 %1 "
+                              "个无法读取或格式非法的文件）。")
+                              .arg(skipped)
+                        : QStringLiteral("entries/ 中没有可用的词条文件。"));
+              else if (skipped > 0)
+                QMessageBox::warning(
+                    this, "重建部分完成",
+                    QStringLiteral("已恢复 %1 个词条，但跳过了 %2 "
+                                   "个无法读取或格式非法的文件；跳过的文件仍"
+                                   "保留在 entries/ 中。")
+                        .arg(rebuiltRoot.children.size())
+                        .arg(skipped));
             } else {
               return false;
             }
           }
           changed();
         }
+        populateTreeFromRecords(root, tree->invisibleRootItem());
       } else {
-        store.createEntry(tree->invisibleRootItem(), "今天");
+        new Entry(tree->invisibleRootItem(), "今天");
       }
     }
     tree->sortAbout();
