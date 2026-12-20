@@ -15,6 +15,23 @@ QString containmentPath(const QString &path) {
   return normalizedPathSeparators(result);
 }
 
+QString canonicalPath(const QString &path) {
+  return normalizedPathSeparators(QFileInfo(path).canonicalFilePath());
+}
+
+bool pathInsideCanonicalDirectory(const QString &dir, const QString &path) {
+  const QString root = canonicalPath(dir);
+  const QString target = canonicalPath(path);
+  if (root.isEmpty() || target.isEmpty())
+    return false;
+  QString prefix = root;
+  while (prefix.size() > 1 && prefix.endsWith(QChar('/')))
+    prefix.chop(1);
+  if (!prefix.endsWith(QChar('/')))
+    prefix += QChar('/');
+  return target.startsWith(prefix);
+}
+
 bool pathInsideDirectory(const QString &dir, const QString &path) {
   const QString root = containmentPath(dir);
   const QString target = containmentPath(path);

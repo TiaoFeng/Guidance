@@ -112,8 +112,6 @@ private:
   // On failure *error (when given) carries the reason.
   bool validateEntriesDirectory(QString *error = nullptr) const;
 
-  static QByteArray normalizedEntryBytes(const QJsonObject &entry);
-
   static QByteArray entryHash(const QByteArray &normalized);
 
   void pruneBackups() const;

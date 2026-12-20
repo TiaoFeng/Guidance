@@ -85,13 +85,21 @@ bool hasImage(const QTextBlock &block);
 // or heading (130%) height. Alignment, indents and margins are
 // preserved; code blocks are left alone.
 QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &block);
+// Shared paragraph line-height percentages and body spacing. These are
+// stored document formatting (not derived state), so every producer and
+// cleanup pass must agree on them.
+inline constexpr int kBodyLineHeightPercent = 155;
+inline constexpr int kHeadingLineHeightPercent = 130;
+inline constexpr int kImageLineHeightPercent = 100;
+inline constexpr int kBodyBottomMargin = 10;
 // Paragraph format used for ordinary body paragraphs and when leaving a
 // special block style (code) restores the standard paragraph spacing.
 inline QTextBlockFormat standardParagraphFormat() {
   QTextBlockFormat format;
   format.setTopMargin(0);
-  format.setLineHeight(155, QTextBlockFormat::ProportionalHeight);
-  format.setBottomMargin(10);
+  format.setLineHeight(kBodyLineHeightPercent,
+                       QTextBlockFormat::ProportionalHeight);
+  format.setBottomMargin(kBodyBottomMargin);
   return format;
 }
 // True when two consecutive code blocks belong to the same visual group:

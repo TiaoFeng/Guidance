@@ -4,7 +4,6 @@
 #include <QCryptographicHash>
 #include <QHash>
 #include <QJsonDocument>
-#include <QMap>
 #include <QSet>
 #include <QTextCursor>
 #include <climits>
@@ -196,53 +195,13 @@ QString write(QTextDocument *doc) {
       blocks.append(meta);
     }
   }
-  struct FontCleanup {
-    int from, to;
-    QTextCharFormat format;
-  };
-  QList<FontCleanup> cleanups;
-  QList<FontCleanup> blockCleanups;
-  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
-    auto bcf = b.charFormat();
-    if (bcf.property(FontMeta::AutoFamily).toBool()) {
-      bcf.clearProperty(QTextFormat::FontFamilies);
-      bcf.clearProperty(FontMeta::AutoFamily);
-      blockCleanups.append({b.position(), 0, bcf});
-    }
-    for (auto it = b.begin(); !it.atEnd(); ++it) {
-      auto frag = it.fragment();
-      auto cf = frag.charFormat();
-      const bool autoFamily = cf.property(FontMeta::AutoFamily).toBool();
-      // Runtime CJK spacing is derived state (recomputed on load)
-      // and must not reach the stored HTML either.
-      const bool monoSpacing = cf.hasProperty(MonoMeta::CjkSpacing);
-      if (!autoFamily && !monoSpacing)
-        continue;
-      if (autoFamily) {
-        cf.clearProperty(QTextFormat::FontFamilies);
-        cf.clearProperty(FontMeta::AutoFamily);
-      }
-      if (monoSpacing) {
-        cf.clearProperty(QTextFormat::FontLetterSpacing);
-        cf.clearProperty(QTextFormat::FontLetterSpacingType);
-        cf.clearProperty(MonoMeta::CjkSpacing);
-      }
-      cleanups.append({frag.position(), frag.position() + frag.length(), cf});
-    }
-  }
   std::unique_ptr<QTextDocument> htmlDoc(doc->clone());
   htmlDoc->setProperty("guidanceZoomFactor", ZoomMeta::factor(doc));
-  for (const auto &cleanup : cleanups) {
-    QTextCursor fc(htmlDoc.get());
-    fc.setPosition(cleanup.from);
-    fc.setPosition(cleanup.to, QTextCursor::KeepAnchor);
-    fc.setCharFormat(cleanup.format);
-  }
-  for (const auto &block : blockCleanups) {
-    QTextCursor bc(htmlDoc.get());
-    bc.setPosition(block.from);
-    bc.setBlockCharFormat(block.format);
-  }
+  // Runtime CJK spacing and AutoFamily-derived fonts are recomputed on
+  // load and must not reach stored HTML either; use the shared cleanup
+  // so the HTML writer and serializers cannot drift apart.
+  Markdown::stripMonoSpacing(htmlDoc.get());
+  Markdown::stripDerivedFontFamilies(htmlDoc.get());
   // The HTML carries the table widths, so restore the original
   // (stored) widths on the clone before writing: display-only
   // fitting must never shrink what gets saved. Image sizes get

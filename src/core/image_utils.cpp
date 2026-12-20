@@ -40,19 +40,8 @@ QString storeImageAsset(const QImage &image) {
   if (!dir.mkpath("assets"))
     return {};
   const QFileInfo assetsInfo(assetsPath);
-  if (assetsInfo.isSymLink() || !assetsInfo.isDir())
-    return {};
-  const QString canonicalData =
-      normalizedPathSeparators(QFileInfo(dataDirectory()).canonicalFilePath());
-  const QString canonicalAssets =
-      normalizedPathSeparators(assetsInfo.canonicalFilePath());
-  QString dataPrefix = canonicalData;
-  while (dataPrefix.size() > 1 && dataPrefix.endsWith(QChar('/')))
-    dataPrefix.chop(1);
-  if (!dataPrefix.endsWith(QChar('/')))
-    dataPrefix += QChar('/');
-  if (canonicalData.isEmpty() || canonicalAssets.isEmpty() ||
-      !canonicalAssets.startsWith(dataPrefix))
+  if (assetsInfo.isSymLink() || !assetsInfo.isDir() ||
+      !pathInsideCanonicalDirectory(dataDirectory(), assetsPath))
     return {};
   const QString targetPath = dir.filePath(name);
   const QFileInfo targetInfo(targetPath);
@@ -85,14 +74,12 @@ QString resolveAssetFile(const QString &name) {
   const QFileInfo info(absolute);
   if (!info.isFile())
     return {};
-  const QString canonicalAssets =
-      normalizedPathSeparators(assetsInfo.canonicalFilePath());
-  const QString canonicalFile =
-      normalizedPathSeparators(info.canonicalFilePath());
+  const QString canonicalAssets = canonicalPath(assetsDir);
+  const QString canonicalFile = canonicalPath(absolute);
   const QFileInfo targetInfo(canonicalFile);
   if (canonicalAssets.isEmpty() || canonicalFile.isEmpty() ||
       targetInfo.isSymLink() || !targetInfo.isFile() ||
-      normalizedPathSeparators(targetInfo.absolutePath()) != canonicalAssets)
+      canonicalPath(targetInfo.absolutePath()) != canonicalAssets)
     return {};
   return absolute;
 }

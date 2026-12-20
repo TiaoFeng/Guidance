@@ -37,6 +37,14 @@ private slots:
     QSet<QString> used{QStringLiteral("entries/foto.json")};
     QCOMPARE(allocateEntryRelPath("Foto", used),
              QStringLiteral("entries/Foto-2.json"));
+    QVERIFY(isValidEntryRelPath(QStringLiteral("entries/a.json")));
+    QVERIFY(!isValidEntryRelPath(QString()));
+    QVERIFY(!isValidEntryRelPath(QStringLiteral("entries/")));
+    QVERIFY(!isValidEntryRelPath(QStringLiteral("entries/sub/a.json")));
+    QVERIFY(!isValidEntryRelPath(QStringLiteral("entries/../a.json")));
+    QVERIFY(!isValidEntryRelPath(QStringLiteral("a.json")));
+    QVERIFY(!isValidEntryRelPath(QStringLiteral("assets/a.json")));
+    QVERIFY(!isValidEntryRelPath(QStringLiteral("entries/a\\b.json")));
   }
 
 

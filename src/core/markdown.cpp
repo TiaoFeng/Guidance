@@ -3,7 +3,6 @@
 #include <QFontMetricsF>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QJsonObject>
 #include <QRegularExpression>
 #include <QTextCursor>
 #include <QTextList>
@@ -49,10 +48,12 @@ QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &b) {
     return format;
   const bool marked = format.hasProperty(BlockMeta::ImageLineHeight);
   if (hasImage(b)) {
-    format.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+    format.setLineHeight(kImageLineHeightPercent,
+                         QTextBlockFormat::ProportionalHeight);
     format.setProperty(BlockMeta::ImageLineHeight, true);
   } else if (marked) {
-    format.setLineHeight(format.headingLevel() ? 130 : 155,
+    format.setLineHeight(format.headingLevel() ? kHeadingLineHeightPercent
+                                               : kBodyLineHeightPercent,
                          QTextBlockFormat::ProportionalHeight);
     format.clearProperty(BlockMeta::ImageLineHeight);
   }

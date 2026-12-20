@@ -3,10 +3,45 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStringList>
 #include <functional>
+
+// Shared entry payload schema and canonical serialization used by the
+// writer, loader, rebuild path and asset scanner. Keeping the field
+// validation and the exact canonical bytes in one place keeps the on-disk
+// hash cache in step with what writeJson() writes.
+struct EntryPayload {
+  QString title;
+  QString body;
+  QString rich;
+};
+
+inline bool parseEntryPayload(const QJsonObject &object,
+                              EntryPayload *payload = nullptr) {
+  if (!object["body"].isString() ||
+      (object.contains("rich") && !object["rich"].isString()))
+    return false;
+  if (payload) {
+    payload->title = object["title"].toString();
+    payload->body = object["body"].toString();
+    payload->rich = object["rich"].toString();
+  }
+  return true;
+}
+
+inline QJsonObject entryPayloadJson(const EntryPayload &entry) {
+  return QJsonObject{{"title", entry.title},
+                     {"body", entry.body},
+                     {"rich", entry.rich}};
+}
+
+inline QByteArray canonicalEntryBytes(const EntryPayload &entry) {
+  return QJsonDocument(entryPayloadJson(entry)).toJson();
+}
 
 inline QString entryBaseNameForTitle(const QString &title) {
   QString name = title.trimmed();
@@ -98,14 +133,42 @@ inline QString uniqueStampedPath(const QString &dir, const QString &prefix,
   return dest;
 }
 
+inline constexpr char kBackupStampFormat[] = "yyyyMMdd-HHmmss-zzz";
+
+// Parse a diary.before-<stamp>[-n].json file name. Returns false when
+// the name does not match the backup pattern; absent optional outputs
+// are left untouched. Invalid calendar/time stamps yield an invalid
+// QDateTime rather than failing the name match (callers fall back to
+// the file's mtime for throttling), matching the historical behavior.
+inline bool parseBackupFileName(const QString &fileName, QString *stamp = nullptr,
+                                int *suffix = nullptr,
+                                QDateTime *dateTime = nullptr) {
+  static const QRegularExpression pattern(QStringLiteral(
+      R"(^diary\.before-(\d{8})-(\d{6})-(\d{3})(?:-(\d+))?\.json$)"));
+  const QRegularExpressionMatch match = pattern.match(fileName);
+  if (!match.hasMatch())
+    return false;
+  const QString date = match.captured(1), time = match.captured(2);
+  if (stamp)
+    *stamp = match.captured(1) + "-" + match.captured(2) + "-" + match.captured(3);
+  if (suffix)
+    *suffix = match.captured(4).toInt();
+  if (dateTime) {
+    const QDateTime value(
+        QDate(date.left(4).toInt(), date.mid(4, 2).toInt(), date.right(2).toInt()),
+        QTime(time.left(2).toInt(), time.mid(2, 2).toInt(), time.right(2).toInt(),
+              match.captured(3).toInt()));
+    *dateTime = value.isValid() ? value : QDateTime{};
+  }
+  return true;
+}
+
 // Backup files in dir, oldest first, ordered by (timestamp,
 // numeric collision suffix). Plain lexicographic order is wrong
 // here: '-' sorts before '.', so diary.before-<stamp>-1.json
 // would precede the plain <stamp>.json from the same millisecond
 // and "latest backup" / pruning would pick the older file.
 inline QStringList sortedBackupFiles(const QString &dir) {
-  static const QRegularExpression pattern(
-      QStringLiteral(R"(^diary\.before-(\d{8}-\d{6}-\d{3})(?:-(\d+))?\.json$)"));
   struct Keyed {
     QString stamp;
     int suffix = 0;
@@ -115,12 +178,11 @@ inline QStringList sortedBackupFiles(const QString &dir) {
   const QStringList names =
       QDir(dir).entryList({"diary.before-*.json"}, QDir::Files);
   for (const QString &name : names) {
-    const auto match = pattern.match(name);
     Keyed entry;
     entry.path = QDir(dir).filePath(name);
-    if (match.hasMatch()) {
-      entry.stamp = match.captured(1);
-      entry.suffix = match.captured(2).toInt();
+    if (!parseBackupFileName(name, &entry.stamp, &entry.suffix)) {
+      entry.stamp.clear();
+      entry.suffix = 0;
     }
     keyed << entry;
   }
@@ -152,18 +214,11 @@ inline QString latestBackupFile(const QString &dir,
 // Backup throttling compares these stamps, so it survives process
 // restarts and stays consistent across platforms.
 inline QDateTime backupDateTime(const QString &backupPath) {
-  static const QRegularExpression pattern(
-      QStringLiteral(R"(^diary\.before-(\d{8})-(\d{6})-(\d{3})(?:-\d+)?\.json$)"));
-  const QRegularExpressionMatch match =
-      pattern.match(QFileInfo(backupPath).fileName());
-  if (!match.hasMatch())
+  QDateTime stamp;
+  if (!parseBackupFileName(QFileInfo(backupPath).fileName(), nullptr, nullptr,
+                           &stamp))
     return {};
-  const QString date = match.captured(1), time = match.captured(2);
-  const QDateTime stamp(
-      QDate(date.left(4).toInt(), date.mid(4, 2).toInt(), date.right(2).toInt()),
-      QTime(time.left(2).toInt(), time.mid(2, 2).toInt(), time.right(2).toInt(),
-            match.captured(3).toInt()));
-  return stamp.isValid() ? stamp : QDateTime{};
+  return stamp;
 }
 
 // Human-readable timestamp of a backup file, for showing in the
@@ -173,6 +228,20 @@ inline QString backupTimestampText(const QString &backupPath) {
   if (!stamp.isValid())
     return {};
   return stamp.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
+}
+
+// A canonical relative entry path: exactly one file directly under
+// entries/, with no parent/absolute/backslash components. Callers that
+// accept untrusted index/preference text clean separators first where
+// the historical format allowed it.
+inline bool isValidEntryRelPath(const QString &rel) {
+  static const QString prefix = QStringLiteral("entries/");
+  if (rel.isEmpty() || rel.contains(QChar('\\')) ||
+      QDir::isAbsolutePath(rel) || rel == QStringLiteral("..") ||
+      rel.startsWith(QStringLiteral("../")) || !rel.startsWith(prefix))
+    return false;
+  const QString name = rel.mid(prefix.size());
+  return !name.isEmpty() && !name.contains(QChar('/'));
 }
 
 // `used` holds case-folded relative paths so allocation stays unique
@@ -229,7 +298,7 @@ inline bool moveCorruptIndexAside(const QString &dir, const QString &indexPath,
   if (!QFile::exists(indexPath))
     return true;
   const QString stamp =
-      QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
+      QDateTime::currentDateTime().toString(QLatin1String(kBackupStampFormat));
   const QString dest = uniqueStampedPath(dir, QStringLiteral("diary.corrupt-"),
                                          stamp, QStringLiteral(".json"));
   QFile file(indexPath);
