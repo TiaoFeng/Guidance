@@ -1765,4 +1765,3 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
           "缩放：Ctrl+滚轮\n恢复缩放：Ctrl+0\n切换源码：Ctrl+Alt+M");
     });
 }
-
