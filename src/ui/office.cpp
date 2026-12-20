@@ -192,7 +192,8 @@ void Office::setupColorButton(QAction *action, QMenu *formatMenuWidget,
     action->setObjectName(highlight ? "highlightAction" : "fontColorAction");
     connect(action, &QAction::triggered, this, &Office::sync);
     auto *button = qobject_cast<QToolButton *>(formatBar->widgetForAction(action));
-    const QString key = highlight ? "highlightColor" : "fontColor";
+    const QString key = highlight ? PreferenceKey::kHighlightColor
+                                  : PreferenceKey::kFontColor;
     const QString title = highlight ? "高亮颜色" : "字体颜色";
     if (button) {
       button->setObjectName(key + "Button");

@@ -16,6 +16,8 @@ inline constexpr auto kPasteRichByDefault = "pasteRichByDefault";
 inline constexpr auto kCopyPastedImages = "copyPastedImages";
 inline constexpr auto kFitLargeImages = "fitLargeImages";
 inline constexpr auto kUseFontQueue = "useFontQueue";
+inline constexpr auto kFontColor = "fontColor";
+inline constexpr auto kHighlightColor = "highlightColor";
 inline constexpr auto kStyle = "style";
 inline constexpr auto kCursorBlink = "cursorBlink";
 inline constexpr auto kBlockCursor = "blockCursor";
@@ -31,6 +33,8 @@ inline constexpr auto kToolbarPrefix = "bar/";
 
 namespace PreferenceDefault {
 inline constexpr auto kDataLocation = "home";
+inline constexpr auto kFontColor = "#ff0000";
+inline constexpr auto kHighlightColor = "#ffff00";
 inline constexpr auto kStyle = "Fusion";
 inline constexpr bool kCopyRichByDefault = true;
 inline constexpr bool kPasteRichByDefault = true;

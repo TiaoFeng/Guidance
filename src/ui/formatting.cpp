@@ -162,10 +162,13 @@ QDialogButtonBox *Formatting::buttons(QDialog &dialog, QFormLayout *form) {
 Formatting::Formatting(WritingPage *view) : page(view) {}
 
 QColor Formatting::textColor(bool highlight) {
-    const QColor fallback(highlight ? "#ffff00" : "#ff0000");
+    const QColor fallback(highlight ? PreferenceDefault::kHighlightColor
+                                    : PreferenceDefault::kFontColor);
     const QColor color(
         preferences()
-            .value(highlight ? "highlightColor" : "fontColor", fallback.name())
+            .value(highlight ? PreferenceKey::kHighlightColor
+                             : PreferenceKey::kFontColor,
+                   fallback.name())
             .toString());
     return color.isValid() ? color : fallback;
 }
