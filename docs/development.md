@@ -120,9 +120,9 @@ cmake --build --preset local-dev
 ctest --preset local-dev
 ```
 
-已安装 `just` 时可简写为 `just build`、`just test`、`just clean`，Windows 上另有 `just run`。
+已安装 `just` 时可简写为 `just build`、`just test`、`just clean`，Windows 与 Linux/WSL 上另有 `just run`；Linux/WSL 的 `just test` 按 CI 设置 `QT_QPA_PLATFORM=offscreen` 与 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1`，`just run` 会从 CMake 缓存补齐 Qt 的 `bin` 目录到 `PATH`。
 `CMakePresets.json` 中的 `dev`、`debug`、`package` 从环境变量
-`QT_ROOT` 取路径，`local-*` 用户预设继承它们并注入本机
+`QT_ROOT` 取路径（Linux/WSL 始终使用它们），`local-*` 用户预设仅在 Windows 继承它们并注入本机
 路径；不指定生成器，Windows 使用 Visual Studio 多配置、Linux 使用
 Unix Makefiles，可用 `CMAKE_GENERATOR` 改选 Ninja。构建目录为
 `build/dev`、`build/debug`、`build/package`；`package` 开启
@@ -165,7 +165,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
 从 `Qt6::qmake` 导入目标推导并写入 CTest 属性
-（CMake ≥ 3.22），无需手动设置。直接运行 `guidance_tests` 仍需 Qt 的
+（CMake ≥ 3.22），无需手动设置。Linux/WSL 上通过 `just test` 运行时由 `justfile` 设置同样的 offscreen 与严格符号链接开关（`QT_PLUGIN_PATH` 等其余项由 Qt 安装前缀自动解析）；直接运行 `ctest` 前需自行导出这两个变量。直接运行 `guidance_tests` 仍需 Qt 的
 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
 
@@ -269,12 +269,25 @@ ctest --test-dir build --output-on-failure
   （`1-alpha-20251107-1`）与 `linuxdeploy-plugin-qt`
   （`1-alpha-20250213-1`），设置 `APPIMAGE_EXTRACT_AND_RUN=1` 使其在
   runner 上无需 FUSE 运行；`EXTRA_QT_MODULES=svg;` 与
-  `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于 offscreen 冒烟
-  测试，`AppRun` 超时退出码 124 视为启动成功）。打包前按同一清单把
+  `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于不加载 xcb 的
+  offscreen 冒烟测试，`AppRun` 与生成的 AppImage 均须运行至超时
+  退出码 124）。打包分两阶段调用 `linuxdeploy`：第一阶段只部署
+  可执行文件、Qt 插件与桌面集成，不生成 AppImage；随后删除无用的
+  Qt 翻译 `usr/translations/`、6 个未被包内 ELF 引用的孤儿运行库
+  （`libXau`、`libXdmcp`、`libbrotlicommon`、`libbrotlidec`、
+  `libbz2`、`libpng`）及其 Debian copyright 目录，第二阶段再把裁剪后
+  的 AppDir 打成 AppImage。两次调用都传入 `--exclude-library` 并导出
+  `LINUXDEPLOY_EXCLUDED_LIBRARIES`；但固定版本的
+  `linuxdeploy-plugin-qt` 自带的旧版 liblinuxdeploy 不识别这两个
+  排除项，仍可能复制这些库，因此裁剪步骤会显式删除，并在裁剪后、
+  AppImage 输出后以及解包检查时断言这些路径不存在且剩余 ELF 不再
+  NEEDED 这些库，从而保证 AppImage 与 `tar.gz` 都来自同一个裁剪后的
+  AppDir。打包前按同一清单把
   许可材料复制到 AppDir 的 `usr/share/doc/guidance/licenses/`，并把
   `/usr/share/common-licenses` 放入其 `common-licenses/` 子目录
   （linuxdeploy 为捆绑的系统库附带 Debian copyright，这些文件引用的
-  完整文本由此补齐），因此 AppImage 与 `tar.gz` 都携带完整许可声明。
+  完整文本由此补齐）；脚本还会对 AppDir、AppImage 与 `tar.gz`
+  校验清单文件及 `common-licenses/` 仍然完整存在。
   Qt 6.10 预编译包面向
   Ubuntu 22.04+，`ubuntu-latest` 构建出的包最低 glibc 随 runner 版本
   变化；需要兼容更旧发行版时把 Linux 作业固定到较旧的 runner。

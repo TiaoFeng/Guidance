@@ -1545,10 +1545,11 @@ the following terms:
 ## Linux bundled libraries (AppImage and tar.gz)
 - Components: the Ubuntu runtime libraries bundled by linuxdeploy next to Guidance (about 50 shared libraries), in addition to the Qt libraries and plugins listed under Qt 6.10.3 above.
 - Notices: linuxdeploy ships the Debian copyright file of each bundled package as `usr/share/doc/<package>/copyright` inside the artifact; `packaging/package-linux.sh` also copies the texts those files reference into `usr/share/doc/guidance/licenses/common-licenses/`.
-- X11/XCB/xkbcommon stack (`libXau`, `libXdmcp`, `libxcb-*`, `libxkbcommon`, `libxkbcommon-x11`): MIT.
+- X11/XCB/xkbcommon stack (`libxcb-*`, `libxkbcommon`, `libxkbcommon-x11`): MIT. `libXau` and `libXdmcp` are not bundled; the target distribution provides them as dependencies of its XCB libraries.
 - GLib (`libglib-2.0`, `libgthread-2.0`): LGPL-2.1-or-later; `libpcre2-8`: BSD-3-Clause; `libffi`: MIT.
 - D-Bus (`libdbus-1`): GPL-2.0-or-later or AFL-2.1; `libsystemd`: LGPL-2.1-or-later.
-- Printing chain pulled in by the CUPS plugin: `libcups` (Apache-2.0), `libgnutls` (LGPL-2.1-or-later), `libavahi-client`/`libavahi-common` (LGPL-2.1-or-later), Kerberos libraries (MIT), `libnettle`/`libhogweed` (LGPL-3.0-or-later or GPL-2.0-or-later), `libp11-kit` (BSD-3-Clause), `libtasn1` (LGPL-2.1-or-later), `libidn2`/`libunistring` (LGPL-3.0-or-later), `libkeyutils` (LGPL-2.1-or-later), `libbrotli` (MIT), `libbz2` (bzip2-1.0.6), `libpng` (libpng), `libzstd` (BSD-3-Clause or GPL-2.0).
+- Printing chain pulled in by the CUPS plugin: `libcups` (Apache-2.0), `libgnutls` (LGPL-2.1-or-later), `libavahi-client`/`libavahi-common` (LGPL-2.1-or-later), Kerberos libraries (MIT), `libnettle`/`libhogweed` (LGPL-3.0-or-later or GPL-2.0-or-later), `libp11-kit` (BSD-3-Clause), `libtasn1` (LGPL-2.1-or-later), `libidn2`/`libunistring` (LGPL-3.0-or-later), `libkeyutils` (LGPL-2.1-or-later), `libzstd` (BSD-3-Clause or GPL-2.0).
+- `libbrotli`, `libbz2`, and `libpng` are not bundled; the target distribution provides them as dependencies of its FreeType library.
 - `libatomic`: GPL-3.0-or-later with the GCC Runtime Library Exception.
 - ICU: see the ICU section above for the ICU 73 copies bundled with Qt 6.10.3 on Linux.
 

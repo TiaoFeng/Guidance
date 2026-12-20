@@ -666,6 +666,11 @@ private slots:
       format.setHeadingLevel(2000000000);
       cursor.setBlockFormat(format);
     }
+    // Serialization must not hand the raw level to Qt's Markdown writer,
+    // which sizes its heading prefix from it.
+    const QString clamped = Markdown::write(doc);
+    QVERIFY(clamped.size() < 256);
+    QVERIFY(clamped.contains(QStringLiteral("evil")));
     QTest::qWait(300);
     bool sawEvil = false;
     for (auto *outline : editor.findChildren<QListWidget *>()) {
