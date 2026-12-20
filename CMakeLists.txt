@@ -1,7 +1,18 @@
 cmake_minimum_required(VERSION 3.22)
 set(GUIDANCE_VERSION "0.1.2" CACHE STRING
-    "Application version (same numeric form as release tags without leading v)")
-project(Guidance VERSION ${GUIDANCE_VERSION} LANGUAGES CXX)
+    "Application version (release tag without leading v; prerelease suffix allowed)")
+if(NOT "${GUIDANCE_VERSION}" MATCHES
+   "^v?[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?(\\.[0-9]+)?([-+].+)?$")
+    message(FATAL_ERROR
+        "Invalid GUIDANCE_VERSION '${GUIDANCE_VERSION}': expected "
+        "major[.minor[.patch[.tweak]]] with optional prerelease/build suffix")
+endif()
+# Release tags such as 0.1.3-beta.1 are accepted, but project(VERSION)
+# and the Windows numeric resource fields require the numeric prefix.
+string(REGEX REPLACE "^v" "" _guidance_version_numeric "${GUIDANCE_VERSION}")
+string(REGEX REPLACE "[-+].*$" "" _guidance_version_numeric
+    "${_guidance_version_numeric}")
+project(Guidance VERSION ${_guidance_version_numeric} LANGUAGES CXX)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
