@@ -412,20 +412,6 @@ void WritingPage::resizeTableTo(const QPoint &pos) {
     viewport()->update();
   }
 
-QSizeF WritingPage::imageLogicalSize(const QTextImageFormat &format) {
-  const double w = ZoomMeta::baseImageWidth(format);
-  const double h = ZoomMeta::baseImageHeight(format);
-  return QSizeF(std::isfinite(w) ? qMax(0.0, w) : 0.0,
-                std::isfinite(h) ? qMax(0.0, h) : 0.0);
-}
-
-QPointF WritingPage::imageLogicalDelta(const QPointF &displayDelta,
-                                       qreal zoomFactor) {
-  if (!std::isfinite(zoomFactor) || zoomFactor <= 0)
-    zoomFactor = 1.0;
-  return displayDelta / zoomFactor;
-}
-
 qreal WritingPage::imageZoomFactor() const {
   return ZoomMeta::factor(document());
 }
@@ -1349,7 +1335,7 @@ bool WritingPage::insertParagraphAfterImage(int imagePos) {
   c.beginEditBlock();
   // The new paragraph is ordinary writable body text: it must not
   // inherit the image paragraph's 100% line height.
-  c.insertBlock(Markdown::standardParagraphFormat(document()),
+  c.insertBlock(Markdown::standardParagraphFormat(),
                 QTextCharFormat());
   c.endEditBlock();
   setTextCursor(c);
@@ -1569,7 +1555,7 @@ bool WritingPage::pasteHtml(const QString &html) {
       // continuous line block; explicit margins and non-body blocks keep
       // their imported formatting.
       const int gap =
-          qRound(Markdown::standardParagraphFormat(document()).bottomMargin());
+          qRound(Markdown::standardParagraphFormat().bottomMargin());
       QList<QPair<int, QTextBlockFormat>> gaps;
       for (auto b = document()->findBlock(startPos);
            b.isValid() && b.position() < endPos; b = b.next()) {
@@ -1767,7 +1753,7 @@ void WritingPage::keyPressEvent(QKeyEvent *event) {
           !block.textList() &&
           block.blockFormat().headingLevel() == 0 &&
           block.blockFormat().intProperty(QTextFormat::BlockQuoteLevel) <= 0) {
-        const auto standard = Markdown::standardParagraphFormat(document());
+        const auto standard = Markdown::standardParagraphFormat();
         auto format = block.blockFormat();
         if (format.lineHeight() <= 0 && format.topMargin() <= 0 &&
             format.bottomMargin() <= 0) {
@@ -1982,7 +1968,6 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
           dragImagePos = imagePos;
           dragHandle = handle;
           dragStartPos = pos;
-          dragStartRect = rect;
           dragStartImageFormat = imageFormat;
           // The drag base is what is on screen now (fit and zoom
           // included); the stored logical size may be much larger.
@@ -2001,7 +1986,6 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
           dragMode = None;
           dragImagePos = imagePos;
           dragStartPos = pos;
-          dragStartRect = rect;
           imageMoveCandidate = true;
           imageDropPos = -1;
           imageDropIndicator = QRect();

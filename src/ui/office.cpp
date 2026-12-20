@@ -922,7 +922,10 @@ void Office::showSearch() {
     findText->selectAll();
   }
 
-Office::Office(QTextEdit *p, Formatting *f) : page(p), formatting(f) {
+Office::Office(QTextEdit *p, Formatting *f, QWidget *parent)
+      : QWidget(parent), page(p), formatting(f) {
+    menus->setParent(this);
+    standard->setParent(this);
     family->setLineEdit(new ElidedLineEdit(family));
     page->viewport()->installEventFilter(this);
   }

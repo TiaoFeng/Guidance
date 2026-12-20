@@ -935,7 +935,7 @@ void Formatting::picture(QImage image, QTextCursor target) {
     // paragraph: give the image its own paragraph first so the text
     // keeps its formatting and the image gets an uninflated line box.
     if (atBlockEnd && blockHasVisibleText(target.block()))
-      target.insertBlock(Markdown::standardParagraphFormat(page->document()),
+      target.insertBlock(Markdown::standardParagraphFormat(),
                          QTextCharFormat());
     target.insertImage(format);
     // The image paragraph must not keep the 155% body line height; the
@@ -951,7 +951,7 @@ void Formatting::picture(QImage image, QTextCursor target) {
     // Inline insertion before existing text stays inline; editing an
     // existing image keeps the block structure untouched.
     if (atBlockEnd)
-      target.insertBlock(Markdown::standardParagraphFormat(page->document()),
+      target.insertBlock(Markdown::standardParagraphFormat(),
                          QTextCharFormat());
     target.endEditBlock();
     page->setTextCursor(target);

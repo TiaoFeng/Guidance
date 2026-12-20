@@ -150,6 +150,7 @@ public:
   void matchMenuBarStyle();
   void refreshContext();
   explicit Editor();
+  ~Editor() override;
   bool isSourceMode() const;
   void setSourceMode(bool raw);
   // The currently visible editor's document and cursor. Office uses

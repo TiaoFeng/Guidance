@@ -161,7 +161,7 @@ public:
   void runReplace();
   void runReplaceAll();
   void showSearch();
-  explicit Office(QTextEdit *p, Formatting *f);
+  explicit Office(QTextEdit *p, Formatting *f, QWidget *parent = nullptr);
   bool eventFilter(QObject *watched, QEvent *event) override;
   void build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
              QToolBar *tables, QToolBar *code, QToolBar *inlineTools,

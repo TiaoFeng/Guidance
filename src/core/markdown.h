@@ -78,8 +78,7 @@ bool hasImage(const QTextBlock &block);
 QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &block);
 // Paragraph format used for ordinary body paragraphs and when leaving a
 // special block style (code) restores the standard paragraph spacing.
-inline QTextBlockFormat standardParagraphFormat(const QTextDocument *doc) {
-  Q_UNUSED(doc);
+inline QTextBlockFormat standardParagraphFormat() {
   QTextBlockFormat format;
   format.setTopMargin(0);
   format.setLineHeight(155, QTextBlockFormat::ProportionalHeight);
