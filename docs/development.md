@@ -40,7 +40,8 @@ src/
     office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步、分页输出适配
     formatting.{h,cpp}        # Formatting 对话框、格式/颜色操作
     tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、全拼排序键
-                              #   （单字默认读音，多音字不区分语境）、
+                              #   （单字默认读音，多音字不区分语境；
+                              #   数字段按数值自然排序）、
                               #   EntryRecord ↔ 树节点适配、恢复选择
     pinyin_readings.inc       # 汉字全拼读音表（U+3400..U+9FFF）
     guidance_highlighter.{h,cpp}
@@ -51,7 +52,7 @@ tests/
   test_core.cpp               # URL/路径/图片解码/JSON 权限等核心边界
   test_markdown_document.cpp  # Markdown、富文本与缩放元数据往返
   test_mono_undo.cpp          # CJK 等宽度量与撤销栈
-  test_tree_order.cpp         # 全拼排序键、排序与字母跳转
+  test_tree_order.cpp         # 全拼排序键、数字自然排序、排序与字母跳转
   test_assets_export.cpp      # 素材清理、导出校验与分页适配
   test_editor.cpp             # 编辑器粘贴/颜色/图片拖拽缩放/缩放/列表/代码块/
                               #   图片段落/序列化去抖
@@ -159,7 +160,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 190 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 191 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -171,7 +172,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 190 个槽中 180 通过、10 跳过（另有 QtTest 自动生成的
+当前基线为 191 个槽中 181 通过、10 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux

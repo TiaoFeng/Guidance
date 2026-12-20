@@ -69,13 +69,67 @@ QString latinFold(char32_t cp) {
   }
 }
 
+bool isAsciiDigit(ushort ch) { return ch >= '0' && ch <= '9'; }
+
+// Natural ordering for the cached sort keys: digit runs compare by
+// numeric value (ignoring leading zeros), all other characters compare
+// by UTF-16 code unit. Returns -1, 0 or 1. Only ASCII digits are
+// numeric; Han numerals such as 一/二/三 remain pinyin text.
+int naturalCompare(const QString &a, const QString &b) {
+  const int na = a.size();
+  const int nb = b.size();
+  int i = 0;
+  int j = 0;
+  while (i < na && j < nb) {
+    const ushort ca = a.at(i).unicode();
+    const ushort cb = b.at(j).unicode();
+    if (isAsciiDigit(ca) && isAsciiDigit(cb)) {
+      int ea = i;
+      while (ea < na && isAsciiDigit(a.at(ea).unicode()))
+        ++ea;
+      int eb = j;
+      while (eb < nb && isAsciiDigit(b.at(eb).unicode()))
+        ++eb;
+      int sa = i;
+      while (sa < ea && a.at(sa) == QLatin1Char('0'))
+        ++sa;
+      int sb = j;
+      while (sb < eb && b.at(sb) == QLatin1Char('0'))
+        ++sb;
+      const int la = ea - sa;
+      const int lb = eb - sb;
+      if (la != lb)
+        return la < lb ? -1 : 1;
+      for (int k = 0; k < la; ++k) {
+        const ushort da = a.at(sa + k).unicode();
+        const ushort db = b.at(sb + k).unicode();
+        if (da != db)
+          return da < db ? -1 : 1;
+      }
+      i = ea;
+      j = eb;
+      continue;
+    }
+    if (ca != cb)
+      return ca < cb ? -1 : 1;
+    ++i;
+    ++j;
+  }
+  if (i < na)
+    return 1;
+  if (j < nb)
+    return -1;
+  return 0;
+}
+
 } // namespace
 
 // Sort key: space-separated uppercase pinyin syllables for Han
-// characters and folded uppercase Latin for other letters. Each Han
-// character uses its default reading; polyphonic words are not
-// disambiguated (e.g. 重庆 and 重要 both use ZHONG for 重). Titles whose
-// first character is neither a Han character in the table nor a
+// characters, folded uppercase Latin for other letters, and digit runs
+// as separate numeric tokens (naturalCompare orders them by value).
+// Each Han character uses its default reading; polyphonic words are
+// not disambiguated (e.g. 重庆 and 重要 both use ZHONG for 重). Titles
+// whose first character is neither a Han character in the table nor a
 // foldable Latin letter go to the bottom bucket.
 QString pronunciation(const QString &title) {
   const QString name = title.trimmed();
@@ -92,21 +146,34 @@ QString pronunciation(const QString &title) {
 
   QStringList tokens;
   QString latin;
+  QString digits;
   const auto flushLatin = [&] {
     if (!latin.isEmpty()) {
       tokens.append(latin);
       latin.clear();
     }
   };
+  const auto flushDigits = [&] {
+    if (!digits.isEmpty()) {
+      tokens.append(digits);
+      digits.clear();
+    }
+  };
   for (const uint cp : codePoints) {
     if (const char *syllable = hanSyllable(cp)) {
       flushLatin();
+      flushDigits();
       tokens.append(QString::fromLatin1(syllable));
+    } else if (cp >= '0' && cp <= '9') {
+      flushLatin();
+      digits.append(QChar(static_cast<char16_t>(cp)));
     } else {
+      flushDigits();
       latin.append(latinFold(cp));
     }
   }
   flushLatin();
+  flushDigits();
   return tokens.join(QLatin1Char(' '));
 }
 
@@ -186,8 +253,10 @@ void syncSavedEntryFields(const EntryRecord &root, Item *rootItem) {
 }
 
 bool Entry::operator<(const Item &other) const {
-    auto a = data(0, Pinyin).toString(), b = other.data(0, Pinyin).toString();
-    return a == b ? text(0) < other.text(0) : a < b;
+    const QString a = data(0, Pinyin).toString();
+    const QString b = other.data(0, Pinyin).toString();
+    const int cmp = naturalCompare(a, b);
+    return cmp != 0 ? cmp < 0 : text(0) < other.text(0);
   }
 
 QString validatedLastSelectedEntryFile(

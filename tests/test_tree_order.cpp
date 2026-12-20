@@ -77,6 +77,59 @@ private slots:
     QCOMPARE(actual, expected);
   }
 
+  void naturalNumberOrdering() {
+    // Digit runs stay in the key as separate tokens so naturalCompare
+    // can compare them by value.
+    QCOMPARE(pronunciation(QStringLiteral("第1章")),
+             QStringLiteral("DI 1 ZHANG"));
+    QCOMPARE(pronunciation(QStringLiteral("报告10")),
+             QStringLiteral("BAO GAO 10"));
+    QCOMPARE(pronunciation(QStringLiteral("ＡＢＣ１２")),
+             QStringLiteral("ABC 12"));
+
+    Tree tree;
+    auto *root = tree.invisibleRootItem();
+    for (const QString &title :
+         {QStringLiteral("第10章"), QStringLiteral("第2章"),
+          QStringLiteral("第1章"), QStringLiteral("第一章"),
+          QStringLiteral("报告10"), QStringLiteral("报告2"),
+          QStringLiteral("报告1"), QStringLiteral("报告三"),
+          QStringLiteral("报告一"), QStringLiteral("报告二"),
+          QStringLiteral("AA"), QStringLiteral("A1B"),
+          QStringLiteral("1. 报告10"), QStringLiteral("1. 报告9")}) {
+      new Entry(root, title);
+    }
+    tree.sortAbout();
+    const QStringList expected = {
+        QStringLiteral("A1B"), QStringLiteral("AA"),
+        QStringLiteral("报告1"), QStringLiteral("报告2"),
+        QStringLiteral("报告10"), QStringLiteral("报告二"),
+        QStringLiteral("报告三"), QStringLiteral("报告一"),
+        QStringLiteral("第1章"), QStringLiteral("第2章"),
+        QStringLiteral("第10章"), QStringLiteral("第一章"),
+        QStringLiteral("1. 报告9"), QStringLiteral("1. 报告10")};
+    QStringList actual;
+    for (int i = 0; i < tree.topLevelItemCount(); ++i)
+      actual.append(tree.topLevelItem(i)->text(0));
+    QCOMPARE(actual, expected);
+
+    // Numerically equal digit runs fall back to the raw title.
+    Tree padded;
+    auto *paddedRoot = padded.invisibleRootItem();
+    for (const QString &title :
+         {QStringLiteral("报告10"), QStringLiteral("报告09"),
+          QStringLiteral("报告9")}) {
+      new Entry(paddedRoot, title);
+    }
+    padded.sortAbout();
+    actual.clear();
+    for (int i = 0; i < padded.topLevelItemCount(); ++i)
+      actual.append(padded.topLevelItem(i)->text(0));
+    QCOMPARE(actual,
+             QStringList({QStringLiteral("报告09"), QStringLiteral("报告9"),
+                          QStringLiteral("报告10")}));
+  }
+
   void jumpSelectsLetterAndBottomBucket() {
     Tree tree;
     auto *root = tree.invisibleRootItem();
