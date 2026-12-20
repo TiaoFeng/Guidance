@@ -21,6 +21,18 @@ QString safeAssetRelativePath(const QString &name) {
 }
 
 
+namespace {
+
+bool hasZoomDerivedProperties(const QTextCharFormat &format) {
+  return format.hasProperty(ZoomMeta::PointSize) ||
+         format.hasProperty(ZoomMeta::ImageWidth) ||
+         format.hasProperty(ZoomMeta::ImageHeight) ||
+         format.hasProperty(ZoomMeta::DocumentFactor) ||
+         format.property(ZoomMeta::NaturalImage).toBool();
+}
+
+} // namespace
+
 namespace Markdown {
 bool code(const QTextBlock &b) {
   return b.isValid() &&
@@ -122,7 +134,7 @@ QList<QTextTable *> tables(QTextDocument *doc) {
 // A raw fixed width from a QTextLength (HTML import or crafted
 // metadata) clamped to the accepted column range before it can
 // reach an int sum anywhere downstream.
-static int boundedColumnWidthValue(double raw) {
+int boundedTableColumnWidth(double raw) {
   if (!std::isfinite(raw))
     return 0;
   return qBound(0, qRound(qBound(0.0, raw, double(kMaxTableColumnWidth))),
@@ -380,11 +392,7 @@ void stripZoomState(QTextDocument *doc) {
   };
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
     auto bcf = b.charFormat();
-    if (bcf.hasProperty(ZoomMeta::PointSize) ||
-        bcf.hasProperty(ZoomMeta::ImageWidth) ||
-        bcf.hasProperty(ZoomMeta::ImageHeight) ||
-        bcf.hasProperty(ZoomMeta::DocumentFactor) ||
-        bcf.property(ZoomMeta::NaturalImage).toBool()) {
+    if (hasZoomDerivedProperties(bcf)) {
       hasZoom = true;
       auto nf = unzoomFormat(bcf);
       if (nf != bcf)
@@ -396,12 +404,7 @@ void stripZoomState(QTextDocument *doc) {
     for (auto it = b.begin(); !it.atEnd(); ++it) {
       const auto frag = it.fragment();
       auto cf = frag.charFormat();
-      const bool hasZoomProps =
-          cf.hasProperty(ZoomMeta::PointSize) ||
-          cf.hasProperty(ZoomMeta::ImageWidth) ||
-          cf.hasProperty(ZoomMeta::ImageHeight) ||
-          cf.hasProperty(ZoomMeta::DocumentFactor) ||
-          cf.property(ZoomMeta::NaturalImage).toBool();
+      const bool hasZoomProps = hasZoomDerivedProperties(cf);
       if (hasZoomProps)
         hasZoom = true;
       auto nf = cf;
@@ -486,7 +489,7 @@ QList<int> widths(QTextTable *table) {
   QList<int> result;
   for (auto w : table->format().columnWidthConstraints())
     result << (w.type() == QTextLength::FixedLength
-                   ? boundedColumnWidthValue(w.rawValue())
+                   ? boundedTableColumnWidth(w.rawValue())
                    : 0);
   return result;
 }
@@ -497,14 +500,15 @@ QList<int> storedWidths(QTextTable *table) {
     QList<int> result;
     for (const auto &length : original)
       result << (length.type() == QTextLength::FixedLength
-                     ? boundedColumnWidthValue(length.rawValue())
+                     ? boundedTableColumnWidth(length.rawValue())
                      : 0);
     return result;
   }
   return widths(table);
 }
 
-QList<int> fitTableWidths(QList<int> widths, int availableWidth) {
+QList<int> fitTableWidths(QList<int> widths, int availableWidth,
+                          int minimumColumnWidth) {
   if (availableWidth <= 0 || widths.isEmpty())
     return widths;
   // Accepted widths only: clamping here keeps every downstream
@@ -529,7 +533,7 @@ QList<int> fitTableWidths(QList<int> widths, int availableWidth) {
         w = average;
   }
   const int count = widths.size();
-  const int minimum = kMinimumTableColumnWidth;
+  const int minimum = qBound(1, minimumColumnWidth, kMaxTableColumnWidth);
   const qint64 minimumTotal = qint64(minimum) * count;
   if (availableWidth < minimumTotal)
     return QList<int>(count, minimum);
@@ -1178,18 +1182,11 @@ bool hasZoomState(const QTextDocument *doc) {
   if (qAbs(factor(doc) - 1.0) > 1e-6)
     return true;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
-    const auto bcf = b.charFormat();
-    if (bcf.hasProperty(PointSize) || bcf.hasProperty(ImageWidth) ||
-        bcf.hasProperty(ImageHeight) || bcf.hasProperty(DocumentFactor) ||
-        bcf.property(NaturalImage).toBool())
+    if (hasZoomDerivedProperties(b.charFormat()))
       return true;
-    for (auto it = b.begin(); !it.atEnd(); ++it) {
-      const auto cf = it.fragment().charFormat();
-      if (cf.hasProperty(PointSize) || cf.hasProperty(ImageWidth) ||
-          cf.hasProperty(ImageHeight) || cf.hasProperty(DocumentFactor) ||
-          cf.property(NaturalImage).toBool())
+    for (auto it = b.begin(); !it.atEnd(); ++it)
+      if (hasZoomDerivedProperties(it.fragment().charFormat()))
         return true;
-    }
   }
   return false;
 }

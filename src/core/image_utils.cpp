@@ -229,14 +229,6 @@ double nonNegativeFinite(double value) {
   return std::isfinite(value) ? qMax(0.0, value) : 0.0;
 }
 
-int boundedFitColumnWidth(double value) {
-  if (!std::isfinite(value))
-    return 0;
-  return qBound(0, qRound(qBound(0.0, value,
-                                 double(Markdown::kMaxTableColumnWidth))),
-                Markdown::kMaxTableColumnWidth);
-}
-
 double boundedFitPercentage(double value) {
   if (!std::isfinite(value))
     return 0.0;
@@ -269,7 +261,7 @@ QList<double> resolveColumnWidths(const QList<QTextLength> &constraints,
     const QTextLength length = constraints.value(i);
     double width = 0.0;
     if (length.type() == QTextLength::FixedLength) {
-      width = double(boundedFitColumnWidth(length.rawValue()));
+      width = double(Markdown::boundedTableColumnWidth(length.rawValue()));
     } else if (length.type() == QTextLength::PercentageLength) {
       const double pct = boundedFitPercentage(length.rawValue());
       width = qMax(0.0, columnBudget) * pct / 100.0;
@@ -277,35 +269,6 @@ QList<double> resolveColumnWidths(const QList<QTextLength> &constraints,
     widths << width;
   }
   return widths;
-}
-
-QList<int> scaleWidthsToFit(const QList<int> &widths, int target) {
-  const int count = widths.size();
-  if (count <= 0 || target < count)
-    return {};
-  qint64 excessTotal = 0;
-  QList<int> excesses;
-  excesses.reserve(count);
-  for (int width : widths) {
-    const int excess = qMax(0, width - 1);
-    excesses << excess;
-    excessTotal += excess;
-  }
-  const qint64 remaining = qint64(target) - count;
-  QList<int> result;
-  result.reserve(count);
-  qint64 allocated = 0;
-  for (int i = 0; i < count; ++i) {
-    const qint64 extra =
-        excessTotal > 0 ? remaining * excesses.at(i) / excessTotal
-                        : remaining / count;
-    result << int(1 + extra);
-    allocated += 1 + extra;
-  }
-  for (int i = 0, leftover = int(qint64(target) - allocated); leftover > 0;
-       ++i, --leftover)
-    ++result[i % count];
-  return result;
 }
 
 QSize intrinsicOutputImageSize(QTextDocument *doc, const QString &name) {
@@ -409,7 +372,7 @@ void fitOutputDocumentToPage(QTextDocument *doc, double pageContentWidth) {
         fittedSum += width;
       if (fittedSum > target) {
         if (target >= columns) {
-          fitted = scaleWidthsToFit(fitted, target);
+          fitted = Markdown::fitTableWidths(fitted, target, 1);
           fittedSum = 0;
           for (int width : fitted)
             fittedSum += width;

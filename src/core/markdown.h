@@ -203,15 +203,18 @@ inline constexpr int kMinimumTableColumnWidth = 30;
 // arriving via HTML/QTextLength raw values beyond it are clamped
 // here so width sums downstream can never overflow an int.
 inline constexpr int kMaxTableColumnWidth = 4000;
+// Clamp a raw column-width value to the accepted fixed-width range.
+int boundedTableColumnWidth(double raw);
 // Compress widths proportionally only when their total exceeds the
 // available width. Widths that already fit -- including automatic
 // (zero) columns and positive totals at or below the available
 // width -- are returned untouched, so stored user widths are never
 // rewritten unconditionally. Shrinking keeps every column at or
-// above the minimum readable width (which wins when the available
-// width cannot hold even the minimums) and lands exactly on the
-// available width otherwise.
-QList<int> fitTableWidths(QList<int> widths, int availableWidth);
+// above minimumColumnWidth (which wins when the available width
+// cannot hold even the minimums) and lands exactly on the available
+// width otherwise.
+QList<int> fitTableWidths(QList<int> widths, int availableWidth,
+                          int minimumColumnWidth = kMinimumTableColumnWidth);
 // Remove image fragments whose name is not a plain assets/ file.
 // Returns the ascending positions that were removed.
 QList<int> stripInvalidImages(QTextDocument *doc);
