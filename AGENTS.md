@@ -4,7 +4,7 @@
 - Guidance：离线 C++17 / Qt 6 词典与日记编辑器，强调轻量、高效、安全、精简；支持 Windows 与 Linux。
 - 分层单向依赖：`app → ui → storage ↔ core`。`src/core` 不得依赖 UI，`monometrics.h` 保持纯度量、不依赖 QtWidgets。
 - 主程序入口：`src/app/main.cpp`；主窗口在 `src/app/diary_window.*`。
-- `guidance_core` 静态库被主程序与测试共用；Qt 资源经 `guidance_res` OBJECT 库链接。新增源文件须修改根 `CMakeLists.txt`。
+- 分层目标：`guidance_core` / `guidance_storage` / `guidance_ui` / `guidance_app` 分别对应 `core`/`storage`/`ui`/`app` 层；Qt 资源经 `guidance_res` OBJECT 库链接。新增源文件须修改根 `CMakeLists.txt` 的对应层目标。
 - 更详细的模块、分支与 CI 说明见 `docs/development.md` 和 `docs/upstream.md`。
 
 ## 构建与测试
@@ -21,7 +21,7 @@
 - 运行 `guidance_tests` 需要 Qt 与 ICU 的 `bin` 在 `PATH`；无头环境设置 `QT_QPA_PLATFORM=offscreen`。通过 `ctest` 运行时，Windows 上这些变量及 `QT_PLUGIN_PATH`、`QT_QPA_FONTDIR`、`QT_FORCE_STDERR_LOGGING` 由 CMake 从导入目标推导（CMake ≥ 3.22），无需手动设置。
 - Visual Studio 等多配置生成器使用 `cmake --build build --config Release` 与 `ctest --test-dir build -C Release --output-on-failure`。
 - `./build/guidance_tests -functions` 列出全部测试槽；`-o file,txt` 为每个套件写独立日志。
-- 测试基线：182 个槽中 172 通过、10 个环境性跳过（详见 `docs/development.md`）；MSVC `/W4` 基线为 7 条既有警告。新增代码不得引入新警告。
+- 测试基线：184 个槽中 174 通过、10 个环境性跳过（详见 `docs/development.md`）；MSVC `/W4` 基线为 7 条既有警告。新增代码不得引入新警告。
 - CI（`.github/workflows/ci.yml`、`build.yml`、`release.yml`、`lint.yml`）要求 Windows 与 Linux 作业通过，并用 actionlint 检查 workflow；推送 `v*` 标签会打包并发布 GitHub Release；workflow 环境细节见 `docs/development.md`。
 
 ## 代码与安全约束

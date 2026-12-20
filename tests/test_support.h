@@ -103,7 +103,7 @@ inline bool createSymlinkFile(const QString &target, const QString &linkPath,
 // CI and opt-in local runs require symlink coverage: a missing
 // capability becomes a failure instead of a silent QSKIP.
 inline bool requireSymlinkTests() {
-  return qEnvironmentVariableIsSet("GUIDANCE_REQUIRE_SYMLINK_TESTS");
+  return qEnvironmentVariable("GUIDANCE_REQUIRE_SYMLINK_TESTS") == "1";
 }
 
 #define SYMLINK_STRICT_FAIL()                                              \

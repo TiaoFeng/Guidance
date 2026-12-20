@@ -138,9 +138,11 @@ if(GUIDANCE_BUILD_TESTS)
         <QtTest>)
     target_link_libraries(guidance_tests PRIVATE
         Qt6::Test Qt6::GuiPrivate guidance_app guidance_res)
-    add_custom_command(TARGET guidance_tests POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:Qt6::Test> $<TARGET_FILE_DIR:guidance_tests>)
+    if(WIN32)
+        add_custom_command(TARGET guidance_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:Qt6::Test> $<TARGET_FILE_DIR:guidance_tests>)
+    endif()
     add_test(NAME guidance_tests COMMAND guidance_tests)
 
     if(WIN32 AND TARGET Qt6::qmake)

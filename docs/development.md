@@ -3,8 +3,8 @@
 ## 目录结构
 
 源码按模块分层，依赖方向单向：`app → ui → storage ↔ core`，
-`core` 不反向包含 UI；`monometrics.h` 保持纯度量，不依赖
-QtWidgets。
+`core` 不反向包含 UI/storage；`core` 不链接 QtWidgets，`monometrics`
+头文件只保留声明与度量常量（ICU 实现藏在 `monometrics.cpp`）。
 
 ```
 src/
@@ -12,10 +12,9 @@ src/
     main.cpp                  # 参数解析、资源初始化、启动
     diary_window.{h,cpp}      # Diary 主窗口（对话框与 UI 调度）
   core/
-    preferences.{h,cpp}       # preferences()/dataDirectory()/样式初始化、
-                              #   MonoMetrics::codeFontFor()
-    path_utils.{h,cpp}        # 路径规范化、目录包含检查、外部 URL 策略
-    monometrics.h             # 纯 CJK 度量（仅头文件，无应用依赖）
+    preferences.{h,cpp}       # preferences()/dataDirectory()/数据目录策略与偏好存储
+    path_utils.{h,cpp}        # 路径规范化、目录包含检查（含 canonical 辅助）、外部 URL 策略
+    monometrics.{h,cpp}       # 纯 CJK 度量（声明与实现分离，实现依赖 ICU）
     undohistory.{h,cpp}       # 撤销栈裁剪、applyWithoutUndo
                               #   （Qt 私有头隔离在 undohistory.cpp）
     markdown.{h,cpp}          # Markdown 读写、表格约束、图片名编解码、
@@ -23,12 +22,14 @@ src/
     document.{h,cpp}          # RichDocument 元数据与 HTML 往返（清理派生状态）
     image_utils.{h,cpp}       # 图片解码上限、GuidanceDocument、导出校验
                               #   与嵌入、剪贴板 data: 图片、MIME、分页适配
-    entry_files.h             # 词条命名、分配、备份排序与恢复辅助
+    entry_files.h             # 词条命名、分配、EntryPayload 校验/规范字节、
+                              #   备份文件名解析与恢复辅助
     size_limits.h             # 共享大小上限（JSON/粘贴/Rich 元数据/备份）
     stale_lock.h              # 锁文件过期判定（纯函数）
   storage/
     diary_store.{h,cpp}       # DiaryStore：索引/词条读写、备份与恢复（Entry 节点经工厂回调创建）
     assetrefs.{h,cpp}         # 素材引用收集与清理
+    json_io.{h,cpp}           # JSON 原子写入（QSaveFile + 权限）
   ui/
     writing_page.{h,cpp}      # WritingPage（拖拽、表格/图片移动与缩放、CJK 派生状态、
                               #   列表缩进、图片段落归一化）
@@ -62,11 +63,18 @@ packaging/
   guidance.png                # 应用图标（AppImage 集成）
 ```
 
-`guidance_core` 静态库编译 `core`/`storage`/`ui` 与 vendored
-qmarkdowntextedit 源码（只编译一次），主程序与测试共用同一库；
-Qt 资源经 `guidance_res` OBJECT 库链接，避免静态库吞掉 `.qrc`
-初始化。`windeployqt` 只挂在 `Guidance` 可执行目标上，由
-`GUIDANCE_DEPLOY_RUNTIME` 控制（默认关闭，`package` 预设开启）。
+构建按层拆成静态库，依赖由 CMake 目标边界强制执行：
+`guidance_core`（仅 `src/core`，PUBLIC `Qt6::Gui`，PRIVATE
+`Qt6::GuiPrivate` 与 ICU）、`guidance_storage`（`src/storage`，当前因
+`Item = QTreeWidgetItem` 仍公开 `Qt6::Widgets`）、`guidance_ui`
+（`src/ui` 与 vendored qmarkdowntextedit，PUBLIC `guidance_storage`/
+`Qt6::Widgets`/`Qt6::PrintSupport`，PRIVATE `Qt6::Svg` 与 ICU）与
+`guidance_app`（`diary_window`，主程序与测试共用）；`Guidance` 只含
+`main.cpp` 与资源。各目标只暴露本层 include 目录（vendored 目录随 UI
+公开），不再有全局根目录 include。Qt 资源经 `guidance_res` OBJECT 库
+链接，避免静态库吞掉 `.qrc` 初始化。`windeployqt` 只挂在 `Guidance`
+可执行目标上，由 `GUIDANCE_DEPLOY_RUNTIME` 控制（默认关闭，`package`
+预设开启）。
 
 ## 派生视图状态与存储边界
 
@@ -110,9 +118,10 @@ ctest --preset local-dev
 路径；不指定生成器，Windows 使用 Visual Studio 多配置、Linux 使用
 Unix Makefiles，可用 `CMAKE_GENERATOR` 改选 Ninja。构建目录为
 `build/dev`、`build/debug`、`build/package`；`package` 开启
-`GUIDANCE_DEPLOY_RUNTIME` 部署 Qt 运行时，开发预设不部署。各目标
-（`guidance_core`、`Guidance`、`guidance_tests`）预编译 Qt 模块头以
-加速增量构建；`undohistory.cpp` 的私有头不进入预编译头。
+`GUIDANCE_DEPLOY_RUNTIME` 部署 Qt 运行时，开发预设不部署。各目标按需
+预编译 Qt 模块头：`guidance_core` 只含 `<QtCore>/<QtGui>`，`guidance_ui`
+含 Widgets/Svg/PrintSupport，`guidance_tests` 另含 `<QtTest>`；
+`undohistory.cpp` 的私有头不进入预编译头。
 
 不使用预设时：
 
@@ -137,9 +146,9 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 测试入口为 `guidance_tests`，`ctest` 名称同为 `guidance_tests`；
 `test_main.cpp` 统一设置临时 `QSettings` 路径、启用
 `QStandardPaths` 测试模式，并为每个套件把默认
-`dataDirectory()` 指向新的临时目录（套件结束恢复），再断言
-`:/icons` 与 `:/media` 资源已链入主程序与测试可执行文件。`-functions`
-枚举全部测试槽（当前 182 个），`-o file,txt` 为每个套件写单独
+`dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
+`:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
+`-functions` 枚举全部测试槽（当前 184 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt/ICU `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -151,8 +160,8 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 182 个槽中 172 通过、10 跳过
-（另含每套件 `initTestCase`/`cleanupTestCase`）。
+当前基线为 184 个槽中 174 通过、10 跳过（另有 QtTest 自动生成的
+每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
 测试步骤都设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1`，此时创建
@@ -343,9 +352,9 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 均为既有存量（头文件实现与 vendored 上游代码中同名变量），
 不属于新增代码。基线清单：
 
-- `src/ui/editor.cpp:771` C4458 `scale` 隐藏成员；
-- `src/ui/office.cpp:562` C4458 `data` 隐藏成员；
-- `src/ui/writing_page.cpp:1856/:1861` C4458 `data` 隐藏成员；
+- `src/ui/editor.cpp:774` C4458 `scale` 隐藏成员；
+- `src/ui/office.cpp:568` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1842/:1847` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
