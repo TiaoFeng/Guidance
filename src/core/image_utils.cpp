@@ -18,7 +18,8 @@ QString storeImageAsset(const QImage &image) {
   QByteArray bytes;
   QBuffer buffer(&bytes);
   buffer.open(QIODevice::WriteOnly);
-  if (image.isNull() || !image.save(&buffer, "PNG"))
+  if (image.isNull() || !image.save(&buffer, "PNG") ||
+      bytes.size() > kMaxImageBytes)
     return {};
   const QString name =
       "assets/" +

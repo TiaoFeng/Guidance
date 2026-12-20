@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "diary_window.h"
 #include <QtTest>
 
 class StorageRecoveryTests : public QObject {
@@ -1096,6 +1097,42 @@ private slots:
     auto *later = rebuilt.createEntry(rebuiltTree.invisibleRootItem(),
                                       QStringLiteral("Later"));
     QVERIFY(dynamic_cast<FactoryEntry *>(later) != nullptr);
+  }
+
+  void startupLoadDoesNotDirtyOrAutoSave() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dir.path();
+    const QString indexPath = QDir(dir.path()).filePath("diary.json");
+    QVERIFY(writeEntryFile(dir.path(), QStringLiteral("A.json"),
+                           QStringLiteral("hello")));
+    const QJsonObject index{
+        {"format", 2},
+        {"about",
+         QJsonArray{QJsonObject{{"title", QStringLiteral("A")},
+                                {"file", QStringLiteral("entries/A.json")},
+                                {"children", QJsonArray()}}}}};
+    QVERIFY(writeJson(indexPath, index));
+    QFile before(indexPath);
+    QVERIFY(before.open(QIODevice::ReadOnly));
+    const QByteArray original = before.readAll();
+    before.close();
+
+    Diary diary(dir.path());
+    QVERIFY(diary.start());
+    // Normal startup load is not a user edit: it must not schedule the
+    // debounced auto-save (which would create a backup/rewrite the index).
+    QTest::qWait(500);
+    QCoreApplication::processEvents();
+    QVERIFY2(QDir(dir.path())
+                 .entryList(QStringList() << QStringLiteral("diary.before-*.json"),
+                            QDir::Files)
+                 .isEmpty(),
+             "startup load triggered an auto-save backup");
+    QFile after(indexPath);
+    QVERIFY(after.open(QIODevice::ReadOnly));
+    QCOMPARE(after.readAll(), original);
   }
 
 };
