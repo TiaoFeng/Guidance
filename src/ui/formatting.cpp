@@ -162,10 +162,13 @@ QDialogButtonBox *Formatting::buttons(QDialog &dialog, QFormLayout *form) {
 Formatting::Formatting(WritingPage *view) : page(view) {}
 
 QColor Formatting::textColor(bool highlight) {
-    const QColor fallback(highlight ? "#ffff00" : "#ff0000");
+    const QColor fallback(highlight ? PreferenceDefault::kHighlightColor
+                                    : PreferenceDefault::kFontColor);
     const QColor color(
         preferences()
-            .value(highlight ? "highlightColor" : "fontColor", fallback.name())
+            .value(highlight ? PreferenceKey::kHighlightColor
+                             : PreferenceKey::kFontColor,
+                   fallback.name())
             .toString());
     return color.isValid() ? color : fallback;
 }
@@ -428,15 +431,15 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
       queue = currentFormat.property(FontMeta::Queue).toStringList();
       english = currentFormat.property(FontMeta::English).toString();
     } else {
-      queue = preferences().value("fontQueue").toStringList();
-      english = preferences().value("englishFontOverride").toString();
+      queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
+      english = preferences().value(PreferenceKey::kEnglishFontOverride).toString();
     }
     if (queue.isEmpty()) {
       const auto families = currentFormat.fontFamilies().toStringList();
       if (!families.isEmpty() && !Markdown::special(currentFormat))
         queue = families;
-      else if (preferences().contains("font"))
-        queue << preferences().value("font").toString();
+      else if (preferences().contains(PreferenceKey::kFont))
+        queue << preferences().value(PreferenceKey::kFont).toString();
       else {
         const auto defaults = page->document()->defaultFont().families();
         if (!defaults.isEmpty())
@@ -450,7 +453,7 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
       queue << QApplication::font().family();
     double initialSize =
         preferences()
-            .value("fontSize", QFontInfo(QApplication::font()).pointSizeF())
+            .value(PreferenceKey::kFontSize, QFontInfo(QApplication::font()).pointSizeF())
             .toDouble();
     if (selected) {
       const double logicalSize = ZoomMeta::basePointSize(currentFormat);
@@ -511,8 +514,8 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
     form->addRow("字体", fontField);
 
     const bool savedQueueMode =
-        preferences().contains("useFontQueue")
-            ? preferences().value("useFontQueue").toBool()
+        preferences().contains(PreferenceKey::kUseFontQueue)
+            ? preferences().value(PreferenceKey::kUseFontQueue).toBool()
             : queue.size() > 1;
     useQueue->setChecked(savedQueueMode);
 
@@ -548,9 +551,9 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
     const bool usingDefault =
         !currentFormat.hasProperty(FontMeta::Queue) &&
         !currentFormat.hasProperty(FontMeta::English) &&
-        !preferences().contains("fontQueue") &&
-        !preferences().contains("font") &&
-        !preferences().contains("englishFontOverride") &&
+        !preferences().contains(PreferenceKey::kFontQueue) &&
+        !preferences().contains(PreferenceKey::kFont) &&
+        !preferences().contains(PreferenceKey::kEnglishFontOverride) &&
         currentFormat.fontFamilies().toStringList().isEmpty();
     useDefaultFont->setChecked(usingDefault);
     auto refreshPreview = [&] {
@@ -674,26 +677,26 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
     }
     const double finalSize = points->value();
     if (!defaultFontMode) {
-      preferences().setValue("useFontQueue", useQueue->isChecked());
-      QStringList recent = preferences().value("recentFonts").toStringList();
+      preferences().setValue(PreferenceKey::kUseFontQueue, useQueue->isChecked());
+      QStringList recent = preferences().value(PreferenceKey::kRecentFonts).toStringList();
       for (auto it = finalQueue.crbegin(); it != finalQueue.crend(); ++it) {
         recent.removeAll(*it);
         recent.prepend(*it);
       }
-      preferences().setValue("recentFonts", recent.mid(0, 10));
+      preferences().setValue(PreferenceKey::kRecentFonts, recent.mid(0, PreferenceDefault::kRecentFontsLimit));
     }
     if (result == 1) {
       if (defaultFontMode) {
-        preferences().remove("fontQueue");
-        preferences().remove("englishFontOverride");
-        preferences().remove("font");
-        preferences().setValue("useFontQueue", false);
+        preferences().remove(PreferenceKey::kFontQueue);
+        preferences().remove(PreferenceKey::kEnglishFontOverride);
+        preferences().remove(PreferenceKey::kFont);
+        preferences().setValue(PreferenceKey::kUseFontQueue, false);
       } else {
-        preferences().setValue("fontQueue", finalQueue);
-        preferences().setValue("englishFontOverride", finalEnglish);
-        preferences().remove("font");
+        preferences().setValue(PreferenceKey::kFontQueue, finalQueue);
+        preferences().setValue(PreferenceKey::kEnglishFontOverride, finalEnglish);
+        preferences().remove(PreferenceKey::kFont);
       }
-      preferences().setValue("fontSize", finalSize);
+      preferences().setValue(PreferenceKey::kFontSize, finalSize);
       preferences().sync();
       if (applyGlobal)
         applyGlobal();

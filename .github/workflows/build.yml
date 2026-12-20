@@ -98,7 +98,13 @@ jobs:
         shell: pwsh
         run: |
           $icu = "$env:VCPKG_ROOT\installed\x64-windows"
-          cmake -S . -B build -DGUIDANCE_BUILD_TESTS=ON "-DCMAKE_PREFIX_PATH=$env:QT_INSTALL_DIR;$icu"
+          $configure = @("-S", ".", "-B", "build",
+                         "-DGUIDANCE_BUILD_TESTS=ON",
+                         "-DCMAKE_PREFIX_PATH=$env:QT_INSTALL_DIR;$icu")
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $configure += "-DGUIDANCE_VERSION=$($env:GITHUB_REF_NAME.TrimStart('v'))"
+          }
+          cmake @configure
 
       - name: Build (Release)
         shell: pwsh
@@ -218,7 +224,14 @@ jobs:
 
       - name: Configure (Release, tests on)
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUIDANCE_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="$QT_ROOT/$QT_VERSION/gcc_64"
+          version_arg=()
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version_arg=(-DGUIDANCE_VERSION="${GITHUB_REF_NAME#v}")
+          fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGUIDANCE_BUILD_TESTS=ON \
+            -DCMAKE_PREFIX_PATH="$QT_ROOT/$QT_VERSION/gcc_64" \
+            "${version_arg[@]}"
 
       - name: Build (Release)
         run: |

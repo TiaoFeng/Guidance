@@ -1,5 +1,18 @@
 cmake_minimum_required(VERSION 3.22)
-project(Guidance LANGUAGES CXX)
+set(GUIDANCE_VERSION "0.1.2" CACHE STRING
+    "Application version (release tag without leading v; prerelease suffix allowed)")
+if(NOT "${GUIDANCE_VERSION}" MATCHES
+   "^v?[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?(\\.[0-9]+)?([-+].+)?$")
+    message(FATAL_ERROR
+        "Invalid GUIDANCE_VERSION '${GUIDANCE_VERSION}': expected "
+        "major[.minor[.patch[.tweak]]] with optional prerelease/build suffix")
+endif()
+# Release tags such as 0.1.3-beta.1 are accepted, but project(VERSION)
+# and the Windows numeric resource fields require the numeric prefix.
+string(REGEX REPLACE "^v" "" _guidance_version_numeric "${GUIDANCE_VERSION}")
+string(REGEX REPLACE "[-+].*$" "" _guidance_version_numeric
+    "${_guidance_version_numeric}")
+project(Guidance VERSION ${_guidance_version_numeric} LANGUAGES CXX)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -31,6 +44,7 @@ add_library(guidance_core STATIC
     src/core/markdown.cpp
     src/core/monometrics.cpp
     src/core/path_utils.cpp
+    src/core/preference_keys.h
     src/core/preferences.cpp
     src/core/undohistory.cpp
     src/core/size_limits.h
@@ -43,8 +57,7 @@ target_link_libraries(guidance_core
     PRIVATE Qt6::GuiPrivate ICU::i18n ICU::uc)
 target_precompile_headers(guidance_core PRIVATE <QtCore> <QtGui>)
 
-# Storage currently models entries as QTreeWidgetItem nodes (Item alias in
-# diary_store.h), so it exposes QtWidgets until that data model is decoupled.
+# Storage owns the UI-independent EntryRecord tree; it depends only on core.
 add_library(guidance_storage STATIC
     src/storage/assetrefs.cpp
     src/storage/diary_store.cpp
@@ -53,7 +66,7 @@ guidance_target_defaults(guidance_storage)
 target_include_directories(guidance_storage PUBLIC
     ${CMAKE_SOURCE_DIR}/src/storage)
 target_link_libraries(guidance_storage PUBLIC
-    guidance_core Qt6::Widgets)
+    guidance_core)
 
 add_library(guidance_ui STATIC
     src/ui/editor.cpp
@@ -96,7 +109,11 @@ guidance_target_defaults(guidance_res)
 add_executable(Guidance WIN32 src/app/main.cpp)
 guidance_target_defaults(Guidance)
 if(WIN32)
-    target_sources(Guidance PRIVATE resources/Guidance.rc)
+    # Generate the Windows version resource from project version
+    # (GUIDANCE_VERSION / release tag), never from a hardcoded version.
+    configure_file(resources/Guidance.rc.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/Guidance.rc @ONLY)
+    target_sources(Guidance PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/Guidance.rc)
 endif()
 target_link_libraries(Guidance PRIVATE guidance_app guidance_res)
 if(MSVC)

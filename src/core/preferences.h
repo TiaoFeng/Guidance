@@ -1,4 +1,5 @@
 #pragma once
+#include "preference_keys.h"
 #include <QSettings>
 #include <QString>
 

@@ -39,6 +39,70 @@ void Entry::setData(int column, int role, const QVariant &value) {
     Item::setData(column, role, value);
   }
 
+namespace {
+EntryRecord entryRecordFromItem(const Item *item) {
+  EntryRecord record;
+  if (!item)
+    return record;
+  record.title = item->text(0);
+  record.body = item->data(0, Body).toString();
+  record.rich = item->data(0, Rich).toString();
+  record.file = item->data(0, EntryFile).toString();
+  record.savedTitle = item->data(0, EntryTitle).toString();
+  record.children.reserve(item->childCount());
+  for (int i = 0; i < item->childCount(); ++i)
+    record.children.append(entryRecordFromItem(item->child(i)));
+  return record;
+}
+
+void appendRecordItems(const EntryRecord &record, Item *parent) {
+  for (const EntryRecord &childRecord : record.children) {
+    auto *item = new Entry(parent, childRecord.title);
+    item->setData(0, Body, childRecord.body);
+    item->setData(0, Rich, childRecord.rich);
+    item->setData(0, EntryFile, childRecord.file);
+    item->setData(0, EntryTitle, childRecord.savedTitle);
+    appendRecordItems(childRecord, item);
+  }
+}
+
+void syncRecordToItem(const EntryRecord &record, Item *item) {
+  item->setData(0, EntryFile, record.file);
+  item->setData(0, EntryTitle, record.savedTitle);
+  const int count = qMin(record.children.size(), item->childCount());
+  for (int i = 0; i < count; ++i)
+    syncRecordToItem(record.children.at(i), item->child(i));
+}
+} // namespace
+
+EntryRecord collectEntryRecords(const Item *rootItem) {
+  EntryRecord root;
+  if (!rootItem)
+    return root;
+  root.children.reserve(rootItem->childCount());
+  for (int i = 0; i < rootItem->childCount(); ++i)
+    root.children.append(entryRecordFromItem(rootItem->child(i)));
+  return root;
+}
+
+void populateTreeFromRecords(const EntryRecord &root, Item *rootItem) {
+  if (!rootItem)
+    return;
+  while (rootItem->childCount()) {
+    auto *item = rootItem->takeChild(0);
+    delete item;
+  }
+  appendRecordItems(root, rootItem);
+}
+
+void syncSavedEntryFields(const EntryRecord &root, Item *rootItem) {
+  if (!rootItem)
+    return;
+  const int count = qMin(root.children.size(), rootItem->childCount());
+  for (int i = 0; i < count; ++i)
+    syncRecordToItem(root.children.at(i), rootItem->child(i));
+}
+
 bool Entry::operator<(const Item &other) const {
     auto a = data(0, Pinyin).toString(), b = other.data(0, Pinyin).toString();
     return a == b ? text(0) < other.text(0) : a < b;

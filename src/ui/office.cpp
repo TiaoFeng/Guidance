@@ -50,7 +50,7 @@ QString &systemStyleNameStorage() {
 QString &systemStyleName() { return systemStyleNameStorage(); }
 
 void applyInterfaceStyle(const QString &key) {
-    preferences().setValue("style", key);
+    preferences().setValue(PreferenceKey::kStyle, key);
     preferences().sync();
     const QString target = key.isEmpty() ? systemStyleName() : key;
     if (target.isEmpty())
@@ -192,7 +192,8 @@ void Office::setupColorButton(QAction *action, QMenu *formatMenuWidget,
     action->setObjectName(highlight ? "highlightAction" : "fontColorAction");
     connect(action, &QAction::triggered, this, &Office::sync);
     auto *button = qobject_cast<QToolButton *>(formatBar->widgetForAction(action));
-    const QString key = highlight ? "highlightColor" : "fontColor";
+    const QString key = highlight ? PreferenceKey::kHighlightColor
+                                  : PreferenceKey::kFontColor;
     const QString title = highlight ? "高亮颜色" : "字体颜色";
     if (button) {
       button->setObjectName(key + "Button");
@@ -345,7 +346,7 @@ void Office::decorate(QAction *action, const QString &name) {
 void Office::fillFonts() {
     QSignalBlocker block(family);
     auto value = family->currentText();
-    auto recent = preferences().value("recentFonts").toStringList();
+    auto recent = preferences().value(PreferenceKey::kRecentFonts).toStringList();
     auto installed = QFontDatabase::families();
     family->clear();
     family->addItem("字体选项…");
@@ -375,10 +376,10 @@ void Office::changeFont(bool changeSize) {
     if (!changeSize) {
       if (!QFontDatabase::families().contains(name))
         return;
-      auto recent = preferences().value("recentFonts").toStringList();
+      auto recent = preferences().value(PreferenceKey::kRecentFonts).toStringList();
       recent.removeAll(name);
       recent.prepend(name);
-      preferences().setValue("recentFonts", recent.mid(0, 10));
+      preferences().setValue(PreferenceKey::kRecentFonts, recent.mid(0, PreferenceDefault::kRecentFontsLimit));
       fillFonts();
     }
     const double factor = ZoomMeta::factor(page->document());
@@ -700,22 +701,22 @@ void Office::sync() {
         if (!english.isEmpty())
           display += "+" + english;
       } else if (f.property(FontMeta::AutoFamily).toBool()) {
-        QStringList queue = preferences().value("fontQueue").toStringList();
+        QStringList queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
         if (queue.isEmpty())
           queue = defaultFont().families();
         display = queue.join(",");
         const QString english =
-            preferences().value("englishFontOverride").toString();
+            preferences().value(PreferenceKey::kEnglishFontOverride).toString();
         if (!english.isEmpty())
           display += "+" + english;
       } else {
         QStringList families = f.fontFamilies().toStringList();
         if (families.isEmpty()) {
-          QStringList queue = preferences().value("fontQueue").toStringList();
+          QStringList queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
           if (!queue.isEmpty()) {
             display = queue.join(",");
             const QString english =
-                preferences().value("englishFontOverride").toString();
+                preferences().value(PreferenceKey::kEnglishFontOverride).toString();
             if (!english.isEmpty())
               display += "+" + english;
           } else {
@@ -738,7 +739,7 @@ void Office::sync() {
           logicalSize > 0
               ? logicalSize
               : preferences()
-                    .value("fontSize",
+                    .value(PreferenceKey::kFontSize,
                            QFontInfo(QApplication::font()).pointSizeF())
                     .toDouble()));
     }
@@ -812,7 +813,9 @@ void Office::syncToolbarChecks() {
       QSignalBlocker block(it.value());
       const bool shown = !it.key()->isHidden();
       it.value()->setChecked(shown);
-      preferences().setValue("bar/" + it.key()->windowTitle(), shown);
+      preferences().setValue(
+          QString(PreferenceKey::kToolbarPrefix) + it.key()->windowTitle(),
+          shown);
     }
   }
 
@@ -1074,7 +1077,7 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
     auto addLocation = [&](const QString &label, const QString &key) {
       auto *a = locationMenu->addAction(label);
       a->setCheckable(true);
-      a->setChecked(preferences().value("dataLocation", "home").toString() == key);
+      a->setChecked(preferences().value(PreferenceKey::kDataLocation, PreferenceDefault::kDataLocation).toString() == key);
       a->setToolTip(dataDirForLocationKey(key));
       locationGroup->addAction(a);
       connect(a, &QAction::triggered, this, [this, key] {
@@ -1087,29 +1090,27 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
     auto *customLocation = locationMenu->addAction("自定义…");
     customLocation->setCheckable(true);
     customLocation->setChecked(
-        preferences().value("dataLocation", "home").toString() == "custom");
+        preferences().value(PreferenceKey::kDataLocation, PreferenceDefault::kDataLocation).toString() == "custom");
     customLocation->setToolTip(
-        preferences().value("customDataLocation").toString());
+        preferences().value(PreferenceKey::kCustomDataLocation).toString());
     locationGroup->addAction(customLocation);
     connect(customLocation, &QAction::triggered, this, [this, customLocation] {
       const QString start = preferences()
-                                .value("customDataLocation")
+                                .value(PreferenceKey::kCustomDataLocation)
                                 .toString()
                                 .isEmpty()
                             ? dataDirForLocationKey(
-                                  preferences()
-                                      .value("dataLocation", "home")
-                                      .toString())
-                            : preferences().value("customDataLocation").toString();
+                                  preferences().value(PreferenceKey::kDataLocation, PreferenceDefault::kDataLocation).toString())
+                            : preferences().value(PreferenceKey::kCustomDataLocation).toString();
       const QString dir = QFileDialog::getExistingDirectory(
           this, "选择自定义数据目录", start);
       if (dir.isEmpty()) {
         customLocation->setChecked(
-            preferences().value("dataLocation", "home").toString() ==
+            preferences().value(PreferenceKey::kDataLocation, PreferenceDefault::kDataLocation).toString() ==
             "custom");
         return;
       }
-      preferences().setValue("customDataLocation", dir);
+      preferences().setValue(PreferenceKey::kCustomDataLocation, dir);
       preferences().sync();
       customLocation->setToolTip(dir);
       bool ok = false;
@@ -1117,7 +1118,7 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
         ok = chooseDataLocation("custom");
       if (!ok)
         customLocation->setChecked(
-            preferences().value("dataLocation", "home").toString() ==
+            preferences().value(PreferenceKey::kDataLocation, PreferenceDefault::kDataLocation).toString() ==
             "custom");
     });
     file->addSeparator();
@@ -1125,7 +1126,7 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
     standard->addSeparator();
     standardAction(edit, "剪切", "edit-cut", [this] { page->cut(); });
     auto copyDefault = [this] {
-      if (preferences().value("copyRichByDefault", true).toBool()) {
+      if (preferences().value(PreferenceKey::kCopyRichByDefault, PreferenceDefault::kCopyRichByDefault).toBool()) {
         if (copyRich)
           copyRich();
         else
@@ -1139,7 +1140,7 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       }
     };
     auto pasteDefault = [this] {
-      if (preferences().value("pasteRichByDefault", true).toBool()) {
+      if (preferences().value(PreferenceKey::kPasteRichByDefault, PreferenceDefault::kPasteRichByDefault).toBool()) {
         if (pasteRich)
           pasteRich();
         else
@@ -1191,17 +1192,17 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
     auto *copyRichDefault = edit->addAction("复制默认保留格式");
     copyRichDefault->setCheckable(true);
     copyRichDefault->setChecked(
-        preferences().value("copyRichByDefault", true).toBool());
+        preferences().value(PreferenceKey::kCopyRichByDefault, PreferenceDefault::kCopyRichByDefault).toBool());
     connect(copyRichDefault, &QAction::toggled, this, [](bool on) {
-      preferences().setValue("copyRichByDefault", on);
+      preferences().setValue(PreferenceKey::kCopyRichByDefault, on);
       preferences().sync();
     });
     auto *pasteRichDefault = edit->addAction("粘贴默认保留格式");
     pasteRichDefault->setCheckable(true);
     pasteRichDefault->setChecked(
-        preferences().value("pasteRichByDefault", true).toBool());
+        preferences().value(PreferenceKey::kPasteRichByDefault, PreferenceDefault::kPasteRichByDefault).toBool());
     connect(pasteRichDefault, &QAction::toggled, this, [](bool on) {
-      preferences().setValue("pasteRichByDefault", on);
+      preferences().setValue(PreferenceKey::kPasteRichByDefault, on);
       preferences().sync();
     });
     edit->addSeparator();
@@ -1499,7 +1500,10 @@ void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
       const double fallbackPoints = page->document()->defaultFont().pointSizeF();
       double fallback = fallbackPoints > 0 ? fallbackPoints / factor : 0.0;
       if (fallback <= 0)
-        fallback = preferences().value("fontSize", 11.0).toDouble();
+        fallback = preferences()
+                     .value(PreferenceKey::kFontSize,
+                            PreferenceDefault::kFontSizeFallback)
+                     .toDouble();
       auto c = page->textCursor();
       if (c.hasSelection()) {
         formatting->changeSelection([&](QTextCharFormat &f) {
@@ -1642,9 +1646,9 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
     status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     navAction = view->addAction("导航窗格");
     navAction->setCheckable(true);
-    navAction->setChecked(preferences().value("navigation", false).toBool());
+    navAction->setChecked(preferences().value(PreferenceKey::kNavigation, PreferenceDefault::kNavigation).toBool());
     connect(navAction, &QAction::toggled, this, [this](bool on) {
-      preferences().setValue("navigation", on);
+      preferences().setValue(PreferenceKey::kNavigation, on);
       if (navigation)
         navigation(on);
     });
@@ -1653,7 +1657,7 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
     auto *styleMenu = view->addMenu("界面样式");
     auto *styleGroup = new QActionGroup(styleMenu);
     styleGroup->setExclusive(true);
-    const QString currentStyle = preferences().value("style", "Fusion").toString();
+    const QString currentStyle = preferences().value(PreferenceKey::kStyle, PreferenceDefault::kStyle).toString();
     auto addStyleAction = [&](const QString &label, const QString &key) {
       auto *a = styleMenu->addAction(label);
       a->setCheckable(true);
@@ -1675,7 +1679,7 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
     auto *marginMenu = view->addMenu("左右留白");
     auto *marginGroup = new QActionGroup(marginMenu);
     marginGroup->setExclusive(true);
-    const int currentMargin = preferences().value("editorMarginPreset", 0).toInt();
+    const int currentMargin = preferences().value(PreferenceKey::kEditorMarginPreset, PreferenceDefault::kEditorMarginPreset).toInt();
     const QStringList marginLabels = {"紧凑（铺满）", "适中", "宽松"};
     for (int i = 0; i < marginLabels.size(); ++i) {
       auto *a = marginMenu->addAction(marginLabels[i]);
@@ -1694,7 +1698,7 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
     });
     auto *fitImages = view->addAction("缩小超大图片");
     fitImages->setCheckable(true);
-    fitImages->setChecked(preferences().value("fitLargeImages", true).toBool());
+    fitImages->setChecked(preferences().value(PreferenceKey::kFitLargeImages, PreferenceDefault::kFitLargeImages).toBool());
     connect(fitImages, &QAction::toggled, this, [this](bool on) {
       if (setFitLargeImages)
         setFitLargeImages(on);
@@ -1703,21 +1707,21 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
         QStringLiteral("粘贴时保存内嵌图片到素材目录（不联网，最多 %1 张）")
             .arg(kMaxEmbeddedDataImagesPerPaste));
     copyPasted->setCheckable(true);
-    copyPasted->setChecked(preferences().value("copyPastedImages", true).toBool());
+    copyPasted->setChecked(preferences().value(PreferenceKey::kCopyPastedImages, PreferenceDefault::kCopyPastedImages).toBool());
     connect(copyPasted, &QAction::toggled, this, [](bool on) {
-      preferences().setValue("copyPastedImages", on);
+      preferences().setValue(PreferenceKey::kCopyPastedImages, on);
       preferences().sync();
     });
     auto *blink = view->addAction("光标闪烁");
     blink->setCheckable(true);
-    blink->setChecked(preferences().value("cursorBlink", true).toBool());
+    blink->setChecked(preferences().value(PreferenceKey::kCursorBlink, PreferenceDefault::kCursorBlink).toBool());
     connect(blink, &QAction::toggled, this, [this](bool on) {
       if (cursorBlink)
         cursorBlink(on);
     });
     auto *block = view->addAction("实心块光标");
     block->setCheckable(true);
-    block->setChecked(preferences().value("blockCursor", false).toBool());
+    block->setChecked(preferences().value(PreferenceKey::kBlockCursor, PreferenceDefault::kBlockCursor).toBool());
     connect(block, &QAction::toggled, this, [this](bool on) {
       if (blockCursor)
         blockCursor(on);
@@ -1726,8 +1730,10 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
     for (auto *bar : {standard, format, extra, zoom}) {
       auto *a = bars->addAction(bar->windowTitle());
       a->setCheckable(true);
-      auto key = "bar/" + bar->windowTitle();
-      a->setChecked(preferences().value(key, true).toBool());
+      auto key =
+          QString(PreferenceKey::kToolbarPrefix) + bar->windowTitle();
+      a->setChecked(
+          preferences().value(key, PreferenceDefault::kToolbarVisible).toBool());
       bar->setVisible(a->isChecked());
       visibilityChecks[bar] = a;
       connect(a, &QAction::toggled, this, [bar, key](bool on) {

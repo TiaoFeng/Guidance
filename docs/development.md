@@ -12,6 +12,7 @@ src/
     main.cpp                  # 参数解析、资源初始化、启动
     diary_window.{h,cpp}      # Diary 主窗口（对话框与 UI 调度）
   core/
+    preference_keys.h         # 集中定义的偏好键与默认值
     preferences.{h,cpp}       # preferences()/dataDirectory()/数据目录策略与偏好存储
     path_utils.{h,cpp}        # 路径规范化、目录包含检查（含 canonical 辅助）、外部 URL 策略
     monometrics.{h,cpp}       # 纯 CJK 度量（声明与实现分离，实现依赖 ICU）
@@ -27,16 +28,17 @@ src/
     size_limits.h             # 共享大小上限（JSON/粘贴/Rich 元数据/备份）
     stale_lock.h              # 锁文件过期判定（纯函数）
   storage/
-    diary_store.{h,cpp}       # DiaryStore：索引/词条读写、备份与恢复（Entry 节点经工厂回调创建）
+    entry_record.h            # UI 无关的 EntryRecord 词条记录树
+    diary_store.{h,cpp}       # DiaryStore：基于 EntryRecord 的索引/词条读写、备份与恢复
     assetrefs.{h,cpp}         # 素材引用收集与清理
-    json_io.{h,cpp}           # JSON 原子写入（QSaveFile + 权限）
+    json_io.{h,cpp}           # JSON 原子写入（QSaveFile + 权限）与有界读取
   ui/
     writing_page.{h,cpp}      # WritingPage（拖拽、表格/图片移动与缩放、CJK 派生状态、
                               #   列表缩进、图片段落归一化）
     editor.{h,cpp}            # Editor（模式切换、缩放、序列化去抖、操作接线）
     office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步、分页输出适配
     formatting.{h,cpp}        # Formatting 对话框、格式/颜色操作
-    tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、恢复选择
+    tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、EntryRecord ↔ 树节点适配、恢复选择
     guidance_highlighter.{h,cpp}
                               # 应用侧源码高亮子类（承接 vendored 钩子）
 tests/
@@ -65,8 +67,8 @@ packaging/
 
 构建按层拆成静态库，依赖由 CMake 目标边界强制执行：
 `guidance_core`（仅 `src/core`，PUBLIC `Qt6::Gui`，PRIVATE
-`Qt6::GuiPrivate` 与 ICU）、`guidance_storage`（`src/storage`，当前因
-`Item = QTreeWidgetItem` 仍公开 `Qt6::Widgets`）、`guidance_ui`
+`Qt6::GuiPrivate` 与 ICU）、`guidance_storage`（`src/storage`，只依赖
+`guidance_core`，不依赖 QtWidgets）、`guidance_ui`
 （`src/ui` 与 vendored qmarkdowntextedit，PUBLIC `guidance_storage`/
 `Qt6::Widgets`/`Qt6::PrintSupport`，PRIVATE `Qt6::Svg` 与 ICU）与
 `guidance_app`（`diary_window`，主程序与测试共用）；`Guidance` 只含
@@ -118,7 +120,11 @@ ctest --preset local-dev
 路径；不指定生成器，Windows 使用 Visual Studio 多配置、Linux 使用
 Unix Makefiles，可用 `CMAKE_GENERATOR` 改选 Ninja。构建目录为
 `build/dev`、`build/debug`、`build/package`；`package` 开启
-`GUIDANCE_DEPLOY_RUNTIME` 部署 Qt 运行时，开发预设不部署。各目标按需
+`GUIDANCE_DEPLOY_RUNTIME` 部署 Qt 运行时，开发预设不部署。Windows 版本资源
+由 `resources/Guidance.rc.in` 按 `GUIDANCE_VERSION`（缓存变量，默认与当前
+发布标签一致）生成；CI 在 `v*` 标签构建时自动传入去掉前缀 `v` 的标签版本，
+该变量允许带 `-`/`+` 后缀（如 `0.1.3-beta.1`），CMake 取数字前缀写入
+`project()` 版本与资源数值字段，发布前无需手动改 `.rc` 文件。各目标按需
 预编译 Qt 模块头：`guidance_core` 只含 `<QtCore>/<QtGui>`，`guidance_ui`
 含 Widgets/Svg/PrintSupport，`guidance_tests` 另含 `<QtTest>`；
 `undohistory.cpp` 的私有头不进入预编译头。
@@ -148,7 +154,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 184 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 185 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt/ICU `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -160,7 +166,7 @@ ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 184 个槽中 174 通过、10 跳过（另有 QtTest 自动生成的
+当前基线为 185 个槽中 175 通过、10 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
