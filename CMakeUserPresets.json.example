@@ -5,16 +5,14 @@
       "name": "local-dev",
       "inherits": "dev",
       "environment": {
-        "QT_ROOT": "<Qt 6.10.3 prefix, e.g. C:/Qt/6.10.3/msvc2022_64>",
-        "ICU_ROOT": "<ICU prefix, e.g. C:/icu>"
+        "QT_ROOT": "<Qt 6.10.3 prefix, e.g. C:/Qt/6.10.3/msvc2022_64>"
       }
     },
     {
       "name": "local-debug",
       "inherits": "debug",
       "environment": {
-        "QT_ROOT": "<Qt 6.10.3 prefix, e.g. C:/Qt/6.10.3/msvc2022_64>",
-        "ICU_ROOT": "<ICU prefix, e.g. C:/icu>"
+        "QT_ROOT": "<Qt 6.10.3 prefix, e.g. C:/Qt/6.10.3/msvc2022_64>"
       }
     }
   ],

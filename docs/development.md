@@ -4,7 +4,7 @@
 
 源码按模块分层，依赖方向单向：`app → ui → storage ↔ core`，
 `core` 不反向包含 UI/storage；`core` 不链接 QtWidgets，`monometrics`
-头文件只保留声明与度量常量（ICU 实现藏在 `monometrics.cpp`）。
+头文件只保留声明与度量常量（Unicode 表与实现细节藏在 `monometrics.cpp`）。
 
 ```
 src/
@@ -15,7 +15,8 @@ src/
     preference_keys.h         # 集中定义的偏好键与默认值
     preferences.{h,cpp}       # preferences()/dataDirectory()/数据目录策略与偏好存储
     path_utils.{h,cpp}        # 路径规范化、目录包含检查（含 canonical 辅助）、外部 URL 策略
-    monometrics.{h,cpp}       # 纯 CJK 度量（声明与实现分离，实现依赖 ICU）
+    monometrics.{h,cpp}       # 纯 CJK 度量（声明与实现分离，使用 Qt 与本地 Unicode 表）
+    eaw_wide_ranges.inc       # Unicode East Asian Width W/F 范围表
     undohistory.{h,cpp}       # 撤销栈裁剪、applyWithoutUndo
                               #   （Qt 私有头隔离在 undohistory.cpp）
     markdown.{h,cpp}          # Markdown 读写、表格约束、图片名编解码、
@@ -38,7 +39,11 @@ src/
     editor.{h,cpp}            # Editor（模式切换、缩放、序列化去抖、操作接线）
     office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步、分页输出适配
     formatting.{h,cpp}        # Formatting 对话框、格式/颜色操作
-    tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、EntryRecord ↔ 树节点适配、恢复选择
+    tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、全拼排序键
+                              #   （单字默认读音，多音字不区分语境；
+                              #   数字段按数值自然排序）、
+                              #   EntryRecord ↔ 树节点适配、恢复选择
+    pinyin_readings.inc       # 汉字全拼读音表（U+3400..U+9FFF）
     guidance_highlighter.{h,cpp}
                               # 应用侧源码高亮子类（承接 vendored 钩子）
 tests/
@@ -47,6 +52,7 @@ tests/
   test_core.cpp               # URL/路径/图片解码/JSON 权限等核心边界
   test_markdown_document.cpp  # Markdown、富文本与缩放元数据往返
   test_mono_undo.cpp          # CJK 等宽度量与撤销栈
+  test_tree_order.cpp         # 全拼排序键、数字自然排序、排序与字母跳转
   test_assets_export.cpp      # 素材清理、导出校验与分页适配
   test_editor.cpp             # 编辑器粘贴/颜色/图片拖拽缩放/缩放/列表/代码块/
                               #   图片段落/序列化去抖
@@ -67,10 +73,10 @@ packaging/
 
 构建按层拆成静态库，依赖由 CMake 目标边界强制执行：
 `guidance_core`（仅 `src/core`，PUBLIC `Qt6::Gui`，PRIVATE
-`Qt6::GuiPrivate` 与 ICU）、`guidance_storage`（`src/storage`，只依赖
+`Qt6::GuiPrivate`）、`guidance_storage`（`src/storage`，只依赖
 `guidance_core`，不依赖 QtWidgets）、`guidance_ui`
 （`src/ui` 与 vendored qmarkdowntextedit，PUBLIC `guidance_storage`/
-`Qt6::Widgets`/`Qt6::PrintSupport`，PRIVATE `Qt6::Svg` 与 ICU）与
+`Qt6::Widgets`/`Qt6::PrintSupport`，PRIVATE `Qt6::Svg`）与
 `guidance_app`（`diary_window`，主程序与测试共用）；`Guidance` 只含
 `main.cpp` 与资源。各目标只暴露本层 include 目录（vendored 目录随 UI
 公开），不再有全局根目录 include。Qt 资源经 `guidance_res` OBJECT 库
@@ -102,11 +108,11 @@ packaging/
 
 ## 构建与测试
 
-需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、ICU
+需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）
 与 CMake ≥ 3.22。
 
 推荐用 CMake 预设：把 `CMakeUserPresets.json.example` 复制为
-`CMakeUserPresets.json`（已忽略，仅本机使用）并填入 Qt/ICU 前缀，然后：
+`CMakeUserPresets.json`（已忽略，仅本机使用）并填入 Qt 前缀，然后：
 
 ```powershell
 cmake --preset local-dev
@@ -116,7 +122,7 @@ ctest --preset local-dev
 
 已安装 `just` 时可简写为 `just build`、`just test`、`just clean`，Windows 上另有 `just run`。
 `CMakePresets.json` 中的 `dev`、`debug`、`package` 从环境变量
-`QT_ROOT`、`ICU_ROOT` 取路径，`local-*` 用户预设继承它们并注入本机
+`QT_ROOT` 取路径，`local-*` 用户预设继承它们并注入本机
 路径；不指定生成器，Windows 使用 Visual Studio 多配置、Linux 使用
 Unix Makefiles，可用 `CMAKE_GENERATOR` 改选 Ninja。构建目录为
 `build/dev`、`build/debug`、`build/package`；`package` 开启
@@ -134,7 +140,7 @@ Unix Makefiles，可用 `CMAKE_GENERATOR` 改选 Ninja。构建目录为
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DGUIDANCE_BUILD_TESTS=ON \
-      -DCMAKE_PREFIX_PATH="<Qt prefix>;<ICU prefix>"
+      -DCMAKE_PREFIX_PATH="<Qt prefix>"
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
@@ -143,7 +149,7 @@ Windows 本地也可用 MSVC 2022 + Ninja（需 Developer PowerShell 提供
 `cl.exe` 环境）：
 
 ```powershell
-cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUIDANCE_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="C:/Qt/6.10.3/msvc2022_64;<conda ICU prefix>" && cmake --build build'
+cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUIDANCE_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="C:/Qt/6.10.3/msvc2022_64" && cmake --build build'
 ```
 
 使用 Visual Studio 等多配置生成器时，构建加 `--config Release`，测试用
@@ -154,19 +160,19 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 185 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 191 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
-Qt/ICU `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
+Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
-从 `Qt6::qmake` / `ICU::uc` 导入目标推导并写入 CTest 属性
-（CMake ≥ 3.22），无需手动设置。直接运行 `guidance_tests` 仍需 Qt 与
-ICU 的 `bin` 在 `PATH`（或已部署目录）中，缺失时进程以
+从 `Qt6::qmake` 导入目标推导并写入 CTest 属性
+（CMake ≥ 3.22），无需手动设置。直接运行 `guidance_tests` 仍需 Qt 的
+`bin` 在 `PATH`（或已部署目录）中，缺失时进程以
 `0xC0000135`（DLL 未找到）退出。
 
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 185 个槽中 175 通过、10 跳过（另有 QtTest 自动生成的
+当前基线为 191 个槽中 181 通过、10 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
@@ -220,12 +226,11 @@ ctest --test-dir build --output-on-failure
 平台细节（均在 `build.yml`）：
 
 - Windows（必过）：`windows-latest` + MSVC + Qt 6.10.3
-  （aqtinstall，缓存安装目录）+ ICU（vcpkg `icu:x64-windows`，
-  缓存 `installed`），Release 构建，`-DGUIDANCE_BUILD_TESTS=ON`，
-  `ctest --output-on-failure`；运行时配置 Qt/ICU 的 `PATH`、
+  （aqtinstall，缓存安装目录），Release 构建，`-DGUIDANCE_BUILD_TESTS=ON`，
+  `ctest --output-on-failure`；运行时配置 Qt 的 `PATH`、
   `QT_PLUGIN_PATH` 与 `QT_QPA_PLATFORM=offscreen`。
 - Linux（必过）：`ubuntu-latest` + Qt 6.10.3（aqtinstall）+
-  `libicu-dev`、`fonts-dejavu-core`、`ninja-build`、OpenGL/EGL
+  `fonts-dejavu-core`、`ninja-build`、OpenGL/EGL
   开发包（`libgl-dev`、`libglx-dev`、`libopengl-dev`、`libegl-dev`）
   与 `libxkbcommon-dev` 等系统依赖，Ninja 构建，offscreen 运行。
   Qt6Gui 的 `WrapOpenGL` 依赖 `find_package(OpenGL)`，仅运行时
@@ -250,10 +255,10 @@ ctest --test-dir build --output-on-failure
   --skip-plugin-types generic`
   （不打包 `build/Release` 里的测试程序与 PDB；同时不部署仅由通用
   触控插件间接引入的 Qt Network/TLS 链，也不带入当前许可声明未覆盖的
-  Mesa 软件 OpenGL 与 D3D/DXC 编译器），再复制传入目录的
-  `icu*.dll` 与 Visual Studio 的 `Microsoft.VC143.CRT` 运行库，
-  两者缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
-  `Compress-Archive`。脚本还按 `packaging/license-files.txt`
+  Mesa 软件 OpenGL 与 D3D/DXC 编译器），再复制 Visual Studio 的
+  `Microsoft.VC143.CRT` 运行库，缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
+  `Compress-Archive`。`windeployqt` 仍会为 Qt6Core 部署系统自带的约 36 KB
+  `icuuc.dll` 转发器，但不包含 ICU 79 运行库与数据。脚本还按 `packaging/license-files.txt`
   把 `LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、本地第三方许可文件与
   `third_party/qt-6.10.3/` 的 Qt 官方 SBOM 复制到包内 `licenses/`，
   保持仓库相对路径以便 notices 内的链接在包内仍可解析，缺失或空文件
@@ -280,10 +285,6 @@ ctest --test-dir build --output-on-failure
 
 配置要点：
 
-- Windows runner 自带 vcpkg 于 `C:\vcpkg`，导出的是
-  `VCPKG_INSTALLATION_ROOT` 而非 `VCPKG_ROOT`；workflow 在
-  Windows 作业级 `env` 显式设置 `VCPKG_ROOT: C:\vcpkg`
-  （与缓存路径 `C:\vcpkg\installed` 一致）。
 - Qt 6.10 起 Linux 桌面架构名为 `linux_gcc_64`，但 aqtinstall
   仍解压到 `<outputdir>/<version>/gcc_64`（见其 `metadata.py`
   的 `get_arch_dir_name`）；因此 `aqt install-qt` 传
@@ -314,12 +315,12 @@ ctest --test-dir build --output-on-failure
 - 依赖缓存用 `actions/cache/restore@v5` + `actions/cache/save@v5`
   拆成两步，而不是单个 `actions/cache@v5`：后者的上传发生在作业
   结束的 post 阶段，且只在作业成功时执行，任何 configure/build/test
-  失败都会丢掉刚下载的 Qt 或刚编译的 ICU，重跑又要从头开始。
+  失败都会丢掉刚下载的 Qt，重跑又要从头开始。
   现在安装步骤紧跟一个 save 步骤，条件都是
   `steps.<id>.outputs.cache-matched-key == ''`（未命中才安装、才保存）；
   save 步骤设 `continue-on-error: true`，避免多个分支同时冷启动时
   “Cache already exists” 把作业判失败。缓存 key 固定为
-  `qt-<version>-<platform>-<arch>-vN` 与 `vcpkg-icu-x64-windows-vN`，
+  `qt-<version>-<platform>-<arch>-vN`，
   不带 `restore-keys`：key 已包含版本、平台与架构，近似命中只可能
   是主动失效的（可能损坏的）旧内容，或版本升级后不该静默复用的
   内容；需要强制刷新时把 `vN` 加一。`build.yml` 被 CI 与 Release

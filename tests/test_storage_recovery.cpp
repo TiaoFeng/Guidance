@@ -1032,7 +1032,7 @@ private slots:
     DiaryStore store(dir.path());
     EntryRecord root;
     const QString longTitle(80000, QChar('t'));
-    // Records share the long title implicitly; no Pronunciation/ICU
+    // Records share the long title implicitly; no Pronunciation
     // work is involved at this layer.
     for (int i = 0; i < 1000; ++i)
       root.children.append(makeEntry(longTitle, QStringLiteral("body")));
