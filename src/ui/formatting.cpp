@@ -126,10 +126,6 @@ void setMarkerFromFontConfig(QTextCharFormat &marker, const QTextBlock &b,
   }
 }
 
-WritingPage *writingPageOf(QTextEdit *page) {
-  return dynamic_cast<WritingPage *>(page);
-}
-
 // Text a reader can see, ignoring image object characters: a paragraph
 // holding only an image does not need to be split before another image.
 bool blockHasVisibleText(const QTextBlock &block) {
@@ -163,7 +159,7 @@ QDialogButtonBox *Formatting::buttons(QDialog &dialog, QFormLayout *form) {
     return box;
   }
 
-Formatting::Formatting(QTextEdit *view) : page(view) {}
+Formatting::Formatting(WritingPage *view) : page(view) {}
 
 QColor Formatting::textColor(bool highlight) {
     const QColor fallback(highlight ? "#ffff00" : "#ff0000");
@@ -231,10 +227,8 @@ void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) 
       c.setBlockCharFormat(marker.second);
     }
     c.endEditBlock();
-    if (!markerChanges.isEmpty()) {
-      if (auto *wp = writingPageOf(page))
-        wp->refreshListFormatting();
-    }
+    if (!markerChanges.isEmpty())
+      page->refreshListFormatting();
     page->viewport()->update();
   }
 
@@ -412,10 +406,8 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
       edit.setBlockCharFormat(marker.second);
     }
     edit.endEditBlock();
-    if (!markerChanges.isEmpty()) {
-      if (auto *wp = writingPageOf(page))
-        wp->refreshListFormatting();
-    }
+    if (!markerChanges.isEmpty())
+      page->refreshListFormatting();
     QTextCursor restored = page->textCursor();
     restored.setPosition(original.anchor());
     restored.setPosition(original.position(), QTextCursor::KeepAnchor);

@@ -22,7 +22,7 @@
 #include <functional>
 #include <memory>
 
-class QTextEdit;
+class WritingPage;
 class Formatting;
 class QVBoxLayout;
 
@@ -69,7 +69,7 @@ protected:
 };
 
 class Office : public QWidget {
-  QTextEdit *page;
+  WritingPage *page;
   Formatting *formatting;
   QMenuBar *menus = new QMenuBar;
   QToolBar *standard = new QToolBar("常用");
@@ -132,6 +132,17 @@ class Office : public QWidget {
   QTextCursor searchCursor() const;
   void setSearchCursor(const QTextCursor &cursor);
   void buildSearch();
+  void buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert, QMenu *fmt,
+                             QToolBar *format, QVBoxLayout *layout,
+                             QHash<QString, QAction *> &commands);
+  void buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
+                                 QMenu *fmt, QMenu *insert, QMenu *table,
+                                 QMenu *tools, QToolBar *format,
+                                 QToolBar *extra, QToolBar *tables,
+                                 QToolBar *code, std::function<void(int)> heading);
+  void buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
+                          QToolBar *format, QToolBar *extra, QToolBar *zoom,
+                          QToolButton *mode);
 public:
   // Source mode formally supports searching: the file, insert,
   // format, tools and table menus go away, but the edit menu and
@@ -177,7 +188,7 @@ public:
   void runReplace();
   void runReplaceAll();
   void showSearch();
-  explicit Office(QTextEdit *p, Formatting *f, QWidget *parent = nullptr);
+  explicit Office(WritingPage *p, Formatting *f, QWidget *parent = nullptr);
   bool eventFilter(QObject *watched, QEvent *event) override;
   void build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
              QToolBar *tables, QToolBar *code, QToolBar *inlineTools,
