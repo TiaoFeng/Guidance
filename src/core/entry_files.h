@@ -241,7 +241,8 @@ inline bool isValidEntryRelPath(const QString &rel) {
       rel.startsWith(QStringLiteral("../")) || !rel.startsWith(prefix))
     return false;
   const QString name = rel.mid(prefix.size());
-  return !name.isEmpty() && !name.contains(QChar('/'));
+  return !name.isEmpty() && name != QStringLiteral(".") &&
+         name != QStringLiteral("..") && !name.contains(QChar('/'));
 }
 
 // `used` holds case-folded relative paths so allocation stays unique

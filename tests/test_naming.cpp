@@ -40,6 +40,8 @@ private slots:
     QVERIFY(isValidEntryRelPath(QStringLiteral("entries/a.json")));
     QVERIFY(!isValidEntryRelPath(QString()));
     QVERIFY(!isValidEntryRelPath(QStringLiteral("entries/")));
+    QVERIFY(!isValidEntryRelPath(QStringLiteral("entries/.")));
+    QVERIFY(!isValidEntryRelPath(QStringLiteral("entries/..")));
     QVERIFY(!isValidEntryRelPath(QStringLiteral("entries/sub/a.json")));
     QVERIFY(!isValidEntryRelPath(QStringLiteral("entries/../a.json")));
     QVERIFY(!isValidEntryRelPath(QStringLiteral("a.json")));
