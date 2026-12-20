@@ -40,6 +40,15 @@ double printableContentWidthDocUnits(const QPrinter &printer) {
                                        printer.resolution());
 }
 
+namespace {
+QString &systemStyleNameStorage() {
+  static QString name;
+  return name;
+}
+} // namespace
+
+QString &systemStyleName() { return systemStyleNameStorage(); }
+
 void applyInterfaceStyle(const QString &key) {
     preferences().setValue("style", key);
     preferences().sync();
@@ -406,8 +415,7 @@ void Office::changeFont(bool changeSize) {
           marker.clearProperty(FontMeta::AutoFamily);
         }
         markerCursor.setBlockCharFormat(marker);
-        if (auto *wp = dynamic_cast<WritingPage *>(page))
-          wp->refreshListFormatting(block);
+        page->refreshListFormatting(block);
       }
     }
     page->setFocus();
@@ -480,8 +488,7 @@ void Office::openFile() {
         if (pos >= startPos && pos < endPos)
           ++shift;
       const int insertedEnd = qMax(startPos, endPos - shift);
-      if (auto *writing = dynamic_cast<WritingPage *>(page))
-        writing->normalizeInsertedZoom(startPos, insertedEnd);
+      page->normalizeInsertedZoom(startPos, insertedEnd);
       insert.setPosition(insertedEnd);
       insert.endEditBlock();
     }
@@ -495,8 +502,7 @@ void Office::openFile() {
       insert.beginEditBlock();
       insert.insertFragment(QTextDocumentFragment(&doc));
       const int endPos = insert.position();
-      if (auto *writing = dynamic_cast<WritingPage *>(page))
-        writing->normalizeInsertedZoom(startPos, endPos);
+      page->normalizeInsertedZoom(startPos, endPos);
       insert.endEditBlock();
     }
   }
@@ -922,7 +928,10 @@ void Office::showSearch() {
     findText->selectAll();
   }
 
-Office::Office(QTextEdit *p, Formatting *f) : page(p), formatting(f) {
+Office::Office(WritingPage *p, Formatting *f, QWidget *parent)
+      : QWidget(parent), page(p), formatting(f) {
+    menus->setParent(this);
+    standard->setParent(this);
     family->setLineEdit(new ElidedLineEdit(family));
     page->viewport()->installEventFilter(this);
   }
@@ -987,6 +996,25 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
       for (auto *a : bar->actions())
         if (!a->text().isEmpty())
           commands[a->text()] = a;
+    buildFileAndEditMenus(file, edit, insert, fmt, format, layout, commands);
+    buildFormatAndInsertMenus(commands, fmt, insert, table, tools, format,
+                              extra, tables, code, heading);
+    buildViewAndStatus(layout, view, help, format, extra, zoom, mode);
+    connect(page, &QTextEdit::cursorPositionChanged, this, &Office::sync);
+    connect(page, &QTextEdit::currentCharFormatChanged, this, &Office::sync);
+    connect(page, &QTextEdit::textChanged, this, &Office::sync);
+    if (auto *fontCommand = commands.value(QStringLiteral("字体和字号")))
+      connect(fontCommand, &QAction::triggered, this, [this] {
+        fillFonts();
+        sync();
+      });
+    sync();
+  }
+
+void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
+                                   QMenu *fmt, QToolBar *format,
+                                   QVBoxLayout *layout,
+                                   QHash<QString, QAction *> &commands) {
     auto standardAction = [this](QMenu *menu, QString name, QString id,
                                  auto callback) {
       auto *act = menu->addAction(image(id), name, this, callback);
@@ -1249,7 +1277,9 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
     };
     standard->addSeparator();
     for (QString s : {"撤销", "重做", "链接"}) {
-      auto *a = commands[s];
+      auto *a = commands.value(s);
+      if (!a)
+        continue;
       format->removeAction(a);
       decorate(a, s == "撤销"   ? "edit-undo"
                   : s == "重做" ? "edit-redo"
@@ -1279,6 +1309,14 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
         page->setTextCursor(
             QTextCursor(page->document()->findBlockByNumber(n - 1)));
     });
+}
+
+void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
+                                       QMenu *fmt, QMenu *insert, QMenu *table,
+                                       QMenu *tools, QToolBar *format,
+                                       QToolBar *extra, QToolBar *tables,
+                                       QToolBar *code,
+                                       std::function<void(int)> heading) {
     auto *before = format->actions().first();
     styles->addItems(
         {"正文", "标题 1", "标题 2", "标题 3", "标题 4", "标题 5", "标题 6"});
@@ -1328,21 +1366,37 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
                                         {"高亮", "format-fill-color"},
                                         {"清除选中格式", "draw-eraser"},
                                         {"字体和字号", "draw-text"}}) {
-      auto *a = commands[pair.first];
+      auto *a = commands.value(pair.first);
+      if (!a)
+        continue;
       decorate(a, pair.second);
       fmt->addAction(a);
     }
-    commands["字体和字号"]->setShortcut(QKeySequence("Ctrl+D"));
-    commands["清除选中格式"]->setShortcut(QKeySequence("Ctrl+Space"));
-    extra->removeAction(commands["下划线"]);
-    format->insertAction(commands["删除线"], commands["下划线"]);
+    if (auto *a = commands.value(QStringLiteral("字体和字号")))
+      a->setShortcut(QKeySequence("Ctrl+D"));
+    if (auto *a = commands.value(QStringLiteral("清除选中格式")))
+      a->setShortcut(QKeySequence("Ctrl+Space"));
+    auto *underlineCommand = commands.value(QStringLiteral("下划线"));
+    auto *strikeCommand = commands.value(QStringLiteral("删除线"));
+    auto *boldCommand = commands.value(QStringLiteral("加粗"));
+    if (underlineCommand) {
+      extra->removeAction(underlineCommand);
+      if (strikeCommand)
+        format->insertAction(strikeCommand, underlineCommand);
+    }
     for (const QString &name : {"字体和字号", "高亮", "文字颜色", "清除选中格式"}) {
-      extra->removeAction(commands[name]);
-      format->insertAction(commands["加粗"], commands[name]);
+      auto *command = commands.value(name);
+      if (!command)
+        continue;
+      extra->removeAction(command);
+      if (boldCommand)
+        format->insertAction(boldCommand, command);
     }
     for (bool highlight : {true, false}) {
-      auto *action = commands[highlight ? "高亮" : "文字颜色"];
-      setupColorButton(action, fmt, highlight);
+      if (auto *action =
+              commands.value(highlight ? QStringLiteral("高亮")
+                                       : QStringLiteral("文字颜色")))
+        setupColorButton(action, fmt, highlight);
     }
     format->addSeparator();
     for (auto pair : QList<QPair<QString, Qt::AlignmentFlag>>{
@@ -1469,8 +1523,7 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
           ZoomMeta::setDisplayPointSize(marker, next, factor);
           marker.clearProperty(QTextFormat::FontSizeAdjustment);
           markerCursor.setBlockCharFormat(marker);
-          if (auto *wp = dynamic_cast<WritingPage *>(page))
-            wp->refreshListFormatting(block);
+          page->refreshListFormatting(block);
         }
       }
     };
@@ -1481,8 +1534,10 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
         fmt->addAction("减小字号", this, [bumpSize] { bumpSize(false); });
     shrink->setShortcut(QKeySequence("Ctrl+["));
     shrink->setIcon(image("format-font-size-less"));
-    format->insertAction(commands["字体和字号"], grow);
-    format->insertAction(commands["字体和字号"], shrink);
+    if (auto *fontCommand = commands.value(QStringLiteral("字体和字号"))) {
+      format->insertAction(fontCommand, grow);
+      format->insertAction(fontCommand, shrink);
+    }
     for (bool up : {true, false}) {
       const QString iconName = up ? "format-text-superscript" : "format-text-subscript";
       auto *a = extra->addAction(
@@ -1501,12 +1556,16 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
                         : QKeySequence("Ctrl+="));
       fmt->addAction(a);
     }
-    for (QString name : {"图片", "表格", "分隔线", "行内代码", "代码块", "引用",
-                         "任务列表：待办 / 完成 / 普通列表"})
-      insert->addAction(commands[name]);
-    decorate(commands["图片"], "insert-image");
-    decorate(commands["表格"], "insert-table");
-    decorate(commands["分隔线"], "insert-horizontal-rule");
+    for (const QString &name : {"图片", "表格", "分隔线", "行内代码", "代码块",
+                                "引用", "任务列表：待办 / 完成 / 普通列表"})
+      if (auto *command = commands.value(name))
+        insert->addAction(command);
+    if (auto *command = commands.value(QStringLiteral("图片")))
+      decorate(command, "insert-image");
+    if (auto *command = commands.value(QStringLiteral("表格")))
+      decorate(command, "insert-table");
+    if (auto *command = commands.value(QStringLiteral("分隔线")))
+      decorate(command, "insert-horizontal-rule");
     insert->addAction("日期", this, [this] {
       page->insertPlainText(QDate::currentDate().toString(Qt::ISODate));
     });
@@ -1522,7 +1581,8 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
     for (auto s : QString("℃°±×÷≈≠≤≥∞∑√π∫→←·©®™§①②③"))
       symbols->addAction(QString(s), this,
                          [this, s] { page->insertPlainText(QString(s)); });
-    table->addAction(commands["表格"]);
+    if (auto *command = commands.value(QStringLiteral("表格")))
+      table->addAction(command);
     table->addSeparator();
     table->addActions(tables->actions());
     table->addAction(image("edit-table-cell-merge"), "合并选中单元格",
@@ -1566,10 +1626,17 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
                                    .arg(text.size())
                                    .arg(paragraphs));
     });
-    tools->addAction(commands["字体和字号"]);
+    if (auto *command = commands.value(QStringLiteral("字体和字号")))
+      tools->addAction(command);
     auto *codeMenu = tools->addMenu("代码块");
-    codeMenu->addAction(commands["代码块"]);
+    if (auto *command = commands.value(QStringLiteral("代码块")))
+      codeMenu->addAction(command);
     codeMenu->addActions(code->actions());
+}
+
+void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
+                                QToolBar *format, QToolBar *extra,
+                                QToolBar *zoom, QToolButton *mode) {
     status->setFrameStyle(QFrame::Panel | QFrame::Sunken);
     layout->addWidget(status);
     status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
@@ -1697,12 +1764,4 @@ void Office::build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
           "代码块：Ctrl+Alt+C\n退出代码块：Ctrl+Enter\n编辑图片：双击图片\n"
           "缩放：Ctrl+滚轮\n恢复缩放：Ctrl+0\n切换源码：Ctrl+Alt+M");
     });
-    connect(page, &QTextEdit::cursorPositionChanged, this, &Office::sync);
-    connect(page, &QTextEdit::currentCharFormatChanged, this, &Office::sync);
-    connect(page, &QTextEdit::textChanged, this, &Office::sync);
-    connect(commands["字体和字号"], &QAction::triggered, this, [this] {
-      fillFonts();
-      sync();
-    });
-    sync();
-  }
+}

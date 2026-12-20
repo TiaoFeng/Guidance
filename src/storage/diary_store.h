@@ -1,5 +1,4 @@
 #pragma once
-#include "size_limits.h"
 #include <QDateTime>
 #include <QHash>
 #include <QJsonArray>
@@ -112,8 +111,6 @@ private:
   // directory is fine here; save() creates it and re-validates.
   // On failure *error (when given) carries the reason.
   bool validateEntriesDirectory(QString *error = nullptr) const;
-
-  static QByteArray normalizedEntryBytes(const QJsonObject &entry);
 
   static QByteArray entryHash(const QByteArray &normalized);
 

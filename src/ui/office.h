@@ -1,22 +1,38 @@
 #pragma once
+#include <QAction>
+#include <QActionGroup>
+#include <QCheckBox>
+#include <QColor>
+#include <QComboBox>
+#include <QFont>
 #include <QHash>
+#include <QIcon>
+#include <QLabel>
 #include <QLineEdit>
+#include <QList>
+#include <QMenu>
+#include <QMenuBar>
+#include <QPageLayout>
+#include <QPrinter>
 #include <QTextCharFormat>
+#include <QTextCursor>
+#include <QToolBar>
 #include <QToolButton>
 #include <QWidget>
-#include <QtPrintSupport>
-#include <QtWidgets>
 #include <functional>
 #include <memory>
 
-class QTextEdit;
+class WritingPage;
 class Formatting;
+class QVBoxLayout;
 
 // Apply the persisted interface style (empty key = the system
 // style recorded in systemStyleName()). UI-layer behavior:
 // defined in office.cpp so core never depends on QApplication
 // or QStyleFactory.
 void applyInterfaceStyle(const QString &key);
+
+QString &systemStyleName();
 
 // Width in QTextDocument logical units available for page content
 // when printing through QTextDocument::print() on an unpaginated
@@ -53,7 +69,7 @@ protected:
 };
 
 class Office : public QWidget {
-  QTextEdit *page;
+  WritingPage *page;
   Formatting *formatting;
   QMenuBar *menus = new QMenuBar;
   QToolBar *standard = new QToolBar("常用");
@@ -116,6 +132,17 @@ class Office : public QWidget {
   QTextCursor searchCursor() const;
   void setSearchCursor(const QTextCursor &cursor);
   void buildSearch();
+  void buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert, QMenu *fmt,
+                             QToolBar *format, QVBoxLayout *layout,
+                             QHash<QString, QAction *> &commands);
+  void buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
+                                 QMenu *fmt, QMenu *insert, QMenu *table,
+                                 QMenu *tools, QToolBar *format,
+                                 QToolBar *extra, QToolBar *tables,
+                                 QToolBar *code, std::function<void(int)> heading);
+  void buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
+                          QToolBar *format, QToolBar *extra, QToolBar *zoom,
+                          QToolButton *mode);
 public:
   // Source mode formally supports searching: the file, insert,
   // format, tools and table menus go away, but the edit menu and
@@ -161,7 +188,7 @@ public:
   void runReplace();
   void runReplaceAll();
   void showSearch();
-  explicit Office(QTextEdit *p, Formatting *f);
+  explicit Office(WritingPage *p, Formatting *f, QWidget *parent = nullptr);
   bool eventFilter(QObject *watched, QEvent *event) override;
   void build(QVBoxLayout *layout, QToolBar *format, QToolBar *extra,
              QToolBar *tables, QToolBar *code, QToolBar *inlineTools,

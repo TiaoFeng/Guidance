@@ -1,11 +1,9 @@
 #pragma once
-#include "monometrics.h"
-#include <cmath>
 #include <QBrush>
 #include <QList>
-#include <QSet>
 #include <QString>
 #include <QStringList>
+#include <cmath>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
@@ -58,6 +56,17 @@ namespace BlockMeta {
 constexpr int ImageLineHeight = QTextFormat::UserProperty + 91;
 }
 
+// Runtime-only marker for a derived CJK letter-spacing format. The
+// letter spacing itself lives in the standard FontLetterSpacing
+// property; this flag distinguishes our derived value from any other
+// spacing, so exporters can strip exactly the runtime part and the
+// editor can recognise already-adjusted runs. Values are never
+// written to Markdown/rich metadata (see RichDocument::write) and
+// are recomputed after every load.
+namespace MonoMeta {
+constexpr int CjkSpacing = QTextFormat::UserProperty + 80;
+} // namespace MonoMeta
+
 // Only plain files directly under assets/ are trusted image references.
 // Anything absolute, parent-traversing or nested is rejected at the
 // document boundary so a crafted file cannot point the editor at
@@ -76,14 +85,21 @@ bool hasImage(const QTextBlock &block);
 // or heading (130%) height. Alignment, indents and margins are
 // preserved; code blocks are left alone.
 QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &block);
+// Shared paragraph line-height percentages and body spacing. These are
+// stored document formatting (not derived state), so every producer and
+// cleanup pass must agree on them.
+inline constexpr int kBodyLineHeightPercent = 155;
+inline constexpr int kHeadingLineHeightPercent = 130;
+inline constexpr int kImageLineHeightPercent = 100;
+inline constexpr int kBodyBottomMargin = 10;
 // Paragraph format used for ordinary body paragraphs and when leaving a
 // special block style (code) restores the standard paragraph spacing.
-inline QTextBlockFormat standardParagraphFormat(const QTextDocument *doc) {
-  Q_UNUSED(doc);
+inline QTextBlockFormat standardParagraphFormat() {
   QTextBlockFormat format;
   format.setTopMargin(0);
-  format.setLineHeight(155, QTextBlockFormat::ProportionalHeight);
-  format.setBottomMargin(10);
+  format.setLineHeight(kBodyLineHeightPercent,
+                       QTextBlockFormat::ProportionalHeight);
+  format.setBottomMargin(kBodyBottomMargin);
   return format;
 }
 // True when two consecutive code blocks belong to the same visual group:
@@ -187,15 +203,19 @@ inline constexpr int kMinimumTableColumnWidth = 30;
 // arriving via HTML/QTextLength raw values beyond it are clamped
 // here so width sums downstream can never overflow an int.
 inline constexpr int kMaxTableColumnWidth = 4000;
+// Clamp a raw column-width value to the accepted fixed-width range.
+int boundedTableColumnWidth(double raw);
 // Compress widths proportionally only when their total exceeds the
 // available width. Widths that already fit -- including automatic
 // (zero) columns and positive totals at or below the available
 // width -- are returned untouched, so stored user widths are never
 // rewritten unconditionally. Shrinking keeps every column at or
-// above the minimum readable width (which wins when the available
-// width cannot hold even the minimums) and lands exactly on the
-// available width otherwise.
-QList<int> fitTableWidths(QList<int> widths, int availableWidth);
+// above minimumColumnWidth (which wins when the available width
+// cannot hold even the minimums) and lands exactly on the available
+// width otherwise. minimumColumnWidth is clamped to
+// [1, kMaxTableColumnWidth].
+QList<int> fitTableWidths(QList<int> widths, int availableWidth,
+                          int minimumColumnWidth = kMinimumTableColumnWidth);
 // Remove image fragments whose name is not a plain assets/ file.
 // Returns the ascending positions that were removed.
 QList<int> stripInvalidImages(QTextDocument *doc);
@@ -275,212 +295,29 @@ constexpr int NaturalImage = QTextFormat::UserProperty + 103;
 // authoritative.
 constexpr int DocumentFactor = QTextFormat::UserProperty + 104;
 
-inline double factor(const QTextDocument *doc) {
-  if (!doc)
-    return 1.0;
-  const QVariant prop = doc->property("guidanceZoomFactor");
-  double value = prop.isValid() ? prop.toDouble() : 0.0;
-  if (!(prop.isValid() && std::isfinite(value) && value > 0.01)) {
-    const QTextBlock first = doc->begin();
-    if (first.isValid() && first.charFormat().hasProperty(DocumentFactor))
-      value = first.charFormat().property(DocumentFactor).toDouble();
-    else if (doc->rootFrame() &&
-             doc->rootFrame()->frameFormat().hasProperty(DocumentFactor))
-      value = doc->rootFrame()->frameFormat().property(DocumentFactor).toDouble();
-    if (!(std::isfinite(value) && value > 0.01)) {
-      // A clone without the mirrored marker: infer from an explicit
-      // zoomed fragment/block format when one is present.
-      bool found = false;
-      for (auto b = doc->begin(); b.isValid() && !found; b = b.next()) {
-        const auto bcf = b.charFormat();
-        if (bcf.hasProperty(PointSize) && bcf.fontPointSize() > 0.01 &&
-            bcf.property(PointSize).toDouble() > 0.01) {
-          const double ratio =
-              bcf.fontPointSize() / bcf.property(PointSize).toDouble();
-          if (std::isfinite(ratio) && ratio > 0.01) {
-            value = ratio;
-            found = true;
-          }
-        }
-        for (auto it = b.begin(); !it.atEnd() && !found; ++it) {
-          const auto cf = it.fragment().charFormat();
-          if (cf.hasProperty(PointSize) && cf.fontPointSize() > 0.01 &&
-              cf.property(PointSize).toDouble() > 0.01) {
-            const double ratio =
-                cf.fontPointSize() / cf.property(PointSize).toDouble();
-            if (std::isfinite(ratio) && ratio > 0.01) {
-              value = ratio;
-              found = true;
-            }
-          }
-        }
-      }
-    }
-  }
-  return std::isfinite(value) && value > 0.01 ? value : 1.0;
-}
-
-inline void setDocumentZoomFactor(QTextDocument *doc, double value) {
-  if (!doc)
-    return;
-  const double zoom =
-      std::isfinite(value) && value > 0.01 ? value : 1.0;
-  const QVariant prop = doc->property("guidanceZoomFactor");
-  if (!prop.isValid() || qAbs(prop.toDouble() - zoom) > 1e-9)
-    doc->setProperty("guidanceZoomFactor", zoom);
-  const QTextBlock first = doc->begin();
-  if (!first.isValid())
-    return;
-  auto format = first.charFormat();
-  const bool hasMirror = format.hasProperty(DocumentFactor);
-  if (qAbs(zoom - 1.0) > 1e-6) {
-    if (!hasMirror ||
-        qAbs(format.property(DocumentFactor).toDouble() - zoom) > 1e-9) {
-      format.setProperty(DocumentFactor, zoom);
-      QTextCursor cursor(doc);
-      cursor.setPosition(first.position());
-      cursor.setBlockCharFormat(format);
-    }
-  } else if (hasMirror) {
-    format.clearProperty(DocumentFactor);
-    QTextCursor cursor(doc);
-    cursor.setPosition(first.position());
-    cursor.setBlockCharFormat(format);
-  }
-}
-
-inline bool validWantedSize(const QTextCharFormat &f, double &width,
-                            double &height) {
-  if (!f.hasProperty(ImageMeta::WantedWidth) ||
-      !f.hasProperty(ImageMeta::WantedHeight))
-    return false;
-  const double w = f.property(ImageMeta::WantedWidth).toDouble();
-  const double h = f.property(ImageMeta::WantedHeight).toDouble();
-  if (!Markdown::storedImageSizeWithinBounds(w, h))
-    return false;
-  width = w;
-  height = h;
-  return true;
-}
-
+double factor(const QTextDocument *doc);
+void setDocumentZoomFactor(QTextDocument *doc, double value);
+bool validWantedSize(const QTextCharFormat &f, double &width, double &height);
 // Logical/base point size of an explicitly sized fragment or block
 // character format (0 when the format inherits the document default).
-inline double basePointSize(const QTextCharFormat &f) {
-  if (f.hasProperty(PointSize)) {
-    const double base = f.property(PointSize).toDouble();
-    if (std::isfinite(base) && base > 0)
-      return base;
-  }
-  return f.fontPointSize();
-}
-
+double basePointSize(const QTextCharFormat &f);
 // Set the display point size from a logical point size. logicalPoints
 // <= 0 clears both the display size and any stored logical size.
-inline void setDisplayPointSize(QTextCharFormat &f, double logicalPoints,
-                                double factor) {
-  const double zoom =
-      std::isfinite(factor) && factor > 0.01 ? factor : 1.0;
-  if (!std::isfinite(logicalPoints) || logicalPoints <= 0) {
-    f.clearProperty(QTextFormat::FontPointSize);
-    f.clearProperty(PointSize);
-    return;
-  }
-  f.setFontPointSize(logicalPoints * zoom);
-  if (qAbs(zoom - 1.0) > 1e-6)
-    f.setProperty(PointSize, logicalPoints);
-  else
-    f.clearProperty(PointSize);
-}
-
+void setDisplayPointSize(QTextCharFormat &f, double logicalPoints, double factor);
 // Logical/base image dimensions: a valid fitted Wanted pair wins
 // (existing restoreImageSizes rule), then the recorded zoom base,
 // then the format's current width/height.
-inline double baseImageWidth(const QTextCharFormat &f) {
-  double w = 0, h = 0;
-  if (validWantedSize(f, w, h))
-    return w;
-  if (f.hasProperty(ImageWidth)) {
-    const double value = f.property(ImageWidth).toDouble();
-    if (std::isfinite(value) && value > 0)
-      return value;
-  }
-  return f.toImageFormat().width();
-}
-
-inline double baseImageHeight(const QTextCharFormat &f) {
-  double w = 0, h = 0;
-  if (validWantedSize(f, w, h))
-    return h;
-  if (f.hasProperty(ImageHeight)) {
-    const double value = f.property(ImageHeight).toDouble();
-    if (std::isfinite(value) && value > 0)
-      return value;
-  }
-  return f.toImageFormat().height();
-}
-
+double baseImageWidth(const QTextCharFormat &f);
+double baseImageHeight(const QTextCharFormat &f);
 // Set the display image dimensions from logical dimensions. The
 // format's ImageMeta::WantedWidth/Height pair (fit state) is left to
 // the caller/fitting pass; NaturalImage is also preserved when set.
-inline void setDisplayImageSize(QTextCharFormat &f, double logicalW,
-                                double logicalH, double factor) {
-  auto img = f.toImageFormat();
-  const double zoom =
-      std::isfinite(factor) && factor > 0.01 ? factor : 1.0;
-  const bool zoomed = qAbs(zoom - 1.0) > 1e-6;
-  if (std::isfinite(logicalW) && logicalW > 0) {
-    img.setWidth(logicalW * zoom);
-    if (zoomed)
-      img.setProperty(ImageWidth, logicalW);
-    else
-      img.clearProperty(ImageWidth);
-  } else {
-    img.clearProperty(QTextFormat::ImageWidth);
-    img.clearProperty(ImageWidth);
-  }
-  if (std::isfinite(logicalH) && logicalH > 0) {
-    img.setHeight(logicalH * zoom);
-    if (zoomed)
-      img.setProperty(ImageHeight, logicalH);
-    else
-      img.clearProperty(ImageHeight);
-  } else {
-    img.clearProperty(QTextFormat::ImageHeight);
-    img.clearProperty(ImageHeight);
-  }
-  f = img;
-}
-
-inline bool isNaturalImage(const QTextCharFormat &f) {
-  return f.property(NaturalImage).toBool();
-}
-
+void setDisplayImageSize(QTextCharFormat &f, double logicalW, double logicalH,
+                         double factor);
+bool isNaturalImage(const QTextCharFormat &f);
 // True when the document carries a non-unit zoom factor or any zoom
 // format metadata (including a stray marker on an otherwise unzoomed
 // document).
-inline bool hasZoomState(const QTextDocument *doc) {
-  if (!doc)
-    return false;
-  if (qAbs(factor(doc) - 1.0) > 1e-6)
-    return true;
-  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
-    const auto bcf = b.charFormat();
-    if (bcf.hasProperty(PointSize) || bcf.hasProperty(ImageWidth) ||
-        bcf.hasProperty(ImageHeight) || bcf.hasProperty(DocumentFactor) ||
-        bcf.property(NaturalImage).toBool())
-      return true;
-    for (auto it = b.begin(); !it.atEnd(); ++it) {
-      const auto cf = it.fragment().charFormat();
-      if (cf.hasProperty(PointSize) || cf.hasProperty(ImageWidth) ||
-          cf.hasProperty(ImageHeight) || cf.hasProperty(DocumentFactor) ||
-          cf.property(NaturalImage).toBool())
-        return true;
-    }
-  }
-  return false;
-}
-
-inline void stripZoomState(QTextDocument *doc) {
-  Markdown::stripZoomState(doc);
-}
+bool hasZoomState(const QTextDocument *doc);
+void stripZoomState(QTextDocument *doc);
 } // namespace ZoomMeta

@@ -745,18 +745,21 @@ void Editor::spaceParagraphs() {
       format.setTopMargin(0);
       if (!Markdown::code(b)) {
         if (Markdown::hasImage(b)) {
-          // The 155% body leading does not belong on an image line;
+          // The body leading does not belong on an image line;
           // the marker lets the derived pass restore the body height
           // once the image is gone.
-          format.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+          format.setLineHeight(Markdown::kImageLineHeightPercent,
+                               QTextBlockFormat::ProportionalHeight);
           format.setProperty(BlockMeta::ImageLineHeight, true);
         } else {
-          format.setLineHeight(format.headingLevel() ? 130 : 155,
-                               QTextBlockFormat::ProportionalHeight);
+          format.setLineHeight(
+              format.headingLevel() ? Markdown::kHeadingLineHeightPercent
+                                    : Markdown::kBodyLineHeightPercent,
+              QTextBlockFormat::ProportionalHeight);
           format.clearProperty(BlockMeta::ImageLineHeight);
         }
       }
-      format.setBottomMargin(b.textList() ? 2 : 10);
+      format.setBottomMargin(b.textList() ? 2 : Markdown::kBodyBottomMargin);
       if (Markdown::code(b)) {
         codeAppearance(format);
         format.clearProperty(BlockMeta::ImageLineHeight);
@@ -995,7 +998,7 @@ Editor::normalizedCodeBlockChanges() const {
     if (!doc)
       return changes;
     const qreal gap =
-        Markdown::standardParagraphFormat(doc).bottomMargin();
+        Markdown::standardParagraphFormat().bottomMargin();
     for (auto b = doc->begin(); b.isValid(); b = b.next()) {
       if (!Markdown::code(b))
         continue;
@@ -1110,7 +1113,7 @@ void Editor::exitCode() {
     } else {
       QTextCursor append(page->document());
       append.movePosition(QTextCursor::End);
-      append.insertBlock(Markdown::standardParagraphFormat(page->document()),
+      append.insertBlock(Markdown::standardParagraphFormat(),
                          QTextCharFormat());
       page->setTextCursor(append);
     }
@@ -1128,7 +1131,7 @@ void Editor::blockStyle(bool code, QString lang) {
     if (code && !c.hasSelection() && !Markdown::code(c.block()) &&
         !c.block().text().isEmpty()) {
       c.movePosition(QTextCursor::EndOfBlock);
-      c.insertBlock(Markdown::standardParagraphFormat(page->document()),
+      c.insertBlock(Markdown::standardParagraphFormat(),
                     QTextCharFormat());
     }
     int start = c.selectionStart(), end = c.selectionEnd();
@@ -1155,7 +1158,7 @@ void Editor::blockStyle(bool code, QString lang) {
           // paragraph spacing/line height, keeping its alignment.
           const bool hadAlignment = f.hasProperty(QTextFormat::BlockAlignment);
           const Qt::Alignment alignment = f.alignment();
-          f = Markdown::standardParagraphFormat(page->document());
+          f = Markdown::standardParagraphFormat();
           if (hadAlignment)
             f.setAlignment(alignment);
         }
@@ -1244,7 +1247,7 @@ void Editor::codeActions() {
       const Qt::Alignment alignment = c.blockFormat().alignment();
       c.beginEditBlock();
       c.removeSelectedText();
-      auto paragraph = Markdown::standardParagraphFormat(page->document());
+      auto paragraph = Markdown::standardParagraphFormat();
       if (hadAlignment)
         paragraph.setAlignment(alignment);
       c.setBlockFormat(paragraph);
@@ -1895,7 +1898,7 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
       }
     }
     if ((object == page || object == page->viewport() ||
-         object == source || object == source->viewport()) &&
+         object == source->viewport()) &&
         event->type() == QEvent::Wheel) {
       auto *wheel = static_cast<QWheelEvent *>(event);
       if (wheel->modifiers().testFlag(Qt::ControlModifier)) {
@@ -2035,6 +2038,7 @@ void Editor::matchMenuBarStyle() { office->matchMenuBarStyle(); }
 void Editor::refreshContext() { updateContext(); }
 
 Editor::Editor() {
+    office = new Office(page, &formatting);
     setFrameShape(QFrame::StyledPanel);
     setFrameShadow(QFrame::Sunken);
     QFont codeFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
@@ -2250,6 +2254,20 @@ Editor::Editor() {
             [this] { trimUndoStacks(); });
     trimUndoStacks();
     updateOutline();
+  }
+
+Editor::~Editor() {
+    if (!office || office->parent())
+      return;
+    // A standalone Editor (tests/embedding) never hands its toolbars to
+    // a MainWindow, so delete the toolbars and controller it still owns.
+    QList<QToolBar *> orphanBars;
+    for (auto *bar : office->toolbars())
+      if (bar && !bar->parent())
+        orphanBars << bar;
+    delete office;
+    office = nullptr;
+    qDeleteAll(orphanBars);
   }
 
 bool Editor::isSourceMode() const {

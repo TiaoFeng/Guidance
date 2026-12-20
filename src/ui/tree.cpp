@@ -1,4 +1,5 @@
 #include "tree.h"
+#include "entry_files.h"
 #include "path_utils.h"
 #include "preferences.h"
 #include <QCryptographicHash>
@@ -48,12 +49,7 @@ QString validatedLastSelectedEntryFile(
   if (saved.isEmpty() || saved.contains(QChar('\\')))
     return {};
   const QString clean = QDir::cleanPath(saved);
-  if (clean.isEmpty() || clean == QStringLiteral(".") ||
-      QDir::isAbsolutePath(clean) || clean == QStringLiteral("..") ||
-      clean.startsWith(QStringLiteral("../")) ||
-      !clean.startsWith(QStringLiteral("entries/")))
-    return {};
-  if (clean.mid(8).isEmpty())
+  if (!isValidEntryRelPath(clean))
     return {};
   if (!dataDirectoryPath.isEmpty() &&
       !pathInsideDirectory(dataDirectoryPath,

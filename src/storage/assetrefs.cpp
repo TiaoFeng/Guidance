@@ -1,8 +1,8 @@
 #include "assetrefs.h"
 #include "document.h"
 #include "entry_files.h"
-#include "path_utils.h"
-#include "preferences.h"
+#include "markdown.h"
+#include "size_limits.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -91,11 +91,11 @@ bool collectAssetRefsFromEntryFiles(const QString &dataDir,
     if (parseError.error != QJsonParseError::NoError || !parsed.isObject())
       return false;
     const QJsonObject entry = parsed.object();
-    if (!entry["body"].isString() ||
-        (entry.contains("rich") && !entry["rich"].isString()))
+    EntryPayload payload;
+    if (!parseEntryPayload(entry, &payload))
       return false;
-    collectAssetRefsFromText(entry["body"].toString(), refs, sources);
-    if (!collectAssetRefsFromRich(entry["rich"].toString(), refs, sources))
+    collectAssetRefsFromText(payload.body, refs, sources);
+    if (!collectAssetRefsFromRich(payload.rich, refs, sources))
       return false;
   }
   return true;

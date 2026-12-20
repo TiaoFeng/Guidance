@@ -21,7 +21,6 @@ class WritingPage : public QTextEdit {
   int dragImagePos = -1;
   int dragHandle = 0;
   QPoint dragStartPos;
-  QRect dragStartRect;
   // Image drag state:
   // - imageMoveCandidate is armed by a left press on an image body and
   //   only becomes ImageMove after the drag threshold is crossed, so a
@@ -243,9 +242,6 @@ public:
   // factor; logical*zoom is compared against the display width, and
   // mouse/display deltas are divided by the factor. imageFormatForLogicalSize()
   // takes the factor explicitly so both fit and resize share the same rule.
-  static QSizeF imageLogicalSize(const QTextImageFormat &format);
-  static QPointF imageLogicalDelta(const QPointF &displayDelta,
-                                   qreal zoomFactor = 1.0);
   static QTextImageFormat imageFormatForLogicalSize(
       const QTextImageFormat &base, const QSizeF &logicalSize,
       int availableDisplayWidth, bool fitEnabled, qreal zoomFactor = 1.0);
