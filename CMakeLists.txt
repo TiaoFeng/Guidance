@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
-project(Guidance LANGUAGES CXX)
+set(GUIDANCE_VERSION "0.1.2" CACHE STRING
+    "Application version (same numeric form as release tags without leading v)")
+project(Guidance VERSION ${GUIDANCE_VERSION} LANGUAGES CXX)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -96,7 +98,11 @@ guidance_target_defaults(guidance_res)
 add_executable(Guidance WIN32 src/app/main.cpp)
 guidance_target_defaults(Guidance)
 if(WIN32)
-    target_sources(Guidance PRIVATE resources/Guidance.rc)
+    # Generate the Windows version resource from project version
+    # (GUIDANCE_VERSION / release tag), never from a hardcoded version.
+    configure_file(resources/Guidance.rc.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/Guidance.rc @ONLY)
+    target_sources(Guidance PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/Guidance.rc)
 endif()
 target_link_libraries(Guidance PRIVATE guidance_app guidance_res)
 if(MSVC)

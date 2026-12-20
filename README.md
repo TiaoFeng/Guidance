@@ -122,7 +122,7 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 ├── third_party/qmarkdowntextedit/  # vendored 编辑器与高亮器（补丁见 PATCHES.md）
 ├── third_party/qt-6.10.3/        # Qt 6.10.3 官方 SBOM（qtbase / qtsvg）
 ├── packaging/                    # Windows ZIP / Linux AppImage、tar.gz 打包脚本、许可清单与桌面集成文件
-├── resources/                    # 工具栏图标与许可文件、Windows 版本资源（应用图标由 packaging/guidance.png 提供 Linux 集成）
+├── resources/                    # 工具栏图标与许可文件、Windows 版本资源模板（应用图标由 packaging/guidance.png 提供 Linux 集成）
 ├── docs/                         # 开发说明与上游分叉说明
 ├── .github/workflows/            # CI、发布与 lint 工作流
 ├── resources.qrc                 # Qt 资源清单

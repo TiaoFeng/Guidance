@@ -120,7 +120,10 @@ ctest --preset local-dev
 路径；不指定生成器，Windows 使用 Visual Studio 多配置、Linux 使用
 Unix Makefiles，可用 `CMAKE_GENERATOR` 改选 Ninja。构建目录为
 `build/dev`、`build/debug`、`build/package`；`package` 开启
-`GUIDANCE_DEPLOY_RUNTIME` 部署 Qt 运行时，开发预设不部署。各目标按需
+`GUIDANCE_DEPLOY_RUNTIME` 部署 Qt 运行时，开发预设不部署。Windows 版本资源
+由 `resources/Guidance.rc.in` 按 `GUIDANCE_VERSION`（缓存变量，默认与当前
+发布标签一致）生成；CI 在 `v*` 标签构建时自动传入去掉前缀 `v` 的标签版本，
+发布前无需手动改 `.rc` 文件。各目标按需
 预编译 Qt 模块头：`guidance_core` 只含 `<QtCore>/<QtGui>`，`guidance_ui`
 含 Widgets/Svg/PrintSupport，`guidance_tests` 另含 `<QtTest>`；
 `undohistory.cpp` 的私有头不进入预编译头。
