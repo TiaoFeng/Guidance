@@ -1693,7 +1693,7 @@ private slots:
     editor.load(QStringLiteral("head\n\none **bold**\ntwo\nthree\n\nend"),
                 QString());
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     auto *doc = page->document();
     const QString beforeText = page->toPlainText();

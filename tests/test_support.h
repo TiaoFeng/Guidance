@@ -46,8 +46,11 @@ inline bool writeAssetFile(const QString &dir, const QString &name) {
   QFile file(QDir(QDir(dir).filePath("assets")).filePath(name));
   return file.open(QIODevice::WriteOnly) && file.write("x") > 0;
 }
+inline WritingPage *writingPageOf(Editor &editor) {
+  return static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+}
 inline QTextDocument *richDocumentOf(Editor &editor) {
-  auto *view = editor.findChild<QTextEdit *>();
+  auto *view = writingPageOf(editor);
   return view ? view->document() : nullptr;
 }
 inline QTextDocument *sourceDocumentOf(Editor &editor) {

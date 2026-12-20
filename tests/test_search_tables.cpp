@@ -1021,7 +1021,7 @@ private slots:
     QVERIFY(narrowAvailable < 2 * wideAvailable);
 
     auto *page =
-        static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+        writingPageOf(editor);
     QVERIFY(page);
     const int pad = qRound(table->format().cellPadding());
     const QPoint boundary(
@@ -1138,7 +1138,7 @@ private slots:
     // Clipboard path: the Guidance payload goes through
     // RichDocument::write, so it carries the originals too.
     {
-      auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+      auto *page = writingPageOf(editor);
       QVERIFY(page);
       QTextCursor all(doc);
       all.select(QTextCursor::Document);
@@ -1185,7 +1185,7 @@ private slots:
     // Loaded through the editor, the table carries the page
     // palette's midtone border brush (not the headless default).
     auto *page =
-        static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+        writingPageOf(editor);
     QVERIFY(page);
     QCOMPARE(table->format().borderBrush().color(),
              page->palette().mid().color());
@@ -1216,7 +1216,7 @@ private slots:
                                "| a | b |\n|---|---|\n| c | d |\n"),
                 QString());
     QCoreApplication::processEvents();
-    auto *page = static_cast<WritingPage *>(editor.findChild<QTextEdit *>());
+    auto *page = writingPageOf(editor);
     QVERIFY(page);
     QTextDocument *doc = page->document();
     const QString initialText = doc->toPlainText();
