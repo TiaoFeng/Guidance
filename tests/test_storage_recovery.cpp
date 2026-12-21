@@ -275,7 +275,7 @@ private slots:
       QFile index(store.indexPath());
       QVERIFY(index.open(QIODevice::ReadOnly));
       const auto parsed = QJsonDocument::fromJson(index.readAll()).object();
-      QCOMPARE(parsed["format"].toInt(), 2);
+      QCOMPARE(parsed["format"].toInt(), 3);
       const auto about = parsed["about"].toArray();
       QCOMPARE(about.size(), 2);
       QCOMPARE(about.at(0).toObject()["children"].toArray().size(), 1);

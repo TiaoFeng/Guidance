@@ -4,9 +4,12 @@
 LICENSE
 NOTICE
 THIRD-PARTY-NOTICES.md
+third_party/mathjax/LICENSE
+third_party/mathjax/PATCHES.md
 third_party/qmarkdowntextedit/LICENSE
 third_party/qmarkdowntextedit/PATCHES.md
 resources/icons/breeze/COPYING-ICONS
 resources/icons/oxygen/COPYING
 third_party/qt-6.10.3/qtbase-6.10.3.cdx.json
+third_party/qt-6.10.3/qtdeclarative-6.10.3.cdx.json
 third_party/qt-6.10.3/qtsvg-6.10.3.cdx.json

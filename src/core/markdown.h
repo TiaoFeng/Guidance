@@ -67,6 +67,22 @@ namespace MonoMeta {
 constexpr int CjkSpacing = QTextFormat::UserProperty + 80;
 } // namespace MonoMeta
 
+// Runtime-only markers for images inserted by the read-only external Markdown
+// preview. Inline formula images must not make hasImage() / image-paragraph
+// normalization treat the surrounding paragraph as an image paragraph.
+// Table formulas keep their unzoomed rendered size as the immutable base for
+// display-only fitting; FormulaTable marks the containing table for the
+// content-aware preview layout. None of these properties are serialized.
+namespace PreviewMeta {
+constexpr int FormulaImage = QTextFormat::UserProperty + 105;
+constexpr int FormulaBaseWidth = QTextFormat::UserProperty + 106;
+constexpr int FormulaBaseHeight = QTextFormat::UserProperty + 107;
+constexpr int FormulaTable = QTextFormat::UserProperty + 108;
+// True for a valid table-formula image format whose recorded base dimensions
+// satisfy the same stored-image bounds as every other image path.
+bool hasFormulaBase(const QTextCharFormat &format);
+} // namespace PreviewMeta
+
 // Only plain files directly under assets/ are trusted image references.
 // Anything absolute, parent-traversing or nested is rejected at the
 // document boundary so a crafted file cannot point the editor at
@@ -216,6 +232,17 @@ int boundedTableColumnWidth(double raw);
 // [1, kMaxTableColumnWidth].
 QList<int> fitTableWidths(QList<int> widths, int availableWidth,
                           int minimumColumnWidth = kMinimumTableColumnWidth);
+// Display-only layout for a preview table containing rendered formula images
+// (marked with PreviewMeta::FormulaTable). Column widths are derived from the
+// cell contents: formulas are unbreakable, ordinary text may wrap, and if the
+// table still cannot fit availableWidth all formulas in the table are scaled
+// down uniformly around their PreviewMeta::FormulaBaseWidth/Height. Every call
+// recomputes from those immutable bases, so repeated resizes and zoom changes
+// are idempotent. The first call snapshots the source constraints as the
+// table's original widths, so copy/serialization clones restore source widths
+// rather than the fitted display widths; source Markdown is never touched.
+void fitPreviewFormulaTable(QTextTable *table, int availableWidth,
+                            double zoomFactor = 1.0);
 // Remove image fragments whose name is not a plain assets/ file.
 // Returns the ascending positions that were removed.
 QList<int> stripInvalidImages(QTextDocument *doc);
@@ -248,10 +275,10 @@ void stripDerivedFontFamilies(QTextDocument *doc);
 // decodeMarkdownImageName() restores them on read.
 QString encodeMarkdownImageDestination(const QString &name);
 // Restore a percent-encoded image name (see above). Qt leaves
-// %XX sequences untouched when parsing, and legacy files may
-// contain literal '%' names (a%20b.png is a real file name), so
-// decoding applies only to names carrying the fallback markers
-// for '<', '>' or control characters.
+// %XX sequences untouched when parsing; every %XX sequence is decoded here
+// (a literal '%' is written as %25 by encodeMarkdownImageDestination()).
+// Legacy hand-written files with literal '%' names are decoded as well, so
+// such names must be written with %25 to stay literal.
 QString decodeMarkdownImageName(const QString &name);
 
 // Parse Markdown into doc. Tables are laid out with
@@ -260,6 +287,16 @@ QString decodeMarkdownImageName(const QString &name);
 // headless/test callers get the plain gray default).
 void read(QTextDocument *doc, QString source,
           const QBrush &borderBrush = QBrush(Qt::gray));
+
+// Shared bound on preview image references (external preview and readPreview).
+inline constexpr int kMaxPreviewImages = 256;
+
+// Read-only preview variant for an external Markdown document: image
+// references stay relative to the document and are kept only when they
+// resolve inside imageRoot's canonical subtree (bounded count). The default
+// assets-only behavior of read() is unchanged.
+void readPreview(QTextDocument *doc, QString source, const QString &imageRoot,
+                 const QBrush &borderBrush = QBrush(Qt::gray));
 
 QString span(const QTextFragment &frag);
 

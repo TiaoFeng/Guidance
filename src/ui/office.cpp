@@ -366,6 +366,8 @@ void Office::fillFonts() {
   }
 
 void Office::changeFont(bool changeSize) {
+    if (page->isReadOnly())
+      return;
     const auto c = page->textCursor();
     if (Markdown::code(c.block()) && !c.hasSelection())
       return;
@@ -423,6 +425,8 @@ void Office::changeFont(bool changeSize) {
   }
 
 void Office::paragraph() {
+    if (page->isReadOnly())
+      return;
     auto f = page->textCursor().blockFormat();
     QDialog dialog(this);
     dialog.setWindowTitle("段落");
@@ -542,7 +546,7 @@ bool Office::cleanedOutputDocument(std::unique_ptr<QTextDocument> *out,
   }
 
 void Office::exportFile(QString type) {
-    auto name = QFileDialog::getSaveFileName(this, "导出当前词条",
+    auto name = QFileDialog::getSaveFileName(this, "导出当前文档",
                                              "日记." + type, "*." + type);
     if (name.isEmpty())
       return;
@@ -612,17 +616,18 @@ void Office::buildSearch() {
     row->addWidget(findText);
     row->addWidget(replacement);
     row->addWidget(matchCase);
-    auto button = [&](QString name, auto fn) {
+    auto addButton = [&](const QString &name, std::function<void()> fn) {
       auto *b = new QPushButton(name);
       row->addWidget(b);
-      connect(b, &QPushButton::clicked, this, fn);
+      connect(b, &QPushButton::clicked, this, std::move(fn));
+      return b;
     };
     connect(findText, &QLineEdit::returnPressed, this, [this] { runFind(); });
-    button("上一个", [this] { runFind(true); });
-    button("下一个", [this] { runFind(); });
-    button("替换", [this] { runReplace(); });
-    button("全部替换", [this] { runReplaceAll(); });
-    button("关闭", [this] {
+    addButton("上一个", [this] { runFind(true); });
+    addButton("下一个", [this] { runFind(); });
+    replaceButton = addButton("替换", [this] { runReplace(); });
+    replaceAllButton = addButton("全部替换", [this] { runReplaceAll(); });
+    addButton("关闭", [this] {
       search->hide();
       if (focusActiveEditor)
         focusActiveEditor();
@@ -632,20 +637,42 @@ void Office::buildSearch() {
     search->hide();
   }
 
-void Office::updateSourceModeActions(bool on) {
-    for (auto *menu : {fileMenu, insertMenu, formatMenu, toolsMenu,
-                       tableMenu})
+void Office::updateSourceModeActions(bool on, bool readOnlyPreview,
+                                     bool externalSource) {
+    for (auto *menu : {insertMenu, formatMenu, toolsMenu, tableMenu})
       if (menu)
         menu->setEnabled(!on);
-    const QList<QAction *> kept{findAction, replaceAction, undoLimitAction};
+    if (fileMenu)
+      fileMenu->setEnabled(!on || externalSource);
+    if (editMenu)
+      editMenu->setEnabled(true);
+    QList<QAction *> kept{findAction, undoLimitAction};
+    if (!readOnlyPreview)
+      kept << replaceAction;
+    if (readOnlyPreview) {
+      if (copyAction)
+        kept << copyAction;
+      if (copyRichAction)
+        kept << copyRichAction;
+      if (copyPlainAction)
+        kept << copyPlainAction;
+    }
+    if (externalSource && saveAction)
+      kept << saveAction;
+    if (replaceButton)
+      replaceButton->setEnabled(!readOnlyPreview);
+    if (replaceAllButton)
+      replaceAllButton->setEnabled(!readOnlyPreview);
     QList<QAction *> all;
     auto collect = [&all](const QList<QAction *> &actions) {
       for (auto *action : actions)
         if (action && !all.contains(action))
           all << action;
     };
-    if (editMenu)
-      collect(editMenu->actions());
+    for (auto *menu : {fileMenu, editMenu, insertMenu, formatMenu, toolsMenu,
+                       tableMenu})
+      if (menu)
+        collect(menu->actions());
     collect(standard->actions());
     if (on) {
       // Remember each action's own enabled state (undo/redo are
@@ -659,11 +686,25 @@ void Office::updateSourceModeActions(bool on) {
       }
       for (auto *action : all)
         action->setEnabled(kept.contains(action));
-    } else if (sourceActionsTaken) {
-      for (auto *action : all)
-        action->setEnabled(savedActionEnabled.value(action, true));
-      savedActionEnabled.clear();
-      sourceActionsTaken = false;
+      if (page->isReadOnly()) {
+        if (resetPainter)
+          resetPainter();
+        if (standardPainter)
+          standardPainter->setEnabled(false);
+        if (formatPainter)
+          formatPainter->setEnabled(false);
+      }
+    } else {
+      if (sourceActionsTaken) {
+        for (auto *action : all)
+          action->setEnabled(savedActionEnabled.value(action, true));
+        savedActionEnabled.clear();
+        sourceActionsTaken = false;
+      }
+      if (standardPainter)
+        standardPainter->setEnabled(true);
+      if (formatPainter)
+        formatPainter->setEnabled(true);
     }
   }
 
@@ -864,7 +905,8 @@ void Office::runFind(bool backwards) {
   }
 
 void Office::runReplace() {
-    if (findText->text().isEmpty())
+    if (findText->text().isEmpty() ||
+        (activeReadOnly && activeReadOnly()))
       return;
     auto *doc = searchDocument();
     if (!doc)
@@ -885,7 +927,8 @@ void Office::runReplace() {
   }
 
 void Office::runReplaceAll() {
-    if (findText->text().isEmpty())
+    if (findText->text().isEmpty() ||
+        (activeReadOnly && activeReadOnly()))
       return;
     auto *doc = searchDocument();
     if (!doc)
@@ -942,9 +985,9 @@ Office::Office(WritingPage *p, Formatting *f, QWidget *parent)
 bool Office::eventFilter(QObject *watched, QEvent *event) {
     if (watched == page->viewport() && event->type() == QEvent::MouseButtonRelease &&
         static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton &&
-        painterActive && applyPainterSelection)
+        painterActive && applyPainterSelection && !page->isReadOnly())
       QTimer::singleShot(0, this, [this] {
-        if (painterActive && applyPainterSelection)
+        if (painterActive && applyPainterSelection && !page->isReadOnly())
           applyPainterSelection();
       });
     return QWidget::eventFilter(watched, event);
@@ -1024,12 +1067,12 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       standard->addAction(act);
       return act;
     };
-    standardAction(file, "新建词条", "document-new", [this] {
+    standardAction(file, "新建活页本", "document-new", [this] {
       if (newEntry)
         newEntry();
     });
     standardAction(file, "插入文档…", "document-open", [this] { openFile(); });
-    standardAction(file, "保存", "document-save", [this] {
+    saveAction = standardAction(file, "保存", "document-save", [this] {
       if (save)
         save();
     });
@@ -1151,15 +1194,15 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
         page->insertPlainText(QApplication::clipboard()->text());
       }
     };
-    standardAction(edit, "复制", "edit-copy", copyDefault);
+    copyAction = standardAction(edit, "复制", "edit-copy", copyDefault);
     standardAction(edit, "粘贴", "edit-paste", pasteDefault);
-    edit->addAction("复制（保留格式）", this, [this] {
+    copyRichAction = edit->addAction("复制（保留格式）", this, [this] {
       if (copyRich)
         copyRich();
       else
         page->copy();
     });
-    edit->addAction("复制为纯文本", this, [this] {
+    copyPlainAction = edit->addAction("复制为纯文本", this, [this] {
       if (copyPlain)
         copyPlain();
       else
@@ -1210,19 +1253,19 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
     painter = fmt->addAction(image("draw-brush"), "格式刷");
     painter->setCheckable(true);
     painter->setToolTip("格式刷：单击使用一次，双击保持，再次点击取消");
-    auto *standardPainter = new FormatPainterButton;
+    standardPainter = new FormatPainterButton;
     standardPainter->setIcon(image("draw-brush"));
     standardPainter->setCheckable(true);
     standardPainter->setToolTip("格式刷：单击使用一次，双击保持，再次点击取消");
     standard->addWidget(standardPainter);
-    auto *formatPainter = new FormatPainterButton;
+    formatPainter = new FormatPainterButton;
     formatPainter->setIcon(image("draw-brush"));
     formatPainter->setCheckable(true);
     formatPainter->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     formatPainter->setText("格式刷");
     formatPainter->setToolTip("格式刷：单击使用一次，双击保持，再次点击取消");
     format->addWidget(formatPainter);
-    auto syncPainterUi = [this, standardPainter, formatPainter] {
+    auto syncPainterUi = [this] {
       const bool active = painterActive;
       painter->setChecked(active);
       standardPainter->setChecked(active);
@@ -1235,6 +1278,8 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       formatPainter->setToolTip(tip);
     };
     auto startPainter = [this, syncPainterUi](bool locked) {
+      if (page->isReadOnly())
+        return;
       brush = page->currentCharFormat();
       painterActive = true;
       painterLocked = locked;
@@ -1248,13 +1293,18 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       painterLocked = false;
       syncPainterUi();
     };
+    resetPainter = stopPainter;
     auto singlePainter = [this, startPainter, stopPainter] {
+      if (page->isReadOnly())
+        return;
       if (painterActive)
         stopPainter();
       else
         startPainter(false);
     };
     auto lockedPainter = [this, startPainter, syncPainterUi] {
+      if (page->isReadOnly())
+        return;
       if (!painterActive || !painterLocked)
         startPainter(true);
       else {
@@ -1268,7 +1318,8 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       button->doubleClick = lockedPainter;
     }
     applyPainterSelection = [this, stopPainter] {
-      if (!painterActive || painterApplying || !page->textCursor().hasSelection())
+      if (!painterActive || painterApplying || page->isReadOnly() ||
+          !page->textCursor().hasSelection())
         return;
       painterApplying = true;
       formatting->changeSelection([this](auto &f) { f = brush; });
@@ -1410,7 +1461,11 @@ void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
       const QString iconName = "format-justify-" + id;
       auto *a =
           format->addAction(image(iconName), pair.first, this,
-                            [this, pair] { page->setAlignment(pair.second); });
+                            [this, pair] {
+                              if (page->isReadOnly())
+                                return;
+                              page->setAlignment(pair.second);
+                            });
       a->setCheckable(true);
       a->setData(int(pair.second));
       if (pair.second == Qt::AlignLeft)
@@ -1429,6 +1484,8 @@ void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
       auto *a = format->addAction(
           image(iconName),
           delta > 0 ? "增加缩进" : "减少缩进", this, [this, delta] {
+            if (page->isReadOnly())
+              return;
             auto c = page->textCursor();
             QTextBlockFormat b;
             b.setIndent(qMax(0, c.blockFormat().indent() + delta));
@@ -1444,6 +1501,8 @@ void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
     auto addLineSpacing = [&](const QString &label, const QString &key,
                               int percent) {
       auto *a = fmt->addAction(label, this, [this, percent] {
+        if (page->isReadOnly())
+          return;
         auto c = page->textCursor();
         const int start = c.selectionStart(), end = c.selectionEnd();
         QTextCursor edit(page->document());
@@ -1472,6 +1531,8 @@ void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
         fmt->addAction("正文", this, [heading] { heading(0); });
     normalStyle->setShortcut(QKeySequence("Ctrl+Shift+N"));
     auto bumpSize = [this](bool up) {
+      if (page->isReadOnly())
+        return;
       auto nextFor = [](double current, bool increase) {
         static const QList<double> steps = {8,  9,  10, 10.5, 11, 12, 14, 16,
                                             18, 20, 22, 24,   26, 28, 32, 36,
@@ -1547,6 +1608,8 @@ void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
       auto *a = extra->addAction(
           image(iconName),
           up ? "上标" : "下标", this, [this, up] {
+            if (page->isReadOnly())
+              return;
             auto type = up ? QTextCharFormat::AlignSuperScript
                            : QTextCharFormat::AlignSubScript;
             QTextCharFormat f;
@@ -1571,26 +1634,37 @@ void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
     if (auto *command = commands.value(QStringLiteral("分隔线")))
       decorate(command, "insert-horizontal-rule");
     insert->addAction("日期", this, [this] {
+      if (page->isReadOnly())
+        return;
       page->insertPlainText(QDate::currentDate().toString(Qt::ISODate));
     });
     insert->addAction("时间", this, [this] {
+      if (page->isReadOnly())
+        return;
       page->insertPlainText(QTime::currentTime().toString("HH:mm:ss"));
     });
     insert->addAction("分页符", this, [this] {
+      if (page->isReadOnly())
+        return;
       QTextBlockFormat b;
       b.setPageBreakPolicy(QTextFormat::PageBreak_AlwaysBefore);
       page->textCursor().insertBlock(b);
     });
     auto *symbols = insert->addMenu("符号");
     for (auto s : QString("℃°±×÷≈≠≤≥∞∑√π∫→←·©®™§①②③"))
-      symbols->addAction(QString(s), this,
-                         [this, s] { page->insertPlainText(QString(s)); });
+      symbols->addAction(QString(s), this, [this, s] {
+        if (page->isReadOnly())
+          return;
+        page->insertPlainText(QString(s));
+      });
     if (auto *command = commands.value(QStringLiteral("表格")))
       table->addAction(command);
     table->addSeparator();
     table->addActions(tables->actions());
     table->addAction(image("edit-table-cell-merge"), "合并选中单元格",
                      this, [this] {
+                       if (page->isReadOnly())
+                         return;
                        auto c = page->textCursor();
                        if (auto *t = c.currentTable();
                            t && c.hasComplexSelection())
@@ -1599,6 +1673,8 @@ void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
 
     table->addAction(image("edit-table-cell-split"), "拆分合并的单元格",
                      this, [this] {
+                       if (page->isReadOnly())
+                         return;
                        auto c = page->textCursor();
                        if (auto *t = c.currentTable()) {
                          auto cell = t->cellAt(c);
@@ -1607,6 +1683,8 @@ void Office::buildFormatAndInsertMenus(QHash<QString, QAction *> &commands,
                      });
 
     table->addAction("单元格底色…", this, [this] {
+      if (page->isReadOnly())
+        return;
       auto c = page->textCursor();
       if (auto *t = c.currentTable()) {
         auto color = QColorDialog::getColor(Qt::white, this);
@@ -1762,7 +1840,7 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
     help->addAction("快捷键", this, [this] {
       QMessageBox::information(
           this, "Guidance",
-          "新建词条：Ctrl+N\n新建二级词条：Ctrl+Alt+N\n加粗/斜体/下划线："
+          "新建活页本：Ctrl+N\n新建文档：Ctrl+Alt+N\n加粗/斜体/下划线："
           "Ctrl+B / Ctrl+I / Ctrl+U\n对齐：Ctrl+L / Ctrl+E / Ctrl+R / "
           "Ctrl+J\n行距：Ctrl+1 / Ctrl+5 / Ctrl+2\n缩进：Ctrl+M / "
           "Ctrl+Shift+M\n字体：Ctrl+D\n复制/粘贴格式：Ctrl+Shift+C / "

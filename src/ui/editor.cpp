@@ -1,6 +1,8 @@
 #include "editor.h"
 #include "document.h"
 #include "entry_files.h"
+#include "external_preview.h"
+#include "formula_renderer.h"
 #include "image_utils.h"
 #include "markdown.h"
 #include "monometrics.h"
@@ -292,6 +294,24 @@ void Editor::applyDocumentZoom(double factor) {
       };
       const auto scaleImageFormat = [&](QTextCharFormat &nf) {
         auto img = nf.toImageFormat();
+        if (PreviewMeta::hasFormulaBase(img)) {
+          const double baseW =
+              img.property(PreviewMeta::FormulaBaseWidth).toDouble();
+          const double baseH =
+              img.property(PreviewMeta::FormulaBaseHeight).toDouble();
+          if (std::isfinite(baseW) && baseW > 0 && std::isfinite(baseH) &&
+              baseH > 0) {
+            img.setWidth(baseW * factor);
+            img.setHeight(baseH * factor);
+            img.clearProperty(ImageMeta::WantedWidth);
+            img.clearProperty(ImageMeta::WantedHeight);
+            img.clearProperty(ZoomMeta::ImageWidth);
+            img.clearProperty(ZoomMeta::ImageHeight);
+            img.clearProperty(ZoomMeta::NaturalImage);
+            nf = img;
+            return;
+          }
+        }
         const bool hasZoomMeta =
             img.hasProperty(ZoomMeta::ImageWidth) ||
             img.hasProperty(ZoomMeta::ImageHeight) ||
@@ -464,6 +484,9 @@ void Editor::zoom(int steps) {
     refreshSourceHighlightFormats();
     applyCursorOptions();
     page->fitLargeImages();
+    // Preview formula tables depend on the zoom factor as well as the page
+    // width; their layout is idempotent for ordinary editable tables.
+    page->fitTablesToWidth();
     page->applyMonoSpacing();
     // Recompute the derived list gutter for the new default font size too;
     // applyMonoSpacing already includes it, this is the explicit hook for
@@ -796,6 +819,9 @@ void Editor::normalizeHeadings() {
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         auto frag = it.fragment();
         auto f = frag.charFormat();
+        if (f.isImageFormat() &&
+            f.property(PreviewMeta::FormulaImage).toBool())
+          continue;
         bool changedFormat = false;
         if (f.hasProperty(QTextFormat::FontSizeAdjustment)) {
           f.clearProperty(QTextFormat::FontSizeAdjustment);
@@ -877,6 +903,12 @@ void Editor::goToHeading(QListWidgetItem *item) {
   }
 
 void Editor::render() {
+    cancelExternalFormulaRender();
+    externalMode = false;
+    externalRootDir.clear();
+    externalPreviewNotice.clear();
+    page->setReadOnly(false);
+    page->setExternalImageRoot(QString());
     auto *doc = page->document();
     ++zoomRevision;
     wheelDelta = 0;
@@ -935,21 +967,206 @@ void Editor::render() {
     renderedMarkdown = markdown;
   }
 
+void Editor::layoutExternalPreview(double logicalBase) {
+    // Mirror the rich editor's layout normalization so code blocks, headings,
+    // paragraph spacing and configured font fallbacks match internal entries.
+    spaceParagraphs();
+    normalizeHeadings();
+    normalizeCodeBlocks();
+    page->normalizeImageParagraphs();
+    applyDefaultScriptFonts();
+    const double zoomFactor = (logicalBase + zoomSteps) / logicalBase;
+    if (qAbs(zoomFactor - 1.0) > 1e-9)
+      applyDocumentZoom(zoomFactor);
+    page->fitLargeImages();
+    page->fitTablesToWidth();
+    page->applyMonoSpacing();
+    page->applyListLayout();
+    page->updateScrollPastEnd();
+    updateContext();
+    updateOutline();
+  }
+
+void Editor::cancelExternalFormulaRender() {
+    ++formulaRenderGeneration;
+    if (formulaRenderBatchId != 0) {
+      FormulaRenderer::cancelBatch(formulaRenderBatchId);
+      formulaRenderBatchId = 0;
+    }
+    formulaRenderPending = false;
+    pendingFormulaRequests.clear();
+  }
+
+void Editor::renderExternalPreview() {
+    cancelExternalFormulaRender();
+    auto *doc = page->document();
+    ++zoomRevision;
+    wheelDelta = 0;
+    QScopedValueRollback<bool> loadingGuard(loading, true);
+    const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+    QFont baseFont = doc->defaultFont();
+    baseFont.setPointSizeF(logicalBase);
+    doc->setDefaultFont(baseFont);
+    doc->setProperty("guidanceZoomFactor", 1.0);
+    page->setReadOnly(true);
+    page->setExternalImageRoot(externalRootDir);
+    const QColor textColor = page->palette().color(QPalette::Text);
+    ExternalPreviewStats stats;
+    QList<QPair<QString, bool>> requests;
+    buildExternalMarkdownPreviewDeferred(
+        doc, markdown, externalRootDir, baseFont, textColor,
+        page->palette().mid(), &stats, &requests);
+    pendingFormulaRequests = requests;
+    formulaRenderPending = !requests.isEmpty();
+    externalPreviewNotice.clear();
+    if (stats.formulaLimitReached) {
+      externalPreviewNotice = QStringLiteral(
+          "公式解析超过预览上限，其余公式已保留源码显示。");
+    } else if (formulaRenderPending) {
+      externalPreviewNotice =
+          QStringLiteral("正在渲染 %1 个公式…").arg(stats.formulaCount);
+    } else if (stats.formulaCount > stats.renderedFormulaCount) {
+      externalPreviewNotice =
+          QStringLiteral("有 %1 个公式未能渲染，已保留源码显示。")
+              .arg(stats.formulaCount - stats.renderedFormulaCount);
+    }
+    layoutExternalPreview(logicalBase);
+    richReady = true;
+    renderedMarkdown = markdown;
+    if (formulaRenderPending) {
+      const quint64 generation = formulaRenderGeneration;
+      const auto launchedRequests = pendingFormulaRequests;
+      formulaRenderBatchId = FormulaRenderer::renderBatchAsync(
+          launchedRequests, this,
+          [this, generation, launchedRequests](const QVector<QString> &results) {
+            finishExternalPreviewFormulas(generation, launchedRequests, results);
+          });
+      if (formulaRenderBatchId == 0) {
+        formulaRenderPending = false;
+        pendingFormulaRequests.clear();
+        externalPreviewNotice =
+            QStringLiteral("有 %1 个公式未能渲染，已保留源码显示。")
+                .arg(stats.formulaCount);
+      }
+    }
+  }
+
+void Editor::finishExternalPreviewFormulas(
+    quint64 generation, const QList<QPair<QString, bool>> &requests,
+    const QVector<QString> &results) {
+    if (generation != formulaRenderGeneration)
+      return;
+    formulaRenderBatchId = 0;
+    formulaRenderPending = false;
+    pendingFormulaRequests.clear();
+    if (!externalMode || pages->currentWidget() != page)
+      return;
+    auto *doc = page->document();
+    const int savedVertical = page->verticalScrollBar()->value();
+    const int savedHorizontal = page->horizontalScrollBar()->value();
+    ++zoomRevision;
+    wheelDelta = 0;
+    QScopedValueRollback<bool> loadingGuard(loading, true);
+    const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+    QFont baseFont = doc->defaultFont();
+    baseFont.setPointSizeF(logicalBase);
+    doc->setDefaultFont(baseFont);
+    doc->setProperty("guidanceZoomFactor", 1.0);
+    page->setReadOnly(true);
+    page->setExternalImageRoot(externalRootDir);
+    const QColor textColor = page->palette().color(QPalette::Text);
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreviewWithResults(
+        doc, markdown, externalRootDir, baseFont, textColor,
+        page->palette().mid(), &stats, requests, results);
+    externalPreviewNotice.clear();
+    if (stats.formulaLimitReached) {
+      externalPreviewNotice = QStringLiteral(
+          "公式解析超过预览上限，其余公式已保留源码显示。");
+    } else if (stats.formulaCount > stats.renderedFormulaCount) {
+      externalPreviewNotice =
+          QStringLiteral("有 %1 个公式未能渲染（超时或出错），已保留源码显示。")
+              .arg(stats.formulaCount - stats.renderedFormulaCount);
+    }
+    layoutExternalPreview(logicalBase);
+    richReady = true;
+    renderedMarkdown = markdown;
+    page->verticalScrollBar()->setValue(savedVertical);
+    page->horizontalScrollBar()->setValue(savedHorizontal);
+    office->sync();
+    if (!externalPreviewNotice.isEmpty())
+      office->flashStatus(externalPreviewNotice);
+  }
+
+void Editor::syncModeAvailability(bool raw) {
+    const bool richEditable = !raw && !externalMode;
+    const bool readOnlyPreview = externalMode && !raw;
+    const bool externalSource = externalMode && raw;
+    // Capture the toolbar action states before Office disables its shared
+    // menu/standard actions, otherwise this map would record already-disabled
+    // states and the tools would stay disabled after returning to rich mode.
+    if (!richEditable && !modeActionsSuppressed) {
+      savedModeActionEnabled.clear();
+      QList<QToolBar *> bars{tools};
+      if (sourceExtraTools)
+        bars.append(sourceExtraTools);
+      for (QToolBar *bar : bars)
+        for (QAction *action : bar->actions())
+          if (action && !action->isSeparator())
+            savedModeActionEnabled.insert(action, action->isEnabled());
+      modeActionsSuppressed = true;
+    }
+    office->updateSourceModeActions(raw || externalMode, readOnlyPreview,
+                                    externalSource);
+    tools->setEnabled(richEditable);
+    if (sourceExtraTools)
+      sourceExtraTools->setDisabled(!richEditable);
+    if (!richEditable) {
+      for (auto it = savedModeActionEnabled.constBegin();
+           it != savedModeActionEnabled.constEnd(); ++it)
+        it.key()->setEnabled(false);
+    } else if (modeActionsSuppressed) {
+      for (auto it = savedModeActionEnabled.constBegin();
+           it != savedModeActionEnabled.constEnd(); ++it)
+        it.key()->setEnabled(it.value());
+      if (undoAction)
+        undoAction->setEnabled(page->document()->isUndoAvailable());
+      if (redoAction)
+        redoAction->setEnabled(page->document()->isRedoAvailable());
+      savedModeActionEnabled.clear();
+      modeActionsSuppressed = false;
+    }
+    if (externalMode) {
+      for (QToolBar *bar : office->contextToolbars()) {
+        bar->setEnabled(false);
+        for (QAction *action : bar->actions())
+          if (action && !action->isSeparator())
+            action->setEnabled(false);
+      }
+    } else {
+      for (QToolBar *bar : office->contextToolbars())
+        bar->setEnabled(true);
+    }
+}
+
 void Editor::showSource(bool raw) {
     // Serialize the outgoing view first: rich -> markdown/html for
     // the source widget, or source text -> markdown (rich cleared)
     // for rendering. Flushing here also stops the debounce timer,
     // so it can never fire against the newly shown page.
     flushPendingEdits();
+    if (raw && formulaRenderPending) {
+      // Leaving the preview while formulas are still rendering: stop the
+      // background work and mark the preview stale so returning starts over.
+      cancelExternalFormulaRender();
+      richReady = false;
+    }
     ++zoomRevision;
     wheelDelta = 0;
     QScopedValueRollback<bool> guard(loading, true);
-    office->updateSourceModeActions(raw);
-    tools->setEnabled(!raw);
-    if (sourceExtraTools)
-      sourceExtraTools->setDisabled(raw);
     if (modeButton)
-      modeButton->setToolTip(raw ? QStringLiteral("返回排版")
+      modeButton->setToolTip(raw ? (externalMode ? QStringLiteral("预览")
+                                                 : QStringLiteral("返回排版"))
                                  : QStringLiteral("源码"));
     if (raw) {
       // Reloading identical text would clear the source undo stack;
@@ -962,9 +1179,15 @@ void Editor::showSource(bool raw) {
       // Re-rendering re-imports the rich document and clears its undo
       // history. Skip it when source mode did not change the text.
       const QString sourceText = source->toPlainText();
-      if (!richReady || sourceText != renderedMarkdown)
+      if (externalMode) {
+        page->setReadOnly(true);
+        if (!richReady || sourceText != renderedMarkdown)
+          renderExternalPreview();
+      } else if (!richReady || sourceText != renderedMarkdown) {
         render();
+      }
     }
+    syncModeAvailability(raw);
     pages->setCurrentWidget(raw ? static_cast<QWidget *>(source) : page);
     updateContext();
     setFocusProxy(pages->currentWidget());
@@ -973,6 +1196,8 @@ void Editor::showSource(bool raw) {
     // status line for the newly visible document immediately
     // instead of waiting for its next cursor movement.
     office->sync();
+    if (externalMode && !externalPreviewNotice.isEmpty())
+      office->flashStatus(externalPreviewNotice);
   }
 
 void Editor::codeAppearance(QTextBlockFormat &format) const {
@@ -1068,7 +1293,8 @@ bool Editor::hasInlineCode() const {
 
 void Editor::updateContext() {
     auto c = page->textCursor();
-    bool visual = pages->currentWidget() == page;
+    const bool visual = pages->currentWidget() == page && !externalMode &&
+                        !page->isReadOnly();
     bool inCode = visual && Markdown::code(c.block());
     bool inlineActive = visual && hasInlineCode();
     for (auto *a : codeTools->actions())
@@ -1100,6 +1326,8 @@ QTextCursor Editor::codeRange() {
   }
 
 void Editor::exitCode() {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     if (!Markdown::code(c.block()))
       return;
@@ -1122,6 +1350,8 @@ void Editor::exitCode() {
   }
 
 void Editor::blockStyle(bool code, QString lang) {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     if (code && c.currentTable())
       return;
@@ -1271,6 +1501,8 @@ void Editor::codeActions() {
   }
 
 void Editor::task() {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     if (Markdown::code(c.block()))
       return;
@@ -1319,6 +1551,8 @@ bool Editor::restoreInlineBase(QTextCharFormat &f, double zoomFactor) {
   }
 
 void Editor::setInlineCode(bool enable) {
+    if (page->isReadOnly())
+      return;
     auto original = page->textCursor();
     if (Markdown::code(original.block()))
       return;
@@ -1627,6 +1861,8 @@ void Editor::syncTools() {
   }
 
 void Editor::heading(int level) {
+    if (page->isReadOnly())
+      return;
     auto original = page->textCursor();
     auto c = original;
     const double zoomFactor = ZoomMeta::factor(page->document());
@@ -1695,6 +1931,8 @@ void Editor::heading(int level) {
   }
 
 void Editor::list(QTextListFormat::Style type) {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     c.beginEditBlock();
     if (auto *old = c.currentList(); old && old->format().style() == type) {
@@ -1859,6 +2097,8 @@ void Editor::applyCharStyle(StyleChange change, StyleActive active, bool on) {
   }
 
 void Editor::insertLink() {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     auto url = QInputDialog::getText(this, "插入链接", "网址").trimmed();
     if (url.isEmpty())
@@ -1884,7 +2124,8 @@ void Editor::followLink(const QString &href) {
 
 bool Editor::eventFilter(QObject *object, QEvent *event) {
     if (object == page->viewport() &&
-        event->type() == QEvent::MouseButtonDblClick) {
+        event->type() == QEvent::MouseButtonDblClick &&
+        !externalMode && !page->isReadOnly()) {
       auto c = page->cursorForPosition(
           static_cast<QMouseEvent *>(event)->position().toPoint());
       if (c.charFormat().isImageFormat() && !c.atBlockStart())
@@ -1955,6 +2196,10 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
         }
       }
     }
+    // Read-only previews must not run the rich editor's markdown auto-format
+    // shortcuts (space after #, -, etc.) or edit commands.
+    if (object == page && (externalMode || page->isReadOnly()))
+      return false;
     if (object != page || event->type() != QEvent::KeyPress)
       return false;
     auto *key = static_cast<QKeyEvent *>(event);
@@ -2091,7 +2336,6 @@ Editor::Editor() {
       context->setToolButtonStyle(Qt::ToolButtonTextOnly);
       context->hide();
     }
-    connect(mode, &QToolButton::toggled, extra, &QToolBar::setDisabled);
     page->insertPicture = [this](QImage image) {
       formatting.picture(image);
       page->fitLargeImages();
@@ -2167,10 +2411,18 @@ Editor::Editor() {
     auto *redo =
         tools->addAction(icon("M20 11l-5-5M20 11l-5 5M20 11H9q-6 0-6 7"),
                          "重做", page, &QTextEdit::redo);
+    undoAction = undo;
+    redoAction = redo;
     undo->setEnabled(false);
     redo->setEnabled(false);
-    connect(page, &QTextEdit::undoAvailable, undo, &QAction::setEnabled);
-    connect(page, &QTextEdit::redoAvailable, redo, &QAction::setEnabled);
+    connect(page, &QTextEdit::undoAvailable, this, [this](bool available) {
+      if (!modeActionsSuppressed && undoAction)
+        undoAction->setEnabled(available);
+    });
+    connect(page, &QTextEdit::redoAvailable, this, [this](bool available) {
+      if (!modeActionsSuppressed && redoAction)
+        redoAction->setEnabled(available);
+    });
     connect(page, &QTextEdit::currentCharFormatChanged, this,
             &Editor::syncTools);
     connect(page, &QTextEdit::cursorPositionChanged, this, &Editor::syncTools);
@@ -2179,7 +2431,7 @@ Editor::Editor() {
     connect(&serializeTimer, &QTimer::timeout, this,
             [this] { flushPendingEdits(); });
     connect(page, &QTextEdit::textChanged, this, [this] {
-      if (loading || page->isApplyingDerivedState() ||
+      if (loading || externalMode || page->isApplyingDerivedState() ||
           pages->currentWidget() != page)
         return;
       serializePending = true;
@@ -2214,6 +2466,9 @@ Editor::Editor() {
       setActiveCursor(cursor);
     };
     office->focusActiveEditor = [this] { focusActiveEditor(); };
+    office->activeReadOnly = [this] {
+      return externalMode && !isSourceMode();
+    };
     office->navigation = [this](bool on) { navPane->setVisible(on); };
     office->openFontOptions = [this] {
       formatting.fonts([this] { applyGlobal(); });
@@ -2257,6 +2512,7 @@ Editor::Editor() {
   }
 
 Editor::~Editor() {
+    cancelExternalFormulaRender();
     if (!office || office->parent())
       return;
     // A standalone Editor (tests/embedding) never hands its toolbars to
@@ -2316,6 +2572,14 @@ bool Editor::flushPendingEdits() {
       return false;
     serializePending = false;
     serializeTimer.stop();
+    if (externalMode) {
+      markdown = source->toPlainText();
+      html.clear();
+      richReady = false;
+      if (externalEdited)
+        externalEdited(markdown);
+      return true;
+    }
     if (pages->currentWidget() == source) {
       markdown = source->toPlainText();
       html.clear();
@@ -2330,10 +2594,51 @@ bool Editor::flushPendingEdits() {
     return true;
   }
 
+void Editor::loadExternal(const QString &text, const QString &rootDir) {
+    cancelExternalFormulaRender();
+    flushPendingEdits();
+    ++zoomRevision;
+    wheelDelta = 0;
+    page->clearImageSelection();
+    loading = true;
+    externalMode = true;
+    externalRootDir = rootDir;
+    externalPreviewNotice.clear();
+    markdown = text;
+    html.clear();
+    sourceLoaded = false;
+    richReady = false;
+    renderedMarkdown.clear();
+    page->setReadOnly(true);
+    page->setExternalImageRoot(rootDir);
+    page->clear();
+    source->setPlainText(text);
+    sourceLoaded = true;
+    outline->clear();
+    outline->addItem("无标题书签");
+    if (modeButton) {
+      QSignalBlocker block(modeButton);
+      modeButton->setChecked(true);
+      modeButton->setToolTip(QStringLiteral("预览"));
+    }
+    pages->setCurrentWidget(source);
+    syncModeAvailability(true);
+    syncTools();
+    updateContext();
+    loading = false;
+    office->sync();
+  }
+
 void Editor::load(const QString &body, const QString &rich) {
     // The outgoing entry's last keystrokes must reach its edited()
     // consumer before its documents are overwritten.
+    cancelExternalFormulaRender();
     flushPendingEdits();
+    externalMode = false;
+    externalRootDir.clear();
+    externalPreviewNotice.clear();
+    page->setReadOnly(false);
+    page->setExternalImageRoot(QString());
     ++zoomRevision;
     wheelDelta = 0;
     page->clearImageSelection();
@@ -2350,6 +2655,9 @@ void Editor::load(const QString &body, const QString &rich) {
       outline->clear();
       outline->addItem("无标题书签");
     }
+    syncModeAvailability(pages->currentWidget() == source);
+    if (modeButton && pages->currentWidget() != page)
+      modeButton->setToolTip(QStringLiteral("返回排版"));
     syncTools();
     loading = false;
   }

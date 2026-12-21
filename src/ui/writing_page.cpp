@@ -788,6 +788,7 @@ void WritingPage::scheduleMonoApply() {
     QTimer::singleShot(0, this, [this] {
       monoApplyPending = false;
       applyMonoSpacingBlocks(false);
+      fitTablesToWidth();
     });
   }
 
@@ -931,7 +932,28 @@ WritingPage::WritingPage() {
     });
   }
 
-void WritingPage::applyMonoSpacing() { applyMonoSpacingBlocks(true); }
+void WritingPage::setExternalImageRoot(const QString &rootDir) {
+    auto *doc = static_cast<GuidanceDocument *>(document());
+    if (!doc)
+      return;
+    doc->setExternalImageRoot(rootDir);
+    QString base;
+    if (!rootDir.isEmpty())
+      base = QFileInfo(rootDir).canonicalFilePath();
+    if (base.isEmpty())
+      base = dataDirectory();
+    if (!base.isEmpty() && !base.endsWith(QLatin1Char('/')) &&
+        !base.endsWith(QLatin1Char('\\')))
+      base += QLatin1Char('/');
+    doc->setBaseUrl(base.isEmpty() ? QUrl() : QUrl::fromLocalFile(base));
+  }
+
+void WritingPage::applyMonoSpacing() {
+  applyMonoSpacingBlocks(true);
+  // List indentation and derived text spacing feed into table measurements;
+  // refit after the derived pass so preview formula tables settle in one go.
+  fitTablesToWidth();
+}
 
 QList<QPair<int, QTextBlockFormat>>
 WritingPage::imageParagraphChanges() const {
@@ -1059,6 +1081,11 @@ void WritingPage::fitLargeImages() {
         if (!cf.isImageFormat())
           continue;
         auto img = cf.toImageFormat();
+        // Preview table formulas are sized by the content-aware table pass
+        // from their immutable base dimensions; generic page-width fitting
+        // must not overwrite those bases or add stored-size metadata.
+        if (PreviewMeta::hasFormulaBase(img))
+          continue;
         // Dimensions from metadata, HTML width/height attributes
         // or an image header are untrusted magnitudes (1e308, a
         // header claiming 100000x100000): only a finite pair
@@ -1187,6 +1214,10 @@ void WritingPage::fitTablesToWidth() {
     DerivedStateGuard guard(this);
     applyWithoutUndo(doc, [&] {
       for (auto *table : Markdown::tables(doc)) {
+        if (table->format().property(PreviewMeta::FormulaTable).toBool()) {
+          Markdown::fitPreviewFormulaTable(table, available, imageZoomFactor());
+          continue;
+        }
         QList<QTextLength> original = Markdown::originalConstraints(table);
         if (original.size() != table->columns()) {
           original = table->format().columnWidthConstraints();
@@ -1684,6 +1715,10 @@ QString WritingPage::normalizeClipboardHtml(QString html) const {
   }
 
 void WritingPage::keyPressEvent(QKeyEvent *event) {
+    if (isReadOnly()) {
+      QTextEdit::keyPressEvent(event);
+      return;
+    }
     if (event->key() == Qt::Key_Escape &&
         (dragMode != None || imageMoveCandidate)) {
       cancelImageDrag();
@@ -1786,6 +1821,21 @@ void WritingPage::keyPressEvent(QKeyEvent *event) {
   }
 
 void WritingPage::contextMenuEvent(QContextMenuEvent *event) {
+    if (isReadOnly()) {
+      QMenu menu(this);
+      const bool hasSelection = textCursor().hasSelection();
+      auto *copyRichAction =
+          menu.addAction("复制（保留格式）", this, [this] { copyRich(); });
+      copyRichAction->setEnabled(hasSelection);
+      auto *copyPlainAction =
+          menu.addAction("复制为纯文本", this, [this] { copyPlain(); });
+      copyPlainAction->setEnabled(hasSelection);
+      menu.addSeparator();
+      menu.addAction("全选", this, [this] { selectAll(); });
+      menu.exec(event->globalPos());
+      event->accept();
+      return;
+    }
     QMenu menu(this);
     const bool hasSelection = textCursor().hasSelection();
     auto *undoAction = menu.addAction("撤销", this, [this] { undo(); });
@@ -1840,11 +1890,15 @@ void WritingPage::contextMenuEvent(QContextMenuEvent *event) {
   }
 
 bool WritingPage::canInsertFromMimeData(const QMimeData *data) const {
+    if (isReadOnly())
+      return false;
     return data->hasImage() || data->hasUrls() ||
            QTextEdit::canInsertFromMimeData(data);
   }
 
 void WritingPage::insertFromMimeData(const QMimeData *data) {
+    if (isReadOnly())
+      return;
     if (data->hasImage()) {
       if (insertPicture)
         insertPicture(qvariant_cast<QImage>(data->imageData()));
@@ -1917,6 +1971,12 @@ void WritingPage::paintEvent(QPaintEvent *event) {
   }
 
 void WritingPage::mousePressEvent(QMouseEvent *event) {
+    if (isReadOnly()) {
+      imageMoveCandidate = false;
+      clearImageSelection();
+      QTextEdit::mousePressEvent(event);
+      return;
+    }
     if (event->button() == Qt::LeftButton &&
         event->modifiers().testFlag(Qt::ShiftModifier)) {
       // Shift+click bypasses image selection/move/resize so the base
@@ -2037,6 +2097,10 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
   }
 
 void WritingPage::mouseMoveEvent(QMouseEvent *event) {
+    if (isReadOnly()) {
+      QTextEdit::mouseMoveEvent(event);
+      return;
+    }
     const QPoint pos = event->position().toPoint();
     if (dragMode == ImageResize) {
       resizeImageTo(pos);
@@ -2154,6 +2218,10 @@ bool WritingPage::eventFilter(QObject *watched, QEvent *event) {
   }
 
 void WritingPage::mouseReleaseEvent(QMouseEvent *event) {
+    if (isReadOnly()) {
+      QTextEdit::mouseReleaseEvent(event);
+      return;
+    }
     if (dragMode == ImageMove) {
       const QPoint pos = event->position().toPoint();
       updateImageMoveTarget(pos);

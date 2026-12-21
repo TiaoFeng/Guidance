@@ -1,0 +1,3309 @@
+#include "test_support.h"
+#include "diary_window.h"
+#include "external_preview.h"
+#include "formula_renderer.h"
+#include "linked_document.h"
+#include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFileDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMenu>
+#include <QSet>
+#include <QtTest>
+#include <functional>
+
+namespace {
+void answerMessageBoxLater(QMessageBox::StandardButton button) {
+  static std::function<void()> poll;
+  poll = [button] {
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+      auto *box = qobject_cast<QMessageBox *>(widget);
+      if (!box || !box->isVisible())
+        continue;
+      if (QAbstractButton *candidate = box->button(button)) {
+        candidate->click();
+        return;
+      }
+    }
+    QTimer::singleShot(20, poll);
+  };
+  QTimer::singleShot(20, poll);
+}
+
+void answerMessageBoxTextLater(const QString &text) {
+  static std::function<void()> poll;
+  poll = [text] {
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+      auto *box = qobject_cast<QMessageBox *>(widget);
+      if (!box || !box->isVisible())
+        continue;
+      for (QAbstractButton *button : box->buttons()) {
+        if (button->text() == text) {
+          button->click();
+          return;
+        }
+      }
+    }
+    QTimer::singleShot(20, poll);
+  };
+  QTimer::singleShot(20, poll);
+}
+
+// Bounded variant so a regression that removes the prompt cannot leave a
+// polling timer alive for later tests.
+void answerMessageBoxTextLaterBounded(const QString &text) {
+  auto *timer = new QTimer;
+  timer->setInterval(10);
+  auto *elapsed = new QElapsedTimer;
+  elapsed->start();
+  QObject::connect(timer, &QTimer::timeout, timer, [timer, elapsed, text] {
+    if (elapsed->elapsed() > 5000) {
+      timer->stop();
+      timer->deleteLater();
+      delete elapsed;
+      return;
+    }
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+      auto *box = qobject_cast<QMessageBox *>(widget);
+      if (!box || !box->isVisible())
+        continue;
+      for (QAbstractButton *button : box->buttons()) {
+        if (button->text() == text) {
+          QTimer::singleShot(0, button, [button] { button->click(); });
+          timer->stop();
+          timer->deleteLater();
+          delete elapsed;
+          return;
+        }
+      }
+    }
+  });
+  timer->start();
+}
+
+void answerMessageBoxAndOpenFileLater(const QString &buttonText,
+                                      const QString &filePath) {
+  auto *timer = new QTimer;
+  timer->setInterval(10);
+  auto *elapsed = new QElapsedTimer;
+  elapsed->start();
+  QObject::connect(timer, &QTimer::timeout, timer,
+                   [timer, elapsed, buttonText, filePath] {
+                     if (elapsed->elapsed() > 5000) {
+                       timer->stop();
+                       timer->deleteLater();
+                       delete elapsed;
+                       return;
+                     }
+                     for (QWidget *widget : QApplication::topLevelWidgets()) {
+                       auto *box = qobject_cast<QMessageBox *>(widget);
+                       if (!box || !box->isVisible())
+                         continue;
+                       for (QAbstractButton *button : box->buttons()) {
+                         if (button->text() == buttonText) {
+                           QTimer::singleShot(0, button,
+                                              [button] { button->click(); });
+                           return;
+                         }
+                       }
+                     }
+                     for (QWidget *widget : QApplication::topLevelWidgets()) {
+                       auto *dialog = qobject_cast<QFileDialog *>(widget);
+                       if (!dialog || !dialog->isVisible())
+                         continue;
+                       dialog->selectFile(filePath);
+                       static_cast<QDialog *>(dialog)->accept();
+                       timer->stop();
+                       timer->deleteLater();
+                       delete elapsed;
+                       return;
+                     }
+                   });
+  timer->start();
+}
+
+bool triggerContextMenuAction(QWidget *target, const QPoint &pos,
+                              const QString &text) {
+  auto fired = std::make_shared<bool>(false);
+  auto *timer = new QTimer;
+  timer->setInterval(0);
+  QObject::connect(timer, &QTimer::timeout, timer,
+                   [timer, text, fired] {
+                     auto *menu = qobject_cast<QMenu *>(
+                         QApplication::activePopupWidget());
+                     if (!menu) {
+                       for (QWidget *widget : QApplication::allWidgets()) {
+                         auto *candidate = qobject_cast<QMenu *>(widget);
+                         if (candidate && candidate->isVisible()) {
+                           menu = candidate;
+                           break;
+                         }
+                       }
+                     }
+                     if (!menu)
+                       return;
+                     for (QAction *action : menu->actions()) {
+                       if (action->text() != text)
+                         continue;
+                       *fired = true;
+                       timer->stop();
+                       timer->deleteLater();
+                       action->trigger();
+                       menu->close();
+                       return;
+                     }
+                     timer->stop();
+                     timer->deleteLater();
+                     menu->close();
+                   });
+  timer->start();
+  const QPoint globalPos = target->mapToGlobal(pos);
+  QContextMenuEvent event(QContextMenuEvent::Mouse, pos, globalPos);
+  QApplication::sendEvent(target, &event);
+  if (!*fired) {
+    timer->stop();
+    timer->deleteLater();
+  }
+  return *fired;
+}
+
+QAction *diarySaveAction(Diary &diary) {
+  for (QAction *action : diary.actions())
+    if (action->text() == QStringLiteral("保存"))
+      return action;
+  // QWidget::actions() may not include shortcut actions added only to the
+  // window; fall back to the unique Save-shortcut action.
+  for (QAction *action : diary.findChildren<QAction *>())
+    if (action->shortcut() == QKeySequence::Save)
+      return action;
+  return nullptr;
+}
+
+struct DontUseNativeDialogsGuard {
+  const bool previous =
+      QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+  DontUseNativeDialogsGuard() {
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
+  }
+  ~DontUseNativeDialogsGuard() {
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previous);
+  }
+};
+
+QByteArray readFileBytes(const QString &path) {
+  QFile file(path);
+  return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+bool writeFileBytes(const QString &path, const QByteArray &bytes) {
+  QFile file(path);
+  return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+}
+
+int countFormulaImages(QTextDocument *doc) {
+  if (!doc)
+    return 0;
+  int count = 0;
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextCharFormat cf = it.fragment().charFormat();
+      if (cf.isImageFormat() &&
+          cf.toImageFormat().name().startsWith(
+              QLatin1String("guidance-formula-")))
+        ++count;
+    }
+  }
+  return count;
+}
+
+struct FormulaTimeLimitScope {
+  int previous = FormulaRenderer::timeLimitMs();
+  explicit FormulaTimeLimitScope(int ms) { FormulaRenderer::setTimeLimitMs(ms); }
+  ~FormulaTimeLimitScope() { FormulaRenderer::setTimeLimitMs(previous); }
+};
+
+struct DiaryWidgets {
+  Tree *tree = nullptr;
+  Branch *branch = nullptr;
+  Editor *editor = nullptr;
+};
+
+DiaryWidgets findDiaryWidgets(Diary &diary) {
+  DiaryWidgets widgets;
+  for (QTreeView *view : diary.findChildren<QTreeView *>()) {
+    if (auto *asTree = dynamic_cast<Tree *>(view))
+      widgets.tree = asTree;
+    else if (auto *asBranch = dynamic_cast<Branch *>(view))
+      widgets.branch = asBranch;
+  }
+  for (QWidget *widget : diary.findChildren<QWidget *>())
+    if (auto *asEditor = dynamic_cast<Editor *>(widget))
+      widgets.editor = asEditor;
+  return widgets;
+}
+
+QAction *branchDeleteAction(Branch *branch) {
+  if (!branch)
+    return nullptr;
+  for (QAction *action : branch->actions())
+    if (action->shortcut() == QKeySequence::Delete)
+      return action;
+  return nullptr;
+}
+
+bool writeDiaryDocument(const QString &dataDir, const QString &file,
+                        const QString &title, const QString &body,
+                        const QString &link = {}) {
+  QJsonObject payload{{"title", title}, {"body", body}, {"rich", QString()}};
+  if (!link.isEmpty())
+    payload.insert("link", link);
+  return writeJson(QDir(dataDir).filePath(file), payload);
+}
+
+QJsonObject diaryDocumentRef(const QString &title, const QString &file,
+                             const QJsonArray &children = QJsonArray()) {
+  return QJsonObject{{"title", title}, {"file", file}, {"children", children}};
+}
+
+bool writeDiaryIndex(const QString &dataDir, const QJsonArray &notebooks) {
+  DiaryStore store(dataDir);
+  return writeJson(store.indexPath(),
+                   QJsonObject{{"format", 3}, {"about", notebooks}});
+}
+} // namespace
+
+class ExternalDocumentTests : public QObject {
+  Q_OBJECT
+
+private slots:
+  void externalPathValidationRejectsUnsafeTargets() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(QDir(docsDir).filePath("实验1")));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString report =
+        QDir(docsDir).filePath(QStringLiteral("实验1/report.md"));
+    {
+      QFile file(report);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      QVERIFY(file.write("# 实验1\n") == QByteArray("# 实验1\n").size());
+    }
+    QString error;
+    const QString normalized = normalizedExternalMarkdownPath(report, &error);
+    QVERIFY2(!normalized.isEmpty(), qPrintable(error));
+    QCOMPARE(normalized, QDir::cleanPath(QFileInfo(report).canonicalFilePath()));
+    QVERIFY(validateExternalMarkdownPath(normalized, &error));
+
+    // Relative, missing, wrong suffix, directory and data-directory targets.
+    QVERIFY(normalizedExternalMarkdownPath(QStringLiteral("report.md"),
+                                           &error).isEmpty());
+    QVERIFY(normalizedExternalMarkdownPath(
+                QDir(docsDir).filePath("missing.md"), &error).isEmpty());
+    const QString textFile = QDir(docsDir).filePath("note.txt");
+    {
+      QFile file(textFile);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("x");
+    }
+    QVERIFY(normalizedExternalMarkdownPath(textFile, &error).isEmpty());
+    QVERIFY(normalizedExternalMarkdownPath(docsDir, &error).isEmpty());
+
+    const QString insideData =
+        QDir(dataDir).filePath("entries/leak.md");
+    QVERIFY(QDir(dataDir).mkpath("entries"));
+    {
+      QFile file(insideData);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# leak\n");
+    }
+    QVERIFY(normalizedExternalMarkdownPath(insideData, &error).isEmpty());
+    QVERIFY(!error.isEmpty());
+
+    // A symlink to a valid outside file resolves to the canonical target.
+    const QString linkPath = QDir(docsDir).filePath("link.md");
+    if (createSymlinkFile(report, linkPath)) {
+      SymlinkCleanup cleanup(linkPath, false);
+      const QString linked = normalizedExternalMarkdownPath(linkPath, &error);
+      QVERIFY2(!linked.isEmpty(), qPrintable(error));
+      QCOMPARE(linked, normalized);
+    }
+
+    // A stored symlink is refused on read/write validation.
+    if (createSymlinkFile(report, linkPath)) {
+      SymlinkCleanup cleanup(linkPath, false);
+      QVERIFY(!validateExternalMarkdownPath(linkPath, &error));
+      QVERIFY(!error.isEmpty());
+    }
+  }
+
+  void externalPathRejectsDataDirectoryEvenWhenDataDirIsSymlink() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString realData = QDir(dir.path()).filePath("real-data");
+    QVERIFY(QDir().mkpath(QDir(realData).filePath("docs")));
+    const QString dataLink = QDir(dir.path()).filePath("data-link");
+    if (!createSymlinkFile(realData, dataLink, true)) {
+      SYMLINK_STRICT_FAIL();
+      QSKIP("cannot create directory symlinks on this platform");
+    }
+    SymlinkCleanup cleanup(dataLink, true);
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataLink;
+    const QString target = QDir(realData).filePath("docs/in-data.md");
+    QFile file(target);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("# inside\n");
+    QString error;
+    QVERIFY(normalizedExternalMarkdownPath(target, &error).isEmpty());
+    QVERIFY(!error.isEmpty());
+  }
+
+  void linkedDocumentRoundTripPreservesEncodingAndLineEndings() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    auto writeRaw = [&](const QString &path, const QByteArray &bytes) {
+      QFile file(path);
+      return file.open(QIODevice::WriteOnly) &&
+             file.write(bytes) == bytes.size();
+    };
+    auto readRaw = [&](const QString &path) {
+      QFile file(path);
+      return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+
+    // UTF-8 without BOM, CRLF, trailing newline.
+    const QString crlfPath = QDir(docsDir).filePath("crlf.md");
+    const QByteArray crlfBytes("# 标题\r\n\r\n正文\r\n");
+    QVERIFY(writeRaw(crlfPath, crlfBytes));
+    LinkedDocument doc;
+    QString error;
+    QVERIFY2(readLinkedDocument(crlfPath, &doc, &error), qPrintable(error));
+    QCOMPARE(doc.encoding, QStringLiteral("UTF-8"));
+    QVERIFY(!doc.bom);
+    QCOMPARE(doc.lineEnding, QStringLiteral("\r\n"));
+    QCOMPARE(doc.text, QStringLiteral("# 标题\n\n正文\n"));
+    bool missing = false;
+    QVERIFY2(linkedDocumentMatchesDisk(doc, &missing, &error),
+             qPrintable(error));
+
+    QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("# 标题\n\n正文\n修改\n"),
+                                 doc.hash, &error),
+             qPrintable(error));
+    QCOMPARE(readRaw(crlfPath), QByteArray("# 标题\r\n\r\n正文\r\n修改\r\n"));
+
+    // UTF-8 BOM is preserved.
+    const QString bomPath = QDir(docsDir).filePath("bom.md");
+    const QByteArray bomBytes = QByteArray::fromHex("efbbbf") + "line\n";
+    QVERIFY(writeRaw(bomPath, bomBytes));
+    QVERIFY2(readLinkedDocument(bomPath, &doc, &error), qPrintable(error));
+    QVERIFY(doc.bom);
+    QCOMPARE(doc.encoding, QStringLiteral("UTF-8"));
+    QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("line\nnext\n"), doc.hash,
+                                 &error),
+             qPrintable(error));
+    QCOMPARE(readRaw(bomPath), QByteArray::fromHex("efbbbf") + "line\nnext\n");
+
+    // UTF-16LE with BOM and CRLF.
+    const QString utf16Path = QDir(docsDir).filePath("utf16.md");
+    QStringEncoder encoder(QStringConverter::Utf16LE);
+    QByteArray utf16Payload = encoder.encode(QStringLiteral("甲\r\n乙\r\n"));
+    QVERIFY(!encoder.hasError());
+    const QByteArray utf16Bytes = QByteArray::fromHex("fffe") + utf16Payload;
+    QVERIFY(writeRaw(utf16Path, utf16Bytes));
+    QVERIFY2(readLinkedDocument(utf16Path, &doc, &error), qPrintable(error));
+    QCOMPARE(doc.encoding, QStringLiteral("UTF-16LE"));
+    QVERIFY(doc.bom);
+    QCOMPARE(doc.lineEnding, QStringLiteral("\r\n"));
+    QCOMPARE(doc.text, QStringLiteral("甲\n乙\n"));
+    QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("甲\n丙\n"), doc.hash,
+                                 &error),
+             qPrintable(error));
+    QStringDecoder decoder(QStringConverter::Utf16LE);
+    const QByteArray rewritten = readRaw(utf16Path);
+    QVERIFY(rewritten.startsWith(QByteArray::fromHex("fffe")));
+    const QString decoded =
+        decoder.decode(QByteArrayView(rewritten.constData() + 2,
+                                      rewritten.size() - 2));
+    QVERIFY(!decoder.hasError());
+    QCOMPARE(decoded, QStringLiteral("甲\r\n丙\r\n"));
+
+    // Invalid UTF-8 is refused instead of being silently replaced.
+    const QString badPath = QDir(docsDir).filePath("bad.md");
+    QVERIFY(writeRaw(badPath, QByteArray("ok\xff\xfe", 4)));
+    QVERIFY(!readLinkedDocument(badPath, &doc, &error));
+    QVERIFY(!error.isEmpty());
+  }
+
+  void linkedDocumentRefusesBomlessUtf16AndRoundTripsBomEncodings() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    auto writeRaw = [&](const QString &path, const QByteArray &bytes) {
+      QFile file(path);
+      return file.open(QIODevice::WriteOnly) &&
+             file.write(bytes) == bytes.size();
+    };
+    auto readRaw = [&](const QString &path) {
+      QFile file(path);
+      return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    auto encoded = [](const QString &text, QStringConverter::Encoding encoding) {
+      QStringEncoder encoder(encoding);
+      const QByteArray payload = encoder.encode(QStringView(text));
+      return encoder.hasError() ? QByteArray() : payload;
+    };
+
+    // BOM-less UTF-16/UTF-32 ASCII text is valid UTF-8 with NUL code units.
+    // It must be refused instead of being decoded as UTF-8 and rewritten.
+    struct BomlessCase {
+      const char *name;
+      QStringConverter::Encoding encoding;
+    };
+    for (const BomlessCase &testCase :
+         {BomlessCase{"utf16le.md", QStringConverter::Utf16LE},
+          BomlessCase{"utf16be.md", QStringConverter::Utf16BE},
+          BomlessCase{"utf32le.md", QStringConverter::Utf32LE},
+          BomlessCase{"utf32be.md", QStringConverter::Utf32BE}}) {
+      const QString path = QDir(docsDir).filePath(QLatin1String(testCase.name));
+      const QByteArray bytes = encoded(QStringLiteral("a\r\nb\r\n"),
+                                       testCase.encoding);
+      QVERIFY(!bytes.isEmpty());
+      QVERIFY(writeRaw(path, bytes));
+      LinkedDocument doc;
+      QString error;
+      QVERIFY2(!readLinkedDocument(path, &doc, &error), testCase.name);
+      QVERIFY(!error.isEmpty());
+      QCOMPARE(readRaw(path), bytes);
+    }
+    const QString nulPath = QDir(docsDir).filePath("nul.md");
+    const QByteArray nulBytes("ok\0bad", 6);
+    QVERIFY(writeRaw(nulPath, nulBytes));
+    {
+      LinkedDocument doc;
+      QString error;
+      QVERIFY(!readLinkedDocument(nulPath, &doc, &error));
+      QVERIFY(!error.isEmpty());
+      QCOMPARE(readRaw(nulPath), nulBytes);
+    }
+
+    // BOM-marked UTF-16BE and UTF-32 round-trip with encoding, BOM and CRLF.
+    struct BomCase {
+      const char *name;
+      const char *encodingName;
+      const char *bomHex;
+      QStringConverter::Encoding encoding;
+    };
+    for (const BomCase &testCase :
+         {BomCase{"utf16be-bom.md", "UTF-16BE", "feff",
+                  QStringConverter::Utf16BE},
+          BomCase{"utf32le-bom.md", "UTF-32LE", "fffe0000",
+                  QStringConverter::Utf32LE},
+          BomCase{"utf32be-bom.md", "UTF-32BE", "0000feff",
+                  QStringConverter::Utf32BE}}) {
+      const QString path = QDir(docsDir).filePath(QLatin1String(testCase.name));
+      const QByteArray bom = QByteArray::fromHex(testCase.bomHex);
+      const QByteArray payload =
+          encoded(QStringLiteral("甲\r\n乙\r\n"), testCase.encoding);
+      QVERIFY(!payload.isEmpty());
+      QVERIFY(writeRaw(path, bom + payload));
+      LinkedDocument doc;
+      QString error;
+      QVERIFY2(readLinkedDocument(path, &doc, &error), qPrintable(error));
+      QCOMPARE(doc.encoding, QString::fromLatin1(testCase.encodingName));
+      QVERIFY(doc.bom);
+      QCOMPARE(doc.lineEnding, QStringLiteral("\r\n"));
+      QCOMPARE(doc.text, QStringLiteral("甲\n乙\n"));
+      QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("甲\n丙\n"), doc.hash,
+                                   &error),
+               qPrintable(error));
+      const QByteArray rewritten = readRaw(path);
+      QVERIFY(rewritten.startsWith(bom));
+      QStringDecoder decoder(testCase.encoding);
+      const QString decoded = decoder.decode(
+          QByteArrayView(rewritten.constData() + bom.size(),
+                         rewritten.size() - bom.size()));
+      QVERIFY(!decoder.hasError());
+      QCOMPARE(decoded, QStringLiteral("甲\r\n丙\r\n"));
+      bool missing = false;
+      QVERIFY2(linkedDocumentMatchesDisk(doc, &missing, &error),
+               qPrintable(error));
+    }
+  }
+
+  void linkedDocumentDetectsExternalChangeAndMissingFile() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString path = QDir(docsDir).filePath("report.md");
+    {
+      QFile file(path);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("v1\n");
+    }
+    LinkedDocument doc;
+    QString error;
+    QVERIFY2(readLinkedDocument(path, &doc, &error), qPrintable(error));
+    bool missing = false;
+    QVERIFY(linkedDocumentMatchesDisk(doc, &missing, &error));
+    // External edit changes the hash.
+    {
+      QFile file(path);
+      QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      file.write("v2\n");
+    }
+    QVERIFY(!linkedDocumentMatchesDisk(doc, &missing, &error));
+    QVERIFY(!missing);
+    // Writing with the stale expected hash is refused and leaves v2 intact.
+    QString writeError;
+    QVERIFY(!writeLinkedDocument(&doc, QStringLiteral("local\n"), doc.hash,
+                                 &writeError));
+    QVERIFY(!writeError.isEmpty());
+    QCOMPARE(readFileBytes(path), QByteArray("v2\n"));
+    // Removing the file reports missing separately from a conflict.
+    QVERIFY(QFile::remove(path));
+    QVERIFY(!linkedDocumentMatchesDisk(doc, &missing, &error));
+    QVERIFY(missing);
+    // A missing target is only created when the caller explicitly allows it.
+    QVERIFY(!writeLinkedDocument(&doc, QStringLiteral("new\n"), doc.hash,
+                                 &writeError));
+    QVERIFY(!QFile::exists(path));
+    QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("new\n"), doc.hash,
+                                 &writeError, LinkedWritePolicy::AllowCreate),
+             qPrintable(writeError));
+    QCOMPARE(readFileBytes(path), QByteArray("new\n"));
+  }
+
+  void diaryStoreLinkRoundTripFormatUpgradeAndRebuild() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(QDir(docsDir).filePath("实验1")));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external =
+        QDir(docsDir).filePath(QStringLiteral("实验1/report.md"));
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report\n");
+    }
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+
+    DiaryStore store(dataDir);
+    EntryRecord root;
+    EntryRecord notebook;
+    notebook.title = QStringLiteral("实验报告");
+    notebook.body = QStringLiteral("cover");
+    EntryRecord internal;
+    internal.title = QStringLiteral("普通文档");
+    internal.body = QStringLiteral("body");
+    EntryRecord linked;
+    linked.title = QStringLiteral("实验1-report.md");
+    linked.link = link;
+    // Even if an in-memory body were present, linked content must not be
+    // written into the internal entry file.
+    linked.body = QStringLiteral("external content must not persist");
+    notebook.children = {internal, linked};
+    root.children = {notebook};
+
+    DiaryStore::SaveStats stats;
+    QVERIFY2(store.save(&root, &stats, &error), qPrintable(error));
+    QVERIFY(QFile::exists(external));
+    {
+      QFile index(store.indexPath());
+      QVERIFY(index.open(QIODevice::ReadOnly));
+      QCOMPARE(
+          QJsonDocument::fromJson(index.readAll()).object()["format"].toInt(),
+          3);
+    }
+    {
+      QFile linkedFile(QDir(dataDir).filePath("entries/实验1-report.md.json"));
+      QVERIFY(linkedFile.exists());
+      QVERIFY(linkedFile.open(QIODevice::ReadOnly));
+      const auto linkedJson =
+          QJsonDocument::fromJson(linkedFile.readAll()).object();
+      QCOMPARE(linkedJson["link"].toString(), link);
+      QVERIFY(linkedJson["body"].toString().isEmpty());
+      QVERIFY(linkedJson["rich"].toString().isEmpty());
+    }
+
+    // The external file was never written by DiaryStore::save().
+    {
+      QFile externalCheck(external);
+      QVERIFY(externalCheck.open(QIODevice::ReadOnly));
+      QCOMPARE(externalCheck.readAll(), QByteArray("# report\n"));
+    }
+
+    // Reload and save again: both entry files hit the hash cache.
+    DiaryStore store2(dataDir);
+    EntryRecord loaded;
+    QVERIFY2(store2.loadIndexFile(&loaded, &error), qPrintable(error));
+    QCOMPARE(loaded.children.size(), 1);
+    QCOMPARE(loaded.children.at(0).children.size(), 2);
+    const EntryRecord &loadedLinked = loaded.children.at(0).children.at(1);
+    QCOMPARE(loadedLinked.link, link);
+    QVERIFY(loadedLinked.body.isEmpty());
+    DiaryStore::SaveStats secondStats;
+    QVERIFY2(store2.save(&loaded, &secondStats, &error), qPrintable(error));
+    QCOMPARE(secondStats.entriesWritten, 0);
+    QCOMPARE(secondStats.entriesSkipped, 3);
+
+    // Removing the linked entry deletes only its metadata file.
+    loaded.children[0].children.removeAt(1);
+    QVERIFY2(store2.save(&loaded, &secondStats, &error), qPrintable(error));
+    QVERIFY(!QFile::exists(QDir(dataDir).filePath("entries/实验1-report.md.json")));
+    QVERIFY(QFile::exists(external));
+
+    // A format-2 index is still readable and upgrades to format 3.
+    const QString legacyDir = QDir(dir.path()).filePath("legacy");
+    QVERIFY(QDir().mkpath(QDir(legacyDir).filePath("entries")));
+    DiaryStore legacyStore(legacyDir);
+    const QJsonObject entryPayload{{"title", QStringLiteral("旧条目")},
+                                   {"body", QStringLiteral("旧正文")},
+                                   {"rich", QString()}};
+    QVERIFY(writeJson(QDir(legacyDir).filePath("entries/旧条目.json"),
+                      entryPayload, &error));
+    const QJsonObject legacyIndex{
+        {"format", 2},
+        {"about", QJsonArray{QJsonObject{{"title", QStringLiteral("旧条目")},
+                                         {"file", QStringLiteral("entries/旧条目.json")},
+                                         {"children", QJsonArray()}}}}};
+    QVERIFY(writeJson(legacyStore.indexPath(), legacyIndex, &error));
+    EntryRecord legacyRoot;
+    QVERIFY2(legacyStore.loadIndexFile(&legacyRoot, &error), qPrintable(error));
+    QCOMPARE(legacyRoot.children.size(), 1);
+    QCOMPARE(legacyRoot.children.at(0).body, QStringLiteral("旧正文"));
+    QVERIFY2(legacyStore.save(&legacyRoot, nullptr, &error), qPrintable(error));
+    QFile upgraded(legacyStore.indexPath());
+    QVERIFY(upgraded.open(QIODevice::ReadOnly));
+    QCOMPARE(QJsonDocument::fromJson(upgraded.readAll()).object()["format"].toInt(),
+             3);
+  }
+
+  void rebuildRecoversLinkedEntryFlatWithoutTouchingTarget() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("report\n");
+    }
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    const QJsonObject payload{{"title", QStringLiteral("实验1-report.md")},
+                              {"body", QString()},
+                              {"rich", QString()},
+                              {"link", link}};
+    QVERIFY(writeJson(QDir(dataDir).filePath("entries/实验1-report.md.json"),
+                      payload, &error));
+    DiaryStore store(dataDir);
+    EntryRecord root;
+    int skipped = 0;
+    QVERIFY2(store.rebuildFromEntries(&root, &skipped), qPrintable(error));
+    QCOMPARE(skipped, 0);
+    QCOMPARE(root.children.size(), 1);
+    QCOMPARE(root.children.at(0).title, QStringLiteral("实验1-report.md"));
+    QVERIFY(root.children.at(0).body.isEmpty());
+    QVERIFY(root.children.at(0).rich.isEmpty());
+    QCOMPARE(root.children.at(0).link, link);
+    QCOMPARE(readFileBytes(external), QByteArray("report\n"));
+  }
+
+  void externalImageResolverEnforcesDirectoryContainment() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    const QString outside = QDir(dir.path()).filePath("outside");
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    QVERIFY(QDir().mkpath(outside));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::red);
+    const QString rootImage = QDir(root).filePath("images/pic.png");
+    const QString outsideImage = QDir(outside).filePath("secret.png");
+    QVERIFY(image.save(rootImage, "PNG"));
+    QVERIFY(image.save(outsideImage, "PNG"));
+
+    const QString canonicalRootImage =
+        QDir::cleanPath(QFileInfo(rootImage).canonicalFilePath());
+    QCOMPARE(resolveExternalDocumentImage(root, QStringLiteral("images/pic.png")),
+             canonicalRootImage);
+    QCOMPARE(
+        resolveExternalDocumentImage(root, QStringLiteral("./images/pic.png")),
+        canonicalRootImage);
+    QCOMPARE(resolveExternalDocumentImage(
+                 root, QStringLiteral("images/../images/pic.png")),
+             canonicalRootImage);
+
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("../outside/secret.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, rootImage).isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("/etc/passwd"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("https://x/a.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("file:///a.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("data:image/png;base64,AA"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("images\\pic.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("images/pic.png:ads"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("images/missing.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(QString(), QStringLiteral("images/pic.png"))
+                .isEmpty());
+
+    const QString escapeLink = QDir(root).filePath("escape.png");
+    if (createSymlinkFile(outsideImage, escapeLink)) {
+      SymlinkCleanup cleanup(escapeLink, false);
+      QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("escape.png"))
+                  .isEmpty());
+    }
+    // A symlinked directory inside the document root pointing outside it must
+    // not let a relative image escape the canonical subtree.
+    const QString escapeDir = QDir(root).filePath("escape-dir");
+    if (createSymlinkFile(outside, escapeDir, true)) {
+      SymlinkCleanup cleanup(escapeDir, true);
+      QVERIFY(resolveExternalDocumentImage(
+                  root, QStringLiteral("escape-dir/secret.png"))
+                  .isEmpty());
+    }
+
+    GuidanceDocument externalDoc;
+    externalDoc.setExternalImageRoot(root);
+    externalDoc.setBaseUrl(QUrl::fromLocalFile(root + "/"));
+    const QVariant loaded = externalDoc.loadResource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("images/pic.png")));
+    QVERIFY(loaded.isValid());
+    QVERIFY(!loaded.value<QImage>().isNull());
+    const QVariant loadedResolved = externalDoc.loadResource(
+        QTextDocument::ImageResource, QUrl::fromLocalFile(rootImage));
+    QVERIFY(loadedResolved.isValid());
+    QVERIFY(!loadedResolved.value<QImage>().isNull());
+    const QVariant escaped = externalDoc.loadResource(
+        QTextDocument::ImageResource,
+        QUrl(QStringLiteral("../outside/secret.png")));
+    QVERIFY(!escaped.isValid());
+    const QVariant escapedResolved = externalDoc.loadResource(
+        QTextDocument::ImageResource, QUrl::fromLocalFile(outsideImage));
+    QVERIFY(!escapedResolved.isValid());
+
+    // Default (diary) documents must not load external relative images.
+    GuidanceDocument diaryDoc;
+    const QVariant diaryImage = diaryDoc.loadResource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("images/pic.png")));
+    QVERIFY(!diaryImage.isValid());
+  }
+
+  void externalPreviewRendersRelativeImagesAndFormulasWithoutRewriting() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    const QString outside = QDir(dir.path()).filePath("outside");
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    QVERIFY(QDir().mkpath(outside));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::blue);
+    QVERIFY(image.save(QDir(root).filePath("images/pic.png"), "PNG"));
+    QVERIFY(image.save(QDir(root).filePath("images/my image.png"), "PNG"));
+    QVERIFY(image.save(QDir(root).filePath("images/中文.png"), "PNG"));
+    QVERIFY(image.save(QDir(outside).filePath("secret.png"), "PNG"));
+
+    const QString markdown = QStringLiteral(
+        "# 标题\n\n"
+        "相对图片 ![图](images/pic.png) ![空格](images/my%20image.png) "
+        "![中文](images/%E4%B8%AD%E6%96%87.png) 与非法图片 "
+        "![](../outside/secret.png) ![](..%2Foutside%2Fsecret.png)\n\n"
+        "行内公式 $E=mc^2$ 与代码 `$notmath$`。\n\n"
+        "$$\n\\frac{a}{b}\n$$\n\n"
+        "```\n$x$\n```\n\n"
+        "> ```\n> $quoted$\n> ```\n\n"
+        "> ~~~\n> $tilde$\n> ~~~\n");
+    const QString original = markdown;
+    QTextDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(root + "/"));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black));
+    QCOMPARE(markdown, original);
+
+    int relativeImages = 0, formulaImages = 0, invalidImages = 0;
+    QStringList formulaNames;
+    QSet<QString> seenRelative;
+    for (QTextBlock b = doc.begin(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QString name = cf.toImageFormat().name();
+        if (name == QLatin1String("images/pic.png") ||
+            name == QLatin1String("images/my image.png") ||
+            name == QStringLiteral("images/中文.png")) {
+          ++relativeImages;
+          seenRelative.insert(name);
+          const QVariant res =
+              doc.resource(QTextDocument::ImageResource, QUrl(name));
+          QVERIFY(res.isValid());
+          QVERIFY(!res.value<QImage>().isNull());
+          const QVariant resolved = doc.resource(
+              QTextDocument::ImageResource,
+              doc.baseUrl().resolved(QUrl(name)));
+          QVERIFY(resolved.isValid());
+          QVERIFY(!resolved.value<QImage>().isNull());
+        } else if (name.startsWith(QLatin1String("guidance-formula-"))) {
+          ++formulaImages;
+          formulaNames << name;
+          const QVariant res =
+              doc.resource(QTextDocument::ImageResource, QUrl(name));
+          QVERIFY(res.isValid());
+          QVERIFY(!res.value<QImage>().isNull());
+          const QVariant resolved = doc.resource(
+              QTextDocument::ImageResource,
+              doc.baseUrl().resolved(QUrl(name)));
+          QVERIFY(resolved.isValid());
+          QVERIFY(!resolved.value<QImage>().isNull());
+        } else if (name.contains(QLatin1String("secret.png"))) {
+          ++invalidImages;
+        }
+      }
+    }
+    QCOMPARE(relativeImages, 3);
+    QVERIFY(seenRelative.contains(QStringLiteral("images/pic.png")));
+    QVERIFY(seenRelative.contains(QStringLiteral("images/my image.png")));
+    QVERIFY(seenRelative.contains(QStringLiteral("images/中文.png")));
+    QVERIFY(formulaImages >= 2);
+    QCOMPARE(formulaNames.removeDuplicates(), 0);
+    QVERIFY(invalidImages == 0);
+    // Inline code and fenced code must keep their literal dollar source.
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("`$notmath$`")) ||
+            doc.toPlainText().contains(QStringLiteral("$notmath$")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("$x$")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("$quoted$")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("$tilde$")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("$E=mc^2$")));
+  }
+
+  void externalPreviewMathScanSkipsCodeRegions() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    // An unmatched $$ before a fenced code block must not swallow the fence.
+    const QString fenceCase = QStringLiteral(
+        "孤立 $$ 前文\n\n"
+        "```\n"
+        "$x$\n"
+        "$$\n"
+        "```\n\n"
+        "正常 $y$ 结束\n");
+    QTextDocument fenceDoc;
+    ExternalPreviewStats fenceStats;
+    buildExternalMarkdownPreview(&fenceDoc, fenceCase, root, font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &fenceStats);
+    QCOMPARE(fenceStats.formulaCount, 1);
+    QCOMPARE(fenceStats.renderedFormulaCount, 1);
+    QCOMPARE(countFormulaImages(&fenceDoc), 1);
+    QVERIFY(fenceDoc.toPlainText().contains(QStringLiteral("$x$")));
+    QVERIFY(fenceDoc.toPlainText().contains(QStringLiteral("$$")));
+
+    // An inline code span containing $$ must not close display math either.
+    const QString inlineCase = QStringLiteral("$$ 前 `$$` 后\n\n正常 $y$\n");
+    QTextDocument inlineDoc;
+    ExternalPreviewStats inlineStats;
+    buildExternalMarkdownPreview(&inlineDoc, inlineCase, root, font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &inlineStats);
+    QCOMPARE(inlineStats.formulaCount, 1);
+    QCOMPARE(inlineStats.renderedFormulaCount, 1);
+    QCOMPARE(countFormulaImages(&inlineDoc), 1);
+    QVERIFY(inlineDoc.toPlainText().contains(QStringLiteral("$$")));
+  }
+
+  void externalPreviewMathScanSkipsHtmlAndLinkDestinations() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    const QString markdown = QStringLiteral(
+        "<span title=\"$attr$\">ok</span>\n\n"
+        "[x](notes/$HOME$.md)\n\n"
+        "[ref]: notes/$REF$.md\n\n"
+        "可见 $x^2$、[链接 $y^2$](https://example.com/$Z$) 与 **$b^2$**\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    QCOMPARE(stats.formulaCount, 3);
+    QCOMPARE(stats.renderedFormulaCount, 3);
+    QCOMPARE(countFormulaImages(&doc), 3);
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("$attr$")));
+
+    bool sawLiteralDestination = false;
+    bool sawLinkFormula = false;
+    bool sawBoldFormula = false;
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (cf.isAnchor() && cf.anchorHref().contains(QStringLiteral("$HOME$")) &&
+            !cf.anchorHref().contains(QChar(0xE100)))
+          sawLiteralDestination = true;
+        if (!cf.isImageFormat() ||
+            !cf.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-")))
+          continue;
+        if (cf.isAnchor() &&
+            cf.anchorHref() == QStringLiteral("https://example.com/$Z$"))
+          sawLinkFormula = true;
+        if (cf.fontWeight() >= QFont::Bold)
+          sawBoldFormula = true;
+      }
+    }
+    QVERIFY(sawLiteralDestination);
+    QVERIFY(sawLinkFormula);
+    QVERIFY(sawBoldFormula);
+  }
+
+  void externalPreviewDeduplicatesAndBoundsDecodedImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    // A 4096x4096 ARGB32 image decodes to exactly the 64 MiB per-preview
+    // budget. Two spellings of the same relative file must share that one
+    // decode (and both stay), while a second distinct image no longer fits.
+    QImage big(4096, 4096, QImage::Format_ARGB32);
+    big.fill(QColor(10, 20, 30, 128));
+    const QString bigPath = QDir(root).filePath("images/big.png");
+    QVERIFY(big.save(bigPath, "PNG"));
+    QImage tiny(8, 8, QImage::Format_ARGB32);
+    tiny.fill(Qt::green);
+    QVERIFY(tiny.save(QDir(root).filePath("images/tiny.png"), "PNG"));
+    big = QImage();
+
+    const QString markdown = QStringLiteral(
+        "![a](images/big.png) ![b](images/./big.png) ![c](images/tiny.png)\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    QList<QImage> keptImages;
+    QStringList keptNames;
+    for (QTextBlock b = doc.begin(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QString name = cf.toImageFormat().name();
+        keptNames << name;
+        const QVariant res =
+            doc.resource(QTextDocument::ImageResource, QUrl(name));
+        QVERIFY(res.isValid());
+        const QImage image = res.value<QImage>();
+        QVERIFY(!image.isNull());
+        keptImages << image;
+      }
+    }
+    QCOMPARE(keptNames.size(), 2);
+    for (const QString &name : keptNames)
+      QVERIFY(name.contains(QLatin1String("big.png")));
+    QVERIFY(!keptNames.join(QLatin1Char(' ')).contains(
+        QLatin1String("tiny.png")));
+    // Both references share the same decoded pixel storage.
+    QCOMPARE(keptImages.at(0).constBits(), keptImages.at(1).constBits());
+  }
+
+  void editorExternalModeKeepsSourceAuthoritative() {
+    Editor editor;
+    QStringList externalEmits;
+    int internalEmits = 0;
+    editor.externalEdited = [&](const QString &text) {
+      externalEmits << text;
+    };
+    editor.edited = [&](const QString &, const QString &) { ++internalEmits; };
+    editor.setSourceMode(true);
+
+    const QString original = QStringLiteral("# 标题\n\n正文 $x^2$ 结束");
+    editor.loadExternal(original, QString());
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), original);
+    QVERIFY(writingPageOf(editor)->isReadOnly());
+
+    // Edit the source document, then switch to the read-only rich preview.
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("\n\n新增 $y$"));
+    const QString edited = original + QStringLiteral("\n\n新增 $y$");
+    QVERIFY(editor.flushPendingEdits());
+    QCOMPARE(externalEmits.last(), edited);
+    QCOMPARE(internalEmits, 0);
+
+    editor.setSourceMode(false);
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(writingPageOf(editor)->isReadOnly());
+    // Formula rendering is asynchronous: the text preview appears first and
+    // the formula images replace the source placeholders when workers finish.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(richDocumentOf(editor)) >= 2, 5000);
+    // The rich preview resolves formula images against the real page baseUrl.
+    int previewFormulas = 0;
+    {
+      QTextDocument *previewDoc = richDocumentOf(editor);
+      for (QTextBlock block = previewDoc->begin(); block.isValid();
+           block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat cf = it.fragment().charFormat();
+          if (!cf.isImageFormat() ||
+              !cf.toImageFormat().name().startsWith(
+                  QLatin1String("guidance-formula-")))
+            continue;
+          ++previewFormulas;
+          const QUrl url(cf.toImageFormat().name());
+          const QVariant relative =
+              previewDoc->resource(QTextDocument::ImageResource, url);
+          const QVariant resolved = previewDoc->resource(
+              QTextDocument::ImageResource, previewDoc->baseUrl().resolved(url));
+          QVERIFY(relative.isValid());
+          QVERIFY(resolved.isValid());
+          QVERIFY(!relative.value<QImage>().isNull());
+          QVERIFY(!resolved.value<QImage>().isNull());
+        }
+      }
+    }
+    QVERIFY(previewFormulas >= 2);
+    // The rich preview renders content but is never serialized back, and
+    // read-only editing paths (typing/paste/drag) must not mutate it.
+    QVERIFY(!richDocumentOf(editor)->isEmpty());
+    const QString previewText = richDocumentOf(editor)->toPlainText();
+    QTest::keyClicks(writingPageOf(editor), QStringLiteral("NO_EDIT"));
+    QApplication::clipboard()->setText(QStringLiteral("clipboard text"));
+    QTest::keyClick(writingPageOf(editor), Qt::Key_V, Qt::ControlModifier);
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), previewText);
+    QVERIFY(editor.flushPendingEdits() == false);
+    QCOMPARE(internalEmits, 0);
+
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), edited);
+
+    // Loading an ordinary entry leaves external mode and makes the rich
+    // page editable again.
+    editor.load(QStringLiteral("internal"), QStringLiteral("<p>internal</p>"));
+    QVERIFY(!editor.isExternalMode());
+    editor.setSourceMode(false);
+    QVERIFY(!writingPageOf(editor)->isReadOnly());
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), QStringLiteral("internal"));
+  }
+
+  void externalPreviewDisablesEditingActions() {
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+    const QString markdown = QStringLiteral("# 标题 $x$\n\n正文 alpha beta\n");
+    editor.loadExternal(markdown, QString());
+    Office *office = editor.officeWidget();
+    QVERIFY(office);
+
+    auto findAction = [&](const QString &text) -> QAction * {
+      for (QToolBar *bar : editor.toolbars())
+        for (QAction *action : bar->actions())
+          if (action->text() == text)
+            return action;
+      for (QObject *root : {static_cast<QObject *>(&editor),
+                            static_cast<QObject *>(office),
+                            static_cast<QObject *>(office->menuWidget())}) {
+        for (QAction *action : root->findChildren<QAction *>())
+          if (action->text() == text)
+            return action;
+      }
+      return nullptr;
+    };
+    auto menuByTitle = [office](const QString &title) -> QMenu * {
+      for (QMenu *menu : office->menuWidget()->findChildren<QMenu *>())
+        if (menu->title() == title)
+          return menu;
+      return nullptr;
+    };
+    QMenu *fileMenu = menuByTitle(QStringLiteral("文件(&F)"));
+    QVERIFY(fileMenu);
+    QAction *underline = findAction(QStringLiteral("下划线"));
+    QAction *codeBlock = findAction(QStringLiteral("代码块"));
+    QAction *font = findAction(QStringLiteral("字体和字号"));
+    QAction *replace = findAction(QStringLiteral("替换"));
+    QAction *find = findAction(QStringLiteral("查找"));
+    QAction *save = findAction(QStringLiteral("保存"));
+    QAction *copy = findAction(QStringLiteral("复制"));
+    QAction *copyRich = findAction(QStringLiteral("复制（保留格式）"));
+    QAction *copyPlain = findAction(QStringLiteral("复制为纯文本"));
+    QAction *heading1 = findAction(QStringLiteral("标题 1"));
+    QAction *doubleSpacing = findAction(QStringLiteral("两倍行距"));
+    QAction *pasteFormat = findAction(QStringLiteral("粘贴格式"));
+    QVERIFY(underline && codeBlock && font && replace && find);
+    QVERIFY(save && copy && copyRich && copyPlain && heading1 &&
+            doubleSpacing && pasteFormat);
+    QPushButton *replaceButton = nullptr;
+    QPushButton *replaceAllButton = nullptr;
+    for (QObject *root : {static_cast<QObject *>(&editor),
+                          static_cast<QObject *>(office)}) {
+      for (QPushButton *button : root->findChildren<QPushButton *>()) {
+        if (button->text() == QStringLiteral("替换"))
+          replaceButton = button;
+        else if (button->text() == QStringLiteral("全部替换"))
+          replaceAllButton = button;
+      }
+    }
+    QVERIFY(replaceButton && replaceAllButton);
+    auto toolbarContaining = [&](QAction *action) -> QToolBar * {
+      for (QToolBar *bar : editor.toolbars())
+        if (bar->actions().contains(action))
+          return bar;
+      return nullptr;
+    };
+    QToolBar *formatToolbar = toolbarContaining(underline);
+    QToolBar *extraToolbar = toolbarContaining(codeBlock);
+    QVERIFY(formatToolbar && extraToolbar);
+    QVERIFY(toolbarContaining(font) == formatToolbar);
+
+    // External source mode: formatting toolbars/actions stay disabled,
+    // replace is allowed.
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(editor.isSourceMode());
+    QVERIFY(!formatToolbar->isEnabled());
+    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!underline->isEnabled());
+    QVERIFY(!font->isEnabled());
+    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(replace->isEnabled());
+    QVERIFY(replaceButton->isEnabled());
+    QVERIFY(replaceAllButton->isEnabled());
+    QVERIFY(find->isEnabled());
+    // The File menu exposes Save for externally mounted source documents.
+    QVERIFY(fileMenu->isEnabled());
+    QVERIFY(save->isEnabled());
+    // Menu-only formatting shortcuts stay disabled with the format menu.
+    QVERIFY(!heading1->isEnabled());
+    QVERIFY(!doubleSpacing->isEnabled());
+
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(writingPageOf(editor)->isReadOnly());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(richDocumentOf(editor)) == 1, 5000);
+    QVERIFY(!formatToolbar->isEnabled());
+    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!underline->isEnabled());
+    QVERIFY(!font->isEnabled());
+    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(!replace->isEnabled());
+    QVERIFY(!replaceButton->isEnabled());
+    QVERIFY(!replaceAllButton->isEnabled());
+    QVERIFY(find->isEnabled());
+    QVERIFY(!fileMenu->isEnabled());
+    QVERIFY(!save->isEnabled());
+    // Copy stays available in the read-only preview.
+    QVERIFY(copy->isEnabled());
+    QVERIFY(copyRich->isEnabled());
+    QVERIFY(copyPlain->isEnabled());
+    QVERIFY(!heading1->isEnabled());
+    QVERIFY(!doubleSpacing->isEnabled());
+    QVERIFY(!pasteFormat->isEnabled());
+    for (QToolButton *button : editor.findChildren<QToolButton *>())
+      if (auto *painter = dynamic_cast<FormatPainterButton *>(button))
+        QVERIFY(!painter->isEnabled());
+
+    const QString previewText = richDocumentOf(editor)->toPlainText();
+    underline->trigger();
+    font->trigger();
+    codeBlock->trigger();
+    office->setSearchText(QStringLiteral("alpha"));
+    office->setReplacementText(QStringLiteral("XXX"));
+    office->showSearch();
+    office->runFind();
+    office->runReplace();
+    office->runReplaceAll();
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), previewText);
+
+    // Even if a read-only action is forced enabled, the mutating entry points
+    // and the format painter remain no-ops on the preview page.
+    {
+      QTextCursor selection(richDocumentOf(editor));
+      selection.setPosition(0);
+      selection.setPosition(
+          qMin(3, richDocumentOf(editor)->characterCount() - 1),
+          QTextCursor::KeepAnchor);
+      writingPageOf(editor)->setTextCursor(selection);
+    }
+    heading1->setEnabled(true);
+    heading1->trigger();
+    doubleSpacing->setEnabled(true);
+    doubleSpacing->trigger();
+    pasteFormat->setEnabled(true);
+    pasteFormat->trigger();
+    for (QToolButton *button : editor.findChildren<QToolButton *>())
+      if (auto *painter = dynamic_cast<FormatPainterButton *>(button))
+        painter->singleClick();
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), previewText);
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    // External source mode restores replace only; internal rich mode restores
+    // formatting actions and replace.
+    editor.setSourceMode(true);
+    QApplication::processEvents();
+    QVERIFY(replace->isEnabled());
+    QVERIFY(!formatToolbar->isEnabled());
+    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!underline->isEnabled());
+    QVERIFY(!font->isEnabled());
+    QVERIFY(!codeBlock->isEnabled());
+    editor.load(QStringLiteral("internal"), QStringLiteral("<p>alpha beta</p>"));
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QVERIFY(!writingPageOf(editor)->isReadOnly());
+    QVERIFY(formatToolbar->isEnabled());
+    QVERIFY(extraToolbar->isEnabled());
+    QVERIFY(underline->isEnabled());
+    QVERIFY(font->isEnabled());
+    QVERIFY(codeBlock->isEnabled());
+    QVERIFY(replace->isEnabled());
+    QVERIFY(replaceButton->isEnabled());
+    QVERIFY(replaceAllButton->isEnabled());
+  }
+
+  void diaryLoadsAndSavesLinkedDocumentInPlace() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# 原始\n\n正文\n");
+    }
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/实验报告.json"),
+        QJsonObject{{"title", QStringLiteral("实验报告")},
+                    {"body", QStringLiteral("封面")},
+                    {"rich", QString()}},
+        &error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/实验1-report.md.json"),
+        QJsonObject{{"title", QStringLiteral("实验1-report.md")},
+                    {"body", QString()},
+                    {"rich", QString()},
+                    {"link", link}},
+        &error));
+    QJsonArray children;
+    children.append(QJsonObject{
+        {"title", QStringLiteral("实验1-report.md")},
+        {"file", QStringLiteral("entries/实验1-report.md.json")},
+        {"children", QJsonArray()}});
+    QJsonArray about;
+    about.append(QJsonObject{
+        {"title", QStringLiteral("实验报告")},
+        {"file", QStringLiteral("entries/实验报告.json")},
+        {"children", children}});
+    DiaryStore store(dataDir);
+    QVERIFY(writeJson(store.indexPath(), QJsonObject{{"format", 3},
+                                                    {"about", about}},
+                      &error));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    Tree *tree = nullptr;
+    Branch *branch = nullptr;
+    Editor *editor = nullptr;
+    for (QTreeView *view : diary.findChildren<QTreeView *>()) {
+      if (auto *asTree = dynamic_cast<Tree *>(view))
+        tree = asTree;
+      else if (auto *asBranch = dynamic_cast<Branch *>(view))
+        branch = asBranch;
+    }
+    for (QWidget *widget : diary.findChildren<QWidget *>())
+      if (auto *asEditor = dynamic_cast<Editor *>(widget))
+        editor = asEditor;
+    QVERIFY(tree && branch && editor);
+    QCOMPARE(tree->topLevelItemCount(), 1);
+    Item *notebook = tree->topLevelItem(0);
+    QCOMPARE(notebook->text(0), QStringLiteral("实验报告"));
+    QCOMPARE(notebook->childCount(), 1);
+    QVERIFY(!tree->isExpanded(tree->indexFromItem(notebook)));
+    Item *linked = notebook->child(0);
+    QVERIFY(!linked->data(0, EntryLink).toString().isEmpty());
+    branch->showBranch(notebook);
+    branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*editor)->toPlainText(),
+             QStringLiteral("# 原始\n\n正文\n"));
+    QVERIFY(writingPageOf(*editor)->isReadOnly());
+
+    QTextCursor cursor(sourceDocumentOf(*editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("修改\n"));
+    QVERIFY(editor->flushPendingEdits());
+    QApplication::processEvents();
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
+    // Renaming the notebook dirties the internal diary and schedules its
+    // 350ms auto-save. That save must write the index without writing the
+    // dirty mounted external file.
+    notebook->setText(0, QStringLiteral("实验报告2"));
+    QApplication::processEvents();
+    QTest::qWait(500);
+    QApplication::processEvents();
+    // The 350ms auto-save must actually have written the renamed notebook.
+    {
+      QFile index(store.indexPath());
+      QVERIFY(index.open(QIODevice::ReadOnly));
+      const QJsonObject saved =
+          QJsonDocument::fromJson(index.readAll()).object();
+      QCOMPARE(saved["format"].toInt(), 3);
+      const QJsonArray savedAbout = saved["about"].toArray();
+      QVERIFY(!savedAbout.isEmpty());
+      QCOMPARE(savedAbout.at(0).toObject()["title"].toString(),
+               QStringLiteral("实验报告2"));
+    }
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::ReadOnly));
+      QCOMPARE(file.readAll(), QByteArray("# 原始\n\n正文\n"));
+    }
+    QAction *saveAction = nullptr;
+    for (QAction *action : diary.actions())
+      if (action->text() == QStringLiteral("保存"))
+        saveAction = action;
+    // QWidget::actions() may not include shortcut actions added only to the
+    // window; fall back to the unique Save-shortcut action.
+    if (!saveAction) {
+      for (QAction *action : diary.findChildren<QAction *>())
+        if (action->shortcut() == QKeySequence::Save)
+          saveAction = action;
+    }
+    QVERIFY(saveAction);
+    saveAction->trigger();
+    QApplication::processEvents();
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::ReadOnly));
+      QCOMPARE(file.readAll(), QByteArray("# 原始\n\n正文\n修改\n"));
+    }
+    diary.close();
+    QApplication::processEvents();
+    QVERIFY(QFile::exists(external));
+  }
+
+  void diaryExternalSaveHandlesConflictOverwriteReloadCancel() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# v1\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QVERIFY(notebook && notebook->childCount() == 1);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+    QAction *save = diarySaveAction(diary);
+    QVERIFY(save);
+    auto editSource = [&](const QString &suffix) {
+      QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(suffix);
+      QVERIFY(widgets.editor->flushPendingEdits());
+      QApplication::processEvents();
+    };
+
+    // Overwrite resolves the conflict with the locally edited text.
+    editSource(QStringLiteral("+local\n"));
+    QVERIFY(writeFileBytes(external, "# remote\n"));
+    answerMessageBoxTextLater(QStringLiteral("覆盖文件"));
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# v1\n+local\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+
+    // Reload discards the pending text and adopts the on-disk version.
+    editSource(QStringLiteral("+second\n"));
+    QVERIFY(writeFileBytes(external, "# remote 2\n"));
+    answerMessageBoxTextLater(QStringLiteral("重新加载"));
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# remote 2\n"));
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# remote 2\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+
+    // Cancel keeps both the on-disk change and the pending edits untouched.
+    editSource(QStringLiteral("+third\n"));
+    QVERIFY(writeFileBytes(external, "# remote 3\n"));
+    answerMessageBoxTextLater(QStringLiteral("取消"));
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# remote 3\n"));
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
+
+    // Resolve the remaining conflict with overwrite so closing saves cleanly.
+    answerMessageBoxTextLater(QStringLiteral("覆盖文件"));
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# remote 2\n+third\n"));
+    diary.close();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# remote 2\n+third\n"));
+  }
+
+  void diarySaveAndCloseAllowDiscardingUnavailableExternalEdits() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# v1\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QVERIFY(notebook && notebook->childCount() == 1);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QAction *save = diarySaveAction(diary);
+    QVERIFY(save);
+    auto editSource = [&](const QString &suffix) {
+      QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(suffix);
+      QVERIFY(widgets.editor->flushPendingEdits());
+      QApplication::processEvents();
+    };
+
+    // A missing target can be discarded instead of blocking the save.
+    editSource(QStringLiteral("missing edit\n"));
+    QVERIFY(QFile::remove(external));
+    answerMessageBoxTextLaterBounded(QStringLiteral("放弃修改"));
+    save->trigger();
+    QApplication::processEvents();
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+    QVERIFY(!QFile::exists(external));
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+
+    // A target replaced by a non-file (read error) is handled the same way.
+    editSource(QStringLiteral("directory edit\n"));
+    QVERIFY(QDir().mkpath(external));
+    answerMessageBoxTextLaterBounded(QStringLiteral("放弃修改"));
+    save->trigger();
+    QApplication::processEvents();
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+    QVERIFY(QDir(external).removeRecursively());
+
+    // Closing with unsaved edits to a missing target must not be a dead end.
+    editSource(QStringLiteral("close edit\n"));
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
+    answerMessageBoxTextLaterBounded(QStringLiteral("放弃修改"));
+    QVERIFY(diary.close());
+    QApplication::processEvents();
+    QVERIFY(!diary.isVisible());
+    QVERIFY(!QFile::exists(external));
+  }
+
+  void diaryDiscardResetsEditorBeforeLaterEdits() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# v1\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+
+    QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("discarded\n"));
+    QVERIFY(widgets.editor->flushPendingEdits());
+    QApplication::processEvents();
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
+
+    // Choose "不保存" for the dirty document, then decline the deletion.
+    QAction *del = branchDeleteAction(widgets.branch);
+    QVERIFY(del);
+    answerMessageBoxTextLaterBounded(QStringLiteral("不保存"));
+    answerMessageBoxLater(QMessageBox::No);
+    del->trigger();
+    QApplication::processEvents();
+
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+
+    // One more edit must save the reset text plus the new character, not the
+    // discarded text.
+    QTextCursor again(sourceDocumentOf(*widgets.editor));
+    again.movePosition(QTextCursor::End);
+    again.insertText(QStringLiteral("x\n"));
+    QVERIFY(widgets.editor->flushPendingEdits());
+    QApplication::processEvents();
+    QAction *save = diarySaveAction(diary);
+    QVERIFY(save);
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# v1\nx\n"));
+    diary.close();
+    QApplication::processEvents();
+  }
+
+  void diaryClickingActiveOfflineDocumentReloadsAfterRestore() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# v1\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+    QVERIFY(QFile::remove(external));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    Item *linked = notebook->child(0);
+    QVERIFY(linked->toolTip(0).contains(QStringLiteral("离线")));
+    widgets.branch->showBranch(notebook);
+    answerMessageBoxLater(QMessageBox::Ok);
+    widgets.branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(linked->toolTip(0).contains(QStringLiteral("离线")));
+
+    // Restore the target and click the already-current offline item: it must
+    // reload and clear the offline marker.
+    QVERIFY(writeFileBytes(external, "# restored\n"));
+    const QModelIndex index = widgets.tree->indexFromItem(linked);
+    QVERIFY(QMetaObject::invokeMethod(widgets.branch, "clicked",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QModelIndex, index)));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QVERIFY(widgets.editor->isEnabled());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# restored\n"));
+    QCOMPARE(linked->toolTip(0), link);
+    QVERIFY(!linked->data(0, Qt::ForegroundRole).isValid());
+    diary.close();
+    QApplication::processEvents();
+  }
+
+  void diaryOfflineLinkedDocumentIsMarkedAndStillLoads() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# report\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+    QVERIFY(QFile::remove(external));
+
+    // A missing external target must not prevent the index from loading, and
+    // the entry is visibly marked offline in the branch list.
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QVERIFY(notebook);
+    QCOMPARE(notebook->childCount(), 1);
+    Item *linked = notebook->child(0);
+    QCOMPARE(linked->data(0, EntryLink).toString(), link);
+    QVERIFY(linked->toolTip(0).contains(QStringLiteral("离线")));
+    QVERIFY(!linked->icon(0).isNull());
+    QVERIFY(linked->data(0, Qt::ForegroundRole).isValid());
+
+    // Restoring the file and selecting the entry clears the offline marker.
+    QVERIFY(writeFileBytes(external, "# 恢复\n"));
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# 恢复\n"));
+    QCOMPARE(linked->toolTip(0), link);
+    QVERIFY(!linked->data(0, Qt::ForegroundRole).isValid());
+
+    // Removing it again and reloading marks the entry offline without
+    // dropping the link or touching the missing file.
+    QVERIFY(QFile::remove(external));
+    answerMessageBoxLater(QMessageBox::Ok);
+    const QPoint pos =
+        widgets.branch->visualRect(widgets.tree->indexFromItem(linked)).center();
+    QVERIFY(triggerContextMenuAction(widgets.branch->viewport(), pos,
+                                     QStringLiteral("重新加载")));
+    QApplication::processEvents();
+    QVERIFY(linked->toolTip(0).contains(QStringLiteral("离线")));
+    QVERIFY(!linked->icon(0).isNull());
+    QCOMPARE(linked->data(0, EntryLink).toString(), link);
+    QCOMPARE(notebook->childCount(), 1);
+    diary.close();
+    QApplication::processEvents();
+    QVERIFY(!QFile::exists(external));
+  }
+
+  void moveEntriesToNotebookPreservesOrderAndLinks() {
+    Tree tree;
+    auto *a = new Entry(tree.invisibleRootItem(), QStringLiteral("活页本 A"));
+    auto *b = new Entry(tree.invisibleRootItem(), QStringLiteral("活页本 B"));
+    auto *first = new Entry(a, QStringLiteral("实验1-report.md"));
+    first->setData(0, EntryLink, QStringLiteral("/tmp/one/report.md"));
+    auto *internal = new Entry(a, QStringLiteral("内部文档"));
+    internal->setData(0, Body, QStringLiteral("body"));
+    auto *second = new Entry(a, QStringLiteral("实验2-report.md"));
+    second->setData(0, EntryLink, QStringLiteral("/tmp/two/report.md"));
+    moveEntriesToOwner({first, internal}, b);
+    QCOMPARE(a->childCount(), 1);
+    QCOMPARE(a->child(0), second);
+    QCOMPARE(b->childCount(), 2);
+    QCOMPARE(b->child(0), first);
+    QCOMPARE(b->child(1), internal);
+    const EntryRecord root = collectEntryRecords(tree.invisibleRootItem());
+    QCOMPARE(root.children.size(), 2);
+    const EntryRecord &recordA = root.children.at(0);
+    const EntryRecord &recordB = root.children.at(1);
+    QCOMPARE(recordA.children.size(), 1);
+    QVERIFY(recordA.children.at(0).link.endsWith(QStringLiteral("two/report.md")));
+    QCOMPARE(recordB.children.size(), 2);
+    QVERIFY(recordB.children.at(0).link.endsWith(QStringLiteral("one/report.md")));
+    QCOMPARE(recordB.children.at(1).title, QStringLiteral("内部文档"));
+  }
+
+  void moveEntriesToRowMovesSelectedBlock() {
+    Tree tree;
+    auto *owner = new Entry(tree.invisibleRootItem(), QStringLiteral("活页本"));
+    QList<Item *> items;
+    for (const QString &title : {QStringLiteral("A"), QStringLiteral("B"),
+                                 QStringLiteral("C"), QStringLiteral("D"),
+                                 QStringLiteral("E")})
+      items.append(new Entry(owner, title));
+    auto titles = [owner] {
+      QStringList result;
+      for (int i = 0; i < owner->childCount(); ++i)
+        result.append(owner->child(i)->text(0));
+      return result;
+    };
+    QCOMPARE(titles(), QStringList({QStringLiteral("A"), QStringLiteral("B"),
+                                    QStringLiteral("C"), QStringLiteral("D"),
+                                    QStringLiteral("E")}));
+    // Non-contiguous selection moves as one block to the front, keeping its
+    // relative order.
+    QVERIFY(moveEntriesToRow(owner, {items.at(1), items.at(3)}, 0));
+    QCOMPARE(titles(), QStringList({QStringLiteral("B"), QStringLiteral("D"),
+                                    QStringLiteral("A"), QStringLiteral("C"),
+                                    QStringLiteral("E")}));
+    // And to the end (targetRow == childCount).
+    QVERIFY(moveEntriesToRow(owner, {items.at(1), items.at(3)}, 5));
+    QCOMPARE(titles(), QStringList({QStringLiteral("A"), QStringLiteral("C"),
+                                    QStringLiteral("E"), QStringLiteral("B"),
+                                    QStringLiteral("D")}));
+    // Unsorted input still moves the contiguous block E,B before A.
+    QVERIFY(moveEntriesToRow(owner, {items.at(4), items.at(1)}, 0));
+    QCOMPARE(titles(), QStringList({QStringLiteral("E"), QStringLiteral("B"),
+                                    QStringLiteral("A"), QStringLiteral("C"),
+                                    QStringLiteral("D")}));
+    // Dropping a contiguous block on its own boundary is a no-op.
+    QVERIFY(!moveEntriesToRow(owner, {items.at(1), items.at(0)}, 3));
+    QCOMPARE(titles(), QStringList({QStringLiteral("E"), QStringLiteral("B"),
+                                    QStringLiteral("A"), QStringLiteral("C"),
+                                    QStringLiteral("D")}));
+    // Items from another notebook are ignored.
+    auto *other = new Entry(tree.invisibleRootItem(), QStringLiteral("其他"));
+    auto *foreign = new Entry(other, QStringLiteral("X"));
+    QVERIFY(!moveEntriesToRow(owner, {foreign}, 0));
+    // Single-item moves and out-of-range targets clamp to the ends.
+    QVERIFY(moveEntriesToRow(owner, {items.at(2)}, 1));
+    QCOMPARE(titles(), QStringList({QStringLiteral("E"), QStringLiteral("C"),
+                                    QStringLiteral("B"), QStringLiteral("A"),
+                                    QStringLiteral("D")}));
+    QVERIFY(!moveEntriesToRow(owner, {items.at(3)}, 99));
+    QVERIFY(moveEntriesToRow(owner, {items.at(0)}, -5));
+    QCOMPARE(titles(), QStringList({QStringLiteral("A"), QStringLiteral("E"),
+                                    QStringLiteral("C"), QStringLiteral("B"),
+                                    QStringLiteral("D")}));
+  }
+
+  void diaryUnmountAndDeleteNotebookNeverTouchExternalFiles() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report\n");
+    }
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/实验报告.json"),
+        QJsonObject{{"title", QStringLiteral("实验报告")},
+                    {"body", QString()},
+                    {"rich", QString()}},
+        &error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/内部.md.json"),
+        QJsonObject{{"title", QStringLiteral("内部.md")},
+                    {"body", QStringLiteral("internal")},
+                    {"rich", QString()}},
+        &error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/实验1-report.md.json"),
+        QJsonObject{{"title", QStringLiteral("实验1-report.md")},
+                    {"body", QString()},
+                    {"rich", QString()},
+                    {"link", link}},
+        &error));
+    QJsonArray children;
+    children.append(QJsonObject{
+        {"title", QStringLiteral("内部.md")},
+        {"file", QStringLiteral("entries/内部.md.json")},
+        {"children", QJsonArray()}});
+    children.append(QJsonObject{
+        {"title", QStringLiteral("实验1-report.md")},
+        {"file", QStringLiteral("entries/实验1-report.md.json")},
+        {"children", QJsonArray()}});
+    QJsonArray about;
+    about.append(QJsonObject{
+        {"title", QStringLiteral("实验报告")},
+        {"file", QStringLiteral("entries/实验报告.json")},
+        {"children", children}});
+    DiaryStore store(dataDir);
+    QVERIFY(writeJson(store.indexPath(),
+                      QJsonObject{{"format", 3}, {"about", about}}, &error));
+
+    // 1) Unmount the linked document: only its link/metadata is removed.
+    {
+      Diary diary(dataDir);
+      QVERIFY(diary.start());
+      diary.show();
+      QApplication::processEvents();
+      Tree *tree = nullptr;
+      Branch *branch = nullptr;
+      for (QTreeView *view : diary.findChildren<QTreeView *>()) {
+        if (auto *asTree = dynamic_cast<Tree *>(view))
+          tree = asTree;
+        else if (auto *asBranch = dynamic_cast<Branch *>(view))
+          branch = asBranch;
+      }
+      QVERIFY(tree && branch);
+      Item *notebook = tree->topLevelItem(0);
+      branch->showBranch(notebook);
+      branch->selectItem(notebook->child(1));
+      QApplication::processEvents();
+      QAction *del = nullptr;
+      for (QAction *action : branch->actions())
+        if (action->shortcut() == QKeySequence::Delete)
+          del = action;
+      QVERIFY(del);
+      QVERIFY(del->text() == QStringLiteral("解除挂载"));
+      answerMessageBoxLater(QMessageBox::Yes);
+      del->trigger();
+      QApplication::processEvents();
+      QCOMPARE(notebook->childCount(), 1);
+      QCOMPARE(notebook->child(0)->text(0), QStringLiteral("内部.md"));
+      QVERIFY(QFile::exists(external));
+      diary.close();
+      QApplication::processEvents();
+      QVERIFY(QFile::exists(external));
+      QVERIFY(!QFile::exists(
+          QDir(dataDir).filePath("entries/实验1-report.md.json")));
+      QVERIFY(QFile::exists(QDir(dataDir).filePath("entries/内部.md.json")));
+    }
+
+    // 2) Delete the notebook: internal entries are deleted, the external
+    // file survives.
+    {
+      Diary diary(dataDir);
+      QVERIFY(diary.start());
+      diary.show();
+      QApplication::processEvents();
+      Tree *tree = nullptr;
+      for (QTreeView *view : diary.findChildren<QTreeView *>())
+        if (auto *asTree = dynamic_cast<Tree *>(view))
+          tree = asTree;
+      QVERIFY(tree);
+      QVERIFY(tree->topLevelItemCount() == 1);
+      QAction *del = nullptr;
+      for (QAction *action : tree->actions())
+        if (action->shortcut() == QKeySequence::Delete)
+          del = action;
+      QVERIFY(del);
+      answerMessageBoxLater(QMessageBox::Yes);
+      del->trigger();
+      QApplication::processEvents();
+      QCOMPARE(tree->topLevelItemCount(), 0);
+      QVERIFY(QFile::exists(external));
+      diary.close();
+      QApplication::processEvents();
+      QVERIFY(QFile::exists(external));
+      QVERIFY(!QFile::exists(QDir(dataDir).filePath("entries/内部.md.json")));
+      QVERIFY(!QFile::exists(QDir(dataDir).filePath("entries/实验报告.json")));
+    }
+  }
+
+  void diaryFlattensLegacyNestedDocumentsOnLoad() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString external = QDir(docsDir).filePath("report.md");
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# linked\n");
+    }
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/a.json", QStringLiteral("内部A"),
+                               QStringLiteral("A")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/b.json", QStringLiteral("内部B"),
+                               QStringLiteral("B")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l.json", QStringLiteral("挂载L"),
+                               QString(), link));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/c.json", QStringLiteral("内部C"),
+                               QStringLiteral("C")));
+
+    const QJsonObject nestedB =
+        diaryDocumentRef(QStringLiteral("内部B"), QStringLiteral("entries/b.json"));
+    const QJsonObject nestedC =
+        diaryDocumentRef(QStringLiteral("内部C"), QStringLiteral("entries/c.json"));
+    QJsonArray children;
+    children.append(diaryDocumentRef(QStringLiteral("内部A"),
+                                     QStringLiteral("entries/a.json"),
+                                     QJsonArray{nestedB}));
+    children.append(diaryDocumentRef(QStringLiteral("挂载L"),
+                                     QStringLiteral("entries/l.json"),
+                                     QJsonArray{nestedC}));
+    // A legacy format-2 index with both nested documents and an external link
+    // loads, flattens and later saves as format 3.
+    DiaryStore legacyStore(dataDir);
+    QVERIFY(writeJson(
+        legacyStore.indexPath(),
+        QJsonObject{{"format", 2},
+                    {"about", QJsonArray{diaryDocumentRef(
+                                  QStringLiteral("实验报告"),
+                                  QStringLiteral("entries/notebook.json"),
+                                  children)}}},
+        &error));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    QCOMPARE(widgets.tree->topLevelItemCount(), 1);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QCOMPARE(notebook->childCount(), 4);
+    const QStringList expectedTitles{
+        QStringLiteral("内部A"), QStringLiteral("内部B"),
+        QStringLiteral("挂载L"), QStringLiteral("内部C")};
+    for (int i = 0; i < expectedTitles.size(); ++i) {
+      QCOMPARE(notebook->child(i)->text(0), expectedTitles.at(i));
+      QCOMPARE(notebook->child(i)->childCount(), 0);
+    }
+    Item *linked = notebook->child(2);
+    QCOMPARE(linked->data(0, EntryLink).toString(), link);
+
+    // The former parent is now an ordinary document: removing it keeps its
+    // previously nested document and never touches the external file.
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QAction *del = branchDeleteAction(widgets.branch);
+    QVERIFY(del);
+    QCOMPARE(del->text(), QStringLiteral("解除挂载"));
+    answerMessageBoxLater(QMessageBox::Yes);
+    del->trigger();
+    QApplication::processEvents();
+    QCOMPARE(notebook->childCount(), 3);
+    QCOMPARE(notebook->child(0)->text(0), QStringLiteral("内部A"));
+    QCOMPARE(notebook->child(1)->text(0), QStringLiteral("内部B"));
+    QCOMPARE(notebook->child(2)->text(0), QStringLiteral("内部C"));
+    QVERIFY(QFile::exists(external));
+    QVERIFY(!widgets.editor->isExternalMode());
+
+    diary.close();
+    QApplication::processEvents();
+    DiaryStore store(dataDir);
+    QFile index(store.indexPath());
+    QVERIFY(index.open(QIODevice::ReadOnly));
+    const QJsonObject saved = QJsonDocument::fromJson(index.readAll()).object();
+    QCOMPARE(saved["format"].toInt(), 3);
+    const QJsonArray about = saved["about"].toArray();
+    QCOMPARE(about.size(), 1);
+    const QJsonArray savedChildren =
+        about.at(0).toObject()["children"].toArray();
+    QCOMPARE(savedChildren.size(), 3);
+    const QStringList savedTitles{QStringLiteral("内部A"),
+                                  QStringLiteral("内部B"),
+                                  QStringLiteral("内部C")};
+    for (int i = 0; i < savedTitles.size(); ++i) {
+      const QJsonObject child = savedChildren.at(i).toObject();
+      QCOMPARE(child["title"].toString(), savedTitles.at(i));
+      QVERIFY(child["children"].toArray().isEmpty());
+    }
+    QVERIFY(QFile::exists(external));
+  }
+
+  void diaryDocumentsStayDirectlyUnderNotebooks() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    QVERIFY(widgets.tree->topLevelItemCount() >= 1);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QVERIFY(notebook->childCount() == 0);
+
+    for (QAction *action : diary.findChildren<QAction *>())
+      QVERIFY2(action->text() != QStringLiteral("新建子词条"),
+               "nested-document action must not exist");
+    for (QAction *action : widgets.branch->actions()) {
+      QVERIFY(!action->text().startsWith(QStringLiteral("挂载")));
+      QVERIFY(action->text() != QStringLiteral("新建子词条"));
+    }
+
+    QAction *newDocument = nullptr;
+    for (QAction *action : diary.findChildren<QAction *>())
+      if (action->shortcut() == QKeySequence("Ctrl+Alt+N"))
+        newDocument = action;
+    QVERIFY(newDocument);
+    newDocument->trigger();
+    QApplication::processEvents();
+    QCOMPARE(notebook->childCount(), 1);
+    QCOMPARE(notebook->child(0)->childCount(), 0);
+    newDocument->trigger();
+    QApplication::processEvents();
+    QCOMPARE(notebook->childCount(), 2);
+    QCOMPARE(notebook->child(1)->childCount(), 0);
+    // Selecting a document in the branch column and creating another one must
+    // still add a sibling under the notebook, never a third level.
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QCOMPARE(notebook->child(0)->childCount(), 0);
+    newDocument->trigger();
+    QApplication::processEvents();
+    QCOMPARE(notebook->childCount(), 3);
+    for (int i = 0; i < notebook->childCount(); ++i)
+      QCOMPARE(notebook->child(i)->childCount(), 0);
+    QCOMPARE(widgets.tree->topLevelItemCount(), 1);
+
+    diary.close();
+    QApplication::processEvents();
+  }
+
+  void diaryUnmountingDirtyActiveDocumentSelectsNext() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString external1 = QDir(docsDir).filePath("report1.md");
+    const QString external3 = QDir(docsDir).filePath("report3.md");
+    {
+      QFile file(external1);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report1\n");
+    }
+    {
+      QFile file(external3);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report3\n");
+    }
+    QString error;
+    const QString link1 = normalizedExternalMarkdownPath(external1, &error);
+    QVERIFY2(!link1.isEmpty(), qPrintable(error));
+    const QString link3 = normalizedExternalMarkdownPath(external3, &error);
+    QVERIFY2(!link3.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link1));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/i2.json", QStringLiteral("内部I2"),
+                               QStringLiteral("内部I2正文")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l3.json", QStringLiteral("L3"),
+                               QString(), link3));
+    QJsonArray children;
+    children.append(diaryDocumentRef(QStringLiteral("L1"),
+                                     QStringLiteral("entries/l1.json")));
+    children.append(diaryDocumentRef(QStringLiteral("内部I2"),
+                                     QStringLiteral("entries/i2.json")));
+    children.append(diaryDocumentRef(QStringLiteral("L3"),
+                                     QStringLiteral("entries/l3.json")));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(QStringLiteral("实验报告"),
+                                    QStringLiteral("entries/notebook.json"),
+                                    children)}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QCOMPARE(notebook->childCount(), 3);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("\n未保存修改\n"));
+    QVERIFY(widgets.editor->flushPendingEdits());
+    QApplication::processEvents();
+
+    QAction *del = branchDeleteAction(widgets.branch);
+    QVERIFY(del);
+    answerMessageBoxTextLater(QStringLiteral("不保存"));
+    answerMessageBoxLater(QMessageBox::Yes);
+    del->trigger();
+    QApplication::processEvents();
+
+    QCOMPARE(notebook->childCount(), 2);
+    QCOMPARE(notebook->child(0)->text(0), QStringLiteral("内部I2"));
+    QCOMPARE(notebook->child(1)->text(0), QStringLiteral("L3"));
+    QCOMPARE(widgets.branch->current(), notebook->child(0));
+    QVERIFY(!widgets.editor->isExternalMode());
+    QCOMPARE(widgets.editor->activeDocument()->toPlainText(),
+             QStringLiteral("内部I2正文"));
+    {
+      QFile file(external1);
+      QVERIFY(file.open(QIODevice::ReadOnly));
+      QCOMPARE(file.readAll(), QByteArray("# report1\n"));
+    }
+    diary.close();
+    QApplication::processEvents();
+    QVERIFY(QFile::exists(external1));
+    QVERIFY(QFile::exists(external3));
+  }
+
+  void diaryDeletingSelectedDocumentsPromptsForDirtyActive() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString external1 = QDir(docsDir).filePath("report1.md");
+    const QString external3 = QDir(docsDir).filePath("report3.md");
+    {
+      QFile file(external1);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report1\n");
+    }
+    {
+      QFile file(external3);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report3\n");
+    }
+    QString error;
+    const QString link1 = normalizedExternalMarkdownPath(external1, &error);
+    QVERIFY2(!link1.isEmpty(), qPrintable(error));
+    const QString link3 = normalizedExternalMarkdownPath(external3, &error);
+    QVERIFY2(!link3.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link1));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/i2.json", QStringLiteral("内部I2"),
+                               QStringLiteral("内部I2正文")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l3.json", QStringLiteral("L3"),
+                               QString(), link3));
+    QJsonArray children;
+    children.append(diaryDocumentRef(QStringLiteral("L1"),
+                                     QStringLiteral("entries/l1.json")));
+    children.append(diaryDocumentRef(QStringLiteral("内部I2"),
+                                     QStringLiteral("entries/i2.json")));
+    children.append(diaryDocumentRef(QStringLiteral("L3"),
+                                     QStringLiteral("entries/l3.json")));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(QStringLiteral("实验报告"),
+                                    QStringLiteral("entries/notebook.json"),
+                                    children)}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("\n未保存修改\n"));
+    QVERIFY(widgets.editor->flushPendingEdits());
+    widgets.branch->selectAll();
+    QApplication::processEvents();
+    QVERIFY(widgets.branch->selectionModel()->isSelected(
+        widgets.tree->indexFromItem(notebook->child(2))));
+
+    QAction *del = branchDeleteAction(widgets.branch);
+    QVERIFY(del);
+    answerMessageBoxTextLater(QStringLiteral("不保存"));
+    answerMessageBoxLater(QMessageBox::Yes);
+    del->trigger();
+    QApplication::processEvents();
+
+    QCOMPARE(notebook->childCount(), 0);
+    QVERIFY(QFile::exists(external1));
+    QVERIFY(QFile::exists(external3));
+    QVERIFY(!widgets.editor->isExternalMode());
+    QCOMPARE(widgets.editor->activeDocument()->toPlainText(),
+             QStringLiteral("封面"));
+    diary.close();
+    QApplication::processEvents();
+    {
+      QFile file(external1);
+      QVERIFY(file.open(QIODevice::ReadOnly));
+      QCOMPARE(file.readAll(), QByteArray("# report1\n"));
+    }
+    QVERIFY(QFile::exists(external1));
+    QVERIFY(QFile::exists(external3));
+  }
+
+  void diaryReloadAndRelocateFlushPendingExternalEdits() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString external1 = QDir(docsDir).filePath("report1.md");
+    const QString external2 = QDir(docsDir).filePath("report2.md");
+    QVERIFY(writeFileBytes(external1, "# v1\n"));
+    QVERIFY(writeFileBytes(external2, "# other\n"));
+    QString error;
+    const QString link1 = normalizedExternalMarkdownPath(external1, &error);
+    QVERIFY2(!link1.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link1));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    Item *linked = notebook->child(0);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+    QAction *saveAction = diarySaveAction(diary);
+    QVERIFY(saveAction);
+    auto branchItemPos = [&] {
+      return widgets.branch
+          ->visualRect(widgets.tree->indexFromItem(linked))
+          .center();
+    };
+
+    // Reload while a debounced source edit is still pending and the file
+    // changed on disk: the pending edit must be offered for save/discard
+    // before the reload instead of being applied to the freshly loaded state.
+    QVERIFY(writeFileBytes(external1, "# version 2\n"));
+    {
+      QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(QStringLiteral("pending reload edit\n"));
+    }
+    answerMessageBoxTextLaterBounded(QStringLiteral("不保存"));
+    QVERIFY(triggerContextMenuAction(widgets.branch->viewport(), branchItemPos(),
+                                     QStringLiteral("重新加载")));
+    QApplication::processEvents();
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# version 2\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+    QVERIFY(!widgets.editor->flushPendingEdits());
+    saveAction->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external1), QByteArray("# version 2\n"));
+
+    // Relocate while another edit is pending: flush and prompt first, then
+    // open the new target and never write the old pending text to either file.
+    DontUseNativeDialogsGuard dialogGuard;
+    {
+      QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(QStringLiteral("pending relocate edit\n"));
+    }
+    answerMessageBoxAndOpenFileLater(QStringLiteral("不保存"), external2);
+    QVERIFY(triggerContextMenuAction(widgets.branch->viewport(), branchItemPos(),
+                                     QStringLiteral("重新定位…")));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# other\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+    QVERIFY(!widgets.editor->flushPendingEdits());
+    const QString link2 = normalizedExternalMarkdownPath(external2, &error);
+    QVERIFY2(!link2.isEmpty(), qPrintable(error));
+    QCOMPARE(linked->data(0, EntryLink).toString(), link2);
+    saveAction->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external1), QByteArray("# version 2\n"));
+    QCOMPARE(readFileBytes(external2), QByteArray("# other\n"));
+    diary.close();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external1), QByteArray("# version 2\n"));
+    QCOMPARE(readFileBytes(external2), QByteArray("# other\n"));
+  }
+
+  void editorExternalPreviewResolvesImagesAndNormalizesStyles() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    QImage image(12, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(root).filePath("images/pic.png"), "PNG"));
+    const QString markdown = QStringLiteral(
+        "# 标题 $x$\n\n"
+        "正文 $x$ 结束\n\n"
+        "图片 ![图](images/pic.png)\n\n"
+        "```text\n"
+        "code line\n"
+        "```\n");
+    Editor editor;
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 2, 5000);
+    // The preview base URL points at the external document directory, and
+    // internal asset callers get the data directory again after leaving.
+    QCOMPARE(QDir::cleanPath(doc->baseUrl().toLocalFile()),
+             QDir::cleanPath(QFileInfo(root).canonicalFilePath()));
+    int formulaImages = 0, relativeImages = 0;
+    double headingFormulaWidth = 0, bodyFormulaWidth = 0;
+    bool codeStyled = false;
+    bool inlineParagraphLineHeightOk = false;
+    for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+      if (Markdown::code(block)) {
+        if (block.blockFormat().hasProperty(QTextFormat::BackgroundBrush) &&
+            block.blockFormat().lineHeight() == 100)
+          codeStyled = true;
+        continue;
+      }
+      if (block.blockFormat().headingLevel() > 0) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat cf = it.fragment().charFormat();
+          if (cf.isImageFormat() &&
+              cf.toImageFormat().name().startsWith(
+                  QLatin1String("guidance-formula-"))) {
+            ++formulaImages;
+            headingFormulaWidth = cf.toImageFormat().width();
+          }
+        }
+        continue;
+      }
+      bool hasInlineFormula = false;
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QString name = cf.toImageFormat().name();
+        if (name == QLatin1String("images/pic.png")) {
+          ++relativeImages;
+          const QVariant relative =
+              doc->resource(QTextDocument::ImageResource, QUrl(name));
+          const QVariant resolved = doc->resource(
+              QTextDocument::ImageResource, doc->baseUrl().resolved(QUrl(name)));
+          QVERIFY(relative.isValid());
+          QVERIFY(resolved.isValid());
+          QVERIFY(!relative.value<QImage>().isNull());
+          QVERIFY(!resolved.value<QImage>().isNull());
+        } else if (name.startsWith(QLatin1String("guidance-formula-"))) {
+          ++formulaImages;
+          hasInlineFormula = true;
+          bodyFormulaWidth = cf.toImageFormat().width();
+          const QVariant relative =
+              doc->resource(QTextDocument::ImageResource, QUrl(name));
+          const QVariant resolved = doc->resource(
+              QTextDocument::ImageResource, doc->baseUrl().resolved(QUrl(name)));
+          QVERIFY(relative.isValid());
+          QVERIFY(resolved.isValid());
+          QVERIFY(!relative.value<QImage>().isNull());
+          QVERIFY(!resolved.value<QImage>().isNull());
+        }
+      }
+      if (hasInlineFormula && block.blockFormat().lineHeight() == 155)
+        inlineParagraphLineHeightOk = true;
+    }
+    QCOMPARE(formulaImages, 2);
+    QCOMPARE(relativeImages, 1);
+    QVERIFY(headingFormulaWidth > bodyFormulaWidth * 1.5);
+    QVERIFY(codeStyled);
+    QVERIFY(inlineParagraphLineHeightOk);
+
+    // Switching back to an internal entry restores the data-directory base.
+    editor.load(QStringLiteral("internal"), QStringLiteral("<p>internal</p>"));
+    QCOMPARE(QDir::cleanPath(writingPageOf(editor)->document()->baseUrl().toLocalFile()),
+             QDir::cleanPath(QFileInfo(dataDir).canonicalFilePath()));
+  }
+
+  void editorExternalPreviewZoomScalesBodyFormulasAndImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    QImage image(100, 50, QImage::Format_ARGB32);
+    image.fill(Qt::blue);
+    QVERIFY(image.save(QDir(root).filePath("images/pic.png"), "PNG"));
+
+    const QString markdown = QStringLiteral(
+        "# 标题\n\n正文 $x^2$ 结束\n\n"
+        "![图](images/pic.png)\n\n"
+        "![图2|40x20](images/pic.png)\n");
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 1, 5000);
+
+    struct Sizes {
+      double formulaW = 0, formulaH = 0;
+      double naturalW = 0, naturalH = 0;
+      double explicitW = 0, explicitH = 0;
+    };
+    auto sizes = [doc] {
+      Sizes result;
+      for (QTextBlock block = doc->begin(); block.isValid();
+           block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat cf = it.fragment().charFormat();
+          if (!cf.isImageFormat())
+            continue;
+          const QTextImageFormat img = cf.toImageFormat();
+          const QString name = img.name();
+          if (name.startsWith(QLatin1String("guidance-formula-"))) {
+            result.formulaW = img.width();
+            result.formulaH = img.height();
+          } else if (name == QLatin1String("images/pic.png")) {
+            if (img.stringProperty(QTextFormat::ImageAltText) ==
+                QStringLiteral("图2")) {
+              result.explicitW = img.width();
+              result.explicitH = img.height();
+            } else {
+              result.naturalW = img.width();
+              result.naturalH = img.height();
+            }
+          }
+        }
+      }
+      return result;
+    };
+    const Sizes initial = sizes();
+    QVERIFY(initial.formulaW > 0 && initial.formulaH > 0);
+    QCOMPARE(initial.naturalW, 100.0);
+    QCOMPARE(initial.naturalH, 50.0);
+    QCOMPARE(initial.explicitW, 40.0);
+    QCOMPARE(initial.explicitH, 20.0);
+
+    QAction *grow = nullptr;
+    QAction *resetZoom = nullptr;
+    for (QAction *action : editor.findChildren<QAction *>()) {
+      if (action->text() == QStringLiteral("放大"))
+        grow = action;
+      else if (action->text() == QStringLiteral("恢复默认大小"))
+        resetZoom = action;
+    }
+    QVERIFY(grow && resetZoom);
+    grow->trigger();
+    QApplication::processEvents();
+    const double factor = ZoomMeta::factor(doc);
+    QVERIFY(factor > 1.0);
+    const Sizes zoomed = sizes();
+    auto approxEqual = [](double actual, double expected) {
+      return qAbs(actual - expected) <= qMax(0.05, expected * 0.01);
+    };
+    QVERIFY(approxEqual(zoomed.formulaW, initial.formulaW * factor));
+    QVERIFY(approxEqual(zoomed.formulaH, initial.formulaH * factor));
+    QVERIFY(approxEqual(zoomed.naturalW, initial.naturalW * factor));
+    QVERIFY(approxEqual(zoomed.naturalH, initial.naturalH * factor));
+    QVERIFY(approxEqual(zoomed.explicitW, initial.explicitW * factor));
+    QVERIFY(approxEqual(zoomed.explicitH, initial.explicitH * factor));
+
+    resetZoom->trigger();
+    QApplication::processEvents();
+    const Sizes restored = sizes();
+    QVERIFY(approxEqual(restored.formulaW, initial.formulaW));
+    QVERIFY(approxEqual(restored.formulaH, initial.formulaH));
+    QVERIFY(approxEqual(restored.naturalW, initial.naturalW));
+    QVERIFY(approxEqual(restored.naturalH, initial.naturalH));
+    QVERIFY(approxEqual(restored.explicitW, initial.explicitW));
+    QVERIFY(approxEqual(restored.explicitH, initial.explicitH));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void editorExternalPreviewRendersDeferredAndCancels() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+
+    // The initial preview never waits for the worker pool: it shows the
+    // readable text with literal formula sources immediately, then replaces
+    // them with formula images once the queued results arrive.
+    const QString markdown =
+        QStringLiteral("# 标题\n\n正文 $q^2 + 1$ 与 $\\frac{p+q}{r}$\n");
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(countFormulaImages(doc), 0);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$q^2 + 1$")));
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$\\frac{p+q}{r}$")));
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 2, 5000);
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$q^2 + 1$")));
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$\\frac{p+q}{r}$")));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    // Leaving the preview cancels pending work; returning starts a fresh
+    // render and completes for the same document.
+    editor.loadExternal(QStringLiteral("返回 $z^2 + q$\n"), root);
+    editor.setSourceMode(false);
+    QVERIFY(countFormulaImages(richDocumentOf(editor)) == 0);
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    QTest::qWait(30);
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
+    editor.setSourceMode(false);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(richDocumentOf(editor)) == 1,
+                             5000);
+
+    // Loading another external document while a slow formula is pending
+    // cancels the old batch and never applies its stale result.
+    const QString slowFormula =
+        QStringLiteral("\\frac{m}{n}+").repeated(400) + QStringLiteral("q");
+    QVERIFY(slowFormula.size() <= 8192);
+    editor.loadExternal(QStringLiteral("慢 $") + slowFormula + QStringLiteral("$\n"),
+                        root);
+    editor.setSourceMode(false);
+    QVERIFY(countFormulaImages(richDocumentOf(editor)) == 0);
+    editor.loadExternal(QStringLiteral("plain text only\n"), root);
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(editor.isSourceMode());
+    QTest::qWait(60);
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
+    editor.setSourceMode(false);
+    QCOMPARE(richDocumentOf(editor)->toPlainText(),
+             QStringLiteral("plain text only"));
+
+    // A formula interrupted by the per-formula time limit falls back to its
+    // literal source while other formulas in the same preview still render.
+    FormulaTimeLimitScope limit(20);
+    const QString timeoutFormula =
+        QStringLiteral("\\frac{u}{v}+").repeated(300) + QStringLiteral("w");
+    editor.loadExternal(QStringLiteral("慢 $") + timeoutFormula +
+                            QStringLiteral("$ 与快 $p^2 + 1$\n"),
+                        root);
+    editor.setSourceMode(false);
+    QTextDocument *timeoutDoc = richDocumentOf(editor);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(timeoutDoc) == 1, 5000);
+    QVERIFY(timeoutDoc->toPlainText().contains(
+        QStringLiteral("$") + timeoutFormula + QStringLiteral("$")));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
+             QStringLiteral("慢 $") + timeoutFormula +
+                 QStringLiteral("$ 与快 $p^2 + 1$\n"));
+  }
+
+  void externalPreviewRendersManyFormulasWithoutTruncation() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(root));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    QString markdown;
+    constexpr int kParagraphs = 420;
+    constexpr int kDisplayFormulas = 23;
+    for (int i = 0; i < kParagraphs; ++i) {
+      markdown += QStringLiteral(
+                      "第 %1 段：$v_i + R_%2 = %3$，重复 $v_i$。\n\n")
+                      .arg(i)
+                      .arg(i % 9 + 1)
+                      .arg(i + 1);
+    }
+    for (int i = 0; i < kDisplayFormulas; ++i) {
+      markdown += QStringLiteral("$$\n\\frac{a_%1}{b_%1} = c_%1\n$$\n\n")
+                      .arg(i + 1);
+    }
+    const int expected = kParagraphs * 2 + kDisplayFormulas;
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+    QElapsedTimer timer;
+    timer.start();
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    const qint64 elapsedMs = timer.elapsed();
+    QVERIFY(!stats.formulaLimitReached);
+    QCOMPARE(stats.formulaCount, expected);
+    QCOMPARE(stats.renderedFormulaCount, expected);
+    int formulaImages = 0;
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QString name = cf.toImageFormat().name();
+        if (name.startsWith(QLatin1String("guidance-formula-")))
+          ++formulaImages;
+      }
+    }
+    QCOMPARE(formulaImages, expected);
+    QVERIFY(!doc.toPlainText().contains(QLatin1Char('$')));
+    QVERIFY2(elapsedMs < 30000,
+             qPrintable(QStringLiteral("preview took %1 ms").arg(elapsedMs)));
+  }
+
+  void externalPreviewBoundsPathologicalMathAndHugeFormulas() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    const QString pathological = QStringLiteral("$a ").repeated(60000) +
+                                 QStringLiteral("\n\n正常 $x$\n");
+    QTextDocument boundedDoc;
+    QElapsedTimer timer;
+    timer.start();
+    ExternalPreviewStats boundedStats;
+    buildExternalMarkdownPreview(&boundedDoc, pathological, root, font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &boundedStats);
+    QVERIFY(boundedStats.formulaLimitReached);
+    QVERIFY(timer.elapsed() < 5000);
+    QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("$a")));
+    QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("$x$")));
+    QCOMPARE(boundedStats.renderedFormulaCount, 0);
+
+    const QString hugeFormula = QStringLiteral(
+        "正常\n\n$$\\rule{10em}{100000em}$$\n\n行内 $y$\n");
+    QTextDocument hugeDoc;
+    ExternalPreviewStats hugeStats;
+    buildExternalMarkdownPreview(&hugeDoc, hugeFormula, root, font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &hugeStats);
+    QCOMPARE(hugeStats.formulaCount, 2);
+    QVERIFY(hugeStats.renderedFormulaCount < hugeStats.formulaCount);
+    QVERIFY(hugeDoc.toPlainText().contains(
+        QStringLiteral("\\rule{10em}{100000em}")));
+  }
+
+  void externalPreviewBoundsInlineMathLineScan() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    // 5000 inline formulas inside an image alt text followed by a long tail.
+    // The image is removed (missing destination), so token replacement is
+    // free, but math extraction still scans the whole line. Without a cached
+    // line end every formula start rescans the tail (O(n^2)).
+    QString markdown = QStringLiteral("![");
+    markdown.reserve(12 * 1024 * 1024 + 30000);
+    for (int i = 0; i < 5000; ++i)
+      markdown += QStringLiteral("$a$ ");
+    markdown += QString(12 * 1024 * 1024, QLatin1Char('x'));
+    markdown += QStringLiteral("](missing.png)\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    QList<QPair<QString, bool>> pending;
+    QElapsedTimer timer;
+    timer.start();
+    buildExternalMarkdownPreviewDeferred(&doc, markdown, root, font,
+                                         QColor(Qt::black), QBrush(Qt::gray),
+                                         &stats, &pending);
+    const qint64 elapsedMs = timer.elapsed();
+    QCOMPARE(stats.formulaCount, 5000);
+    QVERIFY(!stats.formulaLimitReached);
+    QCOMPARE(pending.size(), 1);
+    QVERIFY2(elapsedMs < 1000,
+             qPrintable(QStringLiteral("inline math scan took %1 ms")
+                            .arg(elapsedMs)));
+  }
+
+  void externalPreviewIsolatesFormulaState() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    // Both formulas run in one batch on the same worker engine. A macro
+    // definition whose expansion cannot be rasterized must not make the
+    // second formula fail (with the shared-state leak it would expand to the
+    // oversized rule and be dropped; isolated, \lea is simply undefined).
+    const QString markdown = QStringLiteral(
+        "定义 $\\def\\lea{\\rule{100em}{100000em}}x$ 与使用 $\\lea$\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    QCOMPARE(stats.formulaCount, 2);
+    QCOMPARE(stats.renderedFormulaCount, 2);
+    int formulaImages = 0;
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (cf.isImageFormat() &&
+            cf.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-")))
+          ++formulaImages;
+      }
+    }
+    QCOMPARE(formulaImages, 2);
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("$\\lea$")));
+
+    // Direct renderer calls exercise the same worker engine without the
+    // preview batch glue: after defining a macro in one formula, using it in
+    // the next formula must render as an undefined macro (MathJax's
+    // noundefined package paints it red), not as the definition body.
+    const QString defined = FormulaRenderer::renderSvg(
+        QStringLiteral("\\def\\leak{X}\\leak"), false);
+    QVERIFY(!defined.isEmpty());
+    QVERIFY(!defined.contains(QLatin1String("fill=\"red\"")));
+    const QString undefinedUse =
+        FormulaRenderer::renderSvg(QStringLiteral("\\leak"), false);
+    QVERIFY(!undefinedUse.isEmpty());
+    QVERIFY(undefinedUse.contains(QLatin1String("fill=\"red\"")));
+
+    const QString definedNew = FormulaRenderer::renderSvg(
+        QStringLiteral("\\newcommand{\\leakb}{Y}\\leakb"), false);
+    QVERIFY(!definedNew.isEmpty());
+    QVERIFY(!definedNew.contains(QLatin1String("fill=\"red\"")));
+    const QString undefinedNewUse =
+        FormulaRenderer::renderSvg(QStringLiteral("\\leakb"), false);
+    QVERIFY(!undefinedNewUse.isEmpty());
+    QVERIFY(undefinedNewUse.contains(QLatin1String("fill=\"red\"")));
+  }
+
+  void formulaRendererAsyncBatchCancelAndTimeout() {
+    struct TimeLimitGuard {
+      int previous = FormulaRenderer::timeLimitMs();
+      explicit TimeLimitGuard(int ms) { FormulaRenderer::setTimeLimitMs(ms); }
+      ~TimeLimitGuard() { FormulaRenderer::setTimeLimitMs(previous); }
+    };
+    QObject context;
+    QEventLoop loop;
+    QVector<QString> results;
+    bool called = false;
+    const quint64 batchId = FormulaRenderer::renderBatchAsync(
+        QList<QPair<QString, bool>>{{QStringLiteral("x^2"), false},
+                                    {QStringLiteral("\\frac{a}{b}"), true},
+                                    {QString(), false},
+                                    {QStringLiteral("x^2"), false}},
+        &context, [&](const QVector<QString> &rendered) {
+          called = true;
+          results = rendered;
+          loop.quit();
+        });
+    QVERIFY(batchId != 0);
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+    loop.exec();
+    QVERIFY(called);
+    QCOMPARE(results.size(), 4);
+    QVERIFY(!results.at(0).isEmpty());
+    QVERIFY(!results.at(1).isEmpty());
+    QVERIFY(results.at(2).isEmpty());
+    QCOMPARE(results.at(3), results.at(0));
+
+    // Cancelling before the queued callback runs must drop it. A short
+    // per-formula limit ensures an uncancelled batch would complete (with an
+    // empty result) well within the wait, so this cannot pass by accident.
+    const QString slowSource =
+        QStringLiteral("\\frac{a}{b}+").repeated(500) + QStringLiteral("c");
+    bool cancelledCalled = false;
+    {
+      TimeLimitGuard guard(50);
+      const quint64 cancelledId = FormulaRenderer::renderBatchAsync(
+          QList<QPair<QString, bool>>{{slowSource, false}}, &context,
+          [&](const QVector<QString> &) { cancelledCalled = true; });
+      QVERIFY(cancelledId != 0);
+      FormulaRenderer::cancelBatch(cancelledId);
+      QTest::qWait(300);
+      QApplication::processEvents();
+    }
+    QVERIFY(!cancelledCalled);
+
+    // The worker recovers after a cancelled job.
+    QEventLoop recoveryLoop;
+    QVector<QString> recovery;
+    const quint64 recoveryId = FormulaRenderer::renderBatchAsync(
+        QList<QPair<QString, bool>>{{QStringLiteral("y^2"), false}}, &context,
+        [&](const QVector<QString> &rendered) {
+          recovery = rendered;
+          recoveryLoop.quit();
+        });
+    QVERIFY(recoveryId != 0);
+    QTimer::singleShot(5000, &recoveryLoop, &QEventLoop::quit);
+    recoveryLoop.exec();
+    QCOMPARE(recovery.size(), 1);
+    QVERIFY(!recovery.at(0).isEmpty());
+
+    // A formula exceeding the per-formula time limit is interrupted and
+    // reported as an empty result, leaving the renderer usable afterwards.
+    const QString timeoutSource =
+        QStringLiteral("\\frac{a}{c}+").repeated(100) + QStringLiteral("d");
+    QVERIFY(timeoutSource.size() <= 8192);
+    QString timedOutSvg;
+    {
+      TimeLimitGuard guard(5);
+      QElapsedTimer timer;
+      timer.start();
+      timedOutSvg = FormulaRenderer::renderSvg(timeoutSource, false);
+      QVERIFY2(timer.elapsed() < 1500,
+               qPrintable(QStringLiteral("timeout took %1 ms")
+                              .arg(timer.elapsed())));
+    }
+    QVERIFY(timedOutSvg.isEmpty());
+    // With the default limit restored the same source renders normally,
+    // proving the empty result came from the timeout rather than an invalid
+    // request and that the worker engine remains usable.
+    QVERIFY(!FormulaRenderer::renderSvg(timeoutSource, false).isEmpty());
+    QVERIFY(!FormulaRenderer::renderSvg(QStringLiteral("z^2"), false).isEmpty());
+  }
+
+  void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(root));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString markdown = QStringLiteral(
+        "| 项目 | 参数 | 电阻 | 输入 | 输出 | 增益 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| 反相比例器 | $R_1 = 10\\,\\mathrm{k}\\Omega,\\ R_f = 20\\,\\mathrm{k}\\Omega$ | 6.8 kΩ | 100 mV 直流 | −200 mV | $A_u = -R_f/R_1 = -2$ |\n"
+        "| 同相比例器 | 同上 | 6.8 kΩ | 100 mV 直流 | +300 mV | $A_u = 1 + R_f/R_1 = 3$ |\n"
+        "| 反相加法器 | $R_1 = R_2 = R_f = 20\\,\\mathrm{k}\\Omega$ | 6.8 kΩ | 100 mV、200 mV | −300 mV | $v_o = -(v_{i1} + v_{i2})$ |\n"
+        "| 减法器 | $R_1 = R_2 = R = R_f = 20\\,\\mathrm{k}\\Omega$ | 不需另加 | 100 mV、200 mV | +100 mV | $v_o = v_{i2} - v_{i1}$ |\n"
+        "| 反相比例器（正弦） | 同反相比例器 | 6.8 kΩ | 1 kHz 正弦，幅值 100 mV | 幅值 200 mV，反相 180° | $v_o = -2v_i$ |\n"
+        "| 反相加法器（正弦） | 同反相加法器 | 6.8 kΩ | 1 kHz 正弦，100 mV 与 200 mV | 幅值 300 mV，反相 | $v_o = -(v_{i1} + v_{i2})$ |\n"
+        "| 减法器（正弦） | 同减法器 | 不需另加 | 1 kHz 正弦，同减法器 | 幅值 100 mV，反相 | $v_o = v_{i2} - v_{i1}$ |\n");
+
+    Editor editor;
+    editor.resize(1000, 720);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 10, 5000);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).at(0);
+    QVERIFY(table);
+    QVERIFY(table->format().property(PreviewMeta::FormulaTable).toBool());
+
+    struct Snapshot {
+      QList<int> widths;
+      QList<double> formulaWidths;
+      QList<double> baseWidths;
+      int available = 0;
+      bool ok = true;
+      QString error;
+    };
+    auto snapshot = [](QTextDocument *sourceDoc, QTextTable *sourceTable,
+                       int availableOverride = 0) {
+      Snapshot result;
+      result.available = availableOverride > 0
+                             ? availableOverride
+                             : qRound(sourceDoc->textWidth());
+      result.widths = Markdown::widths(sourceTable);
+      if (result.widths.size() != sourceTable->columns()) {
+        result.ok = false;
+        result.error = QStringLiteral("unexpected column count");
+        return result;
+      }
+      int total = 0;
+      for (int width : result.widths) {
+        if (width <= 0) {
+          result.ok = false;
+          result.error = QStringLiteral("non-positive column width");
+        }
+        total += width;
+      }
+      if (total > result.available) {
+        result.ok = false;
+        result.error = QStringLiteral("table %1 > page %2")
+                           .arg(total)
+                           .arg(result.available);
+      }
+      const double padding = sourceTable->format().cellPadding();
+      for (int row = 0; row < sourceTable->rows(); ++row) {
+        for (int col = 0; col < sourceTable->columns(); ++col) {
+          const QTextTableCell cell = sourceTable->cellAt(row, col);
+          if (!cell.isValid() || cell.row() != row || cell.column() != col)
+            continue;
+          QTextBlock block = cell.firstCursorPosition().block();
+          const QTextBlock last = cell.lastCursorPosition().block();
+          for (; block.isValid(); block = block.next()) {
+            for (auto it = block.begin(); !it.atEnd(); ++it) {
+              const QTextCharFormat cf = it.fragment().charFormat();
+              if (!cf.isImageFormat() ||
+                  !PreviewMeta::hasFormulaBase(cf))
+                continue;
+              const QTextImageFormat img = cf.toImageFormat();
+              const double contentWidth =
+                  result.widths.at(col) - 2.0 * padding - 2.0;
+              if (img.width() > contentWidth + 0.01) {
+                result.ok = false;
+                result.error = QStringLiteral("formula %1 > cell %2")
+                                   .arg(img.width())
+                                   .arg(contentWidth);
+              }
+              const double baseW =
+                  img.property(PreviewMeta::FormulaBaseWidth).toDouble();
+              const double baseH =
+                  img.property(PreviewMeta::FormulaBaseHeight).toDouble();
+              const double expectedHeight = img.width() * baseH / baseW;
+              if (!(baseW > 0 && baseH > 0) ||
+                  qAbs(img.height() - expectedHeight) >=
+                      qMax(0.05, expectedHeight * 0.01)) {
+                result.ok = false;
+                result.error = QStringLiteral("formula aspect mismatch");
+              }
+              result.formulaWidths << img.width();
+              result.baseWidths << baseW;
+            }
+            if (block == last)
+              break;
+          }
+        }
+      }
+      return result;
+    };
+    const Snapshot initial = snapshot(doc, table);
+    QVERIFY2(initial.ok, qPrintable(initial.error));
+    QCOMPARE(initial.formulaWidths.size(), 10);
+    QVERIFY(initial.widths.at(1) > initial.widths.at(2));
+    QVERIFY(initial.widths.at(5) > initial.widths.at(2));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({0, 0, 0, 0, 0, 0}));
+
+    // Repeated fitting is idempotent.
+    writingPageOf(editor)->fitTablesToWidth();
+    const Snapshot repeated = snapshot(doc, table);
+    QVERIFY2(repeated.ok, qPrintable(repeated.error));
+    QCOMPARE(repeated.widths, initial.widths);
+    QCOMPARE(repeated.formulaWidths, initial.formulaWidths);
+
+    // Narrowing first wraps text while leaving formulas at natural size.
+    editor.resize(650, 720);
+    QCoreApplication::processEvents();
+    const Snapshot wrapped = snapshot(doc, table);
+    QVERIFY2(wrapped.ok, qPrintable(wrapped.error));
+    QVERIFY(wrapped.available < initial.available);
+    QCOMPARE(wrapped.formulaWidths, initial.formulaWidths);
+    QVERIFY(wrapped.widths.at(1) < initial.widths.at(1));
+
+    // When even the minimum content no longer fits, all formulas in the
+    // table shrink together; widening restores their natural sizes.
+    QTextDocument narrowDoc;
+    const QFont narrowFont = doc->defaultFont();
+    buildExternalMarkdownPreview(&narrowDoc, markdown, root, narrowFont,
+                                 QColor(Qt::black));
+    QCOMPARE(Markdown::tables(&narrowDoc).size(), 1);
+    QTextTable *narrowTable = Markdown::tables(&narrowDoc).at(0);
+    Markdown::fitPreviewFormulaTable(narrowTable, 300, 1.0);
+    const Snapshot narrow = snapshot(&narrowDoc, narrowTable, 300);
+    QVERIFY2(narrow.ok, qPrintable(narrow.error));
+    QVERIFY(narrow.available < wrapped.available);
+    double narrowRatio = 0.0;
+    bool uniform = true;
+    bool anyShrunk = false;
+    for (int i = 0; i < qMin(narrow.formulaWidths.size(),
+                             initial.formulaWidths.size());
+         ++i) {
+      QVERIFY(narrow.formulaWidths.at(i) <= initial.formulaWidths.at(i) + 0.01);
+      if (narrow.formulaWidths.at(i) < initial.formulaWidths.at(i) - 0.01) {
+        anyShrunk = true;
+        const double currentRatio =
+            narrow.formulaWidths.at(i) / initial.formulaWidths.at(i);
+        if (narrowRatio <= 0.0)
+          narrowRatio = currentRatio;
+        else if (qAbs(currentRatio - narrowRatio) > 0.001)
+          uniform = false;
+      }
+    }
+    QVERIFY(anyShrunk);
+    QVERIFY(uniform);
+
+    editor.resize(1000, 720);
+    QCoreApplication::processEvents();
+    const Snapshot restored = snapshot(doc, table);
+    QVERIFY2(restored.ok, qPrintable(restored.error));
+    QCOMPARE(restored.widths, initial.widths);
+    QCOMPARE(restored.formulaWidths, initial.formulaWidths);
+
+    // Zooming recomputes the table layout from the immutable base sizes.
+    QAction *grow = nullptr;
+    QAction *resetZoom = nullptr;
+    for (QAction *action : editor.findChildren<QAction *>()) {
+      if (action->text() == QStringLiteral("放大"))
+        grow = action;
+      else if (action->text() == QStringLiteral("恢复默认大小"))
+        resetZoom = action;
+    }
+    QVERIFY(grow);
+    QVERIFY(resetZoom);
+    grow->trigger();
+    QCoreApplication::processEvents();
+    const Snapshot zoomed = snapshot(doc, table);
+    QVERIFY2(zoomed.ok, qPrintable(zoomed.error));
+    QCOMPARE(zoomed.formulaWidths.size(), zoomed.baseWidths.size());
+    const double zoomFactor = ZoomMeta::factor(doc);
+    QVERIFY(zoomFactor > 1.0);
+    double zoomedRatio = 0.0;
+    for (int i = 0; i < zoomed.formulaWidths.size(); ++i) {
+      const double ratio = zoomed.formulaWidths.at(i) / zoomed.baseWidths.at(i);
+      QVERIFY(ratio > 1.0 && ratio <= zoomFactor + 0.001);
+      if (zoomedRatio <= 0.0)
+        zoomedRatio = ratio;
+      else
+        QVERIFY(qAbs(ratio - zoomedRatio) < 0.001);
+    }
+    QVERIFY(qAbs(zoomedRatio - zoomFactor) < 0.001);
+    resetZoom->trigger();
+    QCoreApplication::processEvents();
+    const Snapshot afterZoom = snapshot(doc, table);
+    QVERIFY2(afterZoom.ok, qPrintable(afterZoom.error));
+    QCOMPARE(afterZoom.widths, initial.widths);
+    QCOMPARE(afterZoom.formulaWidths, initial.formulaWidths);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({0, 0, 0, 0, 0, 0}));
+
+    // The source document is authoritative and untouched.
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+    QVERIFY(!sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("guidance-tables")));
+  }
+
+  void notebookTreeOnlyShowsTopLevelNotebooks() {
+    Tree tree;
+    QVERIFY(!tree.rootIsDecorated());
+    QVERIFY(!tree.itemsExpandable());
+    auto *notebook = new Entry(tree.invisibleRootItem(),
+                               QStringLiteral("活页本"));
+    auto *document = new Entry(notebook, QStringLiteral("文档"));
+    QCOMPARE(notebook->childCount(), 1);
+    // The model still holds documents for Branch, but the notebook column
+    // must not show them even when expansion is requested programmatically.
+    tree.expandItem(notebook);
+    QApplication::processEvents();
+    QVERIFY(!tree.isExpanded(tree.indexFromItem(notebook)));
+    tree.expandAll();
+    QApplication::processEvents();
+    QVERIFY(!tree.isExpanded(tree.indexFromItem(notebook)));
+    Branch branch(&tree);
+    branch.showBranch(notebook);
+    QVERIFY(branch.rootIndex().isValid());
+    QCOMPARE(tree.model()->rowCount(branch.rootIndex()), 1);
+    tree.setCurrentItem(notebook);
+    branch.selectItem(document);
+    selectRestoredEntry(&tree, &branch, document);
+    QVERIFY(!tree.isExpanded(tree.indexFromItem(notebook)));
+    QCOMPARE(tree.currentItem(), notebook);
+    QCOMPARE(branch.current(), document);
+  }
+
+  void treeAdapterPreservesLinkRole() {
+    Tree tree;
+    auto *notebook = new Entry(tree.invisibleRootItem(),
+                               QStringLiteral("实验报告"));
+    auto *linked = new Entry(notebook, QStringLiteral("实验1-report.md"));
+    linked->setData(0, EntryLink, QStringLiteral("/tmp/report.md"));
+    const EntryRecord root = collectEntryRecords(tree.invisibleRootItem());
+    QCOMPARE(root.children.size(), 1);
+    QCOMPARE(root.children.at(0).children.size(), 1);
+    QCOMPARE(root.children.at(0).children.at(0).link,
+             QStringLiteral("/tmp/report.md"));
+    QTreeWidget copyTree;
+    copyTree.setColumnCount(1);
+    populateTreeFromRecords(root, copyTree.invisibleRootItem());
+    QCOMPARE(copyTree.topLevelItemCount(), 1);
+    QCOMPARE(copyTree.topLevelItem(0)->childCount(), 1);
+    QCOMPARE(copyTree.topLevelItem(0)->child(0)->data(0, EntryLink).toString(),
+             QStringLiteral("/tmp/report.md"));
+  }
+};
+
+QObject *createExternalDocumentTests() { return new ExternalDocumentTests; }
+
+#include "test_external_docs.moc"

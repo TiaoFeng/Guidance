@@ -16,7 +16,7 @@ project(Guidance VERSION ${_guidance_version_numeric} LANGUAGES CXX)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
-find_package(Qt6 6.10.3 REQUIRED COMPONENTS Widgets Svg PrintSupport GuiPrivate)
+find_package(Qt6 6.10.3 REQUIRED COMPONENTS Widgets Svg PrintSupport GuiPrivate Qml)
 
 # https://github.com/pbek/qmarkdowntextedit @ 1cf4547b33ab3dbb29f4cf76a3a0ecbf3f8e2a98 (MIT)
 # Local changes are documented in third_party/qmarkdowntextedit/PATCHES.md.
@@ -40,6 +40,7 @@ endfunction()
 add_library(guidance_core STATIC
     src/core/document.cpp
     src/core/image_utils.cpp
+    src/core/linked_document.cpp
     src/core/markdown.cpp
     src/core/monometrics.cpp
     src/core/path_utils.cpp
@@ -69,7 +70,9 @@ target_link_libraries(guidance_storage PUBLIC
 
 add_library(guidance_ui STATIC
     src/ui/editor.cpp
+    src/ui/external_preview.cpp
     src/ui/formatting.cpp
+    src/ui/formula_renderer.cpp
     src/ui/guidance_highlighter.cpp
     src/ui/office.cpp
     src/ui/tree.cpp
@@ -86,7 +89,7 @@ target_include_directories(guidance_ui PUBLIC
     ${CMAKE_SOURCE_DIR}/${md})
 target_link_libraries(guidance_ui
     PUBLIC guidance_storage Qt6::Widgets Qt6::PrintSupport
-    PRIVATE Qt6::Svg)
+    PRIVATE Qt6::Svg Qt6::Qml)
 target_precompile_headers(guidance_ui PRIVATE
     <QtCore>
     <QtGui>
@@ -141,6 +144,7 @@ if(GUIDANCE_BUILD_TESTS)
         tests/test_assets_export.cpp
         tests/test_core.cpp
         tests/test_editor.cpp
+        tests/test_external_docs.cpp
         tests/test_markdown_document.cpp
         tests/test_mono_undo.cpp
         tests/test_naming.cpp

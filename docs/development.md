@@ -23,7 +23,10 @@ src/
                               #   列表缩进与缩放元数据清理
     document.{h,cpp}          # RichDocument 元数据与 HTML 往返（清理派生状态）
     image_utils.{h,cpp}       # 图片解码上限、GuidanceDocument、导出校验
-                              #   与嵌入、剪贴板 data: 图片、MIME、分页适配
+                              #   与嵌入、剪贴板 data: 图片、MIME、分页适配、
+                              #   外部文档目录子树内的图片解析
+    linked_document.{h,cpp}   # 外部 Markdown 路径校验、编码/BOM/行尾读写、
+                              #   SHA-256 冲突检测与 QSaveFile 原子写
     entry_files.h             # 词条命名、分配、EntryPayload 校验/规范字节、
                               #   备份文件名解析与恢复辅助
     size_limits.h             # 共享大小上限（JSON/粘贴/Rich 元数据/备份）
@@ -39,6 +42,8 @@ src/
     editor.{h,cpp}            # Editor（模式切换、缩放、序列化去抖、操作接线）
     office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步、分页输出适配
     formatting.{h,cpp}        # Formatting 对话框、格式/颜色操作
+    external_preview.{h,cpp}  # 外部文档只读预览：相对图片解析、公式占位替换
+    formula_renderer.{h,cpp}  # MathJax TeX→SVG（QJSEngine 工作线程与缓存）
     tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、全拼排序键
                               #   （单字默认读音，多音字不区分语境；
                               #   数字段按数值自然排序）、
@@ -59,10 +64,16 @@ tests/
   test_search_tables.cpp      # 查找替换与表格宽度
   test_storage_recovery.cpp   # DiaryStore、备份与损坏恢复
   test_naming.cpp             # 词条命名与分配
+  test_external_docs.cpp      # 外部 Markdown 链接/路径/编码保存、预览图片与
+                              #   公式、活页本移动与删除语义
+third_party/mathjax/
+  LICENSE                     # MathJax Apache-2.0 许可文本
+  PATCHES.md                  # vendored 本地补丁清单
+  mathjax_bundle.js           # 上游适配 QJSEngine 的 TeX→SVG bundle
 third_party/qmarkdowntextedit/
   PATCHES.md                  # vendored 本地补丁清单与升级重放步骤
 third_party/qt-6.10.3/
-  *.cdx.json                  # Qt 官方 qtbase/qtsvg SBOM（随发布包分发）
+  *.cdx.json                  # Qt 官方 qtbase/qtsvg/qtdeclarative SBOM（随发布包分发）
 packaging/
   package-windows.ps1         # Windows 便携 ZIP 打包（CI 与本地 dry-run 共用）
   package-linux.sh            # Linux AppImage/tar.gz 打包（CI 调用）
@@ -76,7 +87,7 @@ packaging/
 `Qt6::GuiPrivate`）、`guidance_storage`（`src/storage`，只依赖
 `guidance_core`，不依赖 QtWidgets）、`guidance_ui`
 （`src/ui` 与 vendored qmarkdowntextedit，PUBLIC `guidance_storage`/
-`Qt6::Widgets`/`Qt6::PrintSupport`，PRIVATE `Qt6::Svg`）与
+`Qt6::Widgets`/`Qt6::PrintSupport`，PRIVATE `Qt6::Svg`/`Qt6::Qml`）与
 `guidance_app`（`diary_window`，主程序与测试共用）；`Guidance` 只含
 `main.cpp` 与资源。各目标只暴露本层 include 目录（vendored 目录随 UI
 公开），不再有全局根目录 include。Qt 资源经 `guidance_res` OBJECT 库
@@ -106,9 +117,93 @@ packaging/
 `applyMonoSpacing()`，至少也要调用 `applyListLayout()`；导出/打印克隆
 在 `prepareOutputDocument()` 中重算缩进并剥离缩放状态。
 
+## 外部 Markdown 挂载与预览边界
+
+- 索引格式为 3；新加载器仍可读取格式 2 并在下一次保存时升级，旧版本会
+  拒绝格式 3。外部挂载条目的链接路径、显示标题保存在对应的
+  `entries/*.json` 的可选 `link` 字段中（`diary.json` 节点形状不变），
+  外部正文绝不写入内部文档文件；`DiaryStore::save()` 不读写外部文件。
+- 外部路径在挂载时规范化且必须是 `.md`/`.markdown` 常规文件，拒绝
+  Guidance 数据目录内部目标。每次读写前重新验证规范路径未被替换为
+  符号链接或移走；缺失、变成符号链接或无法读取（含编码不支持）时，
+  条目在列表中显示离线标记（灰化图标/文字与离线提示），链接保持不变、
+  索引仍可正常加载并可重新定位；恢复文件后选择、点击当前离线项或
+  「重新加载」即恢复在线。离线标记在选中、点击与窗口激活时重新判定，
+  但不可读/编码不支持/超过 16 MiB 只在真正打开时才被发现。
+- 外部写入只由 `Ctrl+S` /「文件 → 保存」/ 关闭窗口保存/离开提示触发：
+  `linked_document.*` 记录编码、BOM、行尾并做 SHA-256 冲突检测，
+  `writeLinkedDocument()` 在替换前再次校验目标字节哈希（策略为
+  `RequireUnchanged` / `AllowCreate` / `Overwrite`），`QSaveFile` 原子写并
+  尽量保留权限（原子替换不保证 Windows ACL/属主原样保留）；内部文档的
+  350ms 自动保存不会写回外部文件。关闭窗口会保存未保存的外部文档，遇外部
+  修改冲突时提示覆盖/重新加载/取消；目标缺失、被替换为非普通文件或不可用
+  时提供「放弃修改」以免保存/关闭无路可走，放弃会同步把编辑器文本复位到
+  最近一次读取的内容。离开干净的外部文档后会释放其内存状态，再次选中时
+  重新读取。
+- 外部文档的源码文本是唯一权威内容；富文本页面为只读预览
+  （`Editor::renderExternalPreview()`），不可回写或序列化。预览期间
+  `Editor::syncModeAvailability()` 统一关闭格式工具栏、额外格式动作、
+  所有菜单动作快捷键与替换动作/按钮，只保留查找、复制与缩放；`heading()`、
+  `list()`、`task()`、`blockStyle()`、`setInlineCode()`、`insertLink()`、
+  `Formatting::changeSelection()`/`picture()`/`table()`/`fonts()`、
+  `Office::changeFont()`/`paragraph()` 以及段落对齐/缩进/行距动作均有
+  只读守卫，格式刷在只读页面禁用并复位。外部源码模式下「文件 → 保存」
+  与标准工具栏保存动作可用；`Office::runReplace()` / `runReplaceAll()`
+  另有只读守卫。预览中的相对图片先对 Markdown 目的地做百分号解码
+  （任意 `%XX` 均解码；字面 `%` 写入时编码为 `%25`，因此手写历史文件中的
+  字面 `%XX` 会被解码为对应字节），再通过
+  `resolveExternalDocumentImage()` 限制在文档所在目录的规范子树内，并
+  沿用 `kMaxImageBytes`/像素/解码上限；拒绝绝对路径、URL、`..`、反斜杠、
+  冒号和符号链接逃逸。预览图片按规范路径去重解码（同一文件的不同写法
+  共享一个 QImage），每文档最多 `kMaxPreviewImages`（256）个图片引用且
+  总解码预算 64 MiB；解码前先用 `QImageReader::size()` 按声明尺寸估算
+  预算，超出预算的图片不再分配像素，解码后的实际字节数仍做二次校验。
+  预览期间文档 `baseUrl()` 指向外部文档目录、资源同时按相对名与解析后的
+  URL 缓存（离开预览恢复数据目录），并沿用内部排版的段落/标题/代码块
+  归一化与字体队列；外部图片记录 `ZoomMeta::ImageWidth/Height`，所有公式
+  图片都记录 `PreviewMeta::FormulaBaseWidth/Height`，因此缩放会同时作用于
+  正文公式、表格公式和外部图片。公式解析的安全预算为
+  5000 个公式 / 512 KiB 总源码，另有解析扫描预算
+  （`max(512 KiB, 4 × 源码长度)`）防止异常分隔符导致平方级扫描，超出时
+  状态栏提示并保留剩余源码显示；行内公式扫描缓存当前行尾避免重复查找
+  行尾，闭合分隔符搜索跳过围栏代码块、行内代码、HTML 标签/注释、链接
+  目的地与链接引用定义（含块引用内围栏），块引用中的围栏代码保持原文；
+  公式替换保留占位符原有字符格式（链接锚点、加粗等）。
+- 公式按唯一 `(TeX, display)` 批量在最多 4 个 QJSEngine 工作线程异步渲染，
+  每次转换创建新的 MathJax 输入 jax 与文档实例以隔离 `\def`/`\newcommand`
+  等状态；单公式默认 2 秒超时，由 watchdog 线程调用
+  `QJSEngine::setInterrupted()` 中断后按渲染失败处理。预览先同步生成可读
+  文本（公式暂以源码显示）并立即显示，结果到达后按文档代次校验再重建
+  回填；离开预览、切换或加载文档、销毁编辑器都会取消未完成批次，旧结果
+  不会再应用。替换占位符时单次遍历文档并从后往前替换；SVG 缓存只保存
+  非空结果，上限 4096 项 / 32 MiB（按 UTF-16 实际字节计），单个批次累计
+  SVG 上限 32 MiB，整批默认 30 秒截止（到期后队列中剩余公式按失败处理），
+  QImage 缓存按字号/颜色/显示模式缓存上限 2048 项 / 64 MiB，单张公式栅格
+  不超过 4M 像素和 8192 边长，单次预览公式栅格总量上限 128 MiB；再调用
+  内置 MathJax 3.2.2 bundle 生成 SVG 后栅格化，超时或失败公式保留 `$...$`
+  源码并给出状态栏提示，不联网也不保存公式编辑状态；行内公式图片带
+  运行时标记，避免被图片段落行高逻辑误判。单公式超时依赖
+  `QJSEngine::setInterrupted()` 的协作式中断，若脚本卡在不可中断的原生
+  调用中，worker 只能尽力中断，退出时 `shutdown()` 的线程 join 也可能
+  等待该调用返回。表格内公式以未缩放渲染尺寸为不可变基准，按单元格内容
+  和页面宽度派生列宽；文本可换行，空间不足时整表公式统一等比缩放，窗口
+  与缩放变化后从基准重算，不写回源 Markdown 或表格存储元数据。
+- 左侧 `Tree` 只显示一级活页本并强制保持折叠（不显示展开箭头），
+  当前活页本的文档只在右侧 `Branch` 中显示与操作；结构固定为
+  活页本 → 文档两级，文档下不能再挂文档，`Branch` 拖放只允许同级重排，
+  “新建文档”和挂载/重新定位只作用于活页本。旧格式 2/3 索引若含
+  文档嵌套文档，会在 `Diary::start()` 中按深度优先顺序扁平化到所属活页本，
+  保留文档内容与外部链接并标记索引可保存。选中或恢复二级文档不会展开
+  左侧活页本。
+- 删除活页本会递归删除其下文档并解除外部挂载；删除内部文档或解除挂载
+  外部文档只移除该文档自身及其 Guidance 链接元数据，不删除外部文件，
+  也不会清理其他存活文档的外部状态。多选删除/「移动到…」只操作当前
+  活页本的直接文档，仅改动索引中的父节点与顺序，不移动/重命名磁盘文件。
+  相关回归测试见 `tests/test_external_docs.cpp`。
+
 ## 构建与测试
 
-需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）
+需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate、Qml）
 与 CMake ≥ 3.22。
 
 推荐用 CMake 预设：把 `CMakeUserPresets.json.example` 复制为
@@ -160,7 +255,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 191 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 232 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -172,7 +267,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 191 个槽中 181 通过、10 跳过（另有 QtTest 自动生成的
+当前基线为 232 个槽中 221 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
@@ -253,9 +348,10 @@ ctest --test-dir build --output-on-failure
   `windeployqt --release --no-translations --no-opengl-sw
   --no-system-d3d-compiler --no-system-dxc-compiler
   --skip-plugin-types generic`
-  （不打包 `build/Release` 里的测试程序与 PDB；同时不部署仅由通用
-  触控插件间接引入的 Qt Network/TLS 链，也不带入当前许可声明未覆盖的
-  Mesa 软件 OpenGL 与 D3D/DXC 编译器），再复制 Visual Studio 的
+  （不打包 `build/Release` 里的测试程序与 PDB，也不带入当前许可声明未覆盖的
+  Mesa 软件 OpenGL 与 D3D/DXC 编译器）；公式预览依赖的 `Qt6Qml`（及其
+  `Qt6Network` 依赖）会由 `windeployqt` 随 QML 运行时一起部署。
+  再复制 Visual Studio 的
   `Microsoft.VC143.CRT` 运行库，缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
   `Compress-Archive`。`windeployqt` 仍会为 Qt6Core 部署系统自带的约 36 KB
   `icuuc.dll` 转发器，但不包含 ICU 79 运行库与数据。脚本还按 `packaging/license-files.txt`
@@ -301,7 +397,11 @@ ctest --test-dir build --output-on-failure
 - Qt 6.10 起 Linux 桌面架构名为 `linux_gcc_64`，但 aqtinstall
   仍解压到 `<outputdir>/<version>/gcc_64`（见其 `metadata.py`
   的 `get_arch_dir_name`）；因此 `aqt install-qt` 传
-  `linux_gcc_64`，而 `CMAKE_PREFIX_PATH` / `PATH` /
+  `linux_gcc_64`，Windows 与 Linux 安装步骤都不需要 `--modules`：Qt
+  Declarative/Qml 属于 aqt 的 base desktop archives（`aqt list-qt ...
+  --archives` 中的 `qtdeclarative`），`aqt list-qt ... --modules` 并不
+  列出它；安装或命中缓存后都断言 `Qt6Qml` 运行时存在，缺失时直接失败。
+  而 `CMAKE_PREFIX_PATH` / `PATH` /
   `QT_PLUGIN_PATH` 使用 `gcc_64`。aqt 版本过低会报
   `packages ['qt_base'] were not found`。Windows 架构参数
   `win64_msvc2022_64` 不变，但 aqt 解压目录是
@@ -372,9 +472,9 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 均为既有存量（头文件实现与 vendored 上游代码中同名变量），
 不属于新增代码。基线清单：
 
-- `src/ui/editor.cpp:774` C4458 `scale` 隐藏成员；
-- `src/ui/office.cpp:568` C4458 `data` 隐藏成员；
-- `src/ui/writing_page.cpp:1842/:1847` C4458 `data` 隐藏成员；
+- `src/ui/editor.cpp:797` C4458 `scale` 隐藏成员；
+- `src/ui/office.cpp:573` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1892/:1899` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`

@@ -154,6 +154,13 @@ foreach ($required in @("vcruntime140.dll", "msvcp140.dll")) {
         throw "Expected VC143 CRT DLL missing from staging directory: $required"
     }
 }
+# Formula preview links Qt6::Qml (QJSEngine); Qt6Qml in turn imports
+# Qt6Network. A portable package without them cannot start.
+foreach ($required in @("Qt6Qml.dll", "Qt6Network.dll")) {
+    if (-not (Test-Path -LiteralPath (Join-Path $stage $required))) {
+        throw "Expected Qt runtime DLL missing from staging directory: $required"
+    }
+}
 
 $licenseRoot = Join-Path $stage "licenses"
 foreach ($relative in $licenseFiles) {

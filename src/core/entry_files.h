@@ -18,25 +18,35 @@ struct EntryPayload {
   QString title;
   QString body;
   QString rich;
+  // Non-empty for an explicitly mounted external Markdown file. The external
+  // content is never stored here; body/rich stay empty for such entries.
+  QString link;
 };
 
 inline bool parseEntryPayload(const QJsonObject &object,
                               EntryPayload *payload = nullptr) {
   if (!object["body"].isString() ||
-      (object.contains("rich") && !object["rich"].isString()))
+      (object.contains("rich") && !object["rich"].isString()) ||
+      (object.contains("link") && !object["link"].isString()))
     return false;
   if (payload) {
     payload->title = object["title"].toString();
     payload->body = object["body"].toString();
     payload->rich = object["rich"].toString();
+    payload->link = object["link"].toString();
   }
   return true;
 }
 
 inline QJsonObject entryPayloadJson(const EntryPayload &entry) {
-  return QJsonObject{{"title", entry.title},
+  QJsonObject object{{"title", entry.title},
                      {"body", entry.body},
                      {"rich", entry.rich}};
+  // Only emit the optional field for linked entries so existing entry files
+  // keep their canonical bytes (and hash cache) unchanged.
+  if (!entry.link.isEmpty())
+    object.insert("link", entry.link);
+  return object;
 }
 
 inline QByteArray canonicalEntryBytes(const EntryPayload &entry) {
