@@ -256,6 +256,7 @@ bool Diary::saveExternal(Item *item) {
       return true;
     }
     bool missing = false;
+    LinkedWritePolicy writePolicy = LinkedWritePolicy::RequireUnchanged;
     QString error;
     const bool unchanged = linkedDocumentMatchesDisk(it->doc, &missing, &error);
     if (!unchanged) {
@@ -296,6 +297,7 @@ bool Diary::saveExternal(Item *item) {
         }
         if (box.clickedButton() != recreateButton)
           return false;
+        writePolicy = LinkedWritePolicy::AllowCreate;
       } else {
         QMessageBox box(this);
         box.setIcon(QMessageBox::Warning);
@@ -327,10 +329,12 @@ bool Diary::saveExternal(Item *item) {
           updateWindowTitle();
           return true;
         }
-        Q_UNUSED(overwrite);
+        if (box.clickedButton() == overwrite)
+          writePolicy = LinkedWritePolicy::Overwrite;
       }
     }
-    if (!writeLinkedDocument(&it->doc, it->pendingText, &error)) {
+    if (!writeLinkedDocument(&it->doc, it->pendingText, it->doc.hash, &error,
+                             writePolicy)) {
       QMessageBox::critical(this, QStringLiteral("保存失败"), error);
       return false;
     }

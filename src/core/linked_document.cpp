@@ -375,7 +375,8 @@ bool linkedDocumentMatchesDisk(const LinkedDocument &document, bool *missing,
 }
 
 bool writeLinkedDocument(LinkedDocument *document, const QString &text,
-                         QString *error) {
+                         const QByteArray &expectedHash, QString *error,
+                         LinkedWritePolicy policy) {
   if (error)
     error->clear();
   if (!document)
@@ -413,8 +414,24 @@ bool writeLinkedDocument(LinkedDocument *document, const QString &text,
     if (!targetInfo.isWritable())
       return setError(error, QStringLiteral("文件为只读，无法写入：\n%1")
                                  .arg(targetPath));
+    if (policy != LinkedWritePolicy::Overwrite) {
+      QByteArray currentBytes;
+      QString readError;
+      if (!readRawFile(targetPath, &currentBytes, nullptr, &readError))
+        return setError(error, readError);
+      const QByteArray currentHash =
+          QCryptographicHash::hash(currentBytes, QCryptographicHash::Sha256);
+      if (expectedHash.isEmpty() || currentHash != expectedHash)
+        return setError(
+            error,
+            QStringLiteral("外部文件已被其他程序修改，已拒绝写入：\n%1")
+                .arg(targetPath));
+    }
     permissions = targetInfo.permissions();
   } else {
+    if (policy != LinkedWritePolicy::AllowCreate)
+      return setError(error, QStringLiteral("外部文件不存在，已拒绝写入：\n%1")
+                                 .arg(targetPath));
     const QFileInfo parentInfo(targetInfo.absolutePath());
     if (!parentInfo.exists() || !parentInfo.isDir())
       return setError(error, QStringLiteral("文件所在目录不存在：\n%1")

@@ -401,7 +401,7 @@ private slots:
              qPrintable(error));
 
     QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("# 标题\n\n正文\n修改\n"),
-                                 &error),
+                                 doc.hash, &error),
              qPrintable(error));
     QCOMPARE(readRaw(crlfPath), QByteArray("# 标题\r\n\r\n正文\r\n修改\r\n"));
 
@@ -412,7 +412,8 @@ private slots:
     QVERIFY2(readLinkedDocument(bomPath, &doc, &error), qPrintable(error));
     QVERIFY(doc.bom);
     QCOMPARE(doc.encoding, QStringLiteral("UTF-8"));
-    QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("line\nnext\n"), &error),
+    QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("line\nnext\n"), doc.hash,
+                                 &error),
              qPrintable(error));
     QCOMPARE(readRaw(bomPath), QByteArray::fromHex("efbbbf") + "line\nnext\n");
 
@@ -428,7 +429,8 @@ private slots:
     QVERIFY(doc.bom);
     QCOMPARE(doc.lineEnding, QStringLiteral("\r\n"));
     QCOMPARE(doc.text, QStringLiteral("甲\n乙\n"));
-    QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("甲\n丙\n"), &error),
+    QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("甲\n丙\n"), doc.hash,
+                                 &error),
              qPrintable(error));
     QStringDecoder decoder(QStringConverter::Utf16LE);
     const QByteArray rewritten = readRaw(utf16Path);
@@ -531,7 +533,8 @@ private slots:
       QVERIFY(doc.bom);
       QCOMPARE(doc.lineEnding, QStringLiteral("\r\n"));
       QCOMPARE(doc.text, QStringLiteral("甲\n乙\n"));
-      QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("甲\n丙\n"), &error),
+      QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("甲\n丙\n"), doc.hash,
+                                   &error),
                qPrintable(error));
       const QByteArray rewritten = readRaw(path);
       QVERIFY(rewritten.startsWith(bom));
@@ -575,10 +578,24 @@ private slots:
     }
     QVERIFY(!linkedDocumentMatchesDisk(doc, &missing, &error));
     QVERIFY(!missing);
+    // Writing with the stale expected hash is refused and leaves v2 intact.
+    QString writeError;
+    QVERIFY(!writeLinkedDocument(&doc, QStringLiteral("local\n"), doc.hash,
+                                 &writeError));
+    QVERIFY(!writeError.isEmpty());
+    QCOMPARE(readFileBytes(path), QByteArray("v2\n"));
     // Removing the file reports missing separately from a conflict.
     QVERIFY(QFile::remove(path));
     QVERIFY(!linkedDocumentMatchesDisk(doc, &missing, &error));
     QVERIFY(missing);
+    // A missing target is only created when the caller explicitly allows it.
+    QVERIFY(!writeLinkedDocument(&doc, QStringLiteral("new\n"), doc.hash,
+                                 &writeError));
+    QVERIFY(!QFile::exists(path));
+    QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("new\n"), doc.hash,
+                                 &writeError, LinkedWritePolicy::AllowCreate),
+             qPrintable(writeError));
+    QCOMPARE(readFileBytes(path), QByteArray("new\n"));
   }
 
   void diaryStoreLinkRoundTripFormatUpgradeAndRebuild() {

@@ -45,8 +45,21 @@ bool linkedDocumentMatchesDisk(const LinkedDocument &document,
                                bool *missing = nullptr,
                                QString *error = nullptr);
 
+enum class LinkedWritePolicy {
+  RequireUnchanged, // target must exist and hash to expectedHash
+  AllowCreate,      // target may be missing; an existing target must still match
+  Overwrite,        // user confirmed overwriting a changed target
+};
+
 // Atomically write document->text via QSaveFile, preserving encoding, BOM,
-// line-ending style and file permissions. On success updates document->text
-// and document->hash; on failure the original file is left untouched.
+// line-ending style and file permissions. Unless policy is Overwrite, the
+// target's current raw bytes must hash to expectedHash (normally
+// document->hash); otherwise the write is refused so a concurrent external
+// modification is never silently overwritten. A missing target is only created
+// with AllowCreate. On success updates document->text and document->hash; on
+// failure the original file is left untouched.
 bool writeLinkedDocument(LinkedDocument *document, const QString &text,
-                         QString *error = nullptr);
+                         const QByteArray &expectedHash,
+                         QString *error = nullptr,
+                         LinkedWritePolicy policy =
+                             LinkedWritePolicy::RequireUnchanged);
