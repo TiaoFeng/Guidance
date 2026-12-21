@@ -739,8 +739,11 @@ private slots:
     QVERIFY2(store.rebuildFromEntries(&root, &skipped), qPrintable(error));
     QCOMPARE(skipped, 0);
     QCOMPARE(root.children.size(), 1);
+    QCOMPARE(root.children.at(0).title, QStringLiteral("实验1-report.md"));
+    QVERIFY(root.children.at(0).body.isEmpty());
+    QVERIFY(root.children.at(0).rich.isEmpty());
     QCOMPARE(root.children.at(0).link, link);
-    QVERIFY(QFile::exists(external));
+    QCOMPARE(readFileBytes(external), QByteArray("report\n"));
   }
 
   void externalImageResolverEnforcesDirectoryContainment() {
@@ -1412,6 +1415,18 @@ private slots:
     QApplication::processEvents();
     QTest::qWait(500);
     QApplication::processEvents();
+    // The 350ms auto-save must actually have written the renamed notebook.
+    {
+      QFile index(store.indexPath());
+      QVERIFY(index.open(QIODevice::ReadOnly));
+      const QJsonObject saved =
+          QJsonDocument::fromJson(index.readAll()).object();
+      QCOMPARE(saved["format"].toInt(), 3);
+      const QJsonArray savedAbout = saved["about"].toArray();
+      QVERIFY(!savedAbout.isEmpty());
+      QCOMPARE(savedAbout.at(0).toObject()["title"].toString(),
+               QStringLiteral("实验报告2"));
+    }
     QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
     {
       QFile file(external);
@@ -2172,8 +2187,18 @@ private slots:
     QApplication::processEvents();
     QCOMPARE(notebook->childCount(), 2);
     QCOMPARE(notebook->child(1)->childCount(), 0);
+    // Selecting a document in the branch column and creating another one must
+    // still add a sibling under the notebook, never a third level.
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QCOMPARE(notebook->child(0)->childCount(), 0);
+    newDocument->trigger();
+    QApplication::processEvents();
+    QCOMPARE(notebook->childCount(), 3);
     for (int i = 0; i < notebook->childCount(); ++i)
-      QVERIFY(widgets.tree->topLevelItemCount() == 1);
+      QCOMPARE(notebook->child(i)->childCount(), 0);
+    QCOMPARE(widgets.tree->topLevelItemCount(), 1);
 
     diary.close();
     QApplication::processEvents();
@@ -2925,6 +2950,11 @@ private slots:
   }
 
   void formulaRendererAsyncBatchCancelAndTimeout() {
+    struct TimeLimitGuard {
+      int previous = FormulaRenderer::timeLimitMs();
+      explicit TimeLimitGuard(int ms) { FormulaRenderer::setTimeLimitMs(ms); }
+      ~TimeLimitGuard() { FormulaRenderer::setTimeLimitMs(previous); }
+    };
     QObject context;
     QEventLoop loop;
     QVector<QString> results;
@@ -2949,17 +2979,22 @@ private slots:
     QVERIFY(results.at(2).isEmpty());
     QCOMPARE(results.at(3), results.at(0));
 
-    // Cancelling before the queued callback runs must drop it.
+    // Cancelling before the queued callback runs must drop it. A short
+    // per-formula limit ensures an uncancelled batch would complete (with an
+    // empty result) well within the wait, so this cannot pass by accident.
     const QString slowSource =
         QStringLiteral("\\frac{a}{b}+").repeated(500) + QStringLiteral("c");
     bool cancelledCalled = false;
-    const quint64 cancelledId = FormulaRenderer::renderBatchAsync(
-        QList<QPair<QString, bool>>{{slowSource, false}}, &context,
-        [&](const QVector<QString> &) { cancelledCalled = true; });
-    QVERIFY(cancelledId != 0);
-    FormulaRenderer::cancelBatch(cancelledId);
-    QTest::qWait(150);
-    QApplication::processEvents();
+    {
+      TimeLimitGuard guard(50);
+      const quint64 cancelledId = FormulaRenderer::renderBatchAsync(
+          QList<QPair<QString, bool>>{{slowSource, false}}, &context,
+          [&](const QVector<QString> &) { cancelledCalled = true; });
+      QVERIFY(cancelledId != 0);
+      FormulaRenderer::cancelBatch(cancelledId);
+      QTest::qWait(300);
+      QApplication::processEvents();
+    }
     QVERIFY(!cancelledCalled);
 
     // The worker recovers after a cancelled job.
@@ -2979,11 +3014,6 @@ private slots:
 
     // A formula exceeding the per-formula time limit is interrupted and
     // reported as an empty result, leaving the renderer usable afterwards.
-    struct TimeLimitGuard {
-      int previous = FormulaRenderer::timeLimitMs();
-      explicit TimeLimitGuard(int ms) { FormulaRenderer::setTimeLimitMs(ms); }
-      ~TimeLimitGuard() { FormulaRenderer::setTimeLimitMs(previous); }
-    };
     const QString timeoutSource =
         QStringLiteral("\\frac{a}{c}+").repeated(100) + QStringLiteral("d");
     QVERIFY(timeoutSource.size() <= 8192);
