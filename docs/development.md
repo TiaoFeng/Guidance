@@ -347,12 +347,19 @@ ctest --test-dir build --output-on-failure
   复制传入的 `Guidance.exe`，重新运行
   `windeployqt --release --no-translations --no-opengl-sw
   --no-system-d3d-compiler --no-system-dxc-compiler
-  --skip-plugin-types generic`
+  --skip-plugin-types generic --include-plugins qoffscreen`
   （不打包 `build/Release` 里的测试程序与 PDB，也不带入当前许可声明未覆盖的
-  Mesa 软件 OpenGL 与 D3D/DXC 编译器）；公式预览依赖的 `Qt6Qml`（及其
-  `Qt6Network` 依赖）会由 `windeployqt` 随 QML 运行时一起部署。
-  再复制 Visual Studio 的
-  `Microsoft.VC143.CRT` 运行库，缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
+  Mesa 软件 OpenGL 与 D3D/DXC 编译器；保留 `qoffscreen` 平台插件供冒烟测试）；
+  公式预览依赖的 `Qt6Qml`（及其 `Qt6Network` 依赖）会由 `windeployqt` 随 QML
+  运行时一起部署。再复制 Visual Studio 的
+  `Microsoft.VC143.CRT` 运行库，缺失时脚本直接报错。随后执行两层校验：
+  ① 用 `dumpbin /dependents`（通过 `-VsRoot`、`vswhere` 或 `PATH` 定位）扫描
+  staging 内所有 `.exe`/`.dll`，每个导入 DLL 必须位于 staging 内或
+  `System32`/`System32\downlevel`，`api-ms-win-*`/`ext-ms-win-*` API-set
+  契约由 Windows 加载器解析而跳过，缺失时报出引用者与 DLL 名；
+  ② 在隔离的临时 HOME/TEMP 与 `QT_QPA_PLATFORM=offscreen` 下启动 staging 的
+  `Guidance.exe`，8 秒内自行退出（含缺失 DLL/插件导致的启动失败）即打包失败，
+  仍在运行则视为启动成功并终止进程。CI 用 7-Zip，本地无 7-Zip 时回退
   `Compress-Archive`。`windeployqt` 仍会为 Qt6Core 部署系统自带的约 36 KB
   `icuuc.dll` 转发器，但不包含 ICU 79 运行库与数据。脚本还按 `packaging/license-files.txt`
   把 `LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、本地第三方许可文件与

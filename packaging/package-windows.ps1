@@ -6,10 +6,13 @@
     Copies the given Guidance executable into a clean staging
     directory, re-runs windeployqt there (so test binaries and PDBs
     from the build tree never reach the package; unused generic touch
-    plugin, Mesa software OpenGL and D3D/DXC compilers are skipped),
+    plugin, Mesa software OpenGL and D3D/DXC compilers are skipped,
+    while the offscreen platform plugin is kept for the smoke test),
     adds the Microsoft.VC143.CRT redistributable and the
-    license/notice bundle listed in packaging/license-files.txt, and
-    archives the staging directory as
+    license/notice bundle listed in packaging/license-files.txt,
+    verifies every staged PE import is present in staging or System32,
+    starts Guidance.exe offscreen in an isolated home to prove the
+    runtime loads, and archives the staging directory as
     Guidance-<Version>-windows-x64.zip in OutputDir.
 
     7-Zip is used when found (CI passes -SevenZipPath explicitly);
@@ -39,7 +42,8 @@
     Explicit Microsoft.VC143.CRT directory. When omitted it is
     located under the Visual Studio installation (via vswhere).
 .PARAMETER VsRoot
-    Visual Studio installation root override for the CRT search.
+    Visual Studio installation root override for the CRT search and
+    dumpbin.exe lookup.
 #>
 [CmdletBinding()]
 param(
@@ -64,6 +68,161 @@ if ($Version -notmatch '^[A-Za-z0-9._-]+$') {
 function Resolve-MaybeRelativePath([string]$Path) {
     if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
     return (Join-Path (Get-Location).Path $Path)
+}
+
+function Find-Dumpbin([string]$VsRoot) {
+    $roots = @()
+    if (-not [string]::IsNullOrWhiteSpace($VsRoot)) {
+        $roots += $VsRoot
+    } else {
+        $vswhere = Join-Path "${env:ProgramFiles(x86)}" `
+            "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $found = & $vswhere -latest -products * `
+                -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                -property installationPath
+            if ($found) { $roots += $found }
+        }
+    }
+    $cmd = Get-Command "dumpbin.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($root in $roots) {
+        $msvcRoot = Join-Path $root "VC\Tools\MSVC"
+        if (-not (Test-Path -LiteralPath $msvcRoot -PathType Container)) { continue }
+        $tool = Get-ChildItem -LiteralPath $msvcRoot -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object {
+                $host64 = Join-Path $_.FullName "bin\Hostx64\x64\dumpbin.exe"
+                $host32 = Join-Path $_.FullName "bin\Hostx86\x64\dumpbin.exe"
+                if (Test-Path -LiteralPath $host64 -PathType Leaf) { $host64 }
+                elseif (Test-Path -LiteralPath $host32 -PathType Leaf) { $host32 }
+            } | Select-Object -First 1
+        if ($tool) { return $tool }
+    }
+    throw "dumpbin.exe not found (pass -VsRoot or run from a Visual Studio developer prompt)"
+}
+
+function Get-PeDependencies([string[]]$Lines) {
+    $result = New-Object 'System.Collections.Generic.List[string]'
+    $inDeps = $false
+    foreach ($raw in $Lines) {
+        $line = $raw.ToString().Trim()
+        if ($line -match '^Image has the following (delay load )?dependencies:$') {
+            $inDeps = $true
+            continue
+        }
+        if (-not $inDeps) { continue }
+        if ($line -eq '') { continue }
+        if ($line -eq 'Summary' -or $line -match '^File Type:') {
+            $inDeps = $false
+            continue
+        }
+        if ($line -match '^[^\s]+\.dll$') {
+            $result.Add($line)
+            continue
+        }
+        $inDeps = $false
+    }
+    return $result
+}
+
+function Assert-StagingDependencies([string]$Stage, [string]$VsRoot) {
+    $dumpbin = Find-Dumpbin $VsRoot
+    # API-set forwarders (api-ms-win-crt-*.dll and friends) live in
+    # System32 on some Windows versions and in System32\downlevel on others.
+    $systemDirs = @(
+        (Join-Path $env:SystemRoot "System32"),
+        (Join-Path $env:SystemRoot "System32\downlevel")
+    )
+    $files = @(Get-ChildItem -LiteralPath $Stage -Recurse -File |
+        Where-Object { $_.Extension -ieq ".exe" -or $_.Extension -ieq ".dll" })
+    if ($files.Count -eq 0) {
+        throw "No PE files found in staging directory: $Stage"
+    }
+    $stagedNames = New-Object 'System.Collections.Generic.HashSet[string]' `
+        ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $files) { [void]$stagedNames.Add($file.Name) }
+
+    $missing = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($file in $files) {
+        $output = @(& $dumpbin /nologo /dependents $file.FullName 2>&1 |
+            ForEach-Object { $_.ToString() })
+        if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin failed for $($file.FullName) (exit $LASTEXITCODE):`n$($output -join "`n")"
+        }
+        foreach ($dep in (Get-PeDependencies $output)) {
+            if ($stagedNames.Contains($dep)) { continue }
+            # API-set contracts are resolved by the Windows loader through
+            # the OS schema, not as physical files in System32.
+            if ($dep -match '^(api|ext)-ms-win-') { continue }
+            $isSystem = $false
+            foreach ($dir in $systemDirs) {
+                if (Test-Path -LiteralPath (Join-Path $dir $dep) -PathType Leaf) {
+                    $isSystem = $true
+                    break
+                }
+            }
+            if ($isSystem) { continue }
+            $missing.Add("$($file.Name) -> $dep")
+        }
+    }
+    if ($missing.Count -gt 0) {
+        throw "Staging dependency check failed:`n  - $($missing -join "`n  - ")"
+    }
+    Write-Host "Verified $($files.Count) staged PE files; all dependencies are staged or system DLLs."
+}
+
+function Invoke-StagingSmokeTest([string]$Stage, [string]$StageRoot) {
+    $smokeHome = Join-Path $StageRoot "guidance-smoke-home"
+    if (Test-Path -LiteralPath $smokeHome) {
+        Remove-Item -Recurse -Force -LiteralPath $smokeHome
+    }
+    New-Item -ItemType Directory -Path $smokeHome -Force | Out-Null
+    foreach ($sub in @("AppData\Roaming", "AppData\Local", "Temp")) {
+        New-Item -ItemType Directory -Path (Join-Path $smokeHome $sub) -Force |
+            Out-Null
+    }
+    $proc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path $Stage "Guidance.exe"
+        $psi.WorkingDirectory = $Stage
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.EnvironmentVariables["QT_QPA_PLATFORM"] = "offscreen"
+        $psi.EnvironmentVariables["QT_PLUGIN_PATH"] = $Stage
+        $psi.EnvironmentVariables["PATH"] = "$Stage;$env:PATH"
+        $psi.EnvironmentVariables["USERPROFILE"] = $smokeHome
+        $psi.EnvironmentVariables["HOME"] = $smokeHome
+        $psi.EnvironmentVariables["APPDATA"] = Join-Path $smokeHome "AppData\Roaming"
+        $psi.EnvironmentVariables["LOCALAPPDATA"] = Join-Path $smokeHome "AppData\Local"
+        $psi.EnvironmentVariables["TEMP"] = Join-Path $smokeHome "Temp"
+        $psi.EnvironmentVariables["TMP"] = Join-Path $smokeHome "Temp"
+        try {
+            $proc = [System.Diagnostics.Process]::Start($psi)
+        } catch {
+            throw "Guidance.exe failed to start during the staging smoke test: $($_.Exception.Message)"
+        }
+        if ($proc.WaitForExit(8000)) {
+            $stdout = $proc.StandardOutput.ReadToEnd()
+            $stderr = $proc.StandardError.ReadToEnd()
+            throw "Guidance.exe exited during the staging smoke test (exit code $($proc.ExitCode)).`n$stdout`n$stderr"
+        }
+    } finally {
+        if ($proc) {
+            if (-not $proc.HasExited) {
+                try { $proc.Kill() } catch {}
+                try { [void]$proc.WaitForExit(5000) } catch {}
+            }
+            $proc.Dispose()
+        }
+        if (Test-Path -LiteralPath $smokeHome) {
+            Remove-Item -Recurse -Force -LiteralPath $smokeHome -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Host "Staging smoke test passed (Guidance.exe stayed running offscreen)."
 }
 
 if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
@@ -145,7 +304,8 @@ Copy-Item -LiteralPath $Executable -Destination (Join-Path $stage "Guidance.exe"
 
 & $windeployqt --release --no-translations --no-opengl-sw `
     --no-system-d3d-compiler --no-system-dxc-compiler `
-    --skip-plugin-types generic (Join-Path $stage "Guidance.exe")
+    --skip-plugin-types generic --include-plugins qoffscreen `
+    (Join-Path $stage "Guidance.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
 
 $crtDlls | Copy-Item -Destination $stage
@@ -175,6 +335,12 @@ foreach ($relative in $licenseFiles) {
         throw "License file missing from staging directory: $relative"
     }
 }
+
+# Static import-graph check first (precise missing-DLL report), then a real
+# offscreen startup to catch runtime-loaded plugins (platform/QML) that an
+# import scan cannot see. The qoffscreen plugin is deployed above for this.
+Assert-StagingDependencies -Stage $stage -VsRoot $VsRoot
+Invoke-StagingSmokeTest -Stage $stage -StageRoot $StageRoot
 
 $resolvedOutputDir = Resolve-MaybeRelativePath $OutputDir
 New-Item -ItemType Directory -Path $resolvedOutputDir -Force | Out-Null
