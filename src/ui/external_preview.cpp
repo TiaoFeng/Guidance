@@ -29,6 +29,7 @@ constexpr int kMaxFormulaImageCacheEntries = 2048;
 constexpr qsizetype kMaxFormulaImageCacheBytes = 64 * 1024 * 1024;
 constexpr qsizetype kMaxPreviewFormulaRasterBytes = 128 * 1024 * 1024;
 constexpr int kMaxPreviewImages = 256;
+constexpr qsizetype kMaxPreviewImageBytes = 64 * 1024 * 1024;
 constexpr double kMaxFormulaDisplayWidth = 640.0;
 constexpr double kMaxFormulaRasterDimension = 8192.0;
 constexpr qint64 kMaxFormulaRasterPixels = 4 * 1024 * 1024;
@@ -813,6 +814,8 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
   };
   QList<Fix> fixes;
   int validCount = 0;
+  qsizetype decodedBytes = 0;
+  QHash<QString, QImage> decodedByPath;
   for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
     for (auto it = block.begin(); !it.atEnd(); ++it) {
       const QTextFragment fragment = it.fragment();
@@ -832,11 +835,29 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
         continue;
       }
       const QString file = resolveExternalDocumentImage(imageRoot, name);
-      QImage image;
-      if (file.isEmpty() || !decodeBoundedImageFile(file, false, image)) {
+      if (file.isEmpty()) {
         fix.remove = true;
         fixes.append(fix);
         continue;
+      }
+      QImage image;
+      const auto cached = decodedByPath.constFind(file);
+      if (cached != decodedByPath.constEnd()) {
+        image = cached.value();
+      } else {
+        if (!decodeBoundedImageFile(file, false, image) || image.isNull()) {
+          fix.remove = true;
+          fixes.append(fix);
+          continue;
+        }
+        const qsizetype bytes = image.sizeInBytes();
+        if (decodedBytes + bytes > kMaxPreviewImageBytes) {
+          fix.remove = true;
+          fixes.append(fix);
+          continue;
+        }
+        decodedBytes += bytes;
+        decodedByPath.insert(file, image);
       }
       ++validCount;
       addPreviewImageResource(doc, QUrl(name), image);

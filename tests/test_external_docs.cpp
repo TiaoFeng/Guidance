@@ -932,6 +932,58 @@ private slots:
     QVERIFY(inlineDoc.toPlainText().contains(QStringLiteral("$$")));
   }
 
+  void externalPreviewDeduplicatesAndBoundsDecodedImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    // A 4096x4096 ARGB32 image decodes to exactly the 64 MiB per-preview
+    // budget. Two spellings of the same relative file must share that one
+    // decode (and both stay), while a second distinct image no longer fits.
+    QImage big(4096, 4096, QImage::Format_ARGB32);
+    big.fill(QColor(10, 20, 30, 128));
+    const QString bigPath = QDir(root).filePath("images/big.png");
+    QVERIFY(big.save(bigPath, "PNG"));
+    QImage tiny(8, 8, QImage::Format_ARGB32);
+    tiny.fill(Qt::green);
+    QVERIFY(tiny.save(QDir(root).filePath("images/tiny.png"), "PNG"));
+    big = QImage();
+
+    const QString markdown = QStringLiteral(
+        "![a](images/big.png) ![b](images/./big.png) ![c](images/tiny.png)\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    QList<QImage> keptImages;
+    QStringList keptNames;
+    for (QTextBlock b = doc.begin(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QString name = cf.toImageFormat().name();
+        keptNames << name;
+        const QVariant res =
+            doc.resource(QTextDocument::ImageResource, QUrl(name));
+        QVERIFY(res.isValid());
+        const QImage image = res.value<QImage>();
+        QVERIFY(!image.isNull());
+        keptImages << image;
+      }
+    }
+    QCOMPARE(keptNames.size(), 2);
+    for (const QString &name : keptNames)
+      QVERIFY(name.contains(QLatin1String("big.png")));
+    QVERIFY(!keptNames.join(QLatin1Char(' ')).contains(
+        QLatin1String("tiny.png")));
+    // Both references share the same decoded pixel storage.
+    QCOMPARE(keptImages.at(0).constBits(), keptImages.at(1).constBits());
+  }
+
   void editorExternalModeKeepsSourceAuthoritative() {
     Editor editor;
     QStringList externalEmits;
