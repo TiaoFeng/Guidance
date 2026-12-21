@@ -286,9 +286,10 @@ ctest --test-dir build --output-on-failure
   `windeployqt --release --no-translations --no-opengl-sw
   --no-system-d3d-compiler --no-system-dxc-compiler
   --skip-plugin-types generic`
-  （不打包 `build/Release` 里的测试程序与 PDB；同时不部署仅由通用
-  触控插件间接引入的 Qt Network/TLS 链，也不带入当前许可声明未覆盖的
-  Mesa 软件 OpenGL 与 D3D/DXC 编译器），再复制 Visual Studio 的
+  （不打包 `build/Release` 里的测试程序与 PDB，也不带入当前许可声明未覆盖的
+  Mesa 软件 OpenGL 与 D3D/DXC 编译器）；公式预览依赖的 `Qt6Qml` 会由
+  `windeployqt` 连同 `Qt6Quick`、`Qt6Network` 及 QML/网络支持插件一起部署。
+  再复制 Visual Studio 的
   `Microsoft.VC143.CRT` 运行库，缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
   `Compress-Archive`。`windeployqt` 仍会为 Qt6Core 部署系统自带的约 36 KB
   `icuuc.dll` 转发器，但不包含 ICU 79 运行库与数据。脚本还按 `packaging/license-files.txt`

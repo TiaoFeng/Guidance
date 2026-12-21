@@ -38,7 +38,7 @@ SOFTWARE.
 ```
 
 ## Qt 6.10.3
-- Component: Qt 6.10.3 (Core, Gui, Widgets, Svg, PrintSupport, Qml, DBus, XcbQpa and deployed Qt plugins)
+- Component: Qt 6.10.3 (Core, Gui, Widgets, Svg, PrintSupport, Qml, Quick, Network, DBus, XcbQpa and deployed Qt plugins)
 - License: GNU Lesser General Public License v3.0 only (LGPL-3.0-only); Guidance uses Qt under the open-source LGPLv3 option. The LGPLv3 incorporates the GNU General Public License v3.0 only by reference, so both texts are included below.
 - Copyright: Copyright (C) The Qt Company Ltd. and other contributors.
 - Sources: https://github.com/qt/qtbase, https://github.com/qt/qtsvg and https://github.com/qt/qtdeclarative; Qt 6.10.3 source release archives are available at https://download.qt.io/official_releases/qt/6.10/6.10.3/submodules/
