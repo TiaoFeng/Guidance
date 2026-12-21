@@ -347,12 +347,19 @@ ctest --test-dir build --output-on-failure
   复制传入的 `Guidance.exe`，重新运行
   `windeployqt --release --no-translations --no-opengl-sw
   --no-system-d3d-compiler --no-system-dxc-compiler
-  --skip-plugin-types generic`
+  --skip-plugin-types generic --include-plugins qoffscreen`
   （不打包 `build/Release` 里的测试程序与 PDB，也不带入当前许可声明未覆盖的
-  Mesa 软件 OpenGL 与 D3D/DXC 编译器）；公式预览依赖的 `Qt6Qml`（及其
-  `Qt6Network` 依赖）会由 `windeployqt` 随 QML 运行时一起部署。
-  再复制 Visual Studio 的
-  `Microsoft.VC143.CRT` 运行库，缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
+  Mesa 软件 OpenGL 与 D3D/DXC 编译器；保留 `qoffscreen` 平台插件供冒烟测试）；
+  公式预览依赖的 `Qt6Qml`（及其 `Qt6Network` 依赖）会由 `windeployqt` 随 QML
+  运行时一起部署。再复制 Visual Studio 的
+  `Microsoft.VC143.CRT` 运行库，缺失时脚本直接报错。随后执行两层校验：
+  ① 用 `dumpbin /dependents`（通过 `-VsRoot`、`vswhere` 或 `PATH` 定位）扫描
+  staging 内所有 `.exe`/`.dll`，每个导入 DLL 必须位于 staging 内或
+  `System32`/`System32\downlevel`，`api-ms-win-*`/`ext-ms-win-*` API-set
+  契约由 Windows 加载器解析而跳过，缺失时报出引用者与 DLL 名；
+  ② 在隔离的临时 HOME/TEMP 与 `QT_QPA_PLATFORM=offscreen` 下启动 staging 的
+  `Guidance.exe`，8 秒内自行退出（含缺失 DLL/插件导致的启动失败）即打包失败，
+  仍在运行则视为启动成功并终止进程。CI 用 7-Zip，本地无 7-Zip 时回退
   `Compress-Archive`。`windeployqt` 仍会为 Qt6Core 部署系统自带的约 36 KB
   `icuuc.dll` 转发器，但不包含 ICU 79 运行库与数据。脚本还按 `packaging/license-files.txt`
   把 `LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、本地第三方许可文件与
@@ -368,17 +375,19 @@ ctest --test-dir build --output-on-failure
   `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于不加载 xcb 的
   offscreen 冒烟测试，`AppRun` 与生成的 AppImage 均须运行至超时
   退出码 124）。打包分两阶段调用 `linuxdeploy`：第一阶段只部署
-  可执行文件、Qt 插件与桌面集成，不生成 AppImage；随后删除无用的
-  Qt 翻译 `usr/translations/`、6 个未被包内 ELF 引用的孤儿运行库
-  （`libXau`、`libXdmcp`、`libbrotlicommon`、`libbrotlidec`、
-  `libbz2`、`libpng`）及其 Debian copyright 目录，第二阶段再把裁剪后
-  的 AppDir 打成 AppImage。两次调用都传入 `--exclude-library` 并导出
-  `LINUXDEPLOY_EXCLUDED_LIBRARIES`；但固定版本的
-  `linuxdeploy-plugin-qt` 自带的旧版 liblinuxdeploy 不识别这两个
-  排除项，仍可能复制这些库，因此裁剪步骤会显式删除，并在裁剪后、
-  AppImage 输出后以及解包检查时断言这些路径不存在且剩余 ELF 不再
-  NEEDED 这些库，从而保证 AppImage 与 `tar.gz` 都来自同一个裁剪后的
-  AppDir。打包前按同一清单把
+  可执行文件、Qt 插件与桌面集成（不传 `--exclude-library`，避免误删
+  仍需部署的库），不生成 AppImage；随后删除无用的 Qt 翻译
+  `usr/translations/`，并对候选运行库（`libXau`、`libXdmcp`、
+  `libbrotlicommon`、`libbrotlidec`、`libbz2`、`libpng`）按 AppDir
+  内剩余 ELF 的实际 `DT_NEEDED` 迭代裁剪：只删除没有任何剩余 ELF
+  引用的库，并保护被保留符号链接的真实目标（例如 brotli 因
+  `libQt6Network`（`Qt6::Qml` 依赖链）引用而保留）；只有某包的候选库
+  全部被删时才删除其 Debian copyright 目录。第二阶段再把裁剪后的
+  AppDir 打成 AppImage，且只对第一阶段实际删除的库传
+  `--exclude-library` 并导出 `LINUXDEPLOY_EXCLUDED_LIBRARIES`，防止
+  打包扫描依赖时重新加入；裁剪后、AppImage 输出后以及解包检查时断言
+  实际删除的路径/库不存在且剩余 ELF 不再 NEEDED 它们，从而保证
+  AppImage 与 `tar.gz` 都来自同一个裁剪后的 AppDir。打包前按同一清单把
   许可材料复制到 AppDir 的 `usr/share/doc/guidance/licenses/`，并把
   `/usr/share/common-licenses` 放入其 `common-licenses/` 子目录
   （linuxdeploy 为捆绑的系统库附带 Debian copyright，这些文件引用的
