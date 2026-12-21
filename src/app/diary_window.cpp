@@ -53,6 +53,40 @@ QList<Item *> topLevelSelectedItems(const QList<Item *> &items) {
   return filtered;
 }
 
+void flattenDocuments(QList<EntryRecord> *documents, QList<EntryRecord> *out) {
+  while (!documents->isEmpty()) {
+    EntryRecord document = documents->takeFirst();
+    QList<EntryRecord> children = document.children;
+    document.children.clear();
+    out->append(document);
+    flattenDocuments(&children, out);
+  }
+}
+
+// Format 2/early format 3 indexes could contain documents nested below
+// documents. The current model is strictly notebook -> document, so promote
+// descendants to their notebook in depth-first order without dropping data.
+bool normalizeNotebookStructure(EntryRecord *root) {
+  if (!root)
+    return false;
+  bool changed = false;
+  for (EntryRecord &notebook : root->children) {
+    bool nested = false;
+    for (const EntryRecord &document : notebook.children)
+      if (!document.children.isEmpty()) {
+        nested = true;
+        break;
+      }
+    if (!nested)
+      continue;
+    QList<EntryRecord> flat;
+    flattenDocuments(&notebook.children, &flat);
+    notebook.children = flat;
+    changed = true;
+  }
+  return changed;
+}
+
 void applyLinkAppearance(Item *item, const QString &link) {
   item->setData(0, EntryLink, link);
   if (link.isEmpty()) {
@@ -295,11 +329,12 @@ void Diary::select(Item *item) {
   }
 
 void Diary::add(Item *parent) {
+    // Documents only live directly under a notebook; never create a third level.
+    if (parent && parent->parent())
+      return;
     auto *item = new Entry(parent ? parent : tree->invisibleRootItem(), "");
     if (parent) {
       tree->scrollToItem(item);
-      if (parent->parent())
-        branch->expand(tree->indexFromItem(parent));
       branch->selectItem(item);
       branch->setFocus();
       branch->edit(branch->currentIndex());
@@ -327,11 +362,7 @@ void Diary::remove(Item *item) {
       removeTopLevelNotebook(item);
       return;
     }
-    if (isLinkedItem(item)) {
-      removeLinkedItem(item);
-      return;
-    }
-    removeInternalChild(item);
+    removeDocument(item);
   }
 
 void Diary::removeTopLevelNotebook(Item *item) {
@@ -393,11 +424,13 @@ void Diary::removeTopLevelNotebook(Item *item) {
     updateWindowTitle();
   }
 
-void Diary::removeLinkedItem(Item *item) {
-    if (!item || !isLinkedItem(item) || !item->parent())
+void Diary::removeDocument(Item *item) {
+    if (!item || !item->parent())
       return;
     text->flushPendingEdits();
-    if (active == item) {
+    const bool linked = isLinkedItem(item);
+    const bool wasActive = (active == item);
+    if (linked && wasActive) {
       const auto state = externalStates.constFind(item);
       if (state != externalStates.constEnd() && state->dirty &&
           !confirmLeaveExternal(item))
@@ -405,81 +438,40 @@ void Diary::removeLinkedItem(Item *item) {
     }
     const QString title =
         item->text(0).isEmpty() ? QStringLiteral("未命名") : item->text(0);
-    if (QMessageBox::question(
-            this, QStringLiteral("解除挂载"),
-            QStringLiteral("解除挂载「%1」？\n不会删除外部文件。").arg(title),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
-        QMessageBox::Yes)
-      return;
-    Item *parent = item->parent();
-    const int index = parent->indexOfChild(item);
-    const bool wasActive = (active == item);
-    Item *next = parent->child(index + 1);
-    if (!next)
-      next = parent->child(index - 1);
-    {
-      QSignalBlocker treeBlock(tree);
-      QSignalBlocker branchBlock(branch->selectionModel());
-      if (wasActive) {
-        active = nullptr;
-        branch->selectionModel()->clear();
-        text->setEnabled(false);
-        text->load(QString(), QString());
-      }
-      externalStates.remove(item);
-      delete item;
-    }
-    changed();
-    if (wasActive) {
-      if (next) {
-        branch->selectItem(next);
-      } else {
-        if (parent->parent())
-          branch->selectItem(parent);
-        else
-          select(parent != tree->invisibleRootItem() ? parent : nullptr);
-      }
-    }
-    updateWindowTitle();
-  }
-
-void Diary::removeInternalChild(Item *item) {
-    if (!item || !item->parent())
-      return;
-    if (QMessageBox::question(this, "删除词条",
-                              "删除当前词条？子词条将移到上一级。",
+    const QString heading =
+        linked ? QStringLiteral("解除挂载") : QStringLiteral("删除词条");
+    const QString question =
+        linked ? QStringLiteral("解除挂载「%1」？\n外部文件不会被删除。").arg(title)
+               : QStringLiteral("删除当前词条？");
+    if (QMessageBox::question(this, heading, question,
                               QMessageBox::Yes | QMessageBox::No,
                               QMessageBox::No) != QMessageBox::Yes)
       return;
-    const bool selectedInTree = (tree->currentItem() == item);
     Item *parent = item->parent();
-    int index = parent->indexOfChild(item);
-    if (active == item)
+    const int index = parent->indexOfChild(item);
+    // Documents are leaves in the current model. Keep any child records from a
+    // hand-edited/legacy index as siblings instead of deleting them.
+    QList<Item *> children = item->takeChildren();
+    if (wasActive)
       active = nullptr;
-    if (selectedInTree)
-      tree->setCurrentItem(nullptr);
-    else
-      branch->selectionModel()->clear();
-    auto children = item->takeChildren();
-    delete item;
-    parent->insertChildren(index, children);
-    auto *next = parent->child(qMin(index, parent->childCount() - 1));
-    if (selectedInTree) {
-      if (next) {
-        tree->setCurrentItem(next);
-      } else if (parent->parent()) {
-        tree->setCurrentItem(parent);
-      } else {
-        tree->setCurrentItem(nullptr);
-      }
-    } else if (next) {
-      branch->selectItem(next);
-    } else if (parent->parent()) {
-      branch->selectItem(parent);
-    } else {
-      select(parent != tree->invisibleRootItem() ? parent : nullptr);
+    {
+      QSignalBlocker treeBlock(tree);
+      QSignalBlocker branchBlock(branch->selectionModel());
+      externalStates.remove(item);
+      delete item;
+      if (!children.isEmpty())
+        parent->insertChildren(index, children);
     }
     changed();
+    if (wasActive) {
+      Item *next = parent->childCount() > 0
+                       ? parent->child(qBound(0, index, parent->childCount() - 1))
+                       : nullptr;
+      if (next)
+        branch->selectItem(next);
+      else
+        select(parent);
+    }
     updateWindowTitle();
   }
 
@@ -505,25 +497,16 @@ void Diary::removeSelectedEntries() {
     QList<Item *> items = topLevelSelectedItems(selectedBranchEntries());
     if (items.isEmpty())
       return;
-    if (items.size() == 1) {
-      remove(items.first());
-      return;
-    }
     text->flushPendingEdits();
-    bool activeWillBeDeleted = false;
+    const bool activeDeleted = active && items.contains(active);
     int linkedCount = 0, internalCount = 0;
     for (Item *item : items) {
-      if (isLinkedItem(item)) {
+      if (isLinkedItem(item))
         ++linkedCount;
-        if (active && subtreeContains(item, active))
-          activeWillBeDeleted = true;
-      } else {
+      else
         ++internalCount;
-        if (active == item)
-          activeWillBeDeleted = true;
-      }
     }
-    if (active && items.contains(active) && isLinkedItem(active)) {
+    if (activeDeleted && isLinkedItem(active)) {
       const auto state = externalStates.constFind(active);
       if (state != externalStates.constEnd() && state->dirty &&
           !confirmLeaveExternal(active))
@@ -534,11 +517,10 @@ void Diary::removeSelectedEntries() {
       question = QStringLiteral("解除挂载 %1 个文档？\n不会删除外部文件。")
                      .arg(linkedCount);
     else if (linkedCount == 0)
-      question = QStringLiteral("删除 %1 个词条？\n子词条将移到上一级。")
-                     .arg(internalCount);
+      question = QStringLiteral("删除 %1 个文档？").arg(internalCount);
     else
-      question = QStringLiteral("删除 %1 个词条（其中 %2 个外部挂载仅解除挂载）？"
-                                "\n不会删除外部文件；内部词条的子词条将移到上一级。")
+      question = QStringLiteral("删除 %1 个文档（其中 %2 个外部挂载仅解除挂载）？"
+                                "\n不会删除外部文件。")
                      .arg(items.size())
                      .arg(linkedCount);
     if (QMessageBox::question(this, QStringLiteral("删除/解除挂载"), question,
@@ -567,7 +549,7 @@ void Diary::removeSelectedEntries() {
                   return a.depth > b.depth;
                 return a.index > b.index;
               });
-    if (activeWillBeDeleted)
+    if (activeDeleted)
       active = nullptr;
     {
       QSignalBlocker treeBlock(tree);
@@ -580,24 +562,24 @@ void Diary::removeSelectedEntries() {
         const int index = parent->indexOfChild(item);
         if (index < 0)
           continue;
-        clearExternalStates(item);
-        if (isLinkedItem(item)) {
-          delete item;
-        } else {
-          auto children = item->takeChildren();
-          delete item;
+        // Only the selected item is removed. Its state is no longer needed,
+        // while any surviving child items keep working and retain their own
+        // external states.
+        auto children = item->takeChildren();
+        externalStates.remove(item);
+        delete item;
+        if (!children.isEmpty())
           parent->insertChildren(index, children);
-        }
       }
       branch->selectionModel()->clear();
-      if (activeWillBeDeleted) {
+      if (activeDeleted) {
         const QModelIndex root = branch->rootIndex();
         if (root.isValid())
           branch->setRootIndex(root);
       }
     }
     changed();
-    if (activeWillBeDeleted) {
+    if (activeDeleted) {
       Item *next = nullptr;
       if (owner && owner->childCount() > 0)
         next = owner->child(0);
@@ -1101,10 +1083,6 @@ Diary::Diary(const QString &dir)
             add(tree->currentItem());
         });
     child->setToolTip("新建文档");
-    auto *nested = addAction("新建子词条", this, [this] {
-      if (branch->current())
-        add(branch->current());
-    });
     auto *mountFiles =
         addAction("挂载本地 Markdown…", this,
                   [this] { mountExternalFiles(tree->currentItem()); });
@@ -1115,14 +1093,10 @@ Diary::Diary(const QString &dir)
                   [this] { mountExternalFolder(tree->currentItem()); });
     root->setIcon(text->icon("M4 12h16M12 4v16"));
     child->setIcon(root->icon());
-    nested->setIcon(text->icon("M5 3v11h8M16 10v9M11 14.5h10"));
-    auto refresh = [this, child, nested] {
+    auto refresh = [this, child] {
       child->setEnabled(tree->currentItem());
-      nested->setEnabled(branch->current());
     };
     connect(tree, &Tree::currentItemChanged, this, refresh);
-    connect(branch->selectionModel(), &QItemSelectionModel::currentChanged,
-            this, refresh);
     refresh();
     addAction("保存", QKeySequence::Save, this, [this] { save(); });
     for (QTreeView *view : QList<QTreeView *>{tree, branch}) {
@@ -1137,8 +1111,6 @@ Diary::Diary(const QString &dir)
         if (auto *b = qobject_cast<QToolButton *>(
                 bar->widgetForAction(mountFiles)))
           b->setToolButtonStyle(Qt::ToolButtonIconOnly);
-      } else {
-        bar->addAction(nested);
       }
       auto *rename =
           bar->addAction(text->icon("M4 16L16 4l4 4L8 20l-5 1zM13 7l4 4"),
@@ -1188,7 +1160,7 @@ Diary::Diary(const QString &dir)
       updateButtons();
       view->setContextMenuPolicy(Qt::CustomContextMenu);
       connect(view, &QTreeView::customContextMenuRequested, this,
-              [this, view, root, child, nested, rename, del, mountFiles,
+              [this, view, root, child, rename, del, mountFiles,
                mountFolder](QPoint p) {
                 auto idx = view->indexAt(p);
                 QMenu menu;
@@ -1228,10 +1200,6 @@ Diary::Diary(const QString &dir)
                                        relocateExternal(linked);
                                      });
                     }
-                    menu.addAction("新建子词条", this, [this] {
-                      if (branch->current())
-                        add(branch->current());
-                    });
                   }
                   menu.addAction(rename);
                   menu.addAction(del);
@@ -1300,6 +1268,7 @@ bool Diary::start() {
         return false;
       }
     }
+    bool structureNormalized = false;
     {
       // Loading populates item roles and may create the initial entry;
       // neither is a user edit and must not dirty the diary/start autosave.
@@ -1423,11 +1392,14 @@ bool Diary::start() {
           }
           changed();
         }
+        structureNormalized = normalizeNotebookStructure(&root);
         populateTreeFromRecords(root, tree->invisibleRootItem());
       } else {
         new Entry(tree->invisibleRootItem(), "今天");
       }
     }
+    if (structureNormalized)
+      changed();
     tree->sortAbout();
     if (Item *restored = restoredLastSelectedEntry(
             tree->invisibleRootItem(), store.directory()))

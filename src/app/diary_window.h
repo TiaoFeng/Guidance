@@ -49,8 +49,7 @@ class Diary : public QMainWindow {
   void remove(Item *item);
   void removeSelectedEntries();
   void removeTopLevelNotebook(Item *item);
-  void removeLinkedItem(Item *item);
-  void removeInternalChild(Item *item);
+  void removeDocument(Item *item);
   void moveSelectedEntries();
   bool chooseMoveDestination(Item **destination);
   QList<Item *> selectedBranchEntries() const;

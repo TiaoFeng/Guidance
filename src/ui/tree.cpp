@@ -440,33 +440,44 @@ void Branch::selectItem(Item *item) {
   }
 
 void Branch::dropEvent(QDropEvent *event) {
+    auto *owner = tree->itemFromIndex(rootIndex());
     auto *item = current();
     auto *target = tree->itemFromIndex(indexAt(event->position().toPoint()));
-    if (event->source() != this || !item || !item->parent())
+    // Documents live directly under the notebook, so dragging may only
+    // reorder sibling documents. Never turn a drop on an item into a nested
+    // child document.
+    if (event->source() != this || !owner || !item ||
+        item->parent() != owner || (target && target->parent() != owner)) {
+      event->ignore();
       return;
-    auto *parent = target ? target : tree->itemFromIndex(rootIndex());
-    if (!parent)
-      return;
-    int row = parent->childCount();
-    if (target && target->parent() && dropIndicatorPosition() != OnItem) {
-      parent = target->parent();
-      row =
-          parent->indexOfChild(target) + (dropIndicatorPosition() == BelowItem);
     }
-    for (auto *p = parent; p; p = p->parent())
-      if (p == item)
+    int row = owner->childCount();
+    if (target) {
+      if (dropIndicatorPosition() == OnItem) {
+        event->ignore();
         return;
-    auto *old = item->parent();
-    int from = old->indexOfChild(item);
-    if (old == parent && from < row)
+      }
+      row = owner->indexOfChild(target) +
+            (dropIndicatorPosition() == BelowItem ? 1 : 0);
+    }
+    int from = owner->indexOfChild(item);
+    if (from < 0) {
+      event->ignore();
+      return;
+    }
+    if (from < row)
       --row;
+    row = qBound(0, row, owner->childCount() - 1);
+    if (row == from) {
+      event->setDropAction(Qt::IgnoreAction);
+      event->accept();
+      return;
+    }
     bool expanded = isExpanded(currentIndex());
     {
       QSignalBlocker block(selectionModel());
-      old->takeChild(from);
-      parent->insertChild(row, item);
-      if (parent->parent())
-        expand(tree->indexFromItem(parent));
+      owner->takeChild(from);
+      owner->insertChild(row, item);
       setExpanded(tree->indexFromItem(item), expanded);
       selectItem(item);
     }

@@ -2,6 +2,9 @@
 #include "diary_window.h"
 #include "external_preview.h"
 #include "linked_document.h"
+#include <QDir>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QtTest>
 #include <functional>
 
@@ -21,6 +24,74 @@ void answerMessageBoxLater(QMessageBox::StandardButton button) {
     QTimer::singleShot(20, poll);
   };
   QTimer::singleShot(20, poll);
+}
+
+void answerMessageBoxTextLater(const QString &text) {
+  static std::function<void()> poll;
+  poll = [text] {
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+      auto *box = qobject_cast<QMessageBox *>(widget);
+      if (!box || !box->isVisible())
+        continue;
+      for (QAbstractButton *button : box->buttons()) {
+        if (button->text() == text) {
+          button->click();
+          return;
+        }
+      }
+    }
+    QTimer::singleShot(20, poll);
+  };
+  QTimer::singleShot(20, poll);
+}
+
+struct DiaryWidgets {
+  Tree *tree = nullptr;
+  Branch *branch = nullptr;
+  Editor *editor = nullptr;
+};
+
+DiaryWidgets findDiaryWidgets(Diary &diary) {
+  DiaryWidgets widgets;
+  for (QTreeView *view : diary.findChildren<QTreeView *>()) {
+    if (auto *asTree = dynamic_cast<Tree *>(view))
+      widgets.tree = asTree;
+    else if (auto *asBranch = dynamic_cast<Branch *>(view))
+      widgets.branch = asBranch;
+  }
+  for (QWidget *widget : diary.findChildren<QWidget *>())
+    if (auto *asEditor = dynamic_cast<Editor *>(widget))
+      widgets.editor = asEditor;
+  return widgets;
+}
+
+QAction *branchDeleteAction(Branch *branch) {
+  if (!branch)
+    return nullptr;
+  for (QAction *action : branch->actions())
+    if (action->shortcut() == QKeySequence::Delete)
+      return action;
+  return nullptr;
+}
+
+bool writeDiaryDocument(const QString &dataDir, const QString &file,
+                        const QString &title, const QString &body,
+                        const QString &link = {}) {
+  QJsonObject payload{{"title", title}, {"body", body}, {"rich", QString()}};
+  if (!link.isEmpty())
+    payload.insert("link", link);
+  return writeJson(QDir(dataDir).filePath(file), payload);
+}
+
+QJsonObject diaryDocumentRef(const QString &title, const QString &file,
+                             const QJsonArray &children = QJsonArray()) {
+  return QJsonObject{{"title", title}, {"file", file}, {"children", children}};
+}
+
+bool writeDiaryIndex(const QString &dataDir, const QJsonArray &notebooks) {
+  DiaryStore store(dataDir);
+  return writeJson(store.indexPath(),
+                   QJsonObject{{"format", 3}, {"about", notebooks}});
 }
 } // namespace
 
@@ -873,6 +944,342 @@ private slots:
     }
   }
 
+  void diaryFlattensLegacyNestedDocumentsOnLoad() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString external = QDir(docsDir).filePath("report.md");
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# linked\n");
+    }
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/a.json", QStringLiteral("内部A"),
+                               QStringLiteral("A")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/b.json", QStringLiteral("内部B"),
+                               QStringLiteral("B")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l.json", QStringLiteral("挂载L"),
+                               QString(), link));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/c.json", QStringLiteral("内部C"),
+                               QStringLiteral("C")));
+
+    const QJsonObject nestedB =
+        diaryDocumentRef(QStringLiteral("内部B"), QStringLiteral("entries/b.json"));
+    const QJsonObject nestedC =
+        diaryDocumentRef(QStringLiteral("内部C"), QStringLiteral("entries/c.json"));
+    QJsonArray children;
+    children.append(diaryDocumentRef(QStringLiteral("内部A"),
+                                     QStringLiteral("entries/a.json"),
+                                     QJsonArray{nestedB}));
+    children.append(diaryDocumentRef(QStringLiteral("挂载L"),
+                                     QStringLiteral("entries/l.json"),
+                                     QJsonArray{nestedC}));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(QStringLiteral("实验报告"),
+                                    QStringLiteral("entries/notebook.json"),
+                                    children)}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    QCOMPARE(widgets.tree->topLevelItemCount(), 1);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QCOMPARE(notebook->childCount(), 4);
+    const QStringList expectedTitles{
+        QStringLiteral("内部A"), QStringLiteral("内部B"),
+        QStringLiteral("挂载L"), QStringLiteral("内部C")};
+    for (int i = 0; i < expectedTitles.size(); ++i) {
+      QCOMPARE(notebook->child(i)->text(0), expectedTitles.at(i));
+      QCOMPARE(notebook->child(i)->childCount(), 0);
+    }
+    Item *linked = notebook->child(2);
+    QCOMPARE(linked->data(0, EntryLink).toString(), link);
+
+    // The former parent is now an ordinary document: removing it keeps its
+    // previously nested document and never touches the external file.
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QAction *del = branchDeleteAction(widgets.branch);
+    QVERIFY(del);
+    QCOMPARE(del->text(), QStringLiteral("解除挂载"));
+    answerMessageBoxLater(QMessageBox::Yes);
+    del->trigger();
+    QApplication::processEvents();
+    QCOMPARE(notebook->childCount(), 3);
+    QCOMPARE(notebook->child(0)->text(0), QStringLiteral("内部A"));
+    QCOMPARE(notebook->child(1)->text(0), QStringLiteral("内部B"));
+    QCOMPARE(notebook->child(2)->text(0), QStringLiteral("内部C"));
+    QVERIFY(QFile::exists(external));
+    QVERIFY(!widgets.editor->isExternalMode());
+
+    diary.close();
+    QApplication::processEvents();
+    DiaryStore store(dataDir);
+    QFile index(store.indexPath());
+    QVERIFY(index.open(QIODevice::ReadOnly));
+    const QJsonObject saved = QJsonDocument::fromJson(index.readAll()).object();
+    const QJsonArray about = saved["about"].toArray();
+    QCOMPARE(about.size(), 1);
+    const QJsonArray savedChildren =
+        about.at(0).toObject()["children"].toArray();
+    QCOMPARE(savedChildren.size(), 3);
+    const QStringList savedTitles{QStringLiteral("内部A"),
+                                  QStringLiteral("内部B"),
+                                  QStringLiteral("内部C")};
+    for (int i = 0; i < savedTitles.size(); ++i) {
+      const QJsonObject child = savedChildren.at(i).toObject();
+      QCOMPARE(child["title"].toString(), savedTitles.at(i));
+      QVERIFY(child["children"].toArray().isEmpty());
+    }
+    QVERIFY(QFile::exists(external));
+  }
+
+  void diaryDocumentsStayDirectlyUnderNotebooks() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    QVERIFY(widgets.tree->topLevelItemCount() >= 1);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QVERIFY(notebook->childCount() == 0);
+
+    for (QAction *action : diary.findChildren<QAction *>())
+      QVERIFY2(action->text() != QStringLiteral("新建子词条"),
+               "nested-document action must not exist");
+    for (QAction *action : widgets.branch->actions()) {
+      QVERIFY(!action->text().startsWith(QStringLiteral("挂载")));
+      QVERIFY(action->text() != QStringLiteral("新建子词条"));
+    }
+
+    QAction *newDocument = nullptr;
+    for (QAction *action : diary.findChildren<QAction *>())
+      if (action->shortcut() == QKeySequence("Ctrl+Alt+N"))
+        newDocument = action;
+    QVERIFY(newDocument);
+    newDocument->trigger();
+    QApplication::processEvents();
+    QCOMPARE(notebook->childCount(), 1);
+    QCOMPARE(notebook->child(0)->childCount(), 0);
+    newDocument->trigger();
+    QApplication::processEvents();
+    QCOMPARE(notebook->childCount(), 2);
+    QCOMPARE(notebook->child(1)->childCount(), 0);
+    for (int i = 0; i < notebook->childCount(); ++i)
+      QVERIFY(widgets.tree->topLevelItemCount() == 1);
+
+    diary.close();
+    QApplication::processEvents();
+  }
+
+  void diaryUnmountingDirtyActiveDocumentSelectsNext() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString external1 = QDir(docsDir).filePath("report1.md");
+    const QString external3 = QDir(docsDir).filePath("report3.md");
+    {
+      QFile file(external1);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report1\n");
+    }
+    {
+      QFile file(external3);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report3\n");
+    }
+    QString error;
+    const QString link1 = normalizedExternalMarkdownPath(external1, &error);
+    QVERIFY2(!link1.isEmpty(), qPrintable(error));
+    const QString link3 = normalizedExternalMarkdownPath(external3, &error);
+    QVERIFY2(!link3.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link1));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/i2.json", QStringLiteral("内部I2"),
+                               QStringLiteral("内部I2正文")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l3.json", QStringLiteral("L3"),
+                               QString(), link3));
+    QJsonArray children;
+    children.append(diaryDocumentRef(QStringLiteral("L1"),
+                                     QStringLiteral("entries/l1.json")));
+    children.append(diaryDocumentRef(QStringLiteral("内部I2"),
+                                     QStringLiteral("entries/i2.json")));
+    children.append(diaryDocumentRef(QStringLiteral("L3"),
+                                     QStringLiteral("entries/l3.json")));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(QStringLiteral("实验报告"),
+                                    QStringLiteral("entries/notebook.json"),
+                                    children)}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QCOMPARE(notebook->childCount(), 3);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("\n未保存修改\n"));
+    QVERIFY(widgets.editor->flushPendingEdits());
+    QApplication::processEvents();
+
+    QAction *del = branchDeleteAction(widgets.branch);
+    QVERIFY(del);
+    answerMessageBoxTextLater(QStringLiteral("不保存"));
+    answerMessageBoxLater(QMessageBox::Yes);
+    del->trigger();
+    QApplication::processEvents();
+
+    QCOMPARE(notebook->childCount(), 2);
+    QCOMPARE(notebook->child(0)->text(0), QStringLiteral("内部I2"));
+    QCOMPARE(notebook->child(1)->text(0), QStringLiteral("L3"));
+    QCOMPARE(widgets.branch->current(), notebook->child(0));
+    QVERIFY(!widgets.editor->isExternalMode());
+    QCOMPARE(widgets.editor->activeDocument()->toPlainText(),
+             QStringLiteral("内部I2正文"));
+    {
+      QFile file(external1);
+      QVERIFY(file.open(QIODevice::ReadOnly));
+      QCOMPARE(file.readAll(), QByteArray("# report1\n"));
+    }
+    diary.close();
+    QApplication::processEvents();
+    QVERIFY(QFile::exists(external1));
+    QVERIFY(QFile::exists(external3));
+  }
+
+  void diaryDeletingSelectedDocumentsPromptsForDirtyActive() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString external1 = QDir(docsDir).filePath("report1.md");
+    const QString external3 = QDir(docsDir).filePath("report3.md");
+    {
+      QFile file(external1);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report1\n");
+    }
+    {
+      QFile file(external3);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report3\n");
+    }
+    QString error;
+    const QString link1 = normalizedExternalMarkdownPath(external1, &error);
+    QVERIFY2(!link1.isEmpty(), qPrintable(error));
+    const QString link3 = normalizedExternalMarkdownPath(external3, &error);
+    QVERIFY2(!link3.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link1));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/i2.json", QStringLiteral("内部I2"),
+                               QStringLiteral("内部I2正文")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l3.json", QStringLiteral("L3"),
+                               QString(), link3));
+    QJsonArray children;
+    children.append(diaryDocumentRef(QStringLiteral("L1"),
+                                     QStringLiteral("entries/l1.json")));
+    children.append(diaryDocumentRef(QStringLiteral("内部I2"),
+                                     QStringLiteral("entries/i2.json")));
+    children.append(diaryDocumentRef(QStringLiteral("L3"),
+                                     QStringLiteral("entries/l3.json")));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(QStringLiteral("实验报告"),
+                                    QStringLiteral("entries/notebook.json"),
+                                    children)}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("\n未保存修改\n"));
+    QVERIFY(widgets.editor->flushPendingEdits());
+    widgets.branch->selectAll();
+    QApplication::processEvents();
+    QVERIFY(widgets.branch->selectionModel()->isSelected(
+        widgets.tree->indexFromItem(notebook->child(2))));
+
+    QAction *del = branchDeleteAction(widgets.branch);
+    QVERIFY(del);
+    answerMessageBoxTextLater(QStringLiteral("不保存"));
+    answerMessageBoxLater(QMessageBox::Yes);
+    del->trigger();
+    QApplication::processEvents();
+
+    QCOMPARE(notebook->childCount(), 0);
+    QVERIFY(QFile::exists(external1));
+    QVERIFY(QFile::exists(external3));
+    QVERIFY(!widgets.editor->isExternalMode());
+    QCOMPARE(widgets.editor->activeDocument()->toPlainText(),
+             QStringLiteral("封面"));
+    diary.close();
+    QApplication::processEvents();
+    {
+      QFile file(external1);
+      QVERIFY(file.open(QIODevice::ReadOnly));
+      QCOMPARE(file.readAll(), QByteArray("# report1\n"));
+    }
+    QVERIFY(QFile::exists(external1));
+    QVERIFY(QFile::exists(external3));
+  }
+
   void editorExternalPreviewResolvesImagesAndNormalizesStyles() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -1174,7 +1581,7 @@ private slots:
     const Snapshot narrow = snapshot(&narrowDoc, narrowTable, 300);
     QVERIFY2(narrow.ok, qPrintable(narrow.error));
     QVERIFY(narrow.available < wrapped.available);
-    double ratio = 0.0;
+    double narrowRatio = 0.0;
     bool uniform = true;
     bool anyShrunk = false;
     for (int i = 0; i < qMin(narrow.formulaWidths.size(),
@@ -1185,9 +1592,9 @@ private slots:
         anyShrunk = true;
         const double currentRatio =
             narrow.formulaWidths.at(i) / initial.formulaWidths.at(i);
-        if (ratio <= 0.0)
-          ratio = currentRatio;
-        else if (qAbs(currentRatio - ratio) > 0.001)
+        if (narrowRatio <= 0.0)
+          narrowRatio = currentRatio;
+        else if (qAbs(currentRatio - narrowRatio) > 0.001)
           uniform = false;
       }
     }
