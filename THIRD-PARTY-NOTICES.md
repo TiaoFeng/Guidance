@@ -1467,10 +1467,10 @@ SOFTWARE.
 ```
 
 ## MathJax
-- Component: MathJax TeX-to-SVG renderer bundled as `third_party/mathjax/mathjax_bundle.js` (adapted by upstream Guidance for QJSEngine and used for read-only external Markdown formula preview)
+- Component: MathJax 3.2.2 TeX-to-SVG renderer bundled as `third_party/mathjax/mathjax_bundle.js` (adapted by upstream Guidance for QJSEngine and used for read-only external Markdown formula preview; local bridge changes are listed in [third_party/mathjax/PATCHES.md](third_party/mathjax/PATCHES.md))
 - License: Apache License 2.0
 - Copyright: Copyright (c) 2021 The MathJax Consortium
-- Source: https://github.com/mathjax/MathJax-src (MathJax version 3, bundled by upstream Guidance)
+- Source: https://github.com/mathjax/MathJax-src (MathJax 3.2.2, adapted for QJSEngine)
 - Local license file: [third_party/mathjax/LICENSE](third_party/mathjax/LICENSE)
 
 ```

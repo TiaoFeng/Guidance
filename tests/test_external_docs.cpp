@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include "diary_window.h"
 #include "external_preview.h"
+#include "formula_renderer.h"
 #include "linked_document.h"
 #include <QDir>
 #include <QFileDialog>
@@ -1945,6 +1946,62 @@ private slots:
     QVERIFY(hugeStats.renderedFormulaCount < hugeStats.formulaCount);
     QVERIFY(hugeDoc.toPlainText().contains(
         QStringLiteral("\\rule{10em}{100000em}")));
+  }
+
+  void externalPreviewIsolatesFormulaState() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    // Both formulas run in one batch on the same worker engine. A macro
+    // definition whose expansion cannot be rasterized must not make the
+    // second formula fail (with the shared-state leak it would expand to the
+    // oversized rule and be dropped; isolated, \lea is simply undefined).
+    const QString markdown = QStringLiteral(
+        "定义 $\\def\\lea{\\rule{100em}{100000em}}x$ 与使用 $\\lea$\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    QCOMPARE(stats.formulaCount, 2);
+    QCOMPARE(stats.renderedFormulaCount, 2);
+    int formulaImages = 0;
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (cf.isImageFormat() &&
+            cf.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-")))
+          ++formulaImages;
+      }
+    }
+    QCOMPARE(formulaImages, 2);
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("$\\lea$")));
+
+    // Direct renderer calls exercise the same worker engine without the
+    // preview batch glue: after defining a macro in one formula, using it in
+    // the next formula must render as an undefined macro (MathJax's
+    // noundefined package paints it red), not as the definition body.
+    const QString defined = FormulaRenderer::renderSvg(
+        QStringLiteral("\\def\\leak{X}\\leak"), false);
+    QVERIFY(!defined.isEmpty());
+    QVERIFY(!defined.contains(QLatin1String("fill=\"red\"")));
+    const QString undefinedUse =
+        FormulaRenderer::renderSvg(QStringLiteral("\\leak"), false);
+    QVERIFY(!undefinedUse.isEmpty());
+    QVERIFY(undefinedUse.contains(QLatin1String("fill=\"red\"")));
+
+    const QString definedNew = FormulaRenderer::renderSvg(
+        QStringLiteral("\\newcommand{\\leakb}{Y}\\leakb"), false);
+    QVERIFY(!definedNew.isEmpty());
+    QVERIFY(!definedNew.contains(QLatin1String("fill=\"red\"")));
+    const QString undefinedNewUse =
+        FormulaRenderer::renderSvg(QStringLiteral("\\leakb"), false);
+    QVERIFY(!undefinedNewUse.isEmpty());
+    QVERIFY(undefinedNewUse.contains(QLatin1String("fill=\"red\"")));
   }
 
   void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {

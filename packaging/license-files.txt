@@ -5,6 +5,7 @@ LICENSE
 NOTICE
 THIRD-PARTY-NOTICES.md
 third_party/mathjax/LICENSE
+third_party/mathjax/PATCHES.md
 third_party/qmarkdowntextedit/LICENSE
 third_party/qmarkdowntextedit/PATCHES.md
 resources/icons/breeze/COPYING-ICONS

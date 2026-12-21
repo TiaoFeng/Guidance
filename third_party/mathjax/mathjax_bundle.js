@@ -1,8 +1,9 @@
 /*
- * MathJax TeX-to-SVG bundle (MathJax v3, https://www.mathjax.org/)
+ * MathJax TeX-to-SVG bundle (MathJax 3.2.2, https://www.mathjax.org/)
  * Copyright (c) 2021 The MathJax Consortium
  * Licensed under the Apache License, Version 2.0 (see LICENSE in this directory).
  * Adapted for Guidance's QJSEngine formula bridge (__guidanceRenderFormula).
+ * Local modifications are documented in PATCHES.md.
  */
 (function(){
 var __mods = {
@@ -39707,11 +39708,16 @@ var RegisterHTMLHandler = __require('handlers/html.js').RegisterHTMLHandler;
 var AllPackages = __require('input/tex/AllPackages.js').AllPackages;
 var adaptor = liteAdaptor();
 RegisterHTMLHandler(adaptor);
-var tex = new TeX({packages: AllPackages});
 var svg = new SVG({fontCache: 'none'});
-var html = mathjax.document('', {InputJax: tex, OutputJax: svg});
 (typeof globalThis !== "undefined" ? globalThis : this).__guidanceRenderFormula = function(source, display) {
   try {
+    // Fresh input jax and document per conversion: \def, \newcommand,
+    // \newenvironment, \newdelimiter, equation tags and any other TeX state
+    // must never leak into another formula or document sharing this engine.
+    // The SVG output jax resets its per-typeset state and keeps fontCache
+    // 'none', so it is safe to reuse.
+    var tex = new TeX({packages: AllPackages});
+    var html = mathjax.document('', {InputJax: tex, OutputJax: svg});
     var node = html.convert(String(source), {display: !!display});
     return adaptor.innerHTML(node);
   } catch (e) {
