@@ -683,14 +683,6 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     const QTextBlock block = doc->findBlock(pos);
     if (!block.isValid())
       continue;
-    QTextCursor location(doc);
-    location.setPosition(pos);
-    QTextTable *containingTable = location.currentTable();
-    // Only top-level tables are fitted by the preview layout pass; nested
-    // tables keep the generic image behaviour instead of holding an
-    // unmanaged formula base.
-    const bool inTable = containingTable &&
-                         containingTable->parentFrame() == doc->rootFrame();
     QFont formulaFont = baseFont;
     const int headingLevel = block.blockFormat().headingLevel();
     if (headingLevel > 0 && baseFont.pointSizeF() > 0) {
@@ -760,10 +752,10 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     format.setName(name);
     format.setWidth(width);
     format.setHeight(height);
-    if (inTable) {
-      format.setProperty(PreviewMeta::FormulaBaseWidth, width);
-      format.setProperty(PreviewMeta::FormulaBaseHeight, height);
-    }
+    // Every rendered formula keeps its unzoomed size as the immutable base so
+    // document zoom scales body formulas as well as table formulas.
+    format.setProperty(PreviewMeta::FormulaBaseWidth, width);
+    format.setProperty(PreviewMeta::FormulaBaseHeight, height);
     if (!occurrence.standalone) {
       format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
       format.setProperty(PreviewMeta::FormulaImage, true);
@@ -892,6 +884,11 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
       }
       imageFormat.setWidth(w);
       imageFormat.setHeight(h);
+      // Record the unzoomed display size so Editor::applyDocumentZoom can
+      // scale relative preview images without an assets/-only lookup.
+      imageFormat.setProperty(ZoomMeta::ImageWidth, w);
+      imageFormat.setProperty(ZoomMeta::ImageHeight, h);
+      imageFormat.clearProperty(ZoomMeta::NaturalImage);
       fix.format = imageFormat;
       fixes.append(fix);
     }

@@ -2286,6 +2286,109 @@ private slots:
              QDir::cleanPath(QFileInfo(dataDir).canonicalFilePath()));
   }
 
+  void editorExternalPreviewZoomScalesBodyFormulasAndImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    QImage image(100, 50, QImage::Format_ARGB32);
+    image.fill(Qt::blue);
+    QVERIFY(image.save(QDir(root).filePath("images/pic.png"), "PNG"));
+
+    const QString markdown = QStringLiteral(
+        "# 标题\n\n正文 $x^2$ 结束\n\n"
+        "![图](images/pic.png)\n\n"
+        "![图2|40x20](images/pic.png)\n");
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 1, 5000);
+
+    struct Sizes {
+      double formulaW = 0, formulaH = 0;
+      double naturalW = 0, naturalH = 0;
+      double explicitW = 0, explicitH = 0;
+    };
+    auto sizes = [doc] {
+      Sizes result;
+      for (QTextBlock block = doc->begin(); block.isValid();
+           block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat cf = it.fragment().charFormat();
+          if (!cf.isImageFormat())
+            continue;
+          const QTextImageFormat img = cf.toImageFormat();
+          const QString name = img.name();
+          if (name.startsWith(QLatin1String("guidance-formula-"))) {
+            result.formulaW = img.width();
+            result.formulaH = img.height();
+          } else if (name == QLatin1String("images/pic.png")) {
+            if (img.stringProperty(QTextFormat::ImageAltText) ==
+                QStringLiteral("图2")) {
+              result.explicitW = img.width();
+              result.explicitH = img.height();
+            } else {
+              result.naturalW = img.width();
+              result.naturalH = img.height();
+            }
+          }
+        }
+      }
+      return result;
+    };
+    const Sizes initial = sizes();
+    QVERIFY(initial.formulaW > 0 && initial.formulaH > 0);
+    QCOMPARE(initial.naturalW, 100.0);
+    QCOMPARE(initial.naturalH, 50.0);
+    QCOMPARE(initial.explicitW, 40.0);
+    QCOMPARE(initial.explicitH, 20.0);
+
+    QAction *grow = nullptr;
+    QAction *resetZoom = nullptr;
+    for (QAction *action : editor.findChildren<QAction *>()) {
+      if (action->text() == QStringLiteral("放大"))
+        grow = action;
+      else if (action->text() == QStringLiteral("恢复默认大小"))
+        resetZoom = action;
+    }
+    QVERIFY(grow && resetZoom);
+    grow->trigger();
+    QApplication::processEvents();
+    const double factor = ZoomMeta::factor(doc);
+    QVERIFY(factor > 1.0);
+    const Sizes zoomed = sizes();
+    auto approxEqual = [](double actual, double expected) {
+      return qAbs(actual - expected) <= qMax(0.05, expected * 0.01);
+    };
+    QVERIFY(approxEqual(zoomed.formulaW, initial.formulaW * factor));
+    QVERIFY(approxEqual(zoomed.formulaH, initial.formulaH * factor));
+    QVERIFY(approxEqual(zoomed.naturalW, initial.naturalW * factor));
+    QVERIFY(approxEqual(zoomed.naturalH, initial.naturalH * factor));
+    QVERIFY(approxEqual(zoomed.explicitW, initial.explicitW * factor));
+    QVERIFY(approxEqual(zoomed.explicitH, initial.explicitH * factor));
+
+    resetZoom->trigger();
+    QApplication::processEvents();
+    const Sizes restored = sizes();
+    QVERIFY(approxEqual(restored.formulaW, initial.formulaW));
+    QVERIFY(approxEqual(restored.formulaH, initial.formulaH));
+    QVERIFY(approxEqual(restored.naturalW, initial.naturalW));
+    QVERIFY(approxEqual(restored.naturalH, initial.naturalH));
+    QVERIFY(approxEqual(restored.explicitW, initial.explicitW));
+    QVERIFY(approxEqual(restored.explicitH, initial.explicitH));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
   void editorExternalPreviewRendersDeferredAndCancels() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
