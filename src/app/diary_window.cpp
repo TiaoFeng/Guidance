@@ -86,17 +86,6 @@ bool normalizeNotebookStructure(EntryRecord *root) {
   }
   return changed;
 }
-
-void applyLinkAppearance(Item *item, const QString &link) {
-  item->setData(0, EntryLink, link);
-  if (link.isEmpty()) {
-    item->setIcon(0, QIcon());
-    item->setToolTip(0, QString());
-  } else {
-    item->setIcon(0, QIcon(QStringLiteral(":/icons/oxygen/document-open.png")));
-    item->setToolTip(0, link);
-  }
-}
 } // namespace
 
 void Diary::changed() {
@@ -279,6 +268,10 @@ void Diary::loadLinkedItem(Item *item) {
     QString error;
     ExternalState state;
     if (!readLinkedDocument(path, &doc, &error)) {
+      {
+        QSignalBlocker block(tree);
+        setItemLink(item, path, true);
+      }
       state.valid = false;
       externalStates.insert(item, state);
       text->setEnabled(false);
@@ -286,6 +279,10 @@ void Diary::loadLinkedItem(Item *item) {
       QMessageBox::warning(this, QStringLiteral("无法打开外部文档"), error);
       updateWindowTitle();
       return;
+    }
+    {
+      QSignalBlocker block(tree);
+      setItemLink(item, path);
     }
     state.valid = true;
     state.doc = doc;
@@ -390,7 +387,7 @@ void Diary::removeTopLevelNotebook(Item *item) {
     const QString title =
         item->text(0).isEmpty() ? QStringLiteral("未命名活页本") : item->text(0);
     const QString question =
-        QStringLiteral("删除活页本「%1」？\n其中 %2 个内部词条将被删除，%3 个"
+        QStringLiteral("删除活页本「%1」？\n其中 %2 个内部文档将被删除，%3 个"
                        "外部挂载将解除挂载。\n外部文件不会被删除。")
             .arg(title)
             .arg(internalCount)
@@ -439,10 +436,10 @@ void Diary::removeDocument(Item *item) {
     const QString title =
         item->text(0).isEmpty() ? QStringLiteral("未命名") : item->text(0);
     const QString heading =
-        linked ? QStringLiteral("解除挂载") : QStringLiteral("删除词条");
+        linked ? QStringLiteral("解除挂载") : QStringLiteral("删除文档");
     const QString question =
         linked ? QStringLiteral("解除挂载「%1」？\n外部文件不会被删除。").arg(title)
-               : QStringLiteral("删除当前词条？");
+               : QStringLiteral("删除当前文档？");
     if (QMessageBox::question(this, heading, question,
                               QMessageBox::Yes | QMessageBox::No,
                               QMessageBox::No) != QMessageBox::Yes)
@@ -693,7 +690,7 @@ void Diary::mountExternalPaths(Item *notebook,
       for (int n = 2; siblingTitles.contains(title); ++n)
         title = base + QStringLiteral(" (%1)").arg(n);
       auto *item = new Entry(notebook, title);
-      applyLinkAppearance(item, link);
+      setItemLink(item, link);
       mounted.append(item);
     }
     if (!mounted.isEmpty()) {
@@ -811,7 +808,7 @@ void Diary::relocateExternal(Item *item) {
       QMessageBox::warning(this, QStringLiteral("无法挂载"), error);
       return;
     }
-    applyLinkAppearance(item, link);
+    setItemLink(item, link);
     externalStates.remove(item);
     changed();
     if (active == item)
@@ -834,6 +831,8 @@ void Diary::reloadExternal(Item *item) {
       loadLinkedItem(item);
     } else {
       externalStates.remove(item);
+      QSignalBlocker block(tree);
+      setItemLink(item, item->data(0, EntryLink).toString());
     }
     updateWindowTitle();
   }
@@ -1127,7 +1126,7 @@ Diary::Diary(const QString &dir)
                            view->edit(view->currentIndex());
                          });
       auto *del =
-          view->addAction("删除词条", QKeySequence::Delete, this, [this, view] {
+          view->addAction("删除文档", QKeySequence::Delete, this, [this, view] {
             if (view == branch)
               removeSelectedEntries();
             else
@@ -1152,12 +1151,12 @@ Diary::Diary(const QString &dir)
               break;
             }
           del->setText(allLinked ? QStringLiteral("解除挂载")
-                                 : QStringLiteral("删除词条"));
+                                 : QStringLiteral("删除文档"));
         } else {
           Item *current = tree->itemFromIndex(view->currentIndex());
           del->setText(current && !current->parent()
                            ? QStringLiteral("删除活页本")
-                           : QStringLiteral("删除词条"));
+                           : QStringLiteral("删除文档"));
         }
       };
       connect(view->selectionModel(), &QItemSelectionModel::currentChanged,
@@ -1300,7 +1299,7 @@ bool Diary::start() {
             box.setInformativeText(
                 QStringLiteral(
                     "原文件不会被删除。可以恢复最近备份，或仅根据 entries/ "
-                    "中的词条文件重建索引（会丢失嵌套层级）。%1")
+                    "中的文档文件重建索引（会丢失嵌套层级）。%1")
                     .arg(loadFailure.isEmpty()
                              ? QString()
                              : QStringLiteral("\n具体原因：") + loadFailure));
@@ -1314,7 +1313,7 @@ bool Diary::start() {
                   QMessageBox::AcceptRole);
             }
             auto *rebuildButton =
-                box.addButton("从词条文件重建", QMessageBox::AcceptRole);
+                box.addButton("从文档文件重建", QMessageBox::AcceptRole);
             box.addButton("取消", QMessageBox::RejectRole);
             box.exec();
             if (box.clickedButton() == restoreButton && restoreButton) {
@@ -1340,8 +1339,8 @@ bool Diary::start() {
                 loadFailure = backupFailure;
                 QMessageBox::warning(
                     this, "恢复备份失败",
-                    QStringLiteral("备份无法恢复：\n%1\n%2被引用的词条文件可能"
-                                   "已不存在。可尝试更早的备份，或从词条文件"
+                    QStringLiteral("备份无法恢复：\n%1\n%2被引用的文档文件可能"
+                                   "已不存在。可尝试更早的备份，或从文档文件"
                                    "重建。")
                         .arg(backup,
                              backupFailure.isEmpty()
@@ -1357,9 +1356,9 @@ bool Diary::start() {
                   QMessageBox::information(
                       this, "恢复备份",
                       QStringLiteral("已从备份恢复索引。\n备份之后新建的 %1 "
-                                     "个词条文件未被该备份索引引用，它们不会"
+                                     "个文档文件未被该备份索引引用，它们不会"
                                      "被删除；如需恢复它们，可在下次启动时"
-                                     "选择“从词条文件重建”。")
+                                     "选择“从文档文件重建”。")
                           .arg(untracked));
               }
             } else if (box.clickedButton() == rebuildButton) {
@@ -1382,14 +1381,14 @@ bool Diary::start() {
                     this, "重建失败",
                     skipped > 0
                         ? QStringLiteral(
-                              "entries/ 中没有可用的词条文件（跳过了 %1 "
+                              "entries/ 中没有可用的文档文件（跳过了 %1 "
                               "个无法读取或格式非法的文件）。")
                               .arg(skipped)
-                        : QStringLiteral("entries/ 中没有可用的词条文件。"));
+                        : QStringLiteral("entries/ 中没有可用的文档文件。"));
               else if (skipped > 0)
                 QMessageBox::warning(
                     this, "重建部分完成",
-                    QStringLiteral("已恢复 %1 个词条，但跳过了 %2 "
+                    QStringLiteral("已恢复 %1 个文档，但跳过了 %2 "
                                    "个无法读取或格式非法的文件；跳过的文件仍"
                                    "保留在 entries/ 中。")
                         .arg(rebuiltRoot.children.size())

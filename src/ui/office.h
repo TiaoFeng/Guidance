@@ -92,7 +92,12 @@ class Office : public QWidget {
         *formatMenu = nullptr, *toolsMenu = nullptr, *tableMenu = nullptr;
   QAction *findAction = nullptr, *replaceAction = nullptr,
           *undoLimitAction = nullptr;
+  QAction *saveAction = nullptr, *copyAction = nullptr;
+  QAction *copyRichAction = nullptr, *copyPlainAction = nullptr;
   QAction *fontColorAction = nullptr, *highlightAction = nullptr;
+  FormatPainterButton *standardPainter = nullptr;
+  FormatPainterButton *formatPainter = nullptr;
+  std::function<void()> resetPainter;
   // Enabled states captured on entering source mode, restored on
   // leaving it (undo/redo availability is signal-driven and must
   // not be reset to enabled unconditionally).
@@ -154,8 +159,11 @@ public:
   // and the search bar stay visible in both modes. Editor calls
   // this from its mode switch, which also covers programmatic
   // switches that never fire the mode button's toggled signal.
-  // readOnlyPreview keeps Find available but disables Replace/Replace All.
-  void updateSourceModeActions(bool on, bool readOnlyPreview = false);
+  // readOnlyPreview keeps Find and Copy available but disables
+  // Replace/Replace All. externalSource keeps File -> Save available
+  // for mounted documents edited in source mode.
+  void updateSourceModeActions(bool on, bool readOnlyPreview = false,
+                               bool externalSource = false);
   void sync();
 
 public:

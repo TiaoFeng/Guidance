@@ -51,6 +51,10 @@ bool persistLastSelectedEntryFile(bool diarySaved,
                                          const QString &dataDirectoryPath);
 Item *topLevelEntryAncestor(Item *item);
 
+// Update an item's external-document link metadata and appearance. Missing,
+// symlinked or forceOffline targets keep the stored link but are shown with a
+// greyed icon, grey text and an offline tooltip while the entry stays loaded.
+void setItemLink(Item *item, const QString &link, bool forceOffline = false);
 // Move second-level entry items to the end of destination (a top-level
 // notebook), preserving their relative order. Only the in-memory tree is
 // changed; no file system operation is performed.

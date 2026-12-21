@@ -1093,12 +1093,29 @@ private slots:
       }
       return nullptr;
     };
+    auto menuByTitle = [office](const QString &title) -> QMenu * {
+      for (QMenu *menu : office->menuWidget()->findChildren<QMenu *>())
+        if (menu->title() == title)
+          return menu;
+      return nullptr;
+    };
+    QMenu *fileMenu = menuByTitle(QStringLiteral("文件(&F)"));
+    QVERIFY(fileMenu);
     QAction *underline = findAction(QStringLiteral("下划线"));
     QAction *codeBlock = findAction(QStringLiteral("代码块"));
     QAction *font = findAction(QStringLiteral("字体和字号"));
     QAction *replace = findAction(QStringLiteral("替换"));
     QAction *find = findAction(QStringLiteral("查找"));
+    QAction *save = findAction(QStringLiteral("保存"));
+    QAction *copy = findAction(QStringLiteral("复制"));
+    QAction *copyRich = findAction(QStringLiteral("复制（保留格式）"));
+    QAction *copyPlain = findAction(QStringLiteral("复制为纯文本"));
+    QAction *heading1 = findAction(QStringLiteral("标题 1"));
+    QAction *doubleSpacing = findAction(QStringLiteral("两倍行距"));
+    QAction *pasteFormat = findAction(QStringLiteral("粘贴格式"));
     QVERIFY(underline && codeBlock && font && replace && find);
+    QVERIFY(save && copy && copyRich && copyPlain && heading1 &&
+            doubleSpacing && pasteFormat);
     QPushButton *replaceButton = nullptr;
     QPushButton *replaceAllButton = nullptr;
     for (QObject *root : {static_cast<QObject *>(&editor),
@@ -1135,6 +1152,12 @@ private slots:
     QVERIFY(replaceButton->isEnabled());
     QVERIFY(replaceAllButton->isEnabled());
     QVERIFY(find->isEnabled());
+    // The File menu exposes Save for externally mounted source documents.
+    QVERIFY(fileMenu->isEnabled());
+    QVERIFY(save->isEnabled());
+    // Menu-only formatting shortcuts stay disabled with the format menu.
+    QVERIFY(!heading1->isEnabled());
+    QVERIFY(!doubleSpacing->isEnabled());
 
     editor.setSourceMode(false);
     QApplication::processEvents();
@@ -1152,6 +1175,18 @@ private slots:
     QVERIFY(!replaceButton->isEnabled());
     QVERIFY(!replaceAllButton->isEnabled());
     QVERIFY(find->isEnabled());
+    QVERIFY(!fileMenu->isEnabled());
+    QVERIFY(!save->isEnabled());
+    // Copy stays available in the read-only preview.
+    QVERIFY(copy->isEnabled());
+    QVERIFY(copyRich->isEnabled());
+    QVERIFY(copyPlain->isEnabled());
+    QVERIFY(!heading1->isEnabled());
+    QVERIFY(!doubleSpacing->isEnabled());
+    QVERIFY(!pasteFormat->isEnabled());
+    for (QToolButton *button : editor.findChildren<QToolButton *>())
+      if (auto *painter = dynamic_cast<FormatPainterButton *>(button))
+        QVERIFY(!painter->isEnabled());
 
     const QString previewText = richDocumentOf(editor)->toPlainText();
     underline->trigger();
@@ -1163,6 +1198,28 @@ private slots:
     office->runFind();
     office->runReplace();
     office->runReplaceAll();
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), previewText);
+
+    // Even if a read-only action is forced enabled, the mutating entry points
+    // and the format painter remain no-ops on the preview page.
+    {
+      QTextCursor selection(richDocumentOf(editor));
+      selection.setPosition(0);
+      selection.setPosition(
+          qMin(3, richDocumentOf(editor)->characterCount() - 1),
+          QTextCursor::KeepAnchor);
+      writingPageOf(editor)->setTextCursor(selection);
+    }
+    heading1->setEnabled(true);
+    heading1->trigger();
+    doubleSpacing->setEnabled(true);
+    doubleSpacing->trigger();
+    pasteFormat->setEnabled(true);
+    pasteFormat->trigger();
+    for (QToolButton *button : editor.findChildren<QToolButton *>())
+      if (auto *painter = dynamic_cast<FormatPainterButton *>(button))
+        painter->singleClick();
     QApplication::processEvents();
     QCOMPARE(richDocumentOf(editor)->toPlainText(), previewText);
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
@@ -1304,6 +1361,78 @@ private slots:
     diary.close();
     QApplication::processEvents();
     QVERIFY(QFile::exists(external));
+  }
+
+  void diaryOfflineLinkedDocumentIsMarkedAndStillLoads() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# report\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+    QVERIFY(QFile::remove(external));
+
+    // A missing external target must not prevent the index from loading, and
+    // the entry is visibly marked offline in the branch list.
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QVERIFY(notebook);
+    QCOMPARE(notebook->childCount(), 1);
+    Item *linked = notebook->child(0);
+    QCOMPARE(linked->data(0, EntryLink).toString(), link);
+    QVERIFY(linked->toolTip(0).contains(QStringLiteral("离线")));
+    QVERIFY(!linked->icon(0).isNull());
+    QVERIFY(linked->data(0, Qt::ForegroundRole).isValid());
+
+    // Restoring the file and selecting the entry clears the offline marker.
+    QVERIFY(writeFileBytes(external, "# 恢复\n"));
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# 恢复\n"));
+    QCOMPARE(linked->toolTip(0), link);
+    QVERIFY(!linked->data(0, Qt::ForegroundRole).isValid());
+
+    // Removing it again and reloading marks the entry offline without
+    // dropping the link or touching the missing file.
+    QVERIFY(QFile::remove(external));
+    answerMessageBoxLater(QMessageBox::Ok);
+    const QPoint pos =
+        widgets.branch->visualRect(widgets.tree->indexFromItem(linked)).center();
+    QVERIFY(triggerContextMenuAction(widgets.branch->viewport(), pos,
+                                     QStringLiteral("重新加载")));
+    QApplication::processEvents();
+    QVERIFY(linked->toolTip(0).contains(QStringLiteral("离线")));
+    QVERIFY(!linked->icon(0).isNull());
+    QCOMPARE(linked->data(0, EntryLink).toString(), link);
+    QCOMPARE(notebook->childCount(), 1);
+    diary.close();
+    QApplication::processEvents();
+    QVERIFY(!QFile::exists(external));
   }
 
   void moveEntriesToNotebookPreservesOrderAndLinks() {

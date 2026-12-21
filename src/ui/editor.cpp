@@ -1101,22 +1101,27 @@ void Editor::finishExternalPreviewFormulas(
 void Editor::syncModeAvailability(bool raw) {
     const bool richEditable = !raw && !externalMode;
     const bool readOnlyPreview = externalMode && !raw;
-    office->updateSourceModeActions(raw || externalMode, readOnlyPreview);
+    const bool externalSource = externalMode && raw;
+    // Capture the toolbar action states before Office disables its shared
+    // menu/standard actions, otherwise this map would record already-disabled
+    // states and the tools would stay disabled after returning to rich mode.
+    if (!richEditable && !modeActionsSuppressed) {
+      savedModeActionEnabled.clear();
+      QList<QToolBar *> bars{tools};
+      if (sourceExtraTools)
+        bars.append(sourceExtraTools);
+      for (QToolBar *bar : bars)
+        for (QAction *action : bar->actions())
+          if (action && !action->isSeparator())
+            savedModeActionEnabled.insert(action, action->isEnabled());
+      modeActionsSuppressed = true;
+    }
+    office->updateSourceModeActions(raw || externalMode, readOnlyPreview,
+                                    externalSource);
     tools->setEnabled(richEditable);
     if (sourceExtraTools)
       sourceExtraTools->setDisabled(!richEditable);
     if (!richEditable) {
-      if (!modeActionsSuppressed) {
-        savedModeActionEnabled.clear();
-        QList<QToolBar *> bars{tools};
-        if (sourceExtraTools)
-          bars.append(sourceExtraTools);
-        for (QToolBar *bar : bars)
-          for (QAction *action : bar->actions())
-            if (action && !action->isSeparator())
-              savedModeActionEnabled.insert(action, action->isEnabled());
-        modeActionsSuppressed = true;
-      }
       for (auto it = savedModeActionEnabled.constBegin();
            it != savedModeActionEnabled.constEnd(); ++it)
         it.key()->setEnabled(false);
@@ -1321,6 +1326,8 @@ QTextCursor Editor::codeRange() {
   }
 
 void Editor::exitCode() {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     if (!Markdown::code(c.block()))
       return;
@@ -1343,6 +1350,8 @@ void Editor::exitCode() {
   }
 
 void Editor::blockStyle(bool code, QString lang) {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     if (code && c.currentTable())
       return;
@@ -1492,6 +1501,8 @@ void Editor::codeActions() {
   }
 
 void Editor::task() {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     if (Markdown::code(c.block()))
       return;
@@ -1540,6 +1551,8 @@ bool Editor::restoreInlineBase(QTextCharFormat &f, double zoomFactor) {
   }
 
 void Editor::setInlineCode(bool enable) {
+    if (page->isReadOnly())
+      return;
     auto original = page->textCursor();
     if (Markdown::code(original.block()))
       return;
@@ -1848,6 +1861,8 @@ void Editor::syncTools() {
   }
 
 void Editor::heading(int level) {
+    if (page->isReadOnly())
+      return;
     auto original = page->textCursor();
     auto c = original;
     const double zoomFactor = ZoomMeta::factor(page->document());
@@ -1916,6 +1931,8 @@ void Editor::heading(int level) {
   }
 
 void Editor::list(QTextListFormat::Style type) {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     c.beginEditBlock();
     if (auto *old = c.currentList(); old && old->format().style() == type) {
@@ -2080,6 +2097,8 @@ void Editor::applyCharStyle(StyleChange change, StyleActive active, bool on) {
   }
 
 void Editor::insertLink() {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     auto url = QInputDialog::getText(this, "插入链接", "网址").trimmed();
     if (url.isEmpty())

@@ -189,17 +189,6 @@ void Entry::setData(int column, int role, const QVariant &value) {
   }
 
 namespace {
-void applyEntryLink(Item *item, const QString &link) {
-  item->setData(0, EntryLink, link);
-  if (link.isEmpty()) {
-    item->setIcon(0, QIcon());
-    item->setToolTip(0, QString());
-    return;
-  }
-  item->setIcon(0, QIcon(QStringLiteral(":/icons/oxygen/document-open.png")));
-  item->setToolTip(0, link);
-}
-
 EntryRecord entryRecordFromItem(const Item *item) {
   EntryRecord record;
   if (!item)
@@ -223,7 +212,7 @@ void appendRecordItems(const EntryRecord &record, Item *parent) {
     item->setData(0, Rich, childRecord.rich);
     item->setData(0, EntryFile, childRecord.file);
     item->setData(0, EntryTitle, childRecord.savedTitle);
-    applyEntryLink(item, childRecord.link);
+    setItemLink(item, childRecord.link);
     appendRecordItems(childRecord, item);
   }
 }
@@ -231,12 +220,45 @@ void appendRecordItems(const EntryRecord &record, Item *parent) {
 void syncRecordToItem(const EntryRecord &record, Item *item) {
   item->setData(0, EntryFile, record.file);
   item->setData(0, EntryTitle, record.savedTitle);
-  applyEntryLink(item, record.link);
+  setItemLink(item, record.link);
   const int count = qMin(record.children.size(), item->childCount());
   for (int i = 0; i < count; ++i)
     syncRecordToItem(record.children.at(i), item->child(i));
 }
 } // namespace
+
+void setItemLink(Item *item, const QString &link, bool forceOffline) {
+  if (!item)
+    return;
+  if (item->data(0, EntryLink).toString() != link)
+    item->setData(0, EntryLink, link);
+  if (link.isEmpty()) {
+    item->setIcon(0, QIcon());
+    item->setToolTip(0, QString());
+    item->setData(0, Qt::ForegroundRole, QVariant());
+    return;
+  }
+  const QFileInfo info(link);
+  const bool online =
+      !forceOffline && info.exists() && info.isFile() && !info.isSymLink();
+  const QIcon icon(QStringLiteral(":/icons/oxygen/document-open.png"));
+  if (online) {
+    item->setIcon(0, icon);
+    item->setToolTip(0, link);
+    item->setData(0, Qt::ForegroundRole, QVariant());
+    return;
+  }
+  QIcon offlineIcon;
+  for (const QSize &size : {QSize(16, 16), QSize(22, 22), QSize(32, 32)}) {
+    const QPixmap pixmap = icon.pixmap(size, QIcon::Disabled);
+    if (!pixmap.isNull())
+      offlineIcon.addPixmap(pixmap);
+  }
+  item->setIcon(0, offlineIcon.isNull() ? icon : offlineIcon);
+  item->setToolTip(0, QStringLiteral("离线（外部文件不可用）：\n%1\n右键可重新定位")
+                          .arg(link));
+  item->setForeground(0, QBrush(QColor(128, 128, 128)));
+}
 
 EntryRecord collectEntryRecords(const Item *rootItem) {
   EntryRecord root;
