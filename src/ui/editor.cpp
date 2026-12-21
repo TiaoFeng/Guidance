@@ -1016,17 +1016,46 @@ void Editor::syncModeAvailability(bool raw) {
     const bool readOnlyPreview = externalMode && !raw;
     office->updateSourceModeActions(raw || externalMode, readOnlyPreview);
     tools->setEnabled(richEditable);
-    if (sourceExtraTools) {
-      // Extra formatting actions must not mutate the read-only preview even
-      // through toolbar buttons or their shortcuts.
+    if (sourceExtraTools)
       sourceExtraTools->setDisabled(!richEditable);
-      for (QAction *action : sourceExtraTools->actions())
-        if (action && !action->isSeparator())
-          action->setEnabled(richEditable);
+    if (!richEditable) {
+      if (!modeActionsSuppressed) {
+        savedModeActionEnabled.clear();
+        QList<QToolBar *> bars{tools};
+        if (sourceExtraTools)
+          bars.append(sourceExtraTools);
+        for (QToolBar *bar : bars)
+          for (QAction *action : bar->actions())
+            if (action && !action->isSeparator())
+              savedModeActionEnabled.insert(action, action->isEnabled());
+        modeActionsSuppressed = true;
+      }
+      for (auto it = savedModeActionEnabled.constBegin();
+           it != savedModeActionEnabled.constEnd(); ++it)
+        it.key()->setEnabled(false);
+    } else if (modeActionsSuppressed) {
+      for (auto it = savedModeActionEnabled.constBegin();
+           it != savedModeActionEnabled.constEnd(); ++it)
+        it.key()->setEnabled(it.value());
+      if (undoAction)
+        undoAction->setEnabled(page->document()->isUndoAvailable());
+      if (redoAction)
+        redoAction->setEnabled(page->document()->isRedoAvailable());
+      savedModeActionEnabled.clear();
+      modeActionsSuppressed = false;
     }
-    for (QToolBar *bar : office->contextToolbars())
-      bar->setEnabled(!externalMode);
-  }
+    if (externalMode) {
+      for (QToolBar *bar : office->contextToolbars()) {
+        bar->setEnabled(false);
+        for (QAction *action : bar->actions())
+          if (action && !action->isSeparator())
+            action->setEnabled(false);
+      }
+    } else {
+      for (QToolBar *bar : office->contextToolbars())
+        bar->setEnabled(true);
+    }
+}
 
 void Editor::showSource(bool raw) {
     // Serialize the outgoing view first: rich -> markdown/html for
@@ -1166,7 +1195,8 @@ bool Editor::hasInlineCode() const {
 
 void Editor::updateContext() {
     auto c = page->textCursor();
-    bool visual = pages->currentWidget() == page;
+    const bool visual = pages->currentWidget() == page && !externalMode &&
+                        !page->isReadOnly();
     bool inCode = visual && Markdown::code(c.block());
     bool inlineActive = visual && hasInlineCode();
     for (auto *a : codeTools->actions())
@@ -2269,10 +2299,18 @@ Editor::Editor() {
     auto *redo =
         tools->addAction(icon("M20 11l-5-5M20 11l-5 5M20 11H9q-6 0-6 7"),
                          "重做", page, &QTextEdit::redo);
+    undoAction = undo;
+    redoAction = redo;
     undo->setEnabled(false);
     redo->setEnabled(false);
-    connect(page, &QTextEdit::undoAvailable, undo, &QAction::setEnabled);
-    connect(page, &QTextEdit::redoAvailable, redo, &QAction::setEnabled);
+    connect(page, &QTextEdit::undoAvailable, this, [this](bool available) {
+      if (!modeActionsSuppressed && undoAction)
+        undoAction->setEnabled(available);
+    });
+    connect(page, &QTextEdit::redoAvailable, this, [this](bool available) {
+      if (!modeActionsSuppressed && redoAction)
+        redoAction->setEnabled(available);
+    });
     connect(page, &QTextEdit::currentCharFormatChanged, this,
             &Editor::syncTools);
     connect(page, &QTextEdit::cursorPositionChanged, this, &Editor::syncTools);

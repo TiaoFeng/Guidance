@@ -4,6 +4,7 @@
 #include "writing_page.h"
 #include <QFontInfo>
 #include <QFrame>
+#include <QHash>
 #include <QIcon>
 #include <QKeySequence>
 #include <QList>
@@ -53,6 +54,12 @@ class Editor : public QFrame {
   QTimer serializeTimer;
   bool serializePending = false;
   QAction *bold, *italic, *strike, *underline = nullptr;
+  QAction *undoAction = nullptr, *redoAction = nullptr;
+  // Rich-only toolbar actions are suspended outside the editable rich view
+  // so disabled toolbars and their shortcuts cannot mutate a hidden page or
+  // the read-only external preview.
+  QHash<QAction *, bool> savedModeActionEnabled;
+  bool modeActionsSuppressed = false;
   bool loading = false;
   // External mounted documents are source-authoritative: the rich page is a
   // read-only preview rendered from the source text and never serialized back.

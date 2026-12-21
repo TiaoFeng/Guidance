@@ -735,11 +735,14 @@ private slots:
     QVERIFY(formatToolbar && extraToolbar);
     QVERIFY(toolbarContaining(font) == formatToolbar);
 
-    // External source mode: formatting toolbars stay disabled, replace allowed.
+    // External source mode: formatting toolbars/actions stay disabled,
+    // replace is allowed.
     QVERIFY(editor.isExternalMode());
     QVERIFY(editor.isSourceMode());
     QVERIFY(!formatToolbar->isEnabled());
     QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!underline->isEnabled());
+    QVERIFY(!font->isEnabled());
     QVERIFY(!codeBlock->isEnabled());
     QVERIFY(replace->isEnabled());
     QVERIFY(replaceButton->isEnabled());
@@ -753,6 +756,8 @@ private slots:
     QVERIFY(writingPageOf(editor)->isReadOnly());
     QVERIFY(!formatToolbar->isEnabled());
     QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!underline->isEnabled());
+    QVERIFY(!font->isEnabled());
     QVERIFY(!codeBlock->isEnabled());
     QVERIFY(!replace->isEnabled());
     QVERIFY(!replaceButton->isEnabled());
@@ -760,6 +765,8 @@ private slots:
     QVERIFY(find->isEnabled());
 
     const QString previewText = richDocumentOf(editor)->toPlainText();
+    underline->trigger();
+    font->trigger();
     codeBlock->trigger();
     office->setSearchText(QStringLiteral("alpha"));
     office->setReplacementText(QStringLiteral("XXX"));
@@ -772,12 +779,14 @@ private slots:
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
     // External source mode restores replace only; internal rich mode restores
-    // formatting toolbars and replace.
+    // formatting actions and replace.
     editor.setSourceMode(true);
     QApplication::processEvents();
     QVERIFY(replace->isEnabled());
     QVERIFY(!formatToolbar->isEnabled());
     QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!underline->isEnabled());
+    QVERIFY(!font->isEnabled());
     QVERIFY(!codeBlock->isEnabled());
     editor.load(QStringLiteral("internal"), QStringLiteral("<p>alpha beta</p>"));
     editor.setSourceMode(false);
@@ -785,6 +794,8 @@ private slots:
     QVERIFY(!writingPageOf(editor)->isReadOnly());
     QVERIFY(formatToolbar->isEnabled());
     QVERIFY(extraToolbar->isEnabled());
+    QVERIFY(underline->isEnabled());
+    QVERIFY(font->isEnabled());
     QVERIFY(codeBlock->isEnabled());
     QVERIFY(replace->isEnabled());
     QVERIFY(replaceButton->isEnabled());
