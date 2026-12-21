@@ -5,16 +5,22 @@
 #include <QJSEngine>
 #include <QJSValue>
 #include <QRegularExpression>
+#include <QThread>
 #include <QXmlStreamReader>
+#include <algorithm>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 // The bundled MathJax bridge (third_party/mathjax/mathjax_bundle.js) exposes
 // __guidanceRenderFormula(source, display) and was adapted by upstream
 // Guidance for QJSEngine. Only the rendering subset is reused here.
 namespace {
+
+constexpr int kMaxSvgCacheEntries = 4096;
+constexpr qsizetype kMaxTexSourceLength = 8192;
 
 // MathJax puts the straight middle of a stretchy delimiter in a nested
 // viewport, scaled to 150% and cropped symmetrically. Qt SVG can skip the
@@ -156,9 +162,9 @@ std::mutex &poolMutex() {
   static std::mutex mutex;
   return mutex;
 }
-std::unique_ptr<Worker> &workerSlot() {
-  static std::unique_ptr<Worker> worker;
-  return worker;
+std::vector<std::unique_ptr<Worker>> &workersSlot() {
+  static std::vector<std::unique_ptr<Worker>> workers;
+  return workers;
 }
 std::mutex &cacheMutex() {
   static std::mutex mutex;
@@ -173,56 +179,138 @@ bool &cleanupRegistered() {
   return registered;
 }
 
-void resetWorker() {
-  std::unique_ptr<Worker> old;
+Worker *workerAt(size_t index) {
+  Worker *worker = nullptr;
   {
     std::lock_guard<std::mutex> lock(poolMutex());
-    old = std::move(workerSlot());
+    auto &workers = workersSlot();
+    while (workers.size() <= index)
+      workers.push_back(std::make_unique<Worker>());
+    worker = workers[index].get();
+    if (!cleanupRegistered() && qApp) {
+      cleanupRegistered() = true;
+      qAddPostRoutine([] { FormulaRenderer::shutdown(); });
+    }
   }
-  old.reset();
+  return worker;
+}
+
+void resetWorkers() {
+  std::vector<std::unique_ptr<Worker>> old;
+  {
+    std::lock_guard<std::mutex> lock(poolMutex());
+    old.swap(workersSlot());
+  }
+  old.clear();
   std::lock_guard<std::mutex> lock(cacheMutex());
   cacheSlot().clear();
+}
+
+QString svgCacheKey(const QString &texSource, bool display) {
+  return QString(display ? QStringLiteral("D\n") : QStringLiteral("I\n")) +
+         texSource;
 }
 
 } // namespace
 
 namespace FormulaRenderer {
 
-QString renderSvg(const QString &texSource, bool display) {
-  if (texSource.isEmpty() || texSource.size() > 8192)
-    return {};
-  const QString key =
-      QString(display ? QStringLiteral("D\n") : QStringLiteral("I\n")) +
-      texSource;
-  {
-    std::lock_guard<std::mutex> lock(cacheMutex());
-    const auto it = cacheSlot().constFind(key);
-    if (it != cacheSlot().constEnd())
-      return it.value();
-  }
-  Worker *worker = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(poolMutex());
-    if (!workerSlot())
-      workerSlot() = std::make_unique<Worker>();
-    worker = workerSlot().get();
-    if (!cleanupRegistered() && qApp) {
-      cleanupRegistered() = true;
-      qAddPostRoutine([] { FormulaRenderer::shutdown(); });
+QVector<QString> renderBatch(
+    const QList<QPair<QString, bool>> &requests) {
+  QVector<QString> results(requests.size());
+  QVector<QString> requestKeys(requests.size());
+  QHash<QString, QString> values;
+  QList<QString> pendingKeys;
+  QList<QPair<QString, bool>> pendingRequests;
+  QHash<QString, int> pendingIndex;
+  for (int i = 0; i < requests.size(); ++i) {
+    const QString &source = requests.at(i).first;
+    if (source.isEmpty() || source.size() > kMaxTexSourceLength)
+      continue;
+    const bool display = requests.at(i).second;
+    const QString key = svgCacheKey(source, display);
+    requestKeys[i] = key;
+    if (values.contains(key))
+      continue;
+    bool cached = false;
+    QString svg;
+    {
+      std::lock_guard<std::mutex> lock(cacheMutex());
+      const auto it = cacheSlot().constFind(key);
+      if (it != cacheSlot().constEnd()) {
+        cached = true;
+        svg = it.value();
+      }
+    }
+    if (cached) {
+      values.insert(key, svg);
+      continue;
+    }
+    if (!pendingIndex.contains(key)) {
+      pendingIndex.insert(key, pendingRequests.size());
+      pendingKeys.append(key);
+      pendingRequests.append(requests.at(i));
     }
   }
-  const QString svg = worker ? worker->render(texSource, display) : QString();
-  {
-    std::lock_guard<std::mutex> lock(cacheMutex());
-    if (cacheSlot().size() >= 512)
-      cacheSlot().clear();
-    cacheSlot().insert(key, svg);
+  if (!pendingRequests.isEmpty()) {
+    QVector<QString> pendingResults(pendingRequests.size());
+    const int ideal = qMax(1, QThread::idealThreadCount());
+    int workerCount = 1;
+    if (pendingRequests.size() >= 4)
+      workerCount = qMin(int(pendingRequests.size()), qBound(2, ideal, 4));
+    std::vector<Worker *> pool;
+    pool.reserve(size_t(workerCount));
+    for (int i = 0; i < workerCount; ++i)
+      pool.push_back(workerAt(size_t(i)));
+    if (workerCount == 1) {
+      Worker *worker = pool.front();
+      for (int k = 0; k < pendingRequests.size(); ++k) {
+        if (!worker)
+          break;
+        pendingResults[k] = worker->render(pendingRequests.at(k).first,
+                                           pendingRequests.at(k).second);
+      }
+    } else {
+      std::vector<std::thread> threads;
+      threads.reserve(size_t(workerCount));
+      for (int workerIndex = 0; workerIndex < workerCount; ++workerIndex) {
+        threads.emplace_back([&, workerIndex] {
+          Worker *worker = pool[size_t(workerIndex)];
+          if (!worker)
+            return;
+          for (int k = workerIndex; k < pendingRequests.size();
+               k += workerCount) {
+            pendingResults[k] =
+                worker->render(pendingRequests.at(k).first,
+                               pendingRequests.at(k).second);
+          }
+        });
+      }
+      for (auto &thread : threads)
+        thread.join();
+    }
+    {
+      std::lock_guard<std::mutex> lock(cacheMutex());
+      if (cacheSlot().size() + pendingKeys.size() > kMaxSvgCacheEntries)
+        cacheSlot().clear();
+      for (int k = 0; k < pendingKeys.size(); ++k) {
+        values.insert(pendingKeys.at(k), pendingResults.at(k));
+        cacheSlot().insert(pendingKeys.at(k), pendingResults.at(k));
+      }
+    }
   }
-  return svg;
+  for (int i = 0; i < requests.size(); ++i)
+    if (!requestKeys.at(i).isEmpty())
+      results[i] = values.value(requestKeys.at(i));
+  return results;
 }
 
-void shutdown() {
-  resetWorker();
+QString renderSvg(const QString &texSource, bool display) {
+  QList<QPair<QString, bool>> request;
+  request.append(qMakePair(texSource, display));
+  return renderBatch(request).value(0);
 }
+
+void shutdown() { resetWorkers(); }
 
 } // namespace FormulaRenderer

@@ -134,8 +134,11 @@ packaging/
   规范子树内，并沿用 `kMaxImageBytes`/像素/解码上限与每文档图片数量上限；
   预览期间文档 `baseUrl()` 指向外部文档目录、资源同时按相对名与解析后的
   URL 缓存（离开预览恢复数据目录），并沿用内部排版的段落/标题/代码块
-  归一化与字体队列；公式由 `formula_renderer.*` 调用内置 MathJax bundle
-  （QJSEngine）生成 SVG 后栅格化，不联网也不保存公式编辑状态；
+  归一化与字体队列；公式解析的安全预算为 5000 个公式 / 512 KiB 总源码
+  （普通长实验报告远低于此；超出时状态栏提示并保留剩余源码显示）。
+  公式按唯一 `(TeX, display)` 批量在最多 4 个 QJSEngine 工作线程并行渲染，
+  SVG 缓存 4096 项、按字号/颜色/显示模式缓存 QImage 2048 项；再调用内置
+  MathJax bundle 生成 SVG 后栅格化，不联网也不保存公式编辑状态；
   行内公式图片带运行时标记，避免被图片段落行高逻辑误判。
 - 删除活页本会递归删除内部词条并解除外部挂载；删除/解除挂载外部文档只
   移除 Guidance 的链接元数据，外部文件永远不删除。多选「移动到…」仅
@@ -196,7 +199,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 205 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 206 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -208,7 +211,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 205 个槽中 194 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 206 个槽中 195 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux

@@ -58,6 +58,7 @@ class Editor : public QFrame {
   // read-only preview rendered from the source text and never serialized back.
   bool externalMode = false;
   QString externalRootDir;
+  QString externalPreviewNotice;
   QString markdown, html;
   // View-switch caches: keep each view's own undo stack when the
   // underlying text did not change. renderedMarkdown is the rich

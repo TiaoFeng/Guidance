@@ -883,6 +883,7 @@ void Editor::goToHeading(QListWidgetItem *item) {
 void Editor::render() {
     externalMode = false;
     externalRootDir.clear();
+    externalPreviewNotice.clear();
     page->setReadOnly(false);
     page->setExternalImageRoot(QString());
     auto *doc = page->document();
@@ -956,8 +957,18 @@ void Editor::renderExternalPreview() {
     page->setReadOnly(true);
     page->setExternalImageRoot(externalRootDir);
     const QColor textColor = page->palette().color(QPalette::Text);
+    ExternalPreviewStats stats;
     buildExternalMarkdownPreview(doc, markdown, externalRootDir, baseFont,
-                                 textColor, page->palette().mid());
+                                 textColor, page->palette().mid(), &stats);
+    externalPreviewNotice.clear();
+    if (stats.formulaLimitReached) {
+      externalPreviewNotice = QStringLiteral(
+          "文档公式数量超过预览上限，其余公式已保留源码显示。");
+    } else if (stats.formulaCount > stats.renderedFormulaCount) {
+      externalPreviewNotice =
+          QStringLiteral("有 %1 个公式未能渲染，已保留源码显示。")
+              .arg(stats.formulaCount - stats.renderedFormulaCount);
+    }
     // Mirror the rich editor's layout normalization so code blocks, headings,
     // paragraph spacing and configured font fallbacks match internal entries.
     spaceParagraphs();
@@ -1025,6 +1036,8 @@ void Editor::showSource(bool raw) {
     // status line for the newly visible document immediately
     // instead of waiting for its next cursor movement.
     office->sync();
+    if (externalMode && !externalPreviewNotice.isEmpty())
+      office->flashStatus(externalPreviewNotice);
   }
 
 void Editor::codeAppearance(QTextBlockFormat &format) const {
@@ -2403,6 +2416,7 @@ void Editor::loadExternal(const QString &text, const QString &rootDir) {
     loading = true;
     externalMode = true;
     externalRootDir = rootDir;
+    externalPreviewNotice.clear();
     markdown = text;
     html.clear();
     sourceLoaded = false;
@@ -2439,6 +2453,7 @@ void Editor::load(const QString &body, const QString &rich) {
     flushPendingEdits();
     externalMode = false;
     externalRootDir.clear();
+    externalPreviewNotice.clear();
     page->setReadOnly(false);
     page->setExternalImageRoot(QString());
     ++zoomRevision;

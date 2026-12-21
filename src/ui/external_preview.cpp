@@ -3,6 +3,7 @@
 #include "image_utils.h"
 #include "markdown.h"
 #include <QFontMetricsF>
+#include <QHash>
 #include <QImage>
 #include <QPainter>
 #include <QRegularExpression>
@@ -18,12 +19,27 @@
 
 namespace {
 
-constexpr int kMaxPreviewFormulas = 200;
-constexpr int kMaxFormulaSourceLength = 4096;
+// High safety budgets for pathological input; normal documents (including
+// long lab reports with ~1000 formulas) stay far below these limits.
+constexpr int kMaxPreviewFormulas = 5000;
+constexpr qsizetype kMaxTotalFormulaSourceChars = 512 * 1024;
+constexpr int kMaxFormulaSourceLength = 8192;
+constexpr int kMaxFormulaImageCacheEntries = 2048;
 constexpr int kMaxPreviewImages = 256;
 constexpr double kMaxFormulaDisplayWidth = 640.0;
 // Same level sizes as Editor::headingSize().
 constexpr double kHeadingScale[6] = {2.0, 1.6, 1.35, 1.2, 1.1, 1.0};
+
+struct CachedFormulaImage {
+  QImage image;
+  double width = 0;
+  double height = 0;
+};
+
+QHash<QString, CachedFormulaImage> &formulaImageCache() {
+  static QHash<QString, CachedFormulaImage> cache;
+  return cache;
+}
 
 // Register an image under both its relative name and the URL QTextDocument
 // resolves from baseUrl() before consulting the cache/loadResource().
@@ -119,11 +135,13 @@ bool copyCodeLine(const QString &markdown, int start, int end, FenceState *fence
 // Replace math spans outside fenced/indented code and inline code with
 // private-use placeholder tokens. The original source is never modified.
 void extractMathSpans(const QString &markdown, QString *output,
-                      QList<MathSpan> *spans) {
+                      QList<MathSpan> *spans, bool *limitReached) {
+  *limitReached = false;
   QString out;
   out.reserve(markdown.size());
   int i = 0;
   const int n = markdown.size();
+  qsizetype totalSourceChars = 0;
   FenceState fence;
   while (i < n) {
     if (i == 0 || markdown.at(i - 1) == QLatin1Char('\n')) {
@@ -172,7 +190,14 @@ void extractMathSpans(const QString &markdown, QString *output,
       i += 2;
       continue;
     }
-    if (ch == QLatin1Char('$') && spans->size() < kMaxPreviewFormulas) {
+    if (ch == QLatin1Char('$')) {
+      if (spans->size() >= kMaxPreviewFormulas ||
+          totalSourceChars >= kMaxTotalFormulaSourceChars) {
+        *limitReached = true;
+        out += QStringView(markdown).mid(i);
+        i = n;
+        break;
+      }
       if (i + 1 < n && markdown.at(i + 1) == QLatin1Char('$')) {
         int search = i + 2;
         int close = -1;
@@ -189,11 +214,19 @@ void extractMathSpans(const QString &markdown, QString *output,
         if (close > i + 2) {
           const QString source = markdown.mid(i + 2, close - (i + 2)).trimmed();
           if (!source.isEmpty() && source.size() <= kMaxFormulaSourceLength) {
+            if (totalSourceChars + source.size() >
+                kMaxTotalFormulaSourceChars) {
+              *limitReached = true;
+              out += QStringView(markdown).mid(i);
+              i = n;
+              break;
+            }
             MathSpan span;
             span.source = source;
             span.display = true;
             span.token = placeholderToken(spans->size());
             spans->append(span);
+            totalSourceChars += source.size();
             out += span.token;
             i = close + 2;
             continue;
@@ -217,10 +250,18 @@ void extractMathSpans(const QString &markdown, QString *output,
         if (close > i + 1) {
           const QString source = markdown.mid(i + 1, close - (i + 1));
           if (!source.isEmpty() && source.size() <= kMaxFormulaSourceLength) {
+            if (totalSourceChars + source.size() >
+                kMaxTotalFormulaSourceChars) {
+              *limitReached = true;
+              out += QStringView(markdown).mid(i);
+              i = n;
+              break;
+            }
             MathSpan span;
             span.source = source;
             span.token = placeholderToken(spans->size());
             spans->append(span);
+            totalSourceChars += source.size();
             out += span.token;
             i = close + 1;
             continue;
@@ -255,20 +296,21 @@ bool svgViewBox(const QString &svg, double *width, double *height) {
   return true;
 }
 
-bool renderFormulaImage(const MathSpan &span, const QFont &baseFont,
-                        const QColor &textColor, int serial, QString *name,
-                        QImage *image, double *width, double *height,
-                        bool standalone) {
-  const QString svg = FormulaRenderer::renderSvg(span.source, span.display);
+double formulaBasePx(const QFont &font) {
+  return font.pointSizeF() > 0
+             ? font.pointSizeF() * 96.0 / 72.0
+             : qMax(10.0, QFontMetricsF(font).height());
+}
+
+bool rasterizeFormulaImage(const MathSpan &span, double basePx,
+                           const QColor &textColor, const QString &svg,
+                           bool standalone, QImage *image, double *width,
+                           double *height) {
   if (svg.isEmpty())
     return false;
   double viewW = 0, viewH = 0;
   if (!svgViewBox(svg, &viewW, &viewH))
     return false;
-  const double basePx =
-      baseFont.pointSizeF() > 0
-          ? baseFont.pointSizeF() * 96.0 / 72.0
-          : qMax(10.0, QFontMetricsF(baseFont).height());
   double scale = basePx / 1000.0;
   if (span.display && standalone)
     scale *= 1.2;
@@ -299,7 +341,6 @@ bool renderFormulaImage(const MathSpan &span, const QFont &baseFont,
   painter.end();
   if (rendered.isNull())
     return false;
-  *name = QStringLiteral("guidance-formula-%1").arg(serial);
   *image = rendered;
   *width = w;
   *height = h;
@@ -307,9 +348,36 @@ bool renderFormulaImage(const MathSpan &span, const QFont &baseFont,
 }
 
 void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
-                          const QFont &baseFont, const QColor &textColor) {
+                          const QFont &baseFont, const QColor &textColor,
+                          ExternalPreviewStats *stats) {
+  if (spans.isEmpty())
+    return;
+  // Render all unique formulas in one parallel batch before touching the
+  // document; repeated formulas reuse the cached SVG and rasterized image.
+  QList<QPair<QString, bool>> requests;
+  QVector<int> spanRequest(spans.size(), -1);
+  QHash<QString, int> requestIndex;
+  for (int i = 0; i < spans.size(); ++i) {
+    const QString key =
+        QString(spans.at(i).display ? QStringLiteral("D\n")
+                                    : QStringLiteral("I\n")) +
+        spans.at(i).source;
+    const auto it = requestIndex.constFind(key);
+    if (it == requestIndex.constEnd()) {
+      const int index = requests.size();
+      requestIndex.insert(key, index);
+      requests.append(qMakePair(spans.at(i).source, spans.at(i).display));
+      spanRequest[i] = index;
+    } else {
+      spanRequest[i] = it.value();
+    }
+  }
+  const QVector<QString> renderedSvgs = FormulaRenderer::renderBatch(requests);
   int serial = 0;
-  for (const MathSpan &span : spans) {
+  auto &imageCache = formulaImageCache();
+  for (int spanIndex = 0; spanIndex < spans.size(); ++spanIndex) {
+    const MathSpan &span = spans.at(spanIndex);
+    const QString svg = renderedSvgs.value(spanRequest.at(spanIndex));
     int from = 0;
     for (;;) {
       const QTextCursor found = doc->find(span.token, from);
@@ -328,14 +396,40 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
       } else if (found.charFormat().fontPointSize() > 0) {
         formulaFont.setPointSizeF(found.charFormat().fontPointSize());
       }
-      QString name;
       QImage image;
       double width = 0, height = 0;
+      if (!svg.isEmpty()) {
+        const double basePx = formulaBasePx(formulaFont);
+        const QString cacheKey =
+            QStringLiteral("%1|%2|%3|%4|%5")
+                .arg(span.display ? 1 : 0)
+                .arg(span.source)
+                .arg(basePx, 0, 'g', 17)
+                .arg(standalone ? 1 : 0)
+                .arg(static_cast<qulonglong>(textColor.rgba()));
+        const auto cached = imageCache.constFind(cacheKey);
+        if (cached != imageCache.constEnd()) {
+          image = cached.value().image;
+          width = cached.value().width;
+          height = cached.value().height;
+        } else {
+          CachedFormulaImage computed;
+          if (rasterizeFormulaImage(span, basePx, textColor, svg, standalone,
+                                    &computed.image, &computed.width,
+                                    &computed.height)) {
+            if (imageCache.size() >= kMaxFormulaImageCacheEntries)
+              imageCache.clear();
+            imageCache.insert(cacheKey, computed);
+            image = computed.image;
+            width = computed.width;
+            height = computed.height;
+          }
+        }
+      }
       QTextCursor edit(doc);
       edit.setPosition(pos);
       edit.setPosition(pos + span.token.size(), QTextCursor::KeepAnchor);
-      if (!renderFormulaImage(span, formulaFont, textColor, serial, &name,
-                              &image, &width, &height, standalone)) {
+      if (image.isNull()) {
         edit.insertText(span.display ? QStringLiteral("$$") + span.source +
                                             QStringLiteral("$$")
                                       : QStringLiteral("$") + span.source +
@@ -344,7 +438,8 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
         from = pos + 1;
         continue;
       }
-      ++serial;
+      const QString name =
+          QStringLiteral("guidance-formula-%1").arg(serial++);
       addPreviewImageResource(doc, QUrl(name), image);
       QTextImageFormat format;
       format.setName(name);
@@ -355,6 +450,8 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
         format.setProperty(PreviewMeta::FormulaImage, true);
       }
       edit.insertImage(format);
+      if (stats)
+        ++stats->renderedFormulaCount;
       if (standalone) {
         const QTextBlock updated = doc->findBlock(pos);
         QTextBlockFormat blockFormat = updated.blockFormat();
@@ -452,13 +549,21 @@ void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
                                   const QString &imageRoot,
                                   const QFont &baseFont,
                                   const QColor &textColor,
-                                  const QBrush &borderBrush) {
+                                  const QBrush &borderBrush,
+                                  ExternalPreviewStats *stats) {
+  if (stats)
+    *stats = ExternalPreviewStats{};
   if (!doc)
     return;
   QString placeholderText;
   QList<MathSpan> spans;
-  extractMathSpans(markdown, &placeholderText, &spans);
+  bool limitReached = false;
+  extractMathSpans(markdown, &placeholderText, &spans, &limitReached);
+  if (stats) {
+    stats->formulaCount = spans.size();
+    stats->formulaLimitReached = limitReached;
+  }
   Markdown::readPreview(doc, placeholderText, imageRoot, borderBrush);
-  replaceFormulaTokens(doc, spans, baseFont, textColor);
+  replaceFormulaTokens(doc, spans, baseFont, textColor, stats);
   resolvePreviewImages(doc, imageRoot);
 }

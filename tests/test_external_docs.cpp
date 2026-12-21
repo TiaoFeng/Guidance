@@ -969,6 +969,60 @@ private slots:
              QDir::cleanPath(QFileInfo(dataDir).canonicalFilePath()));
   }
 
+  void externalPreviewRendersManyFormulasWithoutTruncation() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(root));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    QString markdown;
+    constexpr int kParagraphs = 420;
+    constexpr int kDisplayFormulas = 23;
+    for (int i = 0; i < kParagraphs; ++i) {
+      markdown += QStringLiteral(
+                      "第 %1 段：$v_i + R_%2 = %3$，重复 $v_i$。\n\n")
+                      .arg(i)
+                      .arg(i % 9 + 1)
+                      .arg(i + 1);
+    }
+    for (int i = 0; i < kDisplayFormulas; ++i) {
+      markdown += QStringLiteral("$$\n\\frac{a_%1}{b_%1} = c_%1\n$$\n\n")
+                      .arg(i + 1);
+    }
+    const int expected = kParagraphs * 2 + kDisplayFormulas;
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+    QElapsedTimer timer;
+    timer.start();
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    const qint64 elapsedMs = timer.elapsed();
+    QVERIFY(!stats.formulaLimitReached);
+    QCOMPARE(stats.formulaCount, expected);
+    QCOMPARE(stats.renderedFormulaCount, expected);
+    int formulaImages = 0;
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QString name = cf.toImageFormat().name();
+        if (name.startsWith(QLatin1String("guidance-formula-")))
+          ++formulaImages;
+      }
+    }
+    QCOMPARE(formulaImages, expected);
+    QVERIFY(!doc.toPlainText().contains(QLatin1Char('$')));
+    QVERIFY2(elapsedMs < 30000,
+             qPrintable(QStringLiteral("preview took %1 ms").arg(elapsedMs)));
+  }
+
   void treeAdapterPreservesLinkRole() {
     Tree tree;
     auto *notebook = new Entry(tree.invisibleRootItem(),
