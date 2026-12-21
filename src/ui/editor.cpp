@@ -1,6 +1,7 @@
 #include "editor.h"
 #include "document.h"
 #include "entry_files.h"
+#include "external_preview.h"
 #include "image_utils.h"
 #include "markdown.h"
 #include "monometrics.h"
@@ -877,6 +878,10 @@ void Editor::goToHeading(QListWidgetItem *item) {
   }
 
 void Editor::render() {
+    externalMode = false;
+    externalRootDir.clear();
+    page->setReadOnly(false);
+    page->setExternalImageRoot(QString());
     auto *doc = page->document();
     ++zoomRevision;
     wheelDelta = 0;
@@ -935,6 +940,35 @@ void Editor::render() {
     renderedMarkdown = markdown;
   }
 
+void Editor::renderExternalPreview() {
+    auto *doc = page->document();
+    ++zoomRevision;
+    wheelDelta = 0;
+    QScopedValueRollback<bool> loadingGuard(loading, true);
+    const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+    QFont baseFont = doc->defaultFont();
+    baseFont.setPointSizeF(logicalBase);
+    doc->setDefaultFont(baseFont);
+    doc->setProperty("guidanceZoomFactor", 1.0);
+    page->setReadOnly(true);
+    page->setExternalImageRoot(externalRootDir);
+    const QColor textColor = page->palette().color(QPalette::Text);
+    buildExternalMarkdownPreview(doc, markdown, externalRootDir, baseFont,
+                                 textColor, page->palette().mid());
+    const double zoomFactor = (logicalBase + zoomSteps) / logicalBase;
+    if (qAbs(zoomFactor - 1.0) > 1e-9)
+      applyDocumentZoom(zoomFactor);
+    page->fitLargeImages();
+    page->fitTablesToWidth();
+    page->applyMonoSpacing();
+    page->applyListLayout();
+    page->updateScrollPastEnd();
+    updateContext();
+    updateOutline();
+    richReady = true;
+    renderedMarkdown = markdown;
+  }
+
 void Editor::showSource(bool raw) {
     // Serialize the outgoing view first: rich -> markdown/html for
     // the source widget, or source text -> markdown (rich cleared)
@@ -944,12 +978,13 @@ void Editor::showSource(bool raw) {
     ++zoomRevision;
     wheelDelta = 0;
     QScopedValueRollback<bool> guard(loading, true);
-    office->updateSourceModeActions(raw);
+    office->updateSourceModeActions(raw || externalMode);
     tools->setEnabled(!raw);
     if (sourceExtraTools)
       sourceExtraTools->setDisabled(raw);
     if (modeButton)
-      modeButton->setToolTip(raw ? QStringLiteral("返回排版")
+      modeButton->setToolTip(raw ? (externalMode ? QStringLiteral("预览")
+                                                 : QStringLiteral("返回排版"))
                                  : QStringLiteral("源码"));
     if (raw) {
       // Reloading identical text would clear the source undo stack;
@@ -962,9 +997,19 @@ void Editor::showSource(bool raw) {
       // Re-rendering re-imports the rich document and clears its undo
       // history. Skip it when source mode did not change the text.
       const QString sourceText = source->toPlainText();
-      if (!richReady || sourceText != renderedMarkdown)
+      if (externalMode) {
+        page->setReadOnly(true);
+        if (!richReady || sourceText != renderedMarkdown)
+          renderExternalPreview();
+      } else if (!richReady || sourceText != renderedMarkdown) {
         render();
+      }
     }
+    tools->setEnabled(!raw && !externalMode);
+    if (sourceExtraTools)
+      sourceExtraTools->setDisabled(raw);
+    for (QToolBar *bar : office->contextToolbars())
+      bar->setEnabled(!externalMode);
     pages->setCurrentWidget(raw ? static_cast<QWidget *>(source) : page);
     updateContext();
     setFocusProxy(pages->currentWidget());
@@ -2179,7 +2224,7 @@ Editor::Editor() {
     connect(&serializeTimer, &QTimer::timeout, this,
             [this] { flushPendingEdits(); });
     connect(page, &QTextEdit::textChanged, this, [this] {
-      if (loading || page->isApplyingDerivedState() ||
+      if (loading || externalMode || page->isApplyingDerivedState() ||
           pages->currentWidget() != page)
         return;
       serializePending = true;
@@ -2316,6 +2361,14 @@ bool Editor::flushPendingEdits() {
       return false;
     serializePending = false;
     serializeTimer.stop();
+    if (externalMode) {
+      markdown = source->toPlainText();
+      html.clear();
+      richReady = false;
+      if (externalEdited)
+        externalEdited(markdown);
+      return true;
+    }
     if (pages->currentWidget() == source) {
       markdown = source->toPlainText();
       html.clear();
@@ -2330,10 +2383,52 @@ bool Editor::flushPendingEdits() {
     return true;
   }
 
+void Editor::loadExternal(const QString &text, const QString &rootDir) {
+    flushPendingEdits();
+    ++zoomRevision;
+    wheelDelta = 0;
+    page->clearImageSelection();
+    loading = true;
+    externalMode = true;
+    externalRootDir = rootDir;
+    markdown = text;
+    html.clear();
+    sourceLoaded = false;
+    richReady = false;
+    renderedMarkdown.clear();
+    page->setReadOnly(true);
+    page->setExternalImageRoot(rootDir);
+    page->clear();
+    source->setPlainText(text);
+    sourceLoaded = true;
+    outline->clear();
+    outline->addItem("无标题书签");
+    if (modeButton) {
+      QSignalBlocker block(modeButton);
+      modeButton->setChecked(true);
+      modeButton->setToolTip(QStringLiteral("预览"));
+    }
+    pages->setCurrentWidget(source);
+    office->updateSourceModeActions(true);
+    tools->setEnabled(false);
+    if (sourceExtraTools)
+      sourceExtraTools->setDisabled(true);
+    for (QToolBar *bar : office->contextToolbars())
+      bar->setEnabled(false);
+    syncTools();
+    updateContext();
+    loading = false;
+    office->sync();
+  }
+
 void Editor::load(const QString &body, const QString &rich) {
     // The outgoing entry's last keystrokes must reach its edited()
     // consumer before its documents are overwritten.
     flushPendingEdits();
+    externalMode = false;
+    externalRootDir.clear();
+    page->setReadOnly(false);
+    page->setExternalImageRoot(QString());
     ++zoomRevision;
     wheelDelta = 0;
     page->clearImageSelection();
@@ -2350,6 +2445,12 @@ void Editor::load(const QString &body, const QString &rich) {
       outline->clear();
       outline->addItem("无标题书签");
     }
+    tools->setEnabled(pages->currentWidget() == page);
+    for (QToolBar *bar : office->contextToolbars())
+      bar->setEnabled(true);
+    office->updateSourceModeActions(pages->currentWidget() == source);
+    if (modeButton && pages->currentWidget() != page)
+      modeButton->setToolTip(QStringLiteral("返回排版"));
     syncTools();
     loading = false;
   }

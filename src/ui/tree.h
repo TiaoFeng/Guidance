@@ -51,6 +51,11 @@ bool persistLastSelectedEntryFile(bool diarySaved,
                                          const QString &dataDirectoryPath);
 Item *topLevelEntryAncestor(Item *item);
 
+// Move second-level entry items to the end of destination (a top-level
+// notebook), preserving their relative order. Only the in-memory tree is
+// changed; no file system operation is performed.
+void moveEntriesToOwner(const QList<Item *> &items, Item *destination);
+
 class TitleDelegate : public QStyledItemDelegate {
 public:
   using QStyledItemDelegate::QStyledItemDelegate;

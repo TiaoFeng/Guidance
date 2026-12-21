@@ -54,6 +54,10 @@ class Editor : public QFrame {
   bool serializePending = false;
   QAction *bold, *italic, *strike, *underline = nullptr;
   bool loading = false;
+  // External mounted documents are source-authoritative: the rich page is a
+  // read-only preview rendered from the source text and never serialized back.
+  bool externalMode = false;
+  QString externalRootDir;
   QString markdown, html;
   // View-switch caches: keep each view's own undo stack when the
   // underlying text did not change. renderedMarkdown is the rich
@@ -111,6 +115,7 @@ private:
   void updateOutline();
   void goToHeading(QListWidgetItem *item);
   void render();
+  void renderExternalPreview();
   void showSource(bool raw);
   void codeAppearance(QTextBlockFormat &format) const;
   QList<QPair<int, QTextBlockFormat>> normalizedCodeBlockChanges() const;
@@ -141,6 +146,9 @@ private:
 
 public:
   std::function<void(const QString &, const QString &)> edited;
+  // Source-authoritative edit notifications for mounted external documents:
+  // emits the raw Markdown text only; the rich preview never writes back.
+  std::function<void(const QString &)> externalEdited;
   // Test/integration hook for opening a link; default opens through the
   // external-URL allowlist.
   std::function<void(const QString &)> linkOpened;
@@ -172,4 +180,9 @@ public:
   // every flush point flushes before loading is set).
   bool flushPendingEdits();
   void load(const QString &body, const QString &rich);
+  // Load a mounted external Markdown document in source mode. The rootDir is
+  // the document directory used by the read-only rich preview for bounded
+  // relative image resolution.
+  void loadExternal(const QString &text, const QString &rootDir);
+  bool isExternalMode() const { return externalMode; }
 };

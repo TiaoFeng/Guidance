@@ -1024,7 +1024,7 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       standard->addAction(act);
       return act;
     };
-    standardAction(file, "新建词条", "document-new", [this] {
+    standardAction(file, "新建活页本", "document-new", [this] {
       if (newEntry)
         newEntry();
     });

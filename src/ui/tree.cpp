@@ -189,6 +189,17 @@ void Entry::setData(int column, int role, const QVariant &value) {
   }
 
 namespace {
+void applyEntryLink(Item *item, const QString &link) {
+  item->setData(0, EntryLink, link);
+  if (link.isEmpty()) {
+    item->setIcon(0, QIcon());
+    item->setToolTip(0, QString());
+    return;
+  }
+  item->setIcon(0, QIcon(QStringLiteral(":/icons/oxygen/document-open.png")));
+  item->setToolTip(0, link);
+}
+
 EntryRecord entryRecordFromItem(const Item *item) {
   EntryRecord record;
   if (!item)
@@ -212,7 +223,7 @@ void appendRecordItems(const EntryRecord &record, Item *parent) {
     item->setData(0, Rich, childRecord.rich);
     item->setData(0, EntryFile, childRecord.file);
     item->setData(0, EntryTitle, childRecord.savedTitle);
-    item->setData(0, EntryLink, childRecord.link);
+    applyEntryLink(item, childRecord.link);
     appendRecordItems(childRecord, item);
   }
 }
@@ -220,7 +231,7 @@ void appendRecordItems(const EntryRecord &record, Item *parent) {
 void syncRecordToItem(const EntryRecord &record, Item *item) {
   item->setData(0, EntryFile, record.file);
   item->setData(0, EntryTitle, record.savedTitle);
-  item->setData(0, EntryLink, record.link);
+  applyEntryLink(item, record.link);
   const int count = qMin(record.children.size(), item->childCount());
   for (int i = 0; i < count; ++i)
     syncRecordToItem(record.children.at(i), item->child(i));
@@ -344,13 +355,29 @@ Item *topLevelEntryAncestor(Item *item) {
   return item;
 }
 
+void moveEntriesToOwner(const QList<Item *> &items, Item *destination) {
+  if (!destination || destination->parent())
+    return;
+  for (Item *item : items) {
+    Item *oldParent = item ? item->parent() : nullptr;
+    if (!item || !oldParent || oldParent == destination)
+      continue;
+    const int index = oldParent->indexOfChild(item);
+    if (index < 0)
+      continue;
+    oldParent->takeChild(index);
+    destination->addChild(item);
+  }
+}
+
 void TitleDelegate::initStyleOption(QStyleOptionViewItem *option,
                        const QModelIndex &index) const {
     QStyledItemDelegate::initStyleOption(option, index);
+    // First-level items are notebooks; second-level items are documents.
+    // No "关于 ... ......" wrapper is shown for the notebook tree.
     if (option->text.isEmpty())
-      option->text = "未命名";
-    if (!index.parent().isValid())
-      option->text = "关于 " + option->text + "......";
+      option->text = index.parent().isValid() ? QStringLiteral("未命名")
+                                              : QStringLiteral("未命名活页本");
   }
 
 Tree::Tree() {
@@ -384,6 +411,7 @@ Branch::Branch(Tree *owner) : tree(owner) {
     setItemDelegate(new TitleDelegate(this));
     setEditTriggers(DoubleClicked | EditKeyPressed);
     setExpandsOnDoubleClick(false);
+    setSelectionMode(QAbstractItemView::ExtendedSelection);
     setDragDropMode(InternalMove);
     setDefaultDropAction(Qt::MoveAction);
     setIndentation(14);

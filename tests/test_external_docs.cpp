@@ -1,7 +1,28 @@
 #include "test_support.h"
+#include "diary_window.h"
 #include "external_preview.h"
 #include "linked_document.h"
 #include <QtTest>
+#include <functional>
+
+namespace {
+void answerMessageBoxLater(QMessageBox::StandardButton button) {
+  static std::function<void()> poll;
+  poll = [button] {
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+      auto *box = qobject_cast<QMessageBox *>(widget);
+      if (!box || !box->isVisible())
+        continue;
+      if (QAbstractButton *candidate = box->button(button)) {
+        candidate->click();
+        return;
+      }
+    }
+    QTimer::singleShot(20, poll);
+  };
+  QTimer::singleShot(20, poll);
+}
+} // namespace
 
 class ExternalDocumentTests : public QObject {
   Q_OBJECT
@@ -484,6 +505,320 @@ private slots:
             doc.toPlainText().contains(QStringLiteral("$notmath$")));
     QVERIFY(doc.toPlainText().contains(QStringLiteral("$x$")));
     QVERIFY(!doc.toPlainText().contains(QStringLiteral("$E=mc^2$")));
+  }
+
+  void editorExternalModeKeepsSourceAuthoritative() {
+    Editor editor;
+    QStringList externalEmits;
+    int internalEmits = 0;
+    editor.externalEdited = [&](const QString &text) {
+      externalEmits << text;
+    };
+    editor.edited = [&](const QString &, const QString &) { ++internalEmits; };
+    editor.setSourceMode(true);
+
+    const QString original = QStringLiteral("# 标题\n\n正文 $x^2$ 结束");
+    editor.loadExternal(original, QString());
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), original);
+    QVERIFY(writingPageOf(editor)->isReadOnly());
+
+    // Edit the source document, then switch to the read-only rich preview.
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("\n\n新增 $y$"));
+    const QString edited = original + QStringLiteral("\n\n新增 $y$");
+    QVERIFY(editor.flushPendingEdits());
+    QCOMPARE(externalEmits.last(), edited);
+    QCOMPARE(internalEmits, 0);
+
+    editor.setSourceMode(false);
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(writingPageOf(editor)->isReadOnly());
+    // The rich preview renders content but is never serialized back.
+    QVERIFY(!richDocumentOf(editor)->isEmpty());
+    QVERIFY(editor.flushPendingEdits() == false);
+    QCOMPARE(internalEmits, 0);
+
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), edited);
+
+    // Loading an ordinary entry leaves external mode and makes the rich
+    // page editable again.
+    editor.load(QStringLiteral("internal"), QStringLiteral("<p>internal</p>"));
+    QVERIFY(!editor.isExternalMode());
+    editor.setSourceMode(false);
+    QVERIFY(!writingPageOf(editor)->isReadOnly());
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), QStringLiteral("internal"));
+  }
+
+  void diaryLoadsAndSavesLinkedDocumentInPlace() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# 原始\n\n正文\n");
+    }
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/实验报告.json"),
+        QJsonObject{{"title", QStringLiteral("实验报告")},
+                    {"body", QStringLiteral("封面")},
+                    {"rich", QString()}},
+        &error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/实验1-report.md.json"),
+        QJsonObject{{"title", QStringLiteral("实验1-report.md")},
+                    {"body", QString()},
+                    {"rich", QString()},
+                    {"link", link}},
+        &error));
+    QJsonArray children;
+    children.append(QJsonObject{
+        {"title", QStringLiteral("实验1-report.md")},
+        {"file", QStringLiteral("entries/实验1-report.md.json")},
+        {"children", QJsonArray()}});
+    QJsonArray about;
+    about.append(QJsonObject{
+        {"title", QStringLiteral("实验报告")},
+        {"file", QStringLiteral("entries/实验报告.json")},
+        {"children", children}});
+    DiaryStore store(dataDir);
+    QVERIFY(writeJson(store.indexPath(), QJsonObject{{"format", 3},
+                                                    {"about", about}},
+                      &error));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    Tree *tree = nullptr;
+    Branch *branch = nullptr;
+    Editor *editor = nullptr;
+    for (QTreeView *view : diary.findChildren<QTreeView *>()) {
+      if (auto *asTree = dynamic_cast<Tree *>(view))
+        tree = asTree;
+      else if (auto *asBranch = dynamic_cast<Branch *>(view))
+        branch = asBranch;
+    }
+    for (QWidget *widget : diary.findChildren<QWidget *>())
+      if (auto *asEditor = dynamic_cast<Editor *>(widget))
+        editor = asEditor;
+    QVERIFY(tree && branch && editor);
+    QCOMPARE(tree->topLevelItemCount(), 1);
+    Item *notebook = tree->topLevelItem(0);
+    QCOMPARE(notebook->text(0), QStringLiteral("实验报告"));
+    QCOMPARE(notebook->childCount(), 1);
+    Item *linked = notebook->child(0);
+    QVERIFY(!linked->data(0, EntryLink).toString().isEmpty());
+    branch->showBranch(notebook);
+    branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*editor)->toPlainText(),
+             QStringLiteral("# 原始\n\n正文\n"));
+    QVERIFY(writingPageOf(*editor)->isReadOnly());
+
+    QTextCursor cursor(sourceDocumentOf(*editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("修改\n"));
+    QApplication::processEvents();
+    // The debounced auto-save only saves the internal diary; it must never
+    // write the mounted external file without an explicit save.
+    QTest::qWait(500);
+    QApplication::processEvents();
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::ReadOnly));
+      QCOMPARE(file.readAll(), QByteArray("# 原始\n\n正文\n"));
+    }
+    QAction *saveAction = nullptr;
+    for (QAction *action : diary.actions())
+      if (action->text() == QStringLiteral("保存"))
+        saveAction = action;
+    // QWidget::actions() may not include shortcut actions added only to the
+    // window; fall back to the unique Save-shortcut action.
+    if (!saveAction) {
+      for (QAction *action : diary.findChildren<QAction *>())
+        if (action->shortcut() == QKeySequence::Save)
+          saveAction = action;
+    }
+    QVERIFY(saveAction);
+    saveAction->trigger();
+    QApplication::processEvents();
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::ReadOnly));
+      QCOMPARE(file.readAll(), QByteArray("# 原始\n\n正文\n修改\n"));
+    }
+    diary.close();
+    QApplication::processEvents();
+    QVERIFY(QFile::exists(external));
+  }
+
+  void moveEntriesToNotebookPreservesOrderAndLinks() {
+    Tree tree;
+    auto *a = new Entry(tree.invisibleRootItem(), QStringLiteral("活页本 A"));
+    auto *b = new Entry(tree.invisibleRootItem(), QStringLiteral("活页本 B"));
+    auto *first = new Entry(a, QStringLiteral("实验1-report.md"));
+    first->setData(0, EntryLink, QStringLiteral("/tmp/one/report.md"));
+    auto *internal = new Entry(a, QStringLiteral("内部文档"));
+    internal->setData(0, Body, QStringLiteral("body"));
+    auto *second = new Entry(a, QStringLiteral("实验2-report.md"));
+    second->setData(0, EntryLink, QStringLiteral("/tmp/two/report.md"));
+    moveEntriesToOwner({first, internal}, b);
+    QCOMPARE(a->childCount(), 1);
+    QCOMPARE(a->child(0), second);
+    QCOMPARE(b->childCount(), 2);
+    QCOMPARE(b->child(0), first);
+    QCOMPARE(b->child(1), internal);
+    const EntryRecord root = collectEntryRecords(tree.invisibleRootItem());
+    QCOMPARE(root.children.size(), 2);
+    const EntryRecord &recordA = root.children.at(0);
+    const EntryRecord &recordB = root.children.at(1);
+    QCOMPARE(recordA.children.size(), 1);
+    QVERIFY(recordA.children.at(0).link.endsWith(QStringLiteral("two/report.md")));
+    QCOMPARE(recordB.children.size(), 2);
+    QVERIFY(recordB.children.at(0).link.endsWith(QStringLiteral("one/report.md")));
+    QCOMPARE(recordB.children.at(1).title, QStringLiteral("内部文档"));
+  }
+
+  void diaryUnmountAndDeleteNotebookNeverTouchExternalFiles() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    {
+      QFile file(external);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      file.write("# report\n");
+    }
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/实验报告.json"),
+        QJsonObject{{"title", QStringLiteral("实验报告")},
+                    {"body", QString()},
+                    {"rich", QString()}},
+        &error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/内部.md.json"),
+        QJsonObject{{"title", QStringLiteral("内部.md")},
+                    {"body", QStringLiteral("internal")},
+                    {"rich", QString()}},
+        &error));
+    QVERIFY(writeJson(
+        QDir(dataDir).filePath("entries/实验1-report.md.json"),
+        QJsonObject{{"title", QStringLiteral("实验1-report.md")},
+                    {"body", QString()},
+                    {"rich", QString()},
+                    {"link", link}},
+        &error));
+    QJsonArray children;
+    children.append(QJsonObject{
+        {"title", QStringLiteral("内部.md")},
+        {"file", QStringLiteral("entries/内部.md.json")},
+        {"children", QJsonArray()}});
+    children.append(QJsonObject{
+        {"title", QStringLiteral("实验1-report.md")},
+        {"file", QStringLiteral("entries/实验1-report.md.json")},
+        {"children", QJsonArray()}});
+    QJsonArray about;
+    about.append(QJsonObject{
+        {"title", QStringLiteral("实验报告")},
+        {"file", QStringLiteral("entries/实验报告.json")},
+        {"children", children}});
+    DiaryStore store(dataDir);
+    QVERIFY(writeJson(store.indexPath(),
+                      QJsonObject{{"format", 3}, {"about", about}}, &error));
+
+    // 1) Unmount the linked document: only its link/metadata is removed.
+    {
+      Diary diary(dataDir);
+      QVERIFY(diary.start());
+      diary.show();
+      QApplication::processEvents();
+      Tree *tree = nullptr;
+      Branch *branch = nullptr;
+      for (QTreeView *view : diary.findChildren<QTreeView *>()) {
+        if (auto *asTree = dynamic_cast<Tree *>(view))
+          tree = asTree;
+        else if (auto *asBranch = dynamic_cast<Branch *>(view))
+          branch = asBranch;
+      }
+      QVERIFY(tree && branch);
+      Item *notebook = tree->topLevelItem(0);
+      branch->showBranch(notebook);
+      branch->selectItem(notebook->child(1));
+      QApplication::processEvents();
+      QAction *del = nullptr;
+      for (QAction *action : branch->actions())
+        if (action->shortcut() == QKeySequence::Delete)
+          del = action;
+      QVERIFY(del);
+      QVERIFY(del->text() == QStringLiteral("解除挂载"));
+      answerMessageBoxLater(QMessageBox::Yes);
+      del->trigger();
+      QApplication::processEvents();
+      QCOMPARE(notebook->childCount(), 1);
+      QCOMPARE(notebook->child(0)->text(0), QStringLiteral("内部.md"));
+      QVERIFY(QFile::exists(external));
+      diary.close();
+      QApplication::processEvents();
+      QVERIFY(QFile::exists(external));
+      QVERIFY(!QFile::exists(
+          QDir(dataDir).filePath("entries/实验1-report.md.json")));
+      QVERIFY(QFile::exists(QDir(dataDir).filePath("entries/内部.md.json")));
+    }
+
+    // 2) Delete the notebook: internal entries are deleted, the external
+    // file survives.
+    {
+      Diary diary(dataDir);
+      QVERIFY(diary.start());
+      diary.show();
+      QApplication::processEvents();
+      Tree *tree = nullptr;
+      for (QTreeView *view : diary.findChildren<QTreeView *>())
+        if (auto *asTree = dynamic_cast<Tree *>(view))
+          tree = asTree;
+      QVERIFY(tree);
+      QVERIFY(tree->topLevelItemCount() == 1);
+      QAction *del = nullptr;
+      for (QAction *action : tree->actions())
+        if (action->shortcut() == QKeySequence::Delete)
+          del = action;
+      QVERIFY(del);
+      answerMessageBoxLater(QMessageBox::Yes);
+      del->trigger();
+      QApplication::processEvents();
+      QCOMPARE(tree->topLevelItemCount(), 0);
+      QVERIFY(QFile::exists(external));
+      diary.close();
+      QApplication::processEvents();
+      QVERIFY(QFile::exists(external));
+      QVERIFY(!QFile::exists(QDir(dataDir).filePath("entries/内部.md.json")));
+      QVERIFY(!QFile::exists(QDir(dataDir).filePath("entries/实验报告.json")));
+    }
   }
 
   void treeAdapterPreservesLinkRole() {
