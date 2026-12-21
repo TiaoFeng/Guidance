@@ -1193,8 +1193,8 @@ void stripDerivedFontFamilies(QTextDocument *doc) {
 QString encodeMarkdownImageDestination(const QString &name) {
   const auto needsPercent = [&name] {
     for (const QChar ch : name)
-      if (ch == QChar('<') || ch == QChar('>') || ch.unicode() < 0x20 ||
-          ch.unicode() == 0x7f)
+      if (ch == QChar('%') || ch == QChar('<') || ch == QChar('>') ||
+          ch.unicode() < 0x20 || ch.unicode() == 0x7f)
         return true;
     return false;
   };
@@ -1221,7 +1221,7 @@ QString encodeMarkdownImageDestination(const QString &name) {
 
 QString decodeMarkdownImageName(const QString &name) {
   static const QRegularExpression marker(
-      QStringLiteral("%(?:3c|3e|0[0-9a-f]|1[0-9a-f]|7f)"),
+      QStringLiteral("%[0-9a-f]{2}"),
       QRegularExpression::CaseInsensitiveOption);
   if (!marker.match(name).hasMatch())
     return name;

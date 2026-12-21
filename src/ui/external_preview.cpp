@@ -209,6 +209,68 @@ void extractMathSpans(const QString &markdown, QString *output,
     scanChars += qMax<qsizetype>(1, amount);
     return scanChars <= scanBudget;
   };
+  // Skip a fenced code block starting on the line at lineStart when scanning
+  // for a closing math delimiter. Returns false when the line does not open a
+  // fence; otherwise *after is the index just past the closing fence line.
+  auto skipFencedBlockAt = [&](int lineStart, int *after) -> bool {
+    int lineEnd = markdown.indexOf(QLatin1Char('\n'), lineStart);
+    if (lineEnd < 0)
+      lineEnd = n;
+    const QString line = stripOptionalCarriageReturn(
+        QStringView(markdown).mid(lineStart, lineEnd - lineStart));
+    const FencePrefix prefix = fencePrefix(line);
+    if (prefix.content >= line.size())
+      return false;
+    const QChar marker = line.at(prefix.content);
+    if (marker != QLatin1Char('`') && marker != QLatin1Char('~'))
+      return false;
+    int run = 0;
+    while (prefix.content + run < line.size() &&
+           line.at(prefix.content + run) == marker)
+      ++run;
+    if (run < 3)
+      return false;
+    int pos = lineEnd < n ? lineEnd + 1 : n;
+    if (!chargeScan((lineEnd - lineStart) + 1)) {
+      scanBudgetExceeded = true;
+      *after = n;
+      return true;
+    }
+    while (pos < n) {
+      int end = markdown.indexOf(QLatin1Char('\n'), pos);
+      if (end < 0)
+        end = n;
+      const QString nextLine = stripOptionalCarriageReturn(
+          QStringView(markdown).mid(pos, end - pos));
+      const FencePrefix nextPrefix = fencePrefix(nextLine);
+      if (!chargeScan((end - pos) + 1)) {
+        scanBudgetExceeded = true;
+        *after = n;
+        return true;
+      }
+      if (nextPrefix.quoteDepth < prefix.quoteDepth) {
+        *after = pos;
+        return true;
+      }
+      const int next = end < n ? end + 1 : n;
+      if (nextPrefix.content < nextLine.size() &&
+          nextLine.at(nextPrefix.content) == marker) {
+        int closeRun = 0;
+        while (nextPrefix.content + closeRun < nextLine.size() &&
+               nextLine.at(nextPrefix.content + closeRun) == marker)
+          ++closeRun;
+        const QString rest =
+            nextLine.mid(nextPrefix.content + closeRun).trimmed();
+        if (closeRun >= run && rest.isEmpty()) {
+          *after = next;
+          return true;
+        }
+      }
+      pos = next;
+    }
+    *after = n;
+    return true;
+  };
   FenceState fence;
   while (i < n) {
     if (!chargeScan(1)) {
@@ -276,21 +338,60 @@ void extractMathSpans(const QString &markdown, QString *output,
         break;
       }
       if (i + 1 < n && markdown.at(i + 1) == QLatin1Char('$')) {
-        int search = i + 2;
+        int scan = i + 2;
         int close = -1;
-        while (search + 1 < n) {
-          const int candidate = markdown.indexOf(QLatin1String("$$"), search);
-          if (candidate < 0)
-            break;
-          if (!chargeScan(candidate - search + 2)) {
+        while (scan < n) {
+          if (scan == 0 || markdown.at(scan - 1) == QLatin1Char('\n')) {
+            int after = scan;
+            if (skipFencedBlockAt(scan, &after)) {
+              if (scanBudgetExceeded)
+                break;
+              scan = after > scan ? after : scan + 1;
+              continue;
+            }
+          }
+          const QChar scanChar = markdown.at(scan);
+          if (scanChar == QLatin1Char('`')) {
+            int run = 0;
+            while (scan + run < n &&
+                   markdown.at(scan + run) == QLatin1Char('`'))
+              ++run;
+            int search = scan + run;
+            int afterCode = -1;
+            while (search < n) {
+              const int candidate = markdown.indexOf(QLatin1Char('`'), search);
+              if (candidate < 0)
+                break;
+              int closeRun = 0;
+              while (candidate + closeRun < n &&
+                     markdown.at(candidate + closeRun) == QLatin1Char('`'))
+                ++closeRun;
+              if (!chargeScan(candidate - search + closeRun)) {
+                scanBudgetExceeded = true;
+                break;
+              }
+              if (closeRun == run) {
+                afterCode = candidate + closeRun;
+                break;
+              }
+              search = candidate + closeRun;
+            }
+            if (scanBudgetExceeded)
+              break;
+            scan = afterCode >= 0 ? afterCode : scan + run;
+            continue;
+          }
+          if (!chargeScan(1)) {
             scanBudgetExceeded = true;
             break;
           }
-          if (!isEscapedAt(markdown, candidate)) {
-            close = candidate;
+          if (scanChar == QLatin1Char('$') && scan + 1 < n &&
+              markdown.at(scan + 1) == QLatin1Char('$') &&
+              !isEscapedAt(markdown, scan)) {
+            close = scan;
             break;
           }
-          search = candidate + 2;
+          ++scan;
         }
         if (scanBudgetExceeded)
           break;
@@ -320,23 +421,56 @@ void extractMathSpans(const QString &markdown, QString *output,
         int lineEnd = markdown.indexOf(QLatin1Char('\n'), i);
         if (lineEnd < 0)
           lineEnd = n;
+        int scan = i + 1;
         int close = -1;
-        int search = i + 1;
-        while (search < lineEnd) {
-          const int j = markdown.indexOf(QLatin1Char('$'), search);
-          if (j < 0 || j >= lineEnd)
-            break;
-          if (!chargeScan(j - search + 1)) {
+        while (scan < lineEnd) {
+          const QChar scanChar = markdown.at(scan);
+          if (scanChar == QLatin1Char('`')) {
+            int run = 0;
+            while (scan + run < lineEnd &&
+                   markdown.at(scan + run) == QLatin1Char('`'))
+              ++run;
+            int search = scan + run;
+            int afterCode = -1;
+            while (search < lineEnd) {
+              const int candidate = markdown.indexOf(QLatin1Char('`'), search);
+              if (candidate < 0 || candidate >= lineEnd)
+                break;
+              int closeRun = 0;
+              while (candidate + closeRun < lineEnd &&
+                     markdown.at(candidate + closeRun) == QLatin1Char('`'))
+                ++closeRun;
+              if (!chargeScan(candidate - search + closeRun)) {
+                scanBudgetExceeded = true;
+                break;
+              }
+              if (closeRun == run) {
+                afterCode = candidate + closeRun;
+                break;
+              }
+              search = candidate + closeRun;
+            }
+            if (scanBudgetExceeded)
+              break;
+            if (afterCode < 0) {
+              scan = lineEnd;
+              break;
+            }
+            scan = afterCode;
+            continue;
+          }
+          if (!chargeScan(1)) {
             scanBudgetExceeded = true;
             break;
           }
-          search = j + 1;
-          if (markdown.at(j - 1).isSpace() || isEscapedAt(markdown, j))
-            continue;
-          if (j + 1 < lineEnd && markdown.at(j + 1).isDigit())
-            continue;
-          close = j;
-          break;
+          if (scanChar == QLatin1Char('$') &&
+              !markdown.at(scan - 1).isSpace() &&
+              !isEscapedAt(markdown, scan) &&
+              !(scan + 1 < lineEnd && markdown.at(scan + 1).isDigit())) {
+            close = scan;
+            break;
+          }
+          ++scan;
         }
         if (scanBudgetExceeded)
           break;

@@ -10,6 +10,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMenu>
+#include <QSet>
 #include <QtTest>
 #include <functional>
 
@@ -813,11 +814,15 @@ private slots:
     QImage image(8, 8, QImage::Format_ARGB32);
     image.fill(Qt::blue);
     QVERIFY(image.save(QDir(root).filePath("images/pic.png"), "PNG"));
+    QVERIFY(image.save(QDir(root).filePath("images/my image.png"), "PNG"));
+    QVERIFY(image.save(QDir(root).filePath("images/中文.png"), "PNG"));
     QVERIFY(image.save(QDir(outside).filePath("secret.png"), "PNG"));
 
     const QString markdown = QStringLiteral(
         "# 标题\n\n"
-        "相对图片 ![图](images/pic.png) 与非法图片 ![](../outside/secret.png)\n\n"
+        "相对图片 ![图](images/pic.png) ![空格](images/my%20image.png) "
+        "![中文](images/%E4%B8%AD%E6%96%87.png) 与非法图片 "
+        "![](../outside/secret.png) ![](..%2Foutside%2Fsecret.png)\n\n"
         "行内公式 $E=mc^2$ 与代码 `$notmath$`。\n\n"
         "$$\n\\frac{a}{b}\n$$\n\n"
         "```\n$x$\n```\n\n"
@@ -833,14 +838,18 @@ private slots:
 
     int relativeImages = 0, formulaImages = 0, invalidImages = 0;
     QStringList formulaNames;
+    QSet<QString> seenRelative;
     for (QTextBlock b = doc.begin(); b.isValid(); b = b.next()) {
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         const QTextCharFormat cf = it.fragment().charFormat();
         if (!cf.isImageFormat())
           continue;
         const QString name = cf.toImageFormat().name();
-        if (name == QLatin1String("images/pic.png")) {
+        if (name == QLatin1String("images/pic.png") ||
+            name == QLatin1String("images/my image.png") ||
+            name == QStringLiteral("images/中文.png")) {
           ++relativeImages;
+          seenRelative.insert(name);
           const QVariant res =
               doc.resource(QTextDocument::ImageResource, QUrl(name));
           QVERIFY(res.isValid());
@@ -867,7 +876,10 @@ private slots:
         }
       }
     }
-    QCOMPARE(relativeImages, 1);
+    QCOMPARE(relativeImages, 3);
+    QVERIFY(seenRelative.contains(QStringLiteral("images/pic.png")));
+    QVERIFY(seenRelative.contains(QStringLiteral("images/my image.png")));
+    QVERIFY(seenRelative.contains(QStringLiteral("images/中文.png")));
     QVERIFY(formulaImages >= 2);
     QCOMPARE(formulaNames.removeDuplicates(), 0);
     QVERIFY(invalidImages == 0);
@@ -878,6 +890,46 @@ private slots:
     QVERIFY(doc.toPlainText().contains(QStringLiteral("$quoted$")));
     QVERIFY(doc.toPlainText().contains(QStringLiteral("$tilde$")));
     QVERIFY(!doc.toPlainText().contains(QStringLiteral("$E=mc^2$")));
+  }
+
+  void externalPreviewMathScanSkipsCodeRegions() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    // An unmatched $$ before a fenced code block must not swallow the fence.
+    const QString fenceCase = QStringLiteral(
+        "孤立 $$ 前文\n\n"
+        "```\n"
+        "$x$\n"
+        "$$\n"
+        "```\n\n"
+        "正常 $y$ 结束\n");
+    QTextDocument fenceDoc;
+    ExternalPreviewStats fenceStats;
+    buildExternalMarkdownPreview(&fenceDoc, fenceCase, root, font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &fenceStats);
+    QCOMPARE(fenceStats.formulaCount, 1);
+    QCOMPARE(fenceStats.renderedFormulaCount, 1);
+    QCOMPARE(countFormulaImages(&fenceDoc), 1);
+    QVERIFY(fenceDoc.toPlainText().contains(QStringLiteral("$x$")));
+    QVERIFY(fenceDoc.toPlainText().contains(QStringLiteral("$$")));
+
+    // An inline code span containing $$ must not close display math either.
+    const QString inlineCase = QStringLiteral("$$ 前 `$$` 后\n\n正常 $y$\n");
+    QTextDocument inlineDoc;
+    ExternalPreviewStats inlineStats;
+    buildExternalMarkdownPreview(&inlineDoc, inlineCase, root, font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &inlineStats);
+    QCOMPARE(inlineStats.formulaCount, 1);
+    QCOMPARE(inlineStats.renderedFormulaCount, 1);
+    QCOMPARE(countFormulaImages(&inlineDoc), 1);
+    QVERIFY(inlineDoc.toPlainText().contains(QStringLiteral("$$")));
   }
 
   void editorExternalModeKeepsSourceAuthoritative() {
