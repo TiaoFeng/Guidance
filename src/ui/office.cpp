@@ -612,17 +612,18 @@ void Office::buildSearch() {
     row->addWidget(findText);
     row->addWidget(replacement);
     row->addWidget(matchCase);
-    auto button = [&](QString name, auto fn) {
+    auto addButton = [&](const QString &name, std::function<void()> fn) {
       auto *b = new QPushButton(name);
       row->addWidget(b);
-      connect(b, &QPushButton::clicked, this, fn);
+      connect(b, &QPushButton::clicked, this, std::move(fn));
+      return b;
     };
     connect(findText, &QLineEdit::returnPressed, this, [this] { runFind(); });
-    button("上一个", [this] { runFind(true); });
-    button("下一个", [this] { runFind(); });
-    button("替换", [this] { runReplace(); });
-    button("全部替换", [this] { runReplaceAll(); });
-    button("关闭", [this] {
+    addButton("上一个", [this] { runFind(true); });
+    addButton("下一个", [this] { runFind(); });
+    replaceButton = addButton("替换", [this] { runReplace(); });
+    replaceAllButton = addButton("全部替换", [this] { runReplaceAll(); });
+    addButton("关闭", [this] {
       search->hide();
       if (focusActiveEditor)
         focusActiveEditor();
@@ -632,12 +633,18 @@ void Office::buildSearch() {
     search->hide();
   }
 
-void Office::updateSourceModeActions(bool on) {
+void Office::updateSourceModeActions(bool on, bool readOnlyPreview) {
     for (auto *menu : {fileMenu, insertMenu, formatMenu, toolsMenu,
                        tableMenu})
       if (menu)
         menu->setEnabled(!on);
-    const QList<QAction *> kept{findAction, replaceAction, undoLimitAction};
+    QList<QAction *> kept{findAction, undoLimitAction};
+    if (!readOnlyPreview)
+      kept << replaceAction;
+    if (replaceButton)
+      replaceButton->setEnabled(!readOnlyPreview);
+    if (replaceAllButton)
+      replaceAllButton->setEnabled(!readOnlyPreview);
     QList<QAction *> all;
     auto collect = [&all](const QList<QAction *> &actions) {
       for (auto *action : actions)
@@ -864,7 +871,8 @@ void Office::runFind(bool backwards) {
   }
 
 void Office::runReplace() {
-    if (findText->text().isEmpty())
+    if (findText->text().isEmpty() ||
+        (activeReadOnly && activeReadOnly()))
       return;
     auto *doc = searchDocument();
     if (!doc)
@@ -885,7 +893,8 @@ void Office::runReplace() {
   }
 
 void Office::runReplaceAll() {
-    if (findText->text().isEmpty())
+    if (findText->text().isEmpty() ||
+        (activeReadOnly && activeReadOnly()))
       return;
     auto *doc = searchDocument();
     if (!doc)

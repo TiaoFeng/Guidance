@@ -1011,6 +1011,23 @@ void Editor::renderExternalPreview() {
     renderedMarkdown = markdown;
   }
 
+void Editor::syncModeAvailability(bool raw) {
+    const bool richEditable = !raw && !externalMode;
+    const bool readOnlyPreview = externalMode && !raw;
+    office->updateSourceModeActions(raw || externalMode, readOnlyPreview);
+    tools->setEnabled(richEditable);
+    if (sourceExtraTools) {
+      // Extra formatting actions must not mutate the read-only preview even
+      // through toolbar buttons or their shortcuts.
+      sourceExtraTools->setDisabled(!richEditable);
+      for (QAction *action : sourceExtraTools->actions())
+        if (action && !action->isSeparator())
+          action->setEnabled(richEditable);
+    }
+    for (QToolBar *bar : office->contextToolbars())
+      bar->setEnabled(!externalMode);
+  }
+
 void Editor::showSource(bool raw) {
     // Serialize the outgoing view first: rich -> markdown/html for
     // the source widget, or source text -> markdown (rich cleared)
@@ -1020,7 +1037,6 @@ void Editor::showSource(bool raw) {
     ++zoomRevision;
     wheelDelta = 0;
     QScopedValueRollback<bool> guard(loading, true);
-    office->updateSourceModeActions(raw || externalMode);
     if (modeButton)
       modeButton->setToolTip(raw ? (externalMode ? QStringLiteral("预览")
                                                  : QStringLiteral("返回排版"))
@@ -1044,11 +1060,7 @@ void Editor::showSource(bool raw) {
         render();
       }
     }
-    tools->setEnabled(!raw && !externalMode);
-    if (sourceExtraTools)
-      sourceExtraTools->setDisabled(raw);
-    for (QToolBar *bar : office->contextToolbars())
-      bar->setEnabled(!externalMode);
+    syncModeAvailability(raw);
     pages->setCurrentWidget(raw ? static_cast<QWidget *>(source) : page);
     updateContext();
     setFocusProxy(pages->currentWidget());
@@ -2182,7 +2194,6 @@ Editor::Editor() {
       context->setToolButtonStyle(Qt::ToolButtonTextOnly);
       context->hide();
     }
-    connect(mode, &QToolButton::toggled, extra, &QToolBar::setDisabled);
     page->insertPicture = [this](QImage image) {
       formatting.picture(image);
       page->fitLargeImages();
@@ -2305,6 +2316,9 @@ Editor::Editor() {
       setActiveCursor(cursor);
     };
     office->focusActiveEditor = [this] { focusActiveEditor(); };
+    office->activeReadOnly = [this] {
+      return externalMode && !isSourceMode();
+    };
     office->navigation = [this](bool on) { navPane->setVisible(on); };
     office->openFontOptions = [this] {
       formatting.fonts([this] { applyGlobal(); });
@@ -2456,12 +2470,7 @@ void Editor::loadExternal(const QString &text, const QString &rootDir) {
       modeButton->setToolTip(QStringLiteral("预览"));
     }
     pages->setCurrentWidget(source);
-    office->updateSourceModeActions(true);
-    tools->setEnabled(false);
-    if (sourceExtraTools)
-      sourceExtraTools->setDisabled(true);
-    for (QToolBar *bar : office->contextToolbars())
-      bar->setEnabled(false);
+    syncModeAvailability(true);
     syncTools();
     updateContext();
     loading = false;
@@ -2493,10 +2502,7 @@ void Editor::load(const QString &body, const QString &rich) {
       outline->clear();
       outline->addItem("无标题书签");
     }
-    tools->setEnabled(pages->currentWidget() == page);
-    for (QToolBar *bar : office->contextToolbars())
-      bar->setEnabled(true);
-    office->updateSourceModeActions(pages->currentWidget() == source);
+    syncModeAvailability(pages->currentWidget() == source);
     if (modeButton && pages->currentWidget() != page)
       modeButton->setToolTip(QStringLiteral("返回排版"));
     syncTools();

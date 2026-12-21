@@ -677,6 +677,116 @@ private slots:
     QCOMPARE(richDocumentOf(editor)->toPlainText(), QStringLiteral("internal"));
   }
 
+  void externalPreviewDisablesEditingActions() {
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+    const QString markdown = QStringLiteral("# 标题 $x$\n\n正文 alpha beta\n");
+    editor.loadExternal(markdown, QString());
+    Office *office = editor.officeWidget();
+    QVERIFY(office);
+
+    auto findAction = [&](const QString &text) -> QAction * {
+      for (QToolBar *bar : editor.toolbars())
+        for (QAction *action : bar->actions())
+          if (action->text() == text)
+            return action;
+      for (QObject *root : {static_cast<QObject *>(&editor),
+                            static_cast<QObject *>(office),
+                            static_cast<QObject *>(office->menuWidget())}) {
+        for (QAction *action : root->findChildren<QAction *>())
+          if (action->text() == text)
+            return action;
+      }
+      return nullptr;
+    };
+    QAction *underline = findAction(QStringLiteral("下划线"));
+    QAction *codeBlock = findAction(QStringLiteral("代码块"));
+    QAction *font = findAction(QStringLiteral("字体和字号"));
+    QAction *replace = findAction(QStringLiteral("替换"));
+    QAction *find = findAction(QStringLiteral("查找"));
+    QVERIFY(underline && codeBlock && font && replace && find);
+    QPushButton *replaceButton = nullptr;
+    QPushButton *replaceAllButton = nullptr;
+    for (QObject *root : {static_cast<QObject *>(&editor),
+                          static_cast<QObject *>(office)}) {
+      for (QPushButton *button : root->findChildren<QPushButton *>()) {
+        if (button->text() == QStringLiteral("替换"))
+          replaceButton = button;
+        else if (button->text() == QStringLiteral("全部替换"))
+          replaceAllButton = button;
+      }
+    }
+    QVERIFY(replaceButton && replaceAllButton);
+    auto toolbarContaining = [&](QAction *action) -> QToolBar * {
+      for (QToolBar *bar : editor.toolbars())
+        if (bar->actions().contains(action))
+          return bar;
+      return nullptr;
+    };
+    QToolBar *formatToolbar = toolbarContaining(underline);
+    QToolBar *extraToolbar = toolbarContaining(codeBlock);
+    QVERIFY(formatToolbar && extraToolbar);
+    QVERIFY(toolbarContaining(font) == formatToolbar);
+
+    // External source mode: formatting toolbars stay disabled, replace allowed.
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(editor.isSourceMode());
+    QVERIFY(!formatToolbar->isEnabled());
+    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(replace->isEnabled());
+    QVERIFY(replaceButton->isEnabled());
+    QVERIFY(replaceAllButton->isEnabled());
+    QVERIFY(find->isEnabled());
+
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(writingPageOf(editor)->isReadOnly());
+    QVERIFY(!formatToolbar->isEnabled());
+    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(!replace->isEnabled());
+    QVERIFY(!replaceButton->isEnabled());
+    QVERIFY(!replaceAllButton->isEnabled());
+    QVERIFY(find->isEnabled());
+
+    const QString previewText = richDocumentOf(editor)->toPlainText();
+    codeBlock->trigger();
+    office->setSearchText(QStringLiteral("alpha"));
+    office->setReplacementText(QStringLiteral("XXX"));
+    office->showSearch();
+    office->runFind();
+    office->runReplace();
+    office->runReplaceAll();
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), previewText);
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    // External source mode restores replace only; internal rich mode restores
+    // formatting toolbars and replace.
+    editor.setSourceMode(true);
+    QApplication::processEvents();
+    QVERIFY(replace->isEnabled());
+    QVERIFY(!formatToolbar->isEnabled());
+    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!codeBlock->isEnabled());
+    editor.load(QStringLiteral("internal"), QStringLiteral("<p>alpha beta</p>"));
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QVERIFY(!writingPageOf(editor)->isReadOnly());
+    QVERIFY(formatToolbar->isEnabled());
+    QVERIFY(extraToolbar->isEnabled());
+    QVERIFY(codeBlock->isEnabled());
+    QVERIFY(replace->isEnabled());
+    QVERIFY(replaceButton->isEnabled());
+    QVERIFY(replaceAllButton->isEnabled());
+  }
+
   void diaryLoadsAndSavesLinkedDocumentInPlace() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

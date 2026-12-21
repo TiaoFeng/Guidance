@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 
+class QPushButton;
 class WritingPage;
 class Formatting;
 class QVBoxLayout;
@@ -81,6 +82,7 @@ class Office : public QWidget {
   QLabel *status = new QLabel;
   QLineEdit *findText = new QLineEdit, *replacement = new QLineEdit;
   QCheckBox *matchCase = new QCheckBox("区分大小写");
+  QPushButton *replaceButton = nullptr, *replaceAllButton = nullptr;
   QWidget *search = new QWidget;
   QTextCharFormat brush;
   QAction *painter = nullptr;
@@ -152,7 +154,8 @@ public:
   // and the search bar stay visible in both modes. Editor calls
   // this from its mode switch, which also covers programmatic
   // switches that never fire the mode button's toggled signal.
-  void updateSourceModeActions(bool on);
+  // readOnlyPreview keeps Find available but disables Replace/Replace All.
+  void updateSourceModeActions(bool on, bool readOnlyPreview = false);
   void sync();
 
 public:
@@ -169,6 +172,9 @@ public:
   std::function<QTextCursor()> activeCursor;
   std::function<void(const QTextCursor &)> setActiveCursor;
   std::function<void()> focusActiveEditor;
+  // True when the visible document is a read-only preview; guards replace
+  // paths even if an action/button is invoked directly.
+  std::function<bool()> activeReadOnly;
   QAction *navAction = nullptr;
   QMenuBar *menuWidget() const;
   void matchMenuBarStyle();

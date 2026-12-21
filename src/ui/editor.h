@@ -117,6 +117,7 @@ private:
   void goToHeading(QListWidgetItem *item);
   void render();
   void renderExternalPreview();
+  void syncModeAvailability(bool raw);
   void showSource(bool raw);
   void codeAppearance(QTextBlockFormat &format) const;
   QList<QPair<int, QTextBlockFormat>> normalizedCodeBlockChanges() const;
