@@ -397,8 +397,10 @@ ctest --test-dir build --output-on-failure
 - Qt 6.10 起 Linux 桌面架构名为 `linux_gcc_64`，但 aqtinstall
   仍解压到 `<outputdir>/<version>/gcc_64`（见其 `metadata.py`
   的 `get_arch_dir_name`）；因此 `aqt install-qt` 传
-  `linux_gcc_64`，Windows 与 Linux 安装步骤都要通过
-  `--modules qtdeclarative` 安装公式预览所需的 `Qt6::Qml`/QJSEngine；
+  `linux_gcc_64`，Windows 与 Linux 安装步骤都不需要 `--modules`：Qt
+  Declarative/Qml 属于 aqt 的 base desktop archives（`aqt list-qt ...
+  --archives` 中的 `qtdeclarative`），`aqt list-qt ... --modules` 并不
+  列出它；安装或命中缓存后都断言 `Qt6Qml` 运行时存在，缺失时直接失败。
   而 `CMAKE_PREFIX_PATH` / `PATH` /
   `QT_PLUGIN_PATH` 使用 `gcc_64`。aqt 版本过低会报
   `packages ['qt_base'] were not found`。Windows 架构参数

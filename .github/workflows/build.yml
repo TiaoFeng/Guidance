@@ -41,23 +41,22 @@ jobs:
       # build or test would throw away a fresh download/compile and every
       # rerun would start from scratch. Saving right after the install step
       # keeps the expensive artefacts cached even when later steps fail.
-      # No restore-keys: the key already pins version, platform, arch and the
-      # installed Qt module set, so any near-miss is either a deliberately
-      # invalidated (possibly broken) payload or one that a version/module
-      # change must not silently reuse.
+      # No restore-keys: the key already pins version, platform and arch, so
+      # any near-miss is either a deliberately invalidated (possibly broken)
+      # payload or one that a version bump must not silently reuse.
       - name: Restore Qt ${{ env.QT_VERSION }} (aqtinstall)
         id: qt-cache
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}\Qt
-          key: qt-${{ env.QT_VERSION }}-windows-msvc2022_64-v3
+          key: qt-${{ env.QT_VERSION }}-windows-msvc2022_64-v2
 
       - name: Install Qt via aqtinstall
         if: steps.qt-cache.outputs.cache-matched-key == ''
         shell: pwsh
         run: |
           python -m pip install --upgrade aqtinstall
-          aqt install-qt windows desktop $env:QT_VERSION win64_msvc2022_64 --outputdir $env:QT_ROOT --modules qtdeclarative
+          aqt install-qt windows desktop $env:QT_VERSION win64_msvc2022_64 --outputdir $env:QT_ROOT
 
       - name: Save Qt ${{ env.QT_VERSION }} (aqtinstall)
         if: steps.qt-cache.outputs.cache-matched-key == ''
@@ -68,6 +67,14 @@ jobs:
         with:
           path: ${{ runner.temp }}\Qt
           key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+      - name: Verify Qt Qml runtime
+        shell: pwsh
+        run: |
+          $qml = Join-Path $env:QT_INSTALL_DIR "bin\Qt6Qml.dll"
+          if (-not (Test-Path -LiteralPath $qml -PathType Leaf)) {
+            throw "Qt6Qml.dll is missing from $env:QT_INSTALL_DIR. Qt Declarative belongs to the aqt base desktop archives (no --modules argument); only bump the cache key if an old cache is stale."
+          }
 
       - name: Configure (Release, tests on)
         shell: pwsh
@@ -175,7 +182,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/Qt
-          key: qt-${{ env.QT_VERSION }}-linux-gcc_64-v3
+          key: qt-${{ env.QT_VERSION }}-linux-gcc_64-v2
 
       - name: Install Qt via aqtinstall
         if: steps.qt-cache.outputs.cache-matched-key == ''
@@ -183,7 +190,7 @@ jobs:
           python3 -m pip install --upgrade aqtinstall
           # Qt 6.10+ names the Linux desktop arch "linux_gcc_64"; aqt still
           # installs it under the "gcc_64" directory.
-          aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 --outputdir "$QT_ROOT" --modules qtdeclarative
+          aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 --outputdir "$QT_ROOT"
 
       - name: Save Qt ${{ env.QT_VERSION }} (aqtinstall)
         if: steps.qt-cache.outputs.cache-matched-key == ''
@@ -192,6 +199,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/Qt
           key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+      - name: Verify Qt Qml runtime
+        run: |
+          qml="$QT_ROOT/$QT_VERSION/gcc_64/lib/libQt6Qml.so.6"
+          if [ ! -f "$qml" ]; then
+            echo "::error::libQt6Qml.so.6 is missing from $QT_ROOT/$QT_VERSION/gcc_64. Qt Declarative belongs to the aqt base desktop archives (no --modules argument); only bump the cache key if an old cache is stale."
+            exit 1
+          fi
 
       - name: Configure (Release, tests on)
         run: |
