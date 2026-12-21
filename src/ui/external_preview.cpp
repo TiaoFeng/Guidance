@@ -7,6 +7,7 @@
 #include <QImage>
 #include <QPainter>
 #include <QRegularExpression>
+#include <QSet>
 #include <QSvgRenderer>
 #include <QTextBlock>
 #include <QTextBlockFormat>
@@ -25,8 +26,12 @@ constexpr int kMaxPreviewFormulas = 5000;
 constexpr qsizetype kMaxTotalFormulaSourceChars = 512 * 1024;
 constexpr int kMaxFormulaSourceLength = 8192;
 constexpr int kMaxFormulaImageCacheEntries = 2048;
+constexpr qsizetype kMaxFormulaImageCacheBytes = 64 * 1024 * 1024;
+constexpr qsizetype kMaxPreviewFormulaRasterBytes = 128 * 1024 * 1024;
 constexpr int kMaxPreviewImages = 256;
 constexpr double kMaxFormulaDisplayWidth = 640.0;
+constexpr double kMaxFormulaRasterDimension = 8192.0;
+constexpr qint64 kMaxFormulaRasterPixels = 4 * 1024 * 1024;
 // Same level sizes as Editor::headingSize().
 constexpr double kHeadingScale[6] = {2.0, 1.6, 1.35, 1.2, 1.1, 1.0};
 
@@ -36,8 +41,13 @@ struct CachedFormulaImage {
   double height = 0;
 };
 
-QHash<QString, CachedFormulaImage> &formulaImageCache() {
-  static QHash<QString, CachedFormulaImage> cache;
+struct FormulaImageCache {
+  QHash<QString, CachedFormulaImage> entries;
+  qsizetype bytes = 0;
+};
+
+FormulaImageCache &formulaImageCache() {
+  static FormulaImageCache cache;
   return cache;
 }
 
@@ -77,10 +87,45 @@ QString stripOptionalCarriageReturn(QStringView line) {
   return line.toString();
 }
 
+struct FencePrefix {
+  int afterQuote = 0;
+  int content = 0;
+  int quoteDepth = 0;
+};
+
+FencePrefix fencePrefix(const QString &line) {
+  FencePrefix prefix;
+  int pos = 0;
+  while (true) {
+    int spaces = 0;
+    while (pos + spaces < line.size() && spaces < 3 &&
+           line.at(pos + spaces) == QLatin1Char(' '))
+      ++spaces;
+    if (pos + spaces < line.size() && line.at(pos + spaces) == QLatin1Char('>')) {
+      pos += spaces + 1;
+      ++prefix.quoteDepth;
+      if (pos < line.size() && line.at(pos) == QLatin1Char(' '))
+        ++pos;
+      continue;
+    }
+    break;
+  }
+  prefix.afterQuote = pos;
+  prefix.content = pos;
+  int spaces = 0;
+  while (prefix.content < line.size() && spaces < 3 &&
+         line.at(prefix.content) == QLatin1Char(' ')) {
+    ++prefix.content;
+    ++spaces;
+  }
+  return prefix;
+}
+
 struct FenceState {
   bool inFence = false;
   QChar marker;
   int length = 0;
+  int quoteDepth = 0;
 };
 
 // Return true when a complete line at [start, end) is code and was copied
@@ -89,41 +134,49 @@ bool copyCodeLine(const QString &markdown, int start, int end, FenceState *fence
                   QString *out, int *next) {
   const QString line = stripOptionalCarriageReturn(
       QStringView(markdown).mid(start, end - start));
-  int pos = 0;
-  while (pos < line.size() && pos < 3 && line.at(pos) == QLatin1Char(' '))
-    ++pos;
+  const FencePrefix prefix = fencePrefix(line);
   if (fence->inFence) {
-    if (pos < line.size() && line.at(pos) == fence->marker) {
-      int run = 0;
-      while (pos + run < line.size() && line.at(pos + run) == fence->marker)
-        ++run;
-      const QString rest = line.mid(pos + run).trimmed();
-      if (run >= fence->length && rest.isEmpty())
-        fence->inFence = false;
-    }
-    *out += QStringView(markdown).mid(start, end - start);
-    *out += QLatin1Char('\n');
-    *next = end < markdown.size() ? end + 1 : end;
-    return true;
-  }
-  if (pos < line.size() &&
-      (line.at(pos) == QLatin1Char('`') || line.at(pos) == QLatin1Char('~'))) {
-    const QChar marker = line.at(pos);
-    int run = 0;
-    while (pos + run < line.size() && line.at(pos + run) == marker)
-      ++run;
-    if (run >= 3) {
-      fence->inFence = true;
-      fence->marker = marker;
-      fence->length = run;
+    if (prefix.quoteDepth < fence->quoteDepth) {
+      fence->inFence = false;
+    } else {
+      if (prefix.content < line.size() &&
+          line.at(prefix.content) == fence->marker) {
+        int run = 0;
+        while (prefix.content + run < line.size() &&
+               line.at(prefix.content + run) == fence->marker)
+          ++run;
+        const QString rest = line.mid(prefix.content + run).trimmed();
+        if (run >= fence->length && rest.isEmpty())
+          fence->inFence = false;
+      }
       *out += QStringView(markdown).mid(start, end - start);
       *out += QLatin1Char('\n');
       *next = end < markdown.size() ? end + 1 : end;
       return true;
     }
   }
-  if (line.startsWith(QLatin1String("    ")) ||
-      line.startsWith(QLatin1Char('\t'))) {
+  if (prefix.content < line.size() &&
+      (line.at(prefix.content) == QLatin1Char('`') ||
+       line.at(prefix.content) == QLatin1Char('~'))) {
+    const QChar marker = line.at(prefix.content);
+    int run = 0;
+    while (prefix.content + run < line.size() &&
+           line.at(prefix.content + run) == marker)
+      ++run;
+    if (run >= 3) {
+      fence->inFence = true;
+      fence->marker = marker;
+      fence->length = run;
+      fence->quoteDepth = prefix.quoteDepth;
+      *out += QStringView(markdown).mid(start, end - start);
+      *out += QLatin1Char('\n');
+      *next = end < markdown.size() ? end + 1 : end;
+      return true;
+    }
+  }
+  const QStringView afterQuote = QStringView(line).mid(prefix.afterQuote);
+  if (afterQuote.startsWith(QLatin1String("    ")) ||
+      afterQuote.startsWith(QLatin1Char('\t'))) {
     *out += QStringView(markdown).mid(start, end - start);
     *out += QLatin1Char('\n');
     *next = end < markdown.size() ? end + 1 : end;
@@ -142,8 +195,20 @@ void extractMathSpans(const QString &markdown, QString *output,
   int i = 0;
   const int n = markdown.size();
   qsizetype totalSourceChars = 0;
+  qsizetype scanChars = 0;
+  const qsizetype scanBudget =
+      qMax<qsizetype>(512 * 1024, qsizetype(n) * 4);
+  bool scanBudgetExceeded = false;
+  auto chargeScan = [&](qsizetype amount) {
+    scanChars += qMax<qsizetype>(1, amount);
+    return scanChars <= scanBudget;
+  };
   FenceState fence;
   while (i < n) {
+    if (!chargeScan(1)) {
+      scanBudgetExceeded = true;
+      break;
+    }
     if (i == 0 || markdown.at(i - 1) == QLatin1Char('\n')) {
       int end = markdown.indexOf(QLatin1Char('\n'), i);
       if (end < 0)
@@ -169,12 +234,18 @@ void extractMathSpans(const QString &markdown, QString *output,
         while (candidate + closeRun < n &&
                markdown.at(candidate + closeRun) == QLatin1Char('`'))
           ++closeRun;
+        if (!chargeScan(candidate - search + closeRun)) {
+          scanBudgetExceeded = true;
+          break;
+        }
         if (closeRun == run) {
           close = candidate + closeRun;
           break;
         }
         search = candidate + closeRun;
       }
+      if (scanBudgetExceeded)
+        break;
       if (close < 0) {
         out += QStringView(markdown).mid(i, run);
         i += run;
@@ -205,12 +276,18 @@ void extractMathSpans(const QString &markdown, QString *output,
           const int candidate = markdown.indexOf(QLatin1String("$$"), search);
           if (candidate < 0)
             break;
+          if (!chargeScan(candidate - search + 2)) {
+            scanBudgetExceeded = true;
+            break;
+          }
           if (!isEscapedAt(markdown, candidate)) {
             close = candidate;
             break;
           }
           search = candidate + 2;
         }
+        if (scanBudgetExceeded)
+          break;
         if (close > i + 2) {
           const QString source = markdown.mid(i + 2, close - (i + 2)).trimmed();
           if (!source.isEmpty() && source.size() <= kMaxFormulaSourceLength) {
@@ -238,15 +315,25 @@ void extractMathSpans(const QString &markdown, QString *output,
         if (lineEnd < 0)
           lineEnd = n;
         int close = -1;
-        for (int j = i + 1; j < lineEnd; ++j) {
-          if (markdown.at(j) != QLatin1Char('$') ||
-              markdown.at(j - 1).isSpace() || isEscapedAt(markdown, j))
+        int search = i + 1;
+        while (search < lineEnd) {
+          const int j = markdown.indexOf(QLatin1Char('$'), search);
+          if (j < 0 || j >= lineEnd)
+            break;
+          if (!chargeScan(j - search + 1)) {
+            scanBudgetExceeded = true;
+            break;
+          }
+          search = j + 1;
+          if (markdown.at(j - 1).isSpace() || isEscapedAt(markdown, j))
             continue;
           if (j + 1 < lineEnd && markdown.at(j + 1).isDigit())
             continue;
           close = j;
           break;
         }
+        if (scanBudgetExceeded)
+          break;
         if (close > i + 1) {
           const QString source = markdown.mid(i + 1, close - (i + 1));
           if (!source.isEmpty() && source.size() <= kMaxFormulaSourceLength) {
@@ -271,6 +358,10 @@ void extractMathSpans(const QString &markdown, QString *output,
     }
     out += ch;
     ++i;
+  }
+  if (scanBudgetExceeded) {
+    *limitReached = true;
+    out += QStringView(markdown).mid(i);
   }
   *output = out;
 }
@@ -328,10 +419,16 @@ bool rasterizeFormulaImage(const MathSpan &span, double basePx,
   QSvgRenderer renderer(colored.toUtf8());
   if (!renderer.isValid())
     return false;
-  const int pixelW = qMax(1, int(std::ceil(w * 2.0)));
-  const int pixelH = qMax(1, int(std::ceil(h * 2.0)));
-  if (pixelW > 8192 || pixelH > 8192)
+  const double rawPixelW = std::ceil(w * 2.0);
+  const double rawPixelH = std::ceil(h * 2.0);
+  if (!(std::isfinite(rawPixelW) && std::isfinite(rawPixelH) &&
+        rawPixelW >= 1.0 && rawPixelH >= 1.0 &&
+        rawPixelW <= kMaxFormulaRasterDimension &&
+        rawPixelH <= kMaxFormulaRasterDimension &&
+        rawPixelW * rawPixelH <= double(kMaxFormulaRasterPixels)))
     return false;
+  const int pixelW = int(rawPixelW);
+  const int pixelH = int(rawPixelH);
   QImage rendered(pixelW, pixelH, QImage::Format_ARGB32_Premultiplied);
   rendered.fill(Qt::transparent);
   QPainter painter(&rendered);
@@ -373,106 +470,151 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     }
   }
   const QVector<QString> renderedSvgs = FormulaRenderer::renderBatch(requests);
+
+  struct TokenOccurrence {
+    int position = 0;
+    int spanIndex = 0;
+    bool standalone = false;
+  };
+  const QString tokenPatternSource = QString(QChar(0xE100)) +
+                                     QStringLiteral("G(\\d+)") +
+                                     QString(QChar(0xE101));
+  const QRegularExpression tokenPattern(tokenPatternSource);
+  QList<TokenOccurrence> occurrences;
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    const QString blockText = block.text();
+    if (!blockText.contains(QChar(0xE100)))
+      continue;
+    auto matches = tokenPattern.globalMatch(blockText);
+    while (matches.hasNext()) {
+      const QRegularExpressionMatch match = matches.next();
+      bool ok = false;
+      const int spanIndex = match.captured(1).toInt(&ok);
+      if (!ok || spanIndex < 0 || spanIndex >= spans.size() ||
+          match.captured(0) != spans.at(spanIndex).token)
+        continue;
+      TokenOccurrence occurrence;
+      occurrence.position = block.position() + int(match.capturedStart(0));
+      occurrence.spanIndex = spanIndex;
+      occurrence.standalone =
+          spans.at(spanIndex).display &&
+          blockText.trimmed() == spans.at(spanIndex).token;
+      occurrences.append(occurrence);
+    }
+  }
+
   int serial = 0;
+  qsizetype previewRasterBytes = 0;
+  QSet<QString> billedFormulaImages;
   auto &imageCache = formulaImageCache();
-  for (int spanIndex = 0; spanIndex < spans.size(); ++spanIndex) {
-    const MathSpan &span = spans.at(spanIndex);
-    const QString svg = renderedSvgs.value(spanRequest.at(spanIndex));
-    int from = 0;
-    for (;;) {
-      const QTextCursor found = doc->find(span.token, from);
-      if (found.isNull() || !found.hasSelection())
-        break;
-      const int pos = found.selectionStart();
-      const QTextBlock block = doc->findBlock(pos);
-      const bool standalone =
-          span.display && block.text().trimmed() == span.token;
-      QTextCursor location(doc);
-      location.setPosition(pos);
-      QTextTable *containingTable = location.currentTable();
-      // Only top-level tables are fitted by the preview layout pass; nested
-      // tables keep the generic image behaviour instead of holding an
-      // unmanaged formula base.
-      const bool inTable = containingTable &&
-                           containingTable->parentFrame() == doc->rootFrame();
-      QFont formulaFont = baseFont;
-      const int headingLevel = block.blockFormat().headingLevel();
-      if (headingLevel > 0 && baseFont.pointSizeF() > 0) {
-        const int level = qBound(1, headingLevel, 6) - 1;
-        formulaFont.setPointSizeF(baseFont.pointSizeF() *
-                                  kHeadingScale[level]);
-      } else if (found.charFormat().fontPointSize() > 0) {
-        formulaFont.setPointSizeF(found.charFormat().fontPointSize());
-      }
-      QImage image;
-      double width = 0, height = 0;
-      if (!svg.isEmpty()) {
-        const double basePx = formulaBasePx(formulaFont);
-        const QString cacheKey =
-            QStringLiteral("%1|%2|%3|%4|%5")
-                .arg(span.display ? 1 : 0)
-                .arg(span.source)
-                .arg(basePx, 0, 'g', 17)
-                .arg(standalone ? 1 : 0)
-                .arg(static_cast<qulonglong>(textColor.rgba()));
-        const auto cached = imageCache.constFind(cacheKey);
-        if (cached != imageCache.constEnd()) {
-          image = cached.value().image;
-          width = cached.value().width;
-          height = cached.value().height;
-        } else {
-          CachedFormulaImage computed;
-          if (rasterizeFormulaImage(span, basePx, textColor, svg, standalone,
-                                    &computed.image, &computed.width,
-                                    &computed.height)) {
-            if (imageCache.size() >= kMaxFormulaImageCacheEntries)
-              imageCache.clear();
-            imageCache.insert(cacheKey, computed);
-            image = computed.image;
-            width = computed.width;
-            height = computed.height;
+  // Replace from the end so earlier token positions stay valid in one pass.
+  for (int oi = occurrences.size() - 1; oi >= 0; --oi) {
+    const TokenOccurrence &occurrence = occurrences.at(oi);
+    const int pos = occurrence.position;
+    const MathSpan &span = spans.at(occurrence.spanIndex);
+    const QString svg = renderedSvgs.value(spanRequest.at(occurrence.spanIndex));
+    QTextCursor tokenCursor(doc);
+    tokenCursor.setPosition(pos);
+    tokenCursor.setPosition(pos + span.token.size(), QTextCursor::KeepAnchor);
+    const QTextCharFormat tokenFormat = tokenCursor.charFormat();
+    const QTextBlock block = doc->findBlock(pos);
+    if (!block.isValid())
+      continue;
+    QTextCursor location(doc);
+    location.setPosition(pos);
+    QTextTable *containingTable = location.currentTable();
+    // Only top-level tables are fitted by the preview layout pass; nested
+    // tables keep the generic image behaviour instead of holding an
+    // unmanaged formula base.
+    const bool inTable = containingTable &&
+                         containingTable->parentFrame() == doc->rootFrame();
+    QFont formulaFont = baseFont;
+    const int headingLevel = block.blockFormat().headingLevel();
+    if (headingLevel > 0 && baseFont.pointSizeF() > 0) {
+      const int level = qBound(1, headingLevel, 6) - 1;
+      formulaFont.setPointSizeF(baseFont.pointSizeF() * kHeadingScale[level]);
+    } else if (tokenFormat.fontPointSize() > 0) {
+      formulaFont.setPointSizeF(tokenFormat.fontPointSize());
+    }
+    QImage image;
+    double width = 0, height = 0;
+    QString cacheKey;
+    if (!svg.isEmpty()) {
+      const double basePx = formulaBasePx(formulaFont);
+      cacheKey = QStringLiteral("%1|%2|%3|%4|%5")
+                     .arg(span.display ? 1 : 0)
+                     .arg(span.source)
+                     .arg(basePx, 0, 'g', 17)
+                     .arg(occurrence.standalone ? 1 : 0)
+                     .arg(static_cast<qulonglong>(textColor.rgba()));
+      const auto cached = imageCache.entries.constFind(cacheKey);
+      if (cached != imageCache.entries.constEnd()) {
+        image = cached.value().image;
+        width = cached.value().width;
+        height = cached.value().height;
+      } else {
+        CachedFormulaImage computed;
+        if (rasterizeFormulaImage(span, basePx, textColor, svg,
+                                  occurrence.standalone, &computed.image,
+                                  &computed.width, &computed.height)) {
+          const qsizetype bytes = computed.image.sizeInBytes();
+          if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
+              imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
+            imageCache.entries.clear();
+            imageCache.bytes = 0;
           }
+          imageCache.entries.insert(cacheKey, computed);
+          imageCache.bytes += bytes;
+          image = computed.image;
+          width = computed.width;
+          height = computed.height;
         }
       }
-      QTextCursor edit(doc);
-      edit.setPosition(pos);
-      edit.setPosition(pos + span.token.size(), QTextCursor::KeepAnchor);
-      if (image.isNull()) {
-        edit.insertText(span.display ? QStringLiteral("$$") + span.source +
-                                            QStringLiteral("$$")
-                                      : QStringLiteral("$") + span.source +
-                                            QStringLiteral("$"),
-                        QTextCharFormat());
-        from = pos + 1;
-        continue;
+      if (!image.isNull() && !billedFormulaImages.contains(cacheKey)) {
+        const qsizetype bytes = image.sizeInBytes();
+        if (previewRasterBytes + bytes > kMaxPreviewFormulaRasterBytes) {
+          image = QImage();
+        } else {
+          previewRasterBytes += bytes;
+          billedFormulaImages.insert(cacheKey);
+        }
       }
-      const QString name =
-          QStringLiteral("guidance-formula-%1").arg(serial++);
-      addPreviewImageResource(doc, QUrl(name), image);
-      QTextImageFormat format;
-      format.setName(name);
-      format.setWidth(width);
-      format.setHeight(height);
-      if (inTable) {
-        format.setProperty(PreviewMeta::FormulaBaseWidth, width);
-        format.setProperty(PreviewMeta::FormulaBaseHeight, height);
-      }
-      if (!standalone) {
-        format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
-        format.setProperty(PreviewMeta::FormulaImage, true);
-      }
-      edit.insertImage(format);
-      if (stats)
-        ++stats->renderedFormulaCount;
-      if (standalone) {
-        const QTextBlock updated = doc->findBlock(pos);
-        QTextBlockFormat blockFormat = updated.blockFormat();
-        blockFormat.setAlignment(Qt::AlignHCenter);
-        QTextCursor apply(doc);
-        apply.setPosition(updated.position());
-        apply.setBlockFormat(blockFormat);
-      }
-      from = pos + 1;
+    }
+    QTextCursor edit(doc);
+    edit.setPosition(pos);
+    edit.setPosition(pos + span.token.size(), QTextCursor::KeepAnchor);
+    if (image.isNull()) {
+      edit.insertText(span.display ? QStringLiteral("$$") + span.source +
+                                          QStringLiteral("$$")
+                                    : QStringLiteral("$") + span.source +
+                                          QStringLiteral("$"),
+                      QTextCharFormat());
+      continue;
+    }
+    const QString name = QStringLiteral("guidance-formula-%1").arg(serial++);
+    addPreviewImageResource(doc, QUrl(name), image);
+    QTextImageFormat format;
+    format.setName(name);
+    format.setWidth(width);
+    format.setHeight(height);
+    if (inTable) {
+      format.setProperty(PreviewMeta::FormulaBaseWidth, width);
+      format.setProperty(PreviewMeta::FormulaBaseHeight, height);
+    }
+    if (!occurrence.standalone) {
+      format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
+      format.setProperty(PreviewMeta::FormulaImage, true);
+    }
+    edit.insertImage(format);
+    if (stats)
+      ++stats->renderedFormulaCount;
+    if (occurrence.standalone) {
+      const QTextBlock updated = doc->findBlock(pos);
+      QTextBlockFormat blockFormat = updated.blockFormat();
+      blockFormat.setAlignment(Qt::AlignHCenter);
+      QTextCursor apply(doc);
+      apply.setPosition(updated.position());
+      apply.setBlockFormat(blockFormat);
     }
   }
 }

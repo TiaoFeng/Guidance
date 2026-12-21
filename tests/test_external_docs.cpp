@@ -541,7 +541,9 @@ private slots:
         "相对图片 ![图](images/pic.png) 与非法图片 ![](../outside/secret.png)\n\n"
         "行内公式 $E=mc^2$ 与代码 `$notmath$`。\n\n"
         "$$\n\\frac{a}{b}\n$$\n\n"
-        "```\n$x$\n```\n");
+        "```\n$x$\n```\n\n"
+        "> ```\n> $quoted$\n> ```\n\n"
+        "> ~~~\n> $tilde$\n> ~~~\n");
     const QString original = markdown;
     QTextDocument doc;
     doc.setBaseUrl(QUrl::fromLocalFile(root + "/"));
@@ -594,6 +596,8 @@ private slots:
     QVERIFY(doc.toPlainText().contains(QStringLiteral("`$notmath$`")) ||
             doc.toPlainText().contains(QStringLiteral("$notmath$")));
     QVERIFY(doc.toPlainText().contains(QStringLiteral("$x$")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("$quoted$")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("$tilde$")));
     QVERIFY(!doc.toPlainText().contains(QStringLiteral("$E=mc^2$")));
   }
 
@@ -1539,6 +1543,42 @@ private slots:
     QVERIFY(!doc.toPlainText().contains(QLatin1Char('$')));
     QVERIFY2(elapsedMs < 30000,
              qPrintable(QStringLiteral("preview took %1 ms").arg(elapsedMs)));
+  }
+
+  void externalPreviewBoundsPathologicalMathAndHugeFormulas() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    const QString pathological = QStringLiteral("$a ").repeated(60000) +
+                                 QStringLiteral("\n\n正常 $x$\n");
+    QTextDocument boundedDoc;
+    QElapsedTimer timer;
+    timer.start();
+    ExternalPreviewStats boundedStats;
+    buildExternalMarkdownPreview(&boundedDoc, pathological, root, font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &boundedStats);
+    QVERIFY(boundedStats.formulaLimitReached);
+    QVERIFY(timer.elapsed() < 5000);
+    QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("$a")));
+    QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("$x$")));
+    QCOMPARE(boundedStats.renderedFormulaCount, 0);
+
+    const QString hugeFormula = QStringLiteral(
+        "正常\n\n$$\\rule{10em}{100000em}$$\n\n行内 $y$\n");
+    QTextDocument hugeDoc;
+    ExternalPreviewStats hugeStats;
+    buildExternalMarkdownPreview(&hugeDoc, hugeFormula, root, font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &hugeStats);
+    QCOMPARE(hugeStats.formulaCount, 2);
+    QVERIFY(hugeStats.renderedFormulaCount < hugeStats.formulaCount);
+    QVERIFY(hugeDoc.toPlainText().contains(
+        QStringLiteral("\\rule{10em}{100000em}")));
   }
 
   void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {

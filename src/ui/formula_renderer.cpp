@@ -20,6 +20,7 @@
 namespace {
 
 constexpr int kMaxSvgCacheEntries = 4096;
+constexpr qsizetype kMaxSvgCacheBytes = 32 * 1024 * 1024;
 constexpr qsizetype kMaxTexSourceLength = 8192;
 
 // MathJax puts the straight middle of a stretchy delimiter in a nested
@@ -69,7 +70,7 @@ QString flattenExtenders(const QString &svg) {
 
 class Worker {
 public:
-  Worker() : thread_([this] { run(); }) {}
+  Worker() { thread_ = std::thread([this] { run(); }); }
   ~Worker() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -149,13 +150,13 @@ private:
 
   std::mutex mutex_;
   std::condition_variable cv_;
-  std::thread thread_;
   bool stop_ = false;
   bool hasRequest_ = false;
   bool hasResponse_ = false;
   QString requestSource_;
   QString response_;
   bool requestDisplay_ = false;
+  std::thread thread_;
 };
 
 std::mutex &poolMutex() {
@@ -170,8 +171,12 @@ std::mutex &cacheMutex() {
   static std::mutex mutex;
   return mutex;
 }
-QHash<QString, QString> &cacheSlot() {
-  static QHash<QString, QString> cache;
+struct SvgCache {
+  QHash<QString, QString> entries;
+  qsizetype bytes = 0;
+};
+SvgCache &cacheSlot() {
+  static SvgCache cache;
   return cache;
 }
 bool &cleanupRegistered() {
@@ -203,7 +208,8 @@ void resetWorkers() {
   }
   old.clear();
   std::lock_guard<std::mutex> lock(cacheMutex());
-  cacheSlot().clear();
+  cacheSlot().entries.clear();
+  cacheSlot().bytes = 0;
 }
 
 QString svgCacheKey(const QString &texSource, bool display) {
@@ -236,8 +242,8 @@ QVector<QString> renderBatch(
     QString svg;
     {
       std::lock_guard<std::mutex> lock(cacheMutex());
-      const auto it = cacheSlot().constFind(key);
-      if (it != cacheSlot().constEnd()) {
+      const auto it = cacheSlot().entries.constFind(key);
+      if (it != cacheSlot().entries.constEnd()) {
         cached = true;
         svg = it.value();
       }
@@ -291,11 +297,25 @@ QVector<QString> renderBatch(
     }
     {
       std::lock_guard<std::mutex> lock(cacheMutex());
-      if (cacheSlot().size() + pendingKeys.size() > kMaxSvgCacheEntries)
-        cacheSlot().clear();
+      auto &cache = cacheSlot();
+      qsizetype pendingBytes = 0;
+      for (const QString &result : pendingResults)
+        pendingBytes += result.size();
+      if (cache.entries.size() + pendingKeys.size() > kMaxSvgCacheEntries ||
+          cache.bytes + pendingBytes > kMaxSvgCacheBytes) {
+        cache.entries.clear();
+        cache.bytes = 0;
+      }
       for (int k = 0; k < pendingKeys.size(); ++k) {
         values.insert(pendingKeys.at(k), pendingResults.at(k));
-        cacheSlot().insert(pendingKeys.at(k), pendingResults.at(k));
+        const auto existing = cache.entries.find(pendingKeys.at(k));
+        if (existing != cache.entries.end()) {
+          cache.bytes -= existing.value().size();
+          existing.value() = pendingResults.at(k);
+        } else {
+          cache.entries.insert(pendingKeys.at(k), pendingResults.at(k));
+        }
+        cache.bytes += pendingResults.at(k).size();
       }
     }
   }

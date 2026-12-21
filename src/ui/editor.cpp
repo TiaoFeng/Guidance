@@ -984,7 +984,7 @@ void Editor::renderExternalPreview() {
     externalPreviewNotice.clear();
     if (stats.formulaLimitReached) {
       externalPreviewNotice = QStringLiteral(
-          "文档公式数量超过预览上限，其余公式已保留源码显示。");
+          "公式解析超过预览上限，其余公式已保留源码显示。");
     } else if (stats.formulaCount > stats.renderedFormulaCount) {
       externalPreviewNotice =
           QStringLiteral("有 %1 个公式未能渲染，已保留源码显示。")
