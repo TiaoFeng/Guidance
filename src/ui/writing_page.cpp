@@ -933,8 +933,18 @@ WritingPage::WritingPage() {
 
 void WritingPage::setExternalImageRoot(const QString &rootDir) {
     auto *doc = static_cast<GuidanceDocument *>(document());
-    if (doc)
-      doc->setExternalImageRoot(rootDir);
+    if (!doc)
+      return;
+    doc->setExternalImageRoot(rootDir);
+    QString base;
+    if (!rootDir.isEmpty())
+      base = QFileInfo(rootDir).canonicalFilePath();
+    if (base.isEmpty())
+      base = dataDirectory();
+    if (!base.isEmpty() && !base.endsWith(QLatin1Char('/')) &&
+        !base.endsWith(QLatin1Char('\\')))
+      base += QLatin1Char('/');
+    doc->setBaseUrl(base.isEmpty() ? QUrl() : QUrl::fromLocalFile(base));
   }
 
 void WritingPage::applyMonoSpacing() { applyMonoSpacingBlocks(true); }

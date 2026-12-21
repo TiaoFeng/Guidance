@@ -652,11 +652,31 @@ QVariant GuidanceDocument::loadResource(int type, const QUrl &name) {
     if (type != QTextDocument::ImageResource)
       return {};
     if (!externalImageRoot_.isEmpty()) {
-      if (!name.isRelative() || !name.scheme().isEmpty() ||
-          !name.host().isEmpty())
+      QString relative;
+      if (name.isRelative() && name.scheme().isEmpty() &&
+          name.host().isEmpty()) {
+        relative = name.path();
+      } else if (name.isLocalFile()) {
+        // QTextDocument resolves relative image names against baseUrl()
+        // before consulting the resource cache or calling loadResource().
+        // Accept that resolved local URL only when its canonical target stays
+        // inside the external document's directory subtree.
+        const QString local = QFileInfo(name.toLocalFile()).canonicalFilePath();
+        if (local.isEmpty())
+          return {};
+        const QString rel =
+            QDir(externalImageRoot_).relativeFilePath(local);
+        if (rel.isEmpty() || rel == QLatin1String(".") ||
+            rel == QLatin1String("..") ||
+            rel.startsWith(QLatin1String("../")) ||
+            QDir::isAbsolutePath(rel))
+          return {};
+        relative = rel;
+      } else {
         return {};
+      }
       const QString file =
-          resolveExternalDocumentImage(externalImageRoot_, name.path());
+          resolveExternalDocumentImage(externalImageRoot_, relative);
       if (file.isEmpty())
         return {};
       QImage image;

@@ -84,9 +84,12 @@ bool special(const QTextCharFormat &f) {
 bool hasImage(const QTextBlock &b) {
   if (!b.isValid())
     return false;
-  for (auto it = b.begin(); !it.atEnd(); ++it)
-    if (it.fragment().charFormat().isImageFormat())
+  for (auto it = b.begin(); !it.atEnd(); ++it) {
+    const QTextFormat f = it.fragment().charFormat();
+    if (f.isImageFormat() &&
+        !f.property(PreviewMeta::FormulaImage).toBool())
       return true;
+  }
   return false;
 }
 

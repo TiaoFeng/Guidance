@@ -429,14 +429,22 @@ private slots:
 
     GuidanceDocument externalDoc;
     externalDoc.setExternalImageRoot(root);
+    externalDoc.setBaseUrl(QUrl::fromLocalFile(root + "/"));
     const QVariant loaded = externalDoc.loadResource(
         QTextDocument::ImageResource, QUrl(QStringLiteral("images/pic.png")));
     QVERIFY(loaded.isValid());
     QVERIFY(!loaded.value<QImage>().isNull());
+    const QVariant loadedResolved = externalDoc.loadResource(
+        QTextDocument::ImageResource, QUrl::fromLocalFile(rootImage));
+    QVERIFY(loadedResolved.isValid());
+    QVERIFY(!loadedResolved.value<QImage>().isNull());
     const QVariant escaped = externalDoc.loadResource(
         QTextDocument::ImageResource,
         QUrl(QStringLiteral("../outside/secret.png")));
     QVERIFY(!escaped.isValid());
+    const QVariant escapedResolved = externalDoc.loadResource(
+        QTextDocument::ImageResource, QUrl::fromLocalFile(outsideImage));
+    QVERIFY(!escapedResolved.isValid());
 
     // Default (diary) documents must not load external relative images.
     GuidanceDocument diaryDoc;
@@ -465,6 +473,7 @@ private slots:
         "```\n$x$\n```\n");
     const QString original = markdown;
     QTextDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(root + "/"));
     QFont font(QStringLiteral("Arial"));
     font.setPointSizeF(11);
     buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black));
@@ -484,6 +493,11 @@ private slots:
               doc.resource(QTextDocument::ImageResource, QUrl(name));
           QVERIFY(res.isValid());
           QVERIFY(!res.value<QImage>().isNull());
+          const QVariant resolved = doc.resource(
+              QTextDocument::ImageResource,
+              doc.baseUrl().resolved(QUrl(name)));
+          QVERIFY(resolved.isValid());
+          QVERIFY(!resolved.value<QImage>().isNull());
         } else if (name.startsWith(QLatin1String("guidance-formula-"))) {
           ++formulaImages;
           formulaNames << name;
@@ -491,6 +505,11 @@ private slots:
               doc.resource(QTextDocument::ImageResource, QUrl(name));
           QVERIFY(res.isValid());
           QVERIFY(!res.value<QImage>().isNull());
+          const QVariant resolved = doc.resource(
+              QTextDocument::ImageResource,
+              doc.baseUrl().resolved(QUrl(name)));
+          QVERIFY(resolved.isValid());
+          QVERIFY(!resolved.value<QImage>().isNull());
         } else if (name.contains(QLatin1String("secret.png"))) {
           ++invalidImages;
         }
@@ -537,6 +556,32 @@ private slots:
     QVERIFY(!editor.isSourceMode());
     QVERIFY(editor.isExternalMode());
     QVERIFY(writingPageOf(editor)->isReadOnly());
+    // The rich preview resolves formula images against the real page baseUrl.
+    int previewFormulas = 0;
+    {
+      QTextDocument *previewDoc = richDocumentOf(editor);
+      for (QTextBlock block = previewDoc->begin(); block.isValid();
+           block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat cf = it.fragment().charFormat();
+          if (!cf.isImageFormat() ||
+              !cf.toImageFormat().name().startsWith(
+                  QLatin1String("guidance-formula-")))
+            continue;
+          ++previewFormulas;
+          const QUrl url(cf.toImageFormat().name());
+          const QVariant relative =
+              previewDoc->resource(QTextDocument::ImageResource, url);
+          const QVariant resolved = previewDoc->resource(
+              QTextDocument::ImageResource, previewDoc->baseUrl().resolved(url));
+          QVERIFY(relative.isValid());
+          QVERIFY(resolved.isValid());
+          QVERIFY(!relative.value<QImage>().isNull());
+          QVERIFY(!resolved.value<QImage>().isNull());
+        }
+      }
+    }
+    QVERIFY(previewFormulas >= 2);
     // The rich preview renders content but is never serialized back, and
     // read-only editing paths (typing/paste/drag) must not mutate it.
     QVERIFY(!richDocumentOf(editor)->isEmpty());
@@ -825,6 +870,103 @@ private slots:
       QVERIFY(!QFile::exists(QDir(dataDir).filePath("entries/内部.md.json")));
       QVERIFY(!QFile::exists(QDir(dataDir).filePath("entries/实验报告.json")));
     }
+  }
+
+  void editorExternalPreviewResolvesImagesAndNormalizesStyles() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    QImage image(12, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(root).filePath("images/pic.png"), "PNG"));
+    const QString markdown = QStringLiteral(
+        "# 标题 $x$\n\n"
+        "正文 $x$ 结束\n\n"
+        "图片 ![图](images/pic.png)\n\n"
+        "```text\n"
+        "code line\n"
+        "```\n");
+    Editor editor;
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    // The preview base URL points at the external document directory, and
+    // internal asset callers get the data directory again after leaving.
+    QCOMPARE(QDir::cleanPath(doc->baseUrl().toLocalFile()),
+             QDir::cleanPath(QFileInfo(root).canonicalFilePath()));
+    int formulaImages = 0, relativeImages = 0;
+    double headingFormulaWidth = 0, bodyFormulaWidth = 0;
+    bool codeStyled = false;
+    bool inlineParagraphLineHeightOk = false;
+    for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+      if (Markdown::code(block)) {
+        if (block.blockFormat().hasProperty(QTextFormat::BackgroundBrush) &&
+            block.blockFormat().lineHeight() == 100)
+          codeStyled = true;
+        continue;
+      }
+      if (block.blockFormat().headingLevel() > 0) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat cf = it.fragment().charFormat();
+          if (cf.isImageFormat() &&
+              cf.toImageFormat().name().startsWith(
+                  QLatin1String("guidance-formula-"))) {
+            ++formulaImages;
+            headingFormulaWidth = cf.toImageFormat().width();
+          }
+        }
+        continue;
+      }
+      bool hasInlineFormula = false;
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QString name = cf.toImageFormat().name();
+        if (name == QLatin1String("images/pic.png")) {
+          ++relativeImages;
+          const QVariant relative =
+              doc->resource(QTextDocument::ImageResource, QUrl(name));
+          const QVariant resolved = doc->resource(
+              QTextDocument::ImageResource, doc->baseUrl().resolved(QUrl(name)));
+          QVERIFY(relative.isValid());
+          QVERIFY(resolved.isValid());
+          QVERIFY(!relative.value<QImage>().isNull());
+          QVERIFY(!resolved.value<QImage>().isNull());
+        } else if (name.startsWith(QLatin1String("guidance-formula-"))) {
+          ++formulaImages;
+          hasInlineFormula = true;
+          bodyFormulaWidth = cf.toImageFormat().width();
+          const QVariant relative =
+              doc->resource(QTextDocument::ImageResource, QUrl(name));
+          const QVariant resolved = doc->resource(
+              QTextDocument::ImageResource, doc->baseUrl().resolved(QUrl(name)));
+          QVERIFY(relative.isValid());
+          QVERIFY(resolved.isValid());
+          QVERIFY(!relative.value<QImage>().isNull());
+          QVERIFY(!resolved.value<QImage>().isNull());
+        }
+      }
+      if (hasInlineFormula && block.blockFormat().lineHeight() == 155)
+        inlineParagraphLineHeightOk = true;
+    }
+    QCOMPARE(formulaImages, 2);
+    QCOMPARE(relativeImages, 1);
+    QVERIFY(headingFormulaWidth > bodyFormulaWidth * 1.5);
+    QVERIFY(codeStyled);
+    QVERIFY(inlineParagraphLineHeightOk);
+
+    // Switching back to an internal entry restores the data-directory base.
+    editor.load(QStringLiteral("internal"), QStringLiteral("<p>internal</p>"));
+    QCOMPARE(QDir::cleanPath(writingPageOf(editor)->document()->baseUrl().toLocalFile()),
+             QDir::cleanPath(QFileInfo(dataDir).canonicalFilePath()));
   }
 
   void treeAdapterPreservesLinkRole() {

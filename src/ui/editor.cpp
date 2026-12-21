@@ -797,6 +797,9 @@ void Editor::normalizeHeadings() {
       for (auto it = b.begin(); !it.atEnd(); ++it) {
         auto frag = it.fragment();
         auto f = frag.charFormat();
+        if (f.isImageFormat() &&
+            f.property(PreviewMeta::FormulaImage).toBool())
+          continue;
         bool changedFormat = false;
         if (f.hasProperty(QTextFormat::FontSizeAdjustment)) {
           f.clearProperty(QTextFormat::FontSizeAdjustment);
@@ -955,6 +958,13 @@ void Editor::renderExternalPreview() {
     const QColor textColor = page->palette().color(QPalette::Text);
     buildExternalMarkdownPreview(doc, markdown, externalRootDir, baseFont,
                                  textColor, page->palette().mid());
+    // Mirror the rich editor's layout normalization so code blocks, headings,
+    // paragraph spacing and configured font fallbacks match internal entries.
+    spaceParagraphs();
+    normalizeHeadings();
+    normalizeCodeBlocks();
+    page->normalizeImageParagraphs();
+    applyDefaultScriptFonts();
     const double zoomFactor = (logicalBase + zoomSteps) / logicalBase;
     if (qAbs(zoomFactor - 1.0) > 1e-9)
       applyDocumentZoom(zoomFactor);
@@ -979,9 +989,6 @@ void Editor::showSource(bool raw) {
     wheelDelta = 0;
     QScopedValueRollback<bool> guard(loading, true);
     office->updateSourceModeActions(raw || externalMode);
-    tools->setEnabled(!raw);
-    if (sourceExtraTools)
-      sourceExtraTools->setDisabled(raw);
     if (modeButton)
       modeButton->setToolTip(raw ? (externalMode ? QStringLiteral("预览")
                                                  : QStringLiteral("返回排版"))

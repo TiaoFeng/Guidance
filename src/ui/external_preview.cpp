@@ -22,6 +22,20 @@ constexpr int kMaxPreviewFormulas = 200;
 constexpr int kMaxFormulaSourceLength = 4096;
 constexpr int kMaxPreviewImages = 256;
 constexpr double kMaxFormulaDisplayWidth = 640.0;
+// Same level sizes as Editor::headingSize().
+constexpr double kHeadingScale[6] = {2.0, 1.6, 1.35, 1.2, 1.1, 1.0};
+
+// Register an image under both its relative name and the URL QTextDocument
+// resolves from baseUrl() before consulting the cache/loadResource().
+void addPreviewImageResource(QTextDocument *doc, const QUrl &url,
+                             const QImage &image) {
+  if (!doc || image.isNull())
+    return;
+  doc->addResource(QTextDocument::ImageResource, url, image);
+  const QUrl resolved = doc->baseUrl().resolved(url);
+  if (resolved != url)
+    doc->addResource(QTextDocument::ImageResource, resolved, image);
+}
 
 struct MathSpan {
   QString token;
@@ -305,14 +319,23 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
       const QTextBlock block = doc->findBlock(pos);
       const bool standalone =
           span.display && block.text().trimmed() == span.token;
+      QFont formulaFont = baseFont;
+      const int headingLevel = block.blockFormat().headingLevel();
+      if (headingLevel > 0 && baseFont.pointSizeF() > 0) {
+        const int level = qBound(1, headingLevel, 6) - 1;
+        formulaFont.setPointSizeF(baseFont.pointSizeF() *
+                                  kHeadingScale[level]);
+      } else if (found.charFormat().fontPointSize() > 0) {
+        formulaFont.setPointSizeF(found.charFormat().fontPointSize());
+      }
       QString name;
       QImage image;
       double width = 0, height = 0;
       QTextCursor edit(doc);
       edit.setPosition(pos);
       edit.setPosition(pos + span.token.size(), QTextCursor::KeepAnchor);
-      if (!renderFormulaImage(span, baseFont, textColor, serial, &name, &image,
-                              &width, &height, standalone)) {
+      if (!renderFormulaImage(span, formulaFont, textColor, serial, &name,
+                              &image, &width, &height, standalone)) {
         edit.insertText(span.display ? QStringLiteral("$$") + span.source +
                                             QStringLiteral("$$")
                                       : QStringLiteral("$") + span.source +
@@ -322,13 +345,15 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
         continue;
       }
       ++serial;
-      doc->addResource(QTextDocument::ImageResource, QUrl(name), image);
+      addPreviewImageResource(doc, QUrl(name), image);
       QTextImageFormat format;
       format.setName(name);
       format.setWidth(width);
       format.setHeight(height);
-      if (!standalone)
+      if (!standalone) {
         format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
+        format.setProperty(PreviewMeta::FormulaImage, true);
+      }
       edit.insertImage(format);
       if (standalone) {
         const QTextBlock updated = doc->findBlock(pos);
@@ -377,7 +402,7 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
         continue;
       }
       ++validCount;
-      doc->addResource(QTextDocument::ImageResource, QUrl(name), image);
+      addPreviewImageResource(doc, QUrl(name), image);
       double w = imageFormat.width();
       double h = imageFormat.height();
       const bool hasWidth = std::isfinite(w) && w > 0;

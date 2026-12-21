@@ -67,6 +67,13 @@ namespace MonoMeta {
 constexpr int CjkSpacing = QTextFormat::UserProperty + 80;
 } // namespace MonoMeta
 
+// Runtime-only marker for images inserted by the read-only external Markdown
+// preview. Inline formula images must not make hasImage() / image-paragraph
+// normalization treat the surrounding paragraph as an image paragraph.
+namespace PreviewMeta {
+constexpr int FormulaImage = QTextFormat::UserProperty + 105;
+} // namespace PreviewMeta
+
 // Only plain files directly under assets/ are trusted image references.
 // Anything absolute, parent-traversing or nested is rejected at the
 // document boundary so a crafted file cannot point the editor at

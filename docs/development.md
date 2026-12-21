@@ -132,8 +132,11 @@ packaging/
   （`Editor::renderExternalPreview()`），不可回写或序列化。预览中的
   相对图片通过 `resolveExternalDocumentImage()` 限制在文档所在目录的
   规范子树内，并沿用 `kMaxImageBytes`/像素/解码上限与每文档图片数量上限；
-  公式由 `formula_renderer.*` 调用内置 MathJax bundle（QJSEngine）生成
-  SVG 后栅格化，不联网也不保存公式编辑状态。
+  预览期间文档 `baseUrl()` 指向外部文档目录、资源同时按相对名与解析后的
+  URL 缓存（离开预览恢复数据目录），并沿用内部排版的段落/标题/代码块
+  归一化与字体队列；公式由 `formula_renderer.*` 调用内置 MathJax bundle
+  （QJSEngine）生成 SVG 后栅格化，不联网也不保存公式编辑状态；
+  行内公式图片带运行时标记，避免被图片段落行高逻辑误判。
 - 删除活页本会递归删除内部词条并解除外部挂载；删除/解除挂载外部文档只
   移除 Guidance 的链接元数据，外部文件永远不删除。多选「移动到…」仅
   改动索引中的父节点与顺序，不移动/重命名磁盘文件。相关回归测试见
@@ -193,7 +196,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 204 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 205 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -205,7 +208,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 204 个槽中 193 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 205 个槽中 194 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
@@ -410,7 +413,7 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 
 - `src/ui/editor.cpp:775` C4458 `scale` 隐藏成员；
 - `src/ui/office.cpp:569` C4458 `data` 隐藏成员；
-- `src/ui/writing_page.cpp:1867/:1874` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1877/:1884` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
