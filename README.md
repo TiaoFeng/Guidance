@@ -45,7 +45,10 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。所有�
 
 ## 功能介绍
 
-- 左侧「关于……」词条树按拼音排序，支持二级及嵌套词条；A–Z 快速索引；第二个列表按手动顺序排列。
+- 左侧「关于……」词条树按拼音排序，支持二级及嵌套词条；A–Z 快速索引；第二个列表按手动顺序排列。一级词条同时作为活页本，二级词条是文档。
+- 支持「挂载本地 Markdown…」/「挂载文件夹中的 Markdown…」：把本地各处的 Markdown 文件挂到活页本下原地读写，不复制进数据目录。默认标题为「文件夹名-文件名」，可重命名显示标题而不改外部文件名；同一活页本内重复挂载自动去重。右键可「重新加载」「重新定位…」「解除挂载」；多选文档后可「移动到…」其他活页本或批量删除。删除活页本会删除其内部词条并解除外部挂载，但绝不会删除外部文件。
+- 外部挂载文档默认以源码模式编辑，可切换到只读排版预览；源码是唯一权威内容，预览不会回写。相对路径图片只允许解析到该文档所在目录的规范子树内（拒绝绝对路径、URL、符号链接逃逸并沿用素材大小/解码上限）；`$...$` / `$$...$$` 公式使用内置的离线 MathJax TeX→SVG 组件在预览中渲染。
+- 外部挂载文档通过 `Ctrl+S` 手动保存（不会随内部词条自动保存写回）；保存前检测外部修改冲突并提供覆盖/重新加载/取消，写入使用原子替换并保留原编码（UTF-8/带 BOM 的 UTF-16/UTF-32）、BOM、换行风格与权限。索引格式为 3（新版本可读取格式 2 并升级，旧版本会拒绝）。
 - 右侧正文支持所见即所得编辑与 Markdown 源码切换，支持 HTML、ODT、PDF、Markdown 和纯文本导出；源码模式下查找、替换与状态栏仍可用。
 - 字体设置支持字体队列 fallback、中英文不同字体覆盖（英文字体覆盖）、字号和默认字体设置；列表编号/项目符号的字体与缩进会随当前格式自动对齐。
 - 支持标题书签与导航窗格、高亮、文字颜色、上下标、列表、引用、任务列表、行内代码与代码块；高亮与文字颜色按钮带预设调色板，可再次点击切换或从菜单清除；代码中的中文与全角字符按两个等宽字符格对齐（运行时计算，不写入保存文件）。
@@ -82,7 +85,7 @@ ctest --test-dir build --output-on-failure
 ./build/Guidance
 ```
 
-开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（191 个测试槽，按领域拆分；测试进程检查 `:/icons`、`:/media` 资源链接成功；完整基线见 `docs/development.md`）。符号链接测试默认在无权限环境中按环境跳过；设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1` 后建链失败直接失败（Windows 可先尝试开发者模式下的非提权建链，CI 的 Windows/Linux 测试步骤均开启严格模式），部分 Unix 权限用例在 Windows 上跳过。
+开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（204 个测试槽，按领域拆分；测试进程检查 `:/icons`、`:/media` 资源链接成功；完整基线见 `docs/development.md`）。符号链接测试默认在无权限环境中按环境跳过；设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1` 后建链失败直接失败（Windows 可先尝试开发者模式下的非提权建链，CI 的 Windows/Linux 测试步骤均开启严格模式），部分 Unix 权限用例在 Windows 上跳过。
 
 GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和测试（`.github/workflows/ci.yml` → `.github/workflows/build.yml`）。向 `origin` 推送 `v*` 标签会触发 `.github/workflows/release.yml`，打包并发布 Windows 便携 ZIP、Linux AppImage 与 tar.gz 到 GitHub Releases；也可在 Actions 页面手动运行 `Release` 且不勾选 `publish`，只下载打包产物做验证。Windows/Linux 的打包逻辑分别在 `packaging/package-windows.ps1` 与 `packaging/package-linux.sh` 中（workflow 只传参调用），Windows 便携 ZIP 在干净暂存目录里重新部署 Qt 并附带 MSVC CRT，不含测试程序与 PDB。
 
@@ -97,7 +100,8 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 │   ├── core/
 │   │   ├── document.{h,cpp}      # RichDocument 元数据与 HTML 往返
 │   │   ├── markdown.{h,cpp}      # Markdown 读写、表格约束、图片名与缩放状态清理
-│   │   ├── image_utils.{h,cpp}   # 图片解码上限、导出校验与分页适配
+│   │   ├── image_utils.{h,cpp}   # 图片解码上限、导出校验、分页适配与安全图片解析
+│   │   ├── linked_document.{h,cpp} # 外部 Markdown 路径校验、编码/行尾读写与冲突检测
 │   │   ├── entry_files.h         # 词条命名、分配与恢复辅助
 │   │   ├── monometrics.{h,cpp}   # CJK 纯度量（使用 Qt 与本地 East Asian Width 表）
 │   │   ├── eaw_wide_ranges.inc   # Unicode 宽字符范围表（W/F）
@@ -117,10 +121,12 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 │       ├── editor.{h,cpp}        # 模式切换、缩放与操作接线
 │       ├── office.{h,cpp}        # 菜单/工具栏、搜索、导出与打印适配
 │       ├── formatting.{h,cpp}    # 格式、颜色、图片与表格对话框
+│       ├── external_preview.{h,cpp} # 外部文档只读预览（相对图片、公式占位替换）
+│       ├── formula_renderer.{h,cpp} # MathJax TeX→SVG 渲染（QJSEngine 工作线程）
 │       ├── tree.{h,cpp}          # 词条树（全拼排序键、数字自然排序）、记录适配与选择恢复
 │       ├── pinyin_readings.inc   # 汉字全拼读音表
 │       └── guidance_highlighter.{h,cpp}  # 应用侧源码高亮
-├── tests/                        # Qt Test 回归测试（按领域拆分为 9 个套件）
+├── tests/                        # Qt Test 回归测试（按领域拆分为 10 个套件）
 ├── third_party/qmarkdowntextedit/  # vendored 编辑器与高亮器（补丁见 PATCHES.md）
 ├── third_party/mathjax/          # 公式预览用 MathJax TeX→SVG bundle（Apache-2.0）
 ├── third_party/qt-6.10.3/        # Qt 6.10.3 官方 SBOM（qtbase / qtsvg / qtdeclarative）

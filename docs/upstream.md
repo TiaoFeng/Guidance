@@ -25,7 +25,9 @@
 
 上游独有（本地未移植）：
 
-- 公式与渲染：`formula.h`（公式/MathJax 相关）。
+- 公式与渲染：`formula.h`（完整公式编辑、着色与排版；本地仅移植了
+  内部公式预览所需的最小 MathJax TeX→SVG 渲染子集，见
+  `src/ui/formula_renderer.*` 与 `third_party/mathjax/`）。
 - 语法检查：`grammarcheck.h`。
 - 源码模式增强：`codesyntax.*`、`codescroll.*`、`rawcode.h`、
   `sourceformat.*`、`monopaint.h`（上游的等宽实现与本地
@@ -46,6 +48,9 @@
 - 视图交互与派生状态：列表标记字体/缩进、图片段落行高、图片移动与
   缩放、文档缩放，以及表格/图片显示适配和打印/PDF 分页适配
   （见 `docs/development.md` 的“派生视图状态与存储边界”）。
+- 外部 Markdown 挂载：活页本式一级词条、外部 `.md` 原地源码编辑与手动
+  保存、只读富文本预览（相对图片与 MathJax 公式）、多选移动/删除语义
+  以及索引格式 3（见 `docs/development.md` 的“外部 Markdown 挂载与预览边界”）。
 
 两边都改过的核心文件（`editor.h`、`formatting.h`、`office.h`、
 `main.cpp`、`markdown.h`、`document.h`、`monometrics.h`、
