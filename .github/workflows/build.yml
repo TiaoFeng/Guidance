@@ -41,15 +41,16 @@ jobs:
       # build or test would throw away a fresh download/compile and every
       # rerun would start from scratch. Saving right after the install step
       # keeps the expensive artefacts cached even when later steps fail.
-      # No restore-keys: the key already pins version, platform and arch, so
-      # any near-miss is either a deliberately invalidated (possibly broken)
-      # payload or one that a version bump must not silently reuse.
+      # No restore-keys: the key already pins version, platform, arch and the
+      # installed Qt module set, so any near-miss is either a deliberately
+      # invalidated (possibly broken) payload or one that a version/module
+      # change must not silently reuse.
       - name: Restore Qt ${{ env.QT_VERSION }} (aqtinstall)
         id: qt-cache
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}\Qt
-          key: qt-${{ env.QT_VERSION }}-windows-msvc2022_64-v2
+          key: qt-${{ env.QT_VERSION }}-windows-msvc2022_64-v3
 
       - name: Install Qt via aqtinstall
         if: steps.qt-cache.outputs.cache-matched-key == ''
@@ -174,7 +175,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/Qt
-          key: qt-${{ env.QT_VERSION }}-linux-gcc_64-v2
+          key: qt-${{ env.QT_VERSION }}-linux-gcc_64-v3
 
       - name: Install Qt via aqtinstall
         if: steps.qt-cache.outputs.cache-matched-key == ''
