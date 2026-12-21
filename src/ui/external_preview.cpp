@@ -273,6 +273,7 @@ void extractMathSpans(const QString &markdown, QString *output,
     return true;
   };
   FenceState fence;
+  int cachedLineEnd = -1;
   while (i < n) {
     if (!chargeScan(1)) {
       scanBudgetExceeded = true;
@@ -419,9 +420,14 @@ void extractMathSpans(const QString &markdown, QString *output,
         }
       } else if (i + 1 < n && !markdown.at(i + 1).isSpace() &&
                  markdown.at(i + 1) != QLatin1Char('$')) {
-        int lineEnd = markdown.indexOf(QLatin1Char('\n'), i);
-        if (lineEnd < 0)
-          lineEnd = n;
+        // i only moves forward, so reuse the cached line end until the scan
+        // crosses it; rescanning the tail for every formula start is O(n^2).
+        if (cachedLineEnd < i) {
+          cachedLineEnd = markdown.indexOf(QLatin1Char('\n'), i);
+          if (cachedLineEnd < 0)
+            cachedLineEnd = n;
+        }
+        const int lineEnd = cachedLineEnd;
         int scan = i + 1;
         int close = -1;
         while (scan < lineEnd) {

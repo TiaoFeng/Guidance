@@ -2401,6 +2401,41 @@ private slots:
         QStringLiteral("\\rule{10em}{100000em}")));
   }
 
+  void externalPreviewBoundsInlineMathLineScan() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    // 5000 inline formulas inside a single-line HTML comment followed by a
+    // long tail. The comment vanishes from the parsed document, so token
+    // replacement is free, but math extraction still scans the whole line.
+    // Without a cached line end every formula start rescans the tail (O(n^2)).
+    QString markdown = QStringLiteral("<!-- ");
+    markdown.reserve(12 * 1024 * 1024 + 30000);
+    for (int i = 0; i < 5000; ++i)
+      markdown += QStringLiteral("$a$ ");
+    markdown += QString(12 * 1024 * 1024, QLatin1Char('x'));
+    markdown += QStringLiteral(" -->\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    QList<QPair<QString, bool>> pending;
+    QElapsedTimer timer;
+    timer.start();
+    buildExternalMarkdownPreviewDeferred(&doc, markdown, root, font,
+                                         QColor(Qt::black), QBrush(Qt::gray),
+                                         &stats, &pending);
+    const qint64 elapsedMs = timer.elapsed();
+    QCOMPARE(stats.formulaCount, 5000);
+    QVERIFY(!stats.formulaLimitReached);
+    QCOMPARE(pending.size(), 1);
+    QVERIFY2(elapsedMs < 1000,
+             qPrintable(QStringLiteral("inline math scan took %1 ms")
+                            .arg(elapsedMs)));
+  }
+
   void externalPreviewIsolatesFormulaState() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
