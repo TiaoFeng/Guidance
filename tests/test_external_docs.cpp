@@ -4,6 +4,8 @@
 #include "formula_renderer.h"
 #include "linked_document.h"
 #include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -2002,6 +2004,87 @@ private slots:
         FormulaRenderer::renderSvg(QStringLiteral("\\leakb"), false);
     QVERIFY(!undefinedNewUse.isEmpty());
     QVERIFY(undefinedNewUse.contains(QLatin1String("fill=\"red\"")));
+  }
+
+  void formulaRendererAsyncBatchCancelAndTimeout() {
+    QObject context;
+    QEventLoop loop;
+    QVector<QString> results;
+    bool called = false;
+    const quint64 batchId = FormulaRenderer::renderBatchAsync(
+        QList<QPair<QString, bool>>{{QStringLiteral("x^2"), false},
+                                    {QStringLiteral("\\frac{a}{b}"), true},
+                                    {QString(), false},
+                                    {QStringLiteral("x^2"), false}},
+        &context, [&](const QVector<QString> &rendered) {
+          called = true;
+          results = rendered;
+          loop.quit();
+        });
+    QVERIFY(batchId != 0);
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+    loop.exec();
+    QVERIFY(called);
+    QCOMPARE(results.size(), 4);
+    QVERIFY(!results.at(0).isEmpty());
+    QVERIFY(!results.at(1).isEmpty());
+    QVERIFY(results.at(2).isEmpty());
+    QCOMPARE(results.at(3), results.at(0));
+
+    // Cancelling before the queued callback runs must drop it.
+    const QString slowSource =
+        QStringLiteral("\\frac{a}{b}+").repeated(500) + QStringLiteral("c");
+    bool cancelledCalled = false;
+    const quint64 cancelledId = FormulaRenderer::renderBatchAsync(
+        QList<QPair<QString, bool>>{{slowSource, false}}, &context,
+        [&](const QVector<QString> &) { cancelledCalled = true; });
+    QVERIFY(cancelledId != 0);
+    FormulaRenderer::cancelBatch(cancelledId);
+    QTest::qWait(150);
+    QApplication::processEvents();
+    QVERIFY(!cancelledCalled);
+
+    // The worker recovers after a cancelled job.
+    QEventLoop recoveryLoop;
+    QVector<QString> recovery;
+    const quint64 recoveryId = FormulaRenderer::renderBatchAsync(
+        QList<QPair<QString, bool>>{{QStringLiteral("y^2"), false}}, &context,
+        [&](const QVector<QString> &rendered) {
+          recovery = rendered;
+          recoveryLoop.quit();
+        });
+    QVERIFY(recoveryId != 0);
+    QTimer::singleShot(5000, &recoveryLoop, &QEventLoop::quit);
+    recoveryLoop.exec();
+    QCOMPARE(recovery.size(), 1);
+    QVERIFY(!recovery.at(0).isEmpty());
+
+    // A formula exceeding the per-formula time limit is interrupted and
+    // reported as an empty result, leaving the renderer usable afterwards.
+    struct TimeLimitGuard {
+      int previous = FormulaRenderer::timeLimitMs();
+      explicit TimeLimitGuard(int ms) { FormulaRenderer::setTimeLimitMs(ms); }
+      ~TimeLimitGuard() { FormulaRenderer::setTimeLimitMs(previous); }
+    };
+    const QString timeoutSource =
+        QStringLiteral("\\frac{a}{c}+").repeated(100) + QStringLiteral("d");
+    QVERIFY(timeoutSource.size() <= 8192);
+    QString timedOutSvg;
+    {
+      TimeLimitGuard guard(5);
+      QElapsedTimer timer;
+      timer.start();
+      timedOutSvg = FormulaRenderer::renderSvg(timeoutSource, false);
+      QVERIFY2(timer.elapsed() < 1500,
+               qPrintable(QStringLiteral("timeout took %1 ms")
+                              .arg(timer.elapsed())));
+    }
+    QVERIFY(timedOutSvg.isEmpty());
+    // With the default limit restored the same source renders normally,
+    // proving the empty result came from the timeout rather than an invalid
+    // request and that the worker engine remains usable.
+    QVERIFY(!FormulaRenderer::renderSvg(timeoutSource, false).isEmpty());
+    QVERIFY(!FormulaRenderer::renderSvg(QStringLiteral("z^2"), false).isEmpty());
   }
 
   void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {

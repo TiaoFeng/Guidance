@@ -4,10 +4,14 @@
 #include <QHash>
 #include <QJSEngine>
 #include <QJSValue>
+#include <QMetaObject>
+#include <QObject>
 #include <QRegularExpression>
 #include <QThread>
 #include <QXmlStreamReader>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -19,9 +23,17 @@
 // Guidance for QJSEngine. Only the rendering subset is reused here.
 namespace {
 
+using Clock = std::chrono::steady_clock;
+using Callback = std::function<void(const QVector<QString> &)>;
+
 constexpr int kMaxSvgCacheEntries = 4096;
 constexpr qsizetype kMaxSvgCacheBytes = 32 * 1024 * 1024;
 constexpr qsizetype kMaxTexSourceLength = 8192;
+constexpr int kDefaultTimeLimitMs = 2000;
+constexpr int kMaxWorkers = 4;
+
+std::atomic<int> g_timeLimitMs{kDefaultTimeLimitMs};
+bool g_cleanupRegistered = false;
 
 // MathJax puts the straight middle of a stretchy delimiter in a nested
 // viewport, scaled to 150% and cropped symmetrically. Qt SVG can skip the
@@ -68,262 +80,398 @@ QString flattenExtenders(const QString &svg) {
   return offset ? flat + svg.mid(offset) : svg;
 }
 
+QString svgCacheKey(const QString &texSource, bool display) {
+  return (display ? QStringLiteral("D\n") : QStringLiteral("I\n")) + texSource;
+}
+
+QString extractSvg(const QJSValue &out) {
+  const QString html = out.toString();
+  if (html.startsWith(QLatin1String("ERROR:")))
+    return {};
+  const int start = html.indexOf(QLatin1String("<svg"));
+  const int end = html.lastIndexOf(QLatin1String("</svg>"));
+  if (start < 0 || end < start)
+    return {};
+  QString svg = html.mid(start, end - start + 6);
+  static const QRegularExpression exSize(
+      QStringLiteral("\\s(?:width|height)=\"[^\"]*ex\""));
+  svg.remove(exSize);
+  return flattenExtenders(svg);
+}
+
+struct Batch;
+class Worker;
+
+struct Job {
+  QSharedPointer<Batch> batch;
+  int uniqueIndex = 0;
+  QString key;
+  QString source;
+  bool display = false;
+};
+
+struct Batch {
+  quint64 id = 0;
+  QList<QPair<QString, bool>> requests;
+  QVector<int> requestToUnique;
+  QVector<QString> uniqueKeys;
+  QVector<QString> uniqueResults;
+  int remaining = 0;
+  std::atomic<bool> cancelled{false};
+  QObject *context = nullptr;
+  Callback callback;
+  std::mutex waitMutex;
+  std::condition_variable waitCv;
+  bool done = false;
+  QVector<QString> finalResults;
+};
+
+// Per-worker render state guarded by State::mutex. QJSEngine::setInterrupted
+// is invoked under the same mutex so the worker never races the watchdog or
+// cancelBatch while clearing the interruption flag.
 class Worker {
 public:
-  Worker() { thread_ = std::thread([this] { run(); }); }
+  Worker() : thread_([this] { run(); }) {}
   ~Worker() {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stop_ = true;
-    }
-    cv_.notify_all();
     if (thread_.joinable())
       thread_.join();
   }
-  QString render(const QString &source, bool display) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (stop_)
-      return {};
-    requestSource_ = source;
-    requestDisplay_ = display;
-    hasRequest_ = true;
-    hasResponse_ = false;
-    cv_.notify_all();
-    cv_.wait(lock, [this] { return hasResponse_ || stop_; });
-    return hasResponse_ ? response_ : QString();
-  }
+  void run();
 
-private:
-  void run() {
-    QJSEngine engine;
-    QJSValue function;
-    QFile bundle(QStringLiteral(":/icons/mathjax/mathjax_bundle.js"));
-    if (bundle.open(QIODevice::ReadOnly)) {
-      const QJSValue result = engine.evaluate(
-          QString::fromUtf8(bundle.readAll()),
-          QStringLiteral("mathjax_bundle.js"));
-      if (!result.isError())
-        function = engine.globalObject().property(
-            QStringLiteral("__guidanceRenderFormula"));
-    }
-    const bool ready = function.isCallable();
-    for (;;) {
-      QString source;
-      bool display = false;
-      {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this] { return hasRequest_ || stop_; });
-        if (stop_ && !hasRequest_) {
-          hasResponse_ = true;
-          cv_.notify_all();
-          return;
-        }
-        source = requestSource_;
-        display = requestDisplay_;
-        hasRequest_ = false;
-      }
-      QString svg;
-      if (ready) {
-        const QJSValue out =
-            function.call(QJSValueList{QJSValue(source), QJSValue(display)});
-        const QString html = out.toString();
-        if (!html.startsWith(QLatin1String("ERROR:"))) {
-          const int start = html.indexOf(QLatin1String("<svg"));
-          const int end = html.lastIndexOf(QLatin1String("</svg>"));
-          if (start >= 0 && end >= start) {
-            svg = html.mid(start, end - start + 6);
-            static const QRegularExpression exSize(
-                QStringLiteral("\\s(?:width|height)=\"[^\"]*ex\""));
-            svg.remove(exSize);
-            svg = flattenExtenders(svg);
-          }
-        }
-      }
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        response_ = svg;
-        hasResponse_ = true;
-      }
-      cv_.notify_all();
-    }
-  }
-
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  bool stop_ = false;
-  bool hasRequest_ = false;
-  bool hasResponse_ = false;
-  QString requestSource_;
-  QString response_;
-  bool requestDisplay_ = false;
   std::thread thread_;
+  QJSEngine *enginePtr = nullptr;
+  bool active = false;
+  bool activeCancelled = false;
+  bool timedOut = false;
+  quint64 activeBatchId = 0;
+  Clock::time_point deadline = Clock::time_point::max();
 };
 
-std::mutex &poolMutex() {
-  static std::mutex mutex;
-  return mutex;
-}
-std::vector<std::unique_ptr<Worker>> &workersSlot() {
-  static std::vector<std::unique_ptr<Worker>> workers;
-  return workers;
-}
-std::mutex &cacheMutex() {
-  static std::mutex mutex;
-  return mutex;
-}
-struct SvgCache {
-  QHash<QString, QString> entries;
-  qsizetype bytes = 0;
+struct State {
+  std::mutex mutex;
+  std::condition_variable workerCv;
+  std::condition_variable watchdogCv;
+  bool watchdogWake = false;
+  bool watchdogStop = false;
+  bool watchdogRunning = false;
+  std::thread watchdogThread;
+  bool stopping = false;
+  std::vector<std::unique_ptr<Worker>> workers;
+  QList<QSharedPointer<Job>> queue;
+  QHash<quint64, QSharedPointer<Batch>> batches;
+  QHash<QString, QString> svgCache;
+  qsizetype cacheBytes = 0;
+  quint64 nextBatchId = 1;
 };
-SvgCache &cacheSlot() {
-  static SvgCache cache;
-  return cache;
-}
-bool &cleanupRegistered() {
-  static bool registered = false;
-  return registered;
+
+State &state() {
+  static State s;
+  return s;
 }
 
-Worker *workerAt(size_t index) {
-  Worker *worker = nullptr;
+void insertCacheLocked(const QString &key, const QString &svg) {
+  if (svg.isEmpty())
+    return;
+  const qsizetype bytes = svg.size() * qsizetype(sizeof(QChar));
+  if (bytes > kMaxSvgCacheBytes)
+    return;
+  State &s = state();
+  const auto existing = s.svgCache.find(key);
+  if (existing != s.svgCache.end()) {
+    s.cacheBytes -= existing.value().size() * qsizetype(sizeof(QChar));
+    s.svgCache.erase(existing);
+  }
+  if (s.svgCache.size() >= kMaxSvgCacheEntries ||
+      s.cacheBytes + bytes > kMaxSvgCacheBytes) {
+    s.svgCache.clear();
+    s.cacheBytes = 0;
+  }
+  s.svgCache.insert(key, svg);
+  s.cacheBytes += bytes;
+}
+
+void deliverAsyncLocked(QObject *context, Callback callback,
+                        QVector<QString> results) {
+  if (!context || !callback)
+    return;
+  // Posted while State::mutex is held: cancelBatch() on the context thread
+  // cannot destroy the context between this check and the event posting.
+  QMetaObject::invokeMethod(
+      context,
+      [cb = std::move(callback), results = std::move(results)]() mutable {
+        cb(results);
+      },
+      Qt::QueuedConnection);
+}
+
+void completeJob(const QSharedPointer<Job> &job, const QString &svg) {
+  QSharedPointer<Batch> batch = job->batch;
+  bool notifySync = false;
   {
-    std::lock_guard<std::mutex> lock(poolMutex());
-    auto &workers = workersSlot();
-    while (workers.size() <= index)
-      workers.push_back(std::make_unique<Worker>());
-    worker = workers[index].get();
-    if (!cleanupRegistered() && qApp) {
-      cleanupRegistered() = true;
-      qAddPostRoutine([] { FormulaRenderer::shutdown(); });
+    State &s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (batch->cancelled.load())
+      return;
+    if (!svg.isEmpty()) {
+      insertCacheLocked(job->key, svg);
+      batch->uniqueResults[job->uniqueIndex] = svg;
+    }
+    --batch->remaining;
+    if (batch->remaining > 0)
+      return;
+    QVector<QString> finalResults(batch->requests.size());
+    for (int i = 0; i < batch->requests.size(); ++i) {
+      const int unique = batch->requestToUnique.at(i);
+      if (unique >= 0)
+        finalResults[i] = batch->uniqueResults.at(unique);
+    }
+    s.batches.remove(batch->id);
+    if (batch->context) {
+      deliverAsyncLocked(batch->context, std::move(batch->callback),
+                         std::move(finalResults));
+    } else {
+      {
+        std::lock_guard<std::mutex> waitLock(batch->waitMutex);
+        batch->finalResults = std::move(finalResults);
+        batch->done = true;
+      }
+      notifySync = true;
     }
   }
-  return worker;
+  if (notifySync)
+    batch->waitCv.notify_all();
 }
 
-void resetWorkers() {
-  std::vector<std::unique_ptr<Worker>> old;
-  {
-    std::lock_guard<std::mutex> lock(poolMutex());
-    old.swap(workersSlot());
+void watchdogLoop() {
+  State &s = state();
+  std::unique_lock<std::mutex> lock(s.mutex);
+  while (!s.watchdogStop) {
+    const Clock::time_point now = Clock::now();
+    Clock::time_point next = Clock::time_point::max();
+    for (auto &worker : s.workers) {
+      if (!worker->active || worker->activeCancelled || worker->timedOut)
+        continue;
+      if (worker->deadline <= now) {
+        worker->timedOut = true;
+        if (worker->enginePtr)
+          worker->enginePtr->setInterrupted(true);
+      } else if (worker->deadline < next) {
+        next = worker->deadline;
+      }
+    }
+    if (next != Clock::time_point::max()) {
+      s.watchdogCv.wait_until(lock, next, [&s] {
+        return s.watchdogStop || s.watchdogWake;
+      });
+    } else {
+      s.watchdogCv.wait(lock, [&s] { return s.watchdogStop || s.watchdogWake; });
+    }
+    s.watchdogWake = false;
   }
-  old.clear();
-  std::lock_guard<std::mutex> lock(cacheMutex());
-  cacheSlot().entries.clear();
-  cacheSlot().bytes = 0;
 }
 
-QString svgCacheKey(const QString &texSource, bool display) {
-  return QString(display ? QStringLiteral("D\n") : QStringLiteral("I\n")) +
-         texSource;
+void startWatchdogLocked() {
+  State &s = state();
+  if (s.watchdogRunning)
+    return;
+  if (!g_cleanupRegistered && QCoreApplication::instance()) {
+    g_cleanupRegistered = true;
+    qAddPostRoutine([] { FormulaRenderer::shutdown(); });
+  }
+  s.watchdogRunning = true;
+  s.watchdogStop = false;
+  s.watchdogThread = std::thread(watchdogLoop);
+}
+
+void ensureWorkersLocked(int desired) {
+  if (desired <= 0)
+    return;
+  startWatchdogLocked();
+  State &s = state();
+  while (static_cast<int>(s.workers.size()) < desired)
+    s.workers.push_back(std::make_unique<Worker>());
+}
+
+void Worker::run() {
+  QJSEngine engine;
+  QJSValue function;
+  QFile bundle(QStringLiteral(":/icons/mathjax/mathjax_bundle.js"));
+  if (bundle.open(QIODevice::ReadOnly)) {
+    const QJSValue result = engine.evaluate(
+        QString::fromUtf8(bundle.readAll()),
+        QStringLiteral("mathjax_bundle.js"));
+    if (!result.isError())
+      function = engine.globalObject().property(
+          QStringLiteral("__guidanceRenderFormula"));
+  }
+  const bool ready = function.isCallable();
+  State &s = state();
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    enginePtr = &engine;
+  }
+  for (;;) {
+    QSharedPointer<Job> job;
+    {
+      std::unique_lock<std::mutex> lock(s.mutex);
+      s.workerCv.wait(lock, [&s] {
+        return s.stopping || !s.queue.isEmpty();
+      });
+      while (!s.queue.isEmpty()) {
+        auto candidate = s.queue.takeFirst();
+        if (candidate->batch->cancelled.load())
+          continue;
+        job = candidate;
+        break;
+      }
+      if (!job) {
+        if (s.stopping)
+          break;
+        continue;
+      }
+      engine.setInterrupted(false);
+      active = true;
+      activeCancelled = false;
+      timedOut = false;
+      activeBatchId = job->batch->id;
+      const int limit = g_timeLimitMs.load();
+      deadline = limit > 0
+                     ? Clock::now() + std::chrono::milliseconds(limit)
+                     : Clock::time_point::max();
+      s.watchdogWake = true;
+      s.watchdogCv.notify_all();
+    }
+    const QJSValue out =
+        ready ? function.call(QJSValueList{QJSValue(job->source),
+                                           QJSValue(job->display)})
+              : QJSValue();
+    QString svg;
+    bool skipComplete = false;
+    {
+      std::lock_guard<std::mutex> lock(s.mutex);
+      const bool cancelled = activeCancelled;
+      const bool didTimeOut = timedOut;
+      active = false;
+      activeCancelled = false;
+      timedOut = false;
+      activeBatchId = 0;
+      deadline = Clock::time_point::max();
+      engine.setInterrupted(false);
+      s.watchdogWake = true;
+      s.watchdogCv.notify_all();
+      if (cancelled)
+        skipComplete = true;
+      else if (!didTimeOut && ready)
+        svg = extractSvg(out);
+    }
+    if (!skipComplete)
+      completeJob(job, svg);
+  }
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    enginePtr = nullptr;
+  }
+}
+
+// Shared submission path. For a synchronous batch (`syncResults` non-null)
+// the context/callback are unused and the caller waits on the batch.
+quint64 submitBatch(const QList<QPair<QString, bool>> &requests,
+                    QObject *context, Callback callback,
+                    QVector<QString> *syncResults) {
+  auto batch = QSharedPointer<Batch>::create();
+  batch->requests = requests;
+  batch->context = context;
+  batch->callback = std::move(callback);
+  bool completedImmediately = false;
+  QVector<QString> immediateResults;
+  int desiredWorkers = 0;
+  {
+    State &s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    batch->id = s.nextBatchId++;
+    batch->requestToUnique.fill(-1, requests.size());
+    QHash<QString, int> keyToUnique;
+    QVector<int> pendingUnique;
+    auto &uniqueKeys = batch->uniqueKeys;
+    auto &uniqueResults = batch->uniqueResults;
+    QList<QPair<QString, bool>> pendingRequests;
+    for (int i = 0; i < requests.size(); ++i) {
+      const QString &source = requests.at(i).first;
+      const bool display = requests.at(i).second;
+      if (source.isEmpty() || source.size() > kMaxTexSourceLength)
+        continue;
+      const QString key = svgCacheKey(source, display);
+      const auto existing = keyToUnique.constFind(key);
+      if (existing != keyToUnique.constEnd()) {
+        batch->requestToUnique[i] = existing.value();
+        continue;
+      }
+      const int uniqueIndex = uniqueKeys.size();
+      keyToUnique.insert(key, uniqueIndex);
+      uniqueKeys.append(key);
+      const auto cached = s.svgCache.constFind(key);
+      if (cached != s.svgCache.constEnd()) {
+        uniqueResults.append(cached.value());
+      } else {
+        uniqueResults.append(QString());
+        pendingUnique.append(uniqueIndex);
+        pendingRequests.append(qMakePair(source, display));
+      }
+      batch->requestToUnique[i] = uniqueIndex;
+    }
+    batch->remaining = pendingUnique.size();
+    if (batch->remaining == 0) {
+      completedImmediately = true;
+      immediateResults.resize(requests.size());
+      for (int i = 0; i < requests.size(); ++i) {
+        const int unique = batch->requestToUnique.at(i);
+        if (unique >= 0)
+          immediateResults[i] = uniqueResults.at(unique);
+      }
+      if (syncResults) {
+        std::lock_guard<std::mutex> waitLock(batch->waitMutex);
+        batch->finalResults = immediateResults;
+        batch->done = true;
+      } else {
+        deliverAsyncLocked(context, std::move(batch->callback),
+                           immediateResults);
+      }
+    } else {
+      if (pendingUnique.size() >= 4)
+        desiredWorkers = std::min(
+            static_cast<int>(pendingUnique.size()),
+            qBound(2, QThread::idealThreadCount(), kMaxWorkers));
+      else
+        desiredWorkers = 1;
+      ensureWorkersLocked(desiredWorkers);
+      s.batches.insert(batch->id, batch);
+      for (int u = 0; u < pendingUnique.size(); ++u) {
+        auto job = QSharedPointer<Job>::create();
+        job->batch = batch;
+        job->uniqueIndex = pendingUnique.at(u);
+        job->key = uniqueKeys.at(pendingUnique.at(u));
+        job->source = pendingRequests.at(u).first;
+        job->display = pendingRequests.at(u).second;
+        s.queue.append(job);
+      }
+      s.workerCv.notify_all();
+    }
+  }
+  if (syncResults) {
+    if (!completedImmediately) {
+      std::unique_lock<std::mutex> waitLock(batch->waitMutex);
+      batch->waitCv.wait(waitLock, [&batch] { return batch->done; });
+      *syncResults = batch->finalResults;
+    } else {
+      *syncResults = immediateResults;
+    }
+  }
+  return batch->id;
 }
 
 } // namespace
 
 namespace FormulaRenderer {
-
-QVector<QString> renderBatch(
-    const QList<QPair<QString, bool>> &requests) {
-  QVector<QString> results(requests.size());
-  QVector<QString> requestKeys(requests.size());
-  QHash<QString, QString> values;
-  QList<QString> pendingKeys;
-  QList<QPair<QString, bool>> pendingRequests;
-  QHash<QString, int> pendingIndex;
-  for (int i = 0; i < requests.size(); ++i) {
-    const QString &source = requests.at(i).first;
-    if (source.isEmpty() || source.size() > kMaxTexSourceLength)
-      continue;
-    const bool display = requests.at(i).second;
-    const QString key = svgCacheKey(source, display);
-    requestKeys[i] = key;
-    if (values.contains(key))
-      continue;
-    bool cached = false;
-    QString svg;
-    {
-      std::lock_guard<std::mutex> lock(cacheMutex());
-      const auto it = cacheSlot().entries.constFind(key);
-      if (it != cacheSlot().entries.constEnd()) {
-        cached = true;
-        svg = it.value();
-      }
-    }
-    if (cached) {
-      values.insert(key, svg);
-      continue;
-    }
-    if (!pendingIndex.contains(key)) {
-      pendingIndex.insert(key, pendingRequests.size());
-      pendingKeys.append(key);
-      pendingRequests.append(requests.at(i));
-    }
-  }
-  if (!pendingRequests.isEmpty()) {
-    QVector<QString> pendingResults(pendingRequests.size());
-    const int ideal = qMax(1, QThread::idealThreadCount());
-    int workerCount = 1;
-    if (pendingRequests.size() >= 4)
-      workerCount = qMin(int(pendingRequests.size()), qBound(2, ideal, 4));
-    std::vector<Worker *> pool;
-    pool.reserve(size_t(workerCount));
-    for (int i = 0; i < workerCount; ++i)
-      pool.push_back(workerAt(size_t(i)));
-    if (workerCount == 1) {
-      Worker *worker = pool.front();
-      for (int k = 0; k < pendingRequests.size(); ++k) {
-        if (!worker)
-          break;
-        pendingResults[k] = worker->render(pendingRequests.at(k).first,
-                                           pendingRequests.at(k).second);
-      }
-    } else {
-      std::vector<std::thread> threads;
-      threads.reserve(size_t(workerCount));
-      for (int workerIndex = 0; workerIndex < workerCount; ++workerIndex) {
-        threads.emplace_back([&, workerIndex] {
-          Worker *worker = pool[size_t(workerIndex)];
-          if (!worker)
-            return;
-          for (int k = workerIndex; k < pendingRequests.size();
-               k += workerCount) {
-            pendingResults[k] =
-                worker->render(pendingRequests.at(k).first,
-                               pendingRequests.at(k).second);
-          }
-        });
-      }
-      for (auto &thread : threads)
-        thread.join();
-    }
-    {
-      std::lock_guard<std::mutex> lock(cacheMutex());
-      auto &cache = cacheSlot();
-      qsizetype pendingBytes = 0;
-      for (const QString &result : pendingResults)
-        pendingBytes += result.size();
-      if (cache.entries.size() + pendingKeys.size() > kMaxSvgCacheEntries ||
-          cache.bytes + pendingBytes > kMaxSvgCacheBytes) {
-        cache.entries.clear();
-        cache.bytes = 0;
-      }
-      for (int k = 0; k < pendingKeys.size(); ++k) {
-        values.insert(pendingKeys.at(k), pendingResults.at(k));
-        const auto existing = cache.entries.find(pendingKeys.at(k));
-        if (existing != cache.entries.end()) {
-          cache.bytes -= existing.value().size();
-          existing.value() = pendingResults.at(k);
-        } else {
-          cache.entries.insert(pendingKeys.at(k), pendingResults.at(k));
-        }
-        cache.bytes += pendingResults.at(k).size();
-      }
-    }
-  }
-  for (int i = 0; i < requests.size(); ++i)
-    if (!requestKeys.at(i).isEmpty())
-      results[i] = values.value(requestKeys.at(i));
-  return results;
-}
 
 QString renderSvg(const QString &texSource, bool display) {
   QList<QPair<QString, bool>> request;
@@ -331,6 +479,107 @@ QString renderSvg(const QString &texSource, bool display) {
   return renderBatch(request).value(0);
 }
 
-void shutdown() { resetWorkers(); }
+QVector<QString> renderBatch(
+    const QList<QPair<QString, bool>> &requests) {
+  QVector<QString> results;
+  submitBatch(requests, nullptr, {}, &results);
+  return results;
+}
+
+quint64 renderBatchAsync(
+    const QList<QPair<QString, bool>> &requests, QObject *context,
+    std::function<void(const QVector<QString> &)> finished) {
+  if (!context || !finished)
+    return 0;
+  return submitBatch(requests, context, std::move(finished), nullptr);
+}
+
+void cancelBatch(quint64 batchId) {
+  if (batchId == 0)
+    return;
+  State &s = state();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  const auto it = s.batches.find(batchId);
+  if (it == s.batches.end())
+    return;
+  const QSharedPointer<Batch> batch = it.value();
+  batch->cancelled.store(true);
+  batch->callback = nullptr;
+  s.batches.erase(it);
+  QList<QSharedPointer<Job>> kept;
+  kept.reserve(s.queue.size());
+  for (const auto &job : s.queue) {
+    if (job->batch != batch)
+      kept.append(job);
+  }
+  s.queue.swap(kept);
+  for (auto &worker : s.workers) {
+    if (worker->active && worker->activeBatchId == batchId) {
+      worker->activeCancelled = true;
+      if (worker->enginePtr)
+        worker->enginePtr->setInterrupted(true);
+    }
+  }
+}
+
+void setTimeLimitMs(int milliseconds) {
+  g_timeLimitMs.store(std::max(0, milliseconds));
+  State &s = state();
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.watchdogWake = true;
+  }
+  s.watchdogCv.notify_all();
+}
+
+int timeLimitMs() { return g_timeLimitMs.load(); }
+
+void shutdown() {
+  State &s = state();
+  std::vector<std::unique_ptr<Worker>> oldWorkers;
+  std::thread oldWatchdog;
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.stopping = true;
+    s.watchdogStop = true;
+    for (auto &batch : s.batches) {
+      batch->cancelled.store(true);
+      batch->callback = nullptr;
+      if (!batch->context) {
+        std::lock_guard<std::mutex> waitLock(batch->waitMutex);
+        batch->finalResults =
+            QVector<QString>(batch->requests.size());
+        batch->done = true;
+      }
+    }
+    s.batches.clear();
+    s.queue.clear();
+    for (auto &worker : s.workers) {
+      if (worker->active) {
+        worker->activeCancelled = true;
+        if (worker->enginePtr)
+          worker->enginePtr->setInterrupted(true);
+      }
+    }
+    oldWorkers.swap(s.workers);
+    if (s.watchdogThread.joinable())
+      oldWatchdog = std::move(s.watchdogThread);
+    s.watchdogRunning = false;
+    s.watchdogWake = true;
+    s.workerCv.notify_all();
+    s.watchdogCv.notify_all();
+  }
+  if (oldWatchdog.joinable())
+    oldWatchdog.join();
+  oldWorkers.clear();
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.stopping = false;
+    s.watchdogStop = false;
+    s.watchdogWake = false;
+    s.svgCache.clear();
+    s.cacheBytes = 0;
+  }
+}
 
 } // namespace FormulaRenderer

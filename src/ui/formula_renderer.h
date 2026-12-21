@@ -3,6 +3,9 @@
 #include <QPair>
 #include <QString>
 #include <QVector>
+#include <functional>
+
+class QObject;
 
 // Read-only TeX-to-SVG rendering for external Markdown preview. Uses the
 // bundled MathJax TeX->SVG component executed in QJSEngine worker threads;
@@ -10,9 +13,22 @@
 namespace FormulaRenderer {
 QString renderSvg(const QString &texSource, bool display);
 // Render a deduplicated batch of (TeX, display) requests in parallel across
-// worker threads. The returned vector matches the request order; invalid or
-// failed requests yield an empty string.
+// worker threads. The returned vector matches the request order; invalid,
+// failed or timed-out requests yield an empty string.
 QVector<QString> renderBatch(
     const QList<QPair<QString, bool>> &requests);
+// Asynchronous variant. `finished` is invoked on the thread of `context`
+// (queued; dropped if context is destroyed) with the same per-request results
+// as renderBatch. The returned id can be passed to cancelBatch(); 0 means the
+// callback was not scheduled (invalid context/callback or empty requests are
+// still reported as an empty result vector).
+quint64 renderBatchAsync(
+    const QList<QPair<QString, bool>> &requests, QObject *context,
+    std::function<void(const QVector<QString> &)> finished);
+void cancelBatch(quint64 batchId);
+// Maximum wall-clock time one formula may occupy a worker before it is
+// interrupted and reported as failed (default 2000 ms; 0 disables the limit).
+void setTimeLimitMs(int milliseconds);
+int timeLimitMs();
 void shutdown();
 } // namespace FormulaRenderer
