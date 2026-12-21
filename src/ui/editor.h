@@ -9,6 +9,7 @@
 #include <QKeySequence>
 #include <QList>
 #include <QListWidget>
+#include <QPair>
 #include <QStackedWidget>
 #include <QStringList>
 #include <QTextCursor>
@@ -16,6 +17,7 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
+#include <QVector>
 #include <functional>
 #include <qmarkdowntextedit.h>
 
@@ -66,6 +68,12 @@ class Editor : public QFrame {
   bool externalMode = false;
   QString externalRootDir;
   QString externalPreviewNotice;
+  // Formula previews render asynchronously. The generation invalidates any
+  // already-queued result after leaving the preview or switching documents.
+  quint64 formulaRenderGeneration = 0;
+  quint64 formulaRenderBatchId = 0;
+  bool formulaRenderPending = false;
+  QList<QPair<QString, bool>> pendingFormulaRequests;
   QString markdown, html;
   // View-switch caches: keep each view's own undo stack when the
   // underlying text did not change. renderedMarkdown is the rich
@@ -124,6 +132,11 @@ private:
   void goToHeading(QListWidgetItem *item);
   void render();
   void renderExternalPreview();
+  void layoutExternalPreview(double logicalBase);
+  void cancelExternalFormulaRender();
+  void finishExternalPreviewFormulas(
+      quint64 generation, const QList<QPair<QString, bool>> &requests,
+      const QVector<QString> &results);
   void syncModeAvailability(bool raw);
   void showSource(bool raw);
   void codeAppearance(QTextBlockFormat &format) const;

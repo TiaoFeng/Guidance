@@ -2,6 +2,7 @@
 #include "document.h"
 #include "entry_files.h"
 #include "external_preview.h"
+#include "formula_renderer.h"
 #include "image_utils.h"
 #include "markdown.h"
 #include "monometrics.h"
@@ -902,6 +903,7 @@ void Editor::goToHeading(QListWidgetItem *item) {
   }
 
 void Editor::render() {
+    cancelExternalFormulaRender();
     externalMode = false;
     externalRootDir.clear();
     externalPreviewNotice.clear();
@@ -965,31 +967,7 @@ void Editor::render() {
     renderedMarkdown = markdown;
   }
 
-void Editor::renderExternalPreview() {
-    auto *doc = page->document();
-    ++zoomRevision;
-    wheelDelta = 0;
-    QScopedValueRollback<bool> loadingGuard(loading, true);
-    const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
-    QFont baseFont = doc->defaultFont();
-    baseFont.setPointSizeF(logicalBase);
-    doc->setDefaultFont(baseFont);
-    doc->setProperty("guidanceZoomFactor", 1.0);
-    page->setReadOnly(true);
-    page->setExternalImageRoot(externalRootDir);
-    const QColor textColor = page->palette().color(QPalette::Text);
-    ExternalPreviewStats stats;
-    buildExternalMarkdownPreview(doc, markdown, externalRootDir, baseFont,
-                                 textColor, page->palette().mid(), &stats);
-    externalPreviewNotice.clear();
-    if (stats.formulaLimitReached) {
-      externalPreviewNotice = QStringLiteral(
-          "公式解析超过预览上限，其余公式已保留源码显示。");
-    } else if (stats.formulaCount > stats.renderedFormulaCount) {
-      externalPreviewNotice =
-          QStringLiteral("有 %1 个公式未能渲染，已保留源码显示。")
-              .arg(stats.formulaCount - stats.renderedFormulaCount);
-    }
+void Editor::layoutExternalPreview(double logicalBase) {
     // Mirror the rich editor's layout normalization so code blocks, headings,
     // paragraph spacing and configured font fallbacks match internal entries.
     spaceParagraphs();
@@ -1007,8 +985,117 @@ void Editor::renderExternalPreview() {
     page->updateScrollPastEnd();
     updateContext();
     updateOutline();
+  }
+
+void Editor::cancelExternalFormulaRender() {
+    ++formulaRenderGeneration;
+    if (formulaRenderBatchId != 0) {
+      FormulaRenderer::cancelBatch(formulaRenderBatchId);
+      formulaRenderBatchId = 0;
+    }
+    formulaRenderPending = false;
+    pendingFormulaRequests.clear();
+  }
+
+void Editor::renderExternalPreview() {
+    cancelExternalFormulaRender();
+    auto *doc = page->document();
+    ++zoomRevision;
+    wheelDelta = 0;
+    QScopedValueRollback<bool> loadingGuard(loading, true);
+    const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+    QFont baseFont = doc->defaultFont();
+    baseFont.setPointSizeF(logicalBase);
+    doc->setDefaultFont(baseFont);
+    doc->setProperty("guidanceZoomFactor", 1.0);
+    page->setReadOnly(true);
+    page->setExternalImageRoot(externalRootDir);
+    const QColor textColor = page->palette().color(QPalette::Text);
+    ExternalPreviewStats stats;
+    QList<QPair<QString, bool>> requests;
+    buildExternalMarkdownPreviewDeferred(
+        doc, markdown, externalRootDir, baseFont, textColor,
+        page->palette().mid(), &stats, &requests);
+    pendingFormulaRequests = requests;
+    formulaRenderPending = !requests.isEmpty();
+    externalPreviewNotice.clear();
+    if (stats.formulaLimitReached) {
+      externalPreviewNotice = QStringLiteral(
+          "公式解析超过预览上限，其余公式已保留源码显示。");
+    } else if (formulaRenderPending) {
+      externalPreviewNotice =
+          QStringLiteral("正在渲染 %1 个公式…").arg(stats.formulaCount);
+    } else if (stats.formulaCount > stats.renderedFormulaCount) {
+      externalPreviewNotice =
+          QStringLiteral("有 %1 个公式未能渲染，已保留源码显示。")
+              .arg(stats.formulaCount - stats.renderedFormulaCount);
+    }
+    layoutExternalPreview(logicalBase);
     richReady = true;
     renderedMarkdown = markdown;
+    if (formulaRenderPending) {
+      const quint64 generation = formulaRenderGeneration;
+      const auto launchedRequests = pendingFormulaRequests;
+      formulaRenderBatchId = FormulaRenderer::renderBatchAsync(
+          launchedRequests, this,
+          [this, generation, launchedRequests](const QVector<QString> &results) {
+            finishExternalPreviewFormulas(generation, launchedRequests, results);
+          });
+      if (formulaRenderBatchId == 0) {
+        formulaRenderPending = false;
+        pendingFormulaRequests.clear();
+        externalPreviewNotice =
+            QStringLiteral("有 %1 个公式未能渲染，已保留源码显示。")
+                .arg(stats.formulaCount);
+      }
+    }
+  }
+
+void Editor::finishExternalPreviewFormulas(
+    quint64 generation, const QList<QPair<QString, bool>> &requests,
+    const QVector<QString> &results) {
+    if (generation != formulaRenderGeneration)
+      return;
+    formulaRenderBatchId = 0;
+    formulaRenderPending = false;
+    pendingFormulaRequests.clear();
+    if (!externalMode || pages->currentWidget() != page)
+      return;
+    auto *doc = page->document();
+    const int savedVertical = page->verticalScrollBar()->value();
+    const int savedHorizontal = page->horizontalScrollBar()->value();
+    ++zoomRevision;
+    wheelDelta = 0;
+    QScopedValueRollback<bool> loadingGuard(loading, true);
+    const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+    QFont baseFont = doc->defaultFont();
+    baseFont.setPointSizeF(logicalBase);
+    doc->setDefaultFont(baseFont);
+    doc->setProperty("guidanceZoomFactor", 1.0);
+    page->setReadOnly(true);
+    page->setExternalImageRoot(externalRootDir);
+    const QColor textColor = page->palette().color(QPalette::Text);
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreviewWithResults(
+        doc, markdown, externalRootDir, baseFont, textColor,
+        page->palette().mid(), &stats, requests, results);
+    externalPreviewNotice.clear();
+    if (stats.formulaLimitReached) {
+      externalPreviewNotice = QStringLiteral(
+          "公式解析超过预览上限，其余公式已保留源码显示。");
+    } else if (stats.formulaCount > stats.renderedFormulaCount) {
+      externalPreviewNotice =
+          QStringLiteral("有 %1 个公式未能渲染（超时或出错），已保留源码显示。")
+              .arg(stats.formulaCount - stats.renderedFormulaCount);
+    }
+    layoutExternalPreview(logicalBase);
+    richReady = true;
+    renderedMarkdown = markdown;
+    page->verticalScrollBar()->setValue(savedVertical);
+    page->horizontalScrollBar()->setValue(savedHorizontal);
+    office->sync();
+    if (!externalPreviewNotice.isEmpty())
+      office->flashStatus(externalPreviewNotice);
   }
 
 void Editor::syncModeAvailability(bool raw) {
@@ -1063,6 +1150,12 @@ void Editor::showSource(bool raw) {
     // for rendering. Flushing here also stops the debounce timer,
     // so it can never fire against the newly shown page.
     flushPendingEdits();
+    if (raw && formulaRenderPending) {
+      // Leaving the preview while formulas are still rendering: stop the
+      // background work and mark the preview stale so returning starts over.
+      cancelExternalFormulaRender();
+      richReady = false;
+    }
     ++zoomRevision;
     wheelDelta = 0;
     QScopedValueRollback<bool> guard(loading, true);
@@ -2400,6 +2493,7 @@ Editor::Editor() {
   }
 
 Editor::~Editor() {
+    cancelExternalFormulaRender();
     if (!office || office->parent())
       return;
     // A standalone Editor (tests/embedding) never hands its toolbars to
@@ -2482,6 +2576,7 @@ bool Editor::flushPendingEdits() {
   }
 
 void Editor::loadExternal(const QString &text, const QString &rootDir) {
+    cancelExternalFormulaRender();
     flushPendingEdits();
     ++zoomRevision;
     wheelDelta = 0;
@@ -2518,6 +2613,7 @@ void Editor::loadExternal(const QString &text, const QString &rootDir) {
 void Editor::load(const QString &body, const QString &rich) {
     // The outgoing entry's last keystrokes must reach its edited()
     // consumer before its documents are overwritten.
+    cancelExternalFormulaRender();
     flushPendingEdits();
     externalMode = false;
     externalRootDir.clear();

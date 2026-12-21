@@ -201,6 +201,28 @@ bool writeFileBytes(const QString &path, const QByteArray &bytes) {
   return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
 }
 
+int countFormulaImages(QTextDocument *doc) {
+  if (!doc)
+    return 0;
+  int count = 0;
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextCharFormat cf = it.fragment().charFormat();
+      if (cf.isImageFormat() &&
+          cf.toImageFormat().name().startsWith(
+              QLatin1String("guidance-formula-")))
+        ++count;
+    }
+  }
+  return count;
+}
+
+struct FormulaTimeLimitScope {
+  int previous = FormulaRenderer::timeLimitMs();
+  explicit FormulaTimeLimitScope(int ms) { FormulaRenderer::setTimeLimitMs(ms); }
+  ~FormulaTimeLimitScope() { FormulaRenderer::setTimeLimitMs(previous); }
+};
+
 struct DiaryWidgets {
   Tree *tree = nullptr;
   Branch *branch = nullptr;
@@ -888,6 +910,10 @@ private slots:
     QVERIFY(!editor.isSourceMode());
     QVERIFY(editor.isExternalMode());
     QVERIFY(writingPageOf(editor)->isReadOnly());
+    // Formula rendering is asynchronous: the text preview appears first and
+    // the formula images replace the source placeholders when workers finish.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(richDocumentOf(editor)) >= 2, 5000);
     // The rich preview resolves formula images against the real page baseUrl.
     int previewFormulas = 0;
     {
@@ -1011,6 +1037,8 @@ private slots:
     QVERIFY(editor.isExternalMode());
     QVERIFY(!editor.isSourceMode());
     QVERIFY(writingPageOf(editor)->isReadOnly());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(richDocumentOf(editor)) == 1, 5000);
     QVERIFY(!formatToolbar->isEnabled());
     QVERIFY(!extraToolbar->isEnabled());
     QVERIFY(!underline->isEnabled());
@@ -1788,6 +1816,7 @@ private slots:
     editor.setSourceMode(false);
     QTextDocument *doc = richDocumentOf(editor);
     QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 2, 5000);
     // The preview base URL points at the external document directory, and
     // internal asset callers get the data directory again after leaving.
     QCOMPARE(QDir::cleanPath(doc->baseUrl().toLocalFile()),
@@ -1858,6 +1887,85 @@ private slots:
     editor.load(QStringLiteral("internal"), QStringLiteral("<p>internal</p>"));
     QCOMPARE(QDir::cleanPath(writingPageOf(editor)->document()->baseUrl().toLocalFile()),
              QDir::cleanPath(QFileInfo(dataDir).canonicalFilePath()));
+  }
+
+  void editorExternalPreviewRendersDeferredAndCancels() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+
+    // The initial preview never waits for the worker pool: it shows the
+    // readable text with literal formula sources immediately, then replaces
+    // them with formula images once the queued results arrive.
+    const QString markdown =
+        QStringLiteral("# 标题\n\n正文 $q^2 + 1$ 与 $\\frac{p+q}{r}$\n");
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(countFormulaImages(doc), 0);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$q^2 + 1$")));
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$\\frac{p+q}{r}$")));
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 2, 5000);
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$q^2 + 1$")));
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$\\frac{p+q}{r}$")));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    // Leaving the preview cancels pending work; returning starts a fresh
+    // render and completes for the same document.
+    editor.loadExternal(QStringLiteral("返回 $z^2 + q$\n"), root);
+    editor.setSourceMode(false);
+    QVERIFY(countFormulaImages(richDocumentOf(editor)) == 0);
+    editor.setSourceMode(true);
+    QVERIFY(editor.isSourceMode());
+    QTest::qWait(30);
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
+    editor.setSourceMode(false);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(richDocumentOf(editor)) == 1,
+                             5000);
+
+    // Loading another external document while a slow formula is pending
+    // cancels the old batch and never applies its stale result.
+    const QString slowFormula =
+        QStringLiteral("\\frac{m}{n}+").repeated(400) + QStringLiteral("q");
+    QVERIFY(slowFormula.size() <= 8192);
+    editor.loadExternal(QStringLiteral("慢 $") + slowFormula + QStringLiteral("$\n"),
+                        root);
+    editor.setSourceMode(false);
+    QVERIFY(countFormulaImages(richDocumentOf(editor)) == 0);
+    editor.loadExternal(QStringLiteral("plain text only\n"), root);
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(editor.isSourceMode());
+    QTest::qWait(60);
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
+    editor.setSourceMode(false);
+    QCOMPARE(richDocumentOf(editor)->toPlainText(),
+             QStringLiteral("plain text only"));
+
+    // A formula interrupted by the per-formula time limit falls back to its
+    // literal source while other formulas in the same preview still render.
+    FormulaTimeLimitScope limit(20);
+    const QString timeoutFormula =
+        QStringLiteral("\\frac{u}{v}+").repeated(300) + QStringLiteral("w");
+    editor.loadExternal(QStringLiteral("慢 $") + timeoutFormula +
+                            QStringLiteral("$ 与快 $p^2 + 1$\n"),
+                        root);
+    editor.setSourceMode(false);
+    QTextDocument *timeoutDoc = richDocumentOf(editor);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(timeoutDoc) == 1, 5000);
+    QVERIFY(timeoutDoc->toPlainText().contains(
+        QStringLiteral("$") + timeoutFormula + QStringLiteral("$")));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
+             QStringLiteral("慢 $") + timeoutFormula +
+                 QStringLiteral("$ 与快 $p^2 + 1$\n"));
   }
 
   void externalPreviewRendersManyFormulasWithoutTruncation() {
@@ -2119,6 +2227,7 @@ private slots:
 
     QTextDocument *doc = richDocumentOf(editor);
     QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 10, 5000);
     QCOMPARE(Markdown::tables(doc).size(), 1);
     QTextTable *table = Markdown::tables(doc).at(0);
     QVERIFY(table);

@@ -69,6 +69,12 @@ struct MathSpan {
   bool display = false;
 };
 
+QString formulaKey(const QString &source, bool display) {
+  return (display ? QStringLiteral("D\n") : QStringLiteral("I\n")) + source;
+}
+
+enum class FormulaMode { Sync, Deferred, PreRendered };
+
 QString placeholderToken(int index) {
   return QString(QChar(0xE100)) + QStringLiteral("G") + QString::number(index) +
          QChar(0xE101);
@@ -446,19 +452,19 @@ bool rasterizeFormulaImage(const MathSpan &span, double basePx,
 
 void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
                           const QFont &baseFont, const QColor &textColor,
-                          ExternalPreviewStats *stats) {
+                          ExternalPreviewStats *stats, FormulaMode mode,
+                          const QList<QPair<QString, bool>> &providedRequests,
+                          const QVector<QString> &providedResults,
+                          QList<QPair<QString, bool>> *pendingRequests) {
   if (spans.isEmpty())
     return;
-  // Render all unique formulas in one parallel batch before touching the
-  // document; repeated formulas reuse the cached SVG and rasterized image.
+  // Render all unique formulas once; repeated formulas reuse the cached SVG
+  // and rasterized image.
   QList<QPair<QString, bool>> requests;
   QVector<int> spanRequest(spans.size(), -1);
   QHash<QString, int> requestIndex;
   for (int i = 0; i < spans.size(); ++i) {
-    const QString key =
-        QString(spans.at(i).display ? QStringLiteral("D\n")
-                                    : QStringLiteral("I\n")) +
-        spans.at(i).source;
+    const QString key = formulaKey(spans.at(i).source, spans.at(i).display);
     const auto it = requestIndex.constFind(key);
     if (it == requestIndex.constEnd()) {
       const int index = requests.size();
@@ -469,7 +475,23 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
       spanRequest[i] = it.value();
     }
   }
-  const QVector<QString> renderedSvgs = FormulaRenderer::renderBatch(requests);
+  QVector<QString> renderedSvgs(requests.size());
+  if (mode == FormulaMode::Sync) {
+    renderedSvgs = FormulaRenderer::renderBatch(requests);
+  } else if (mode == FormulaMode::Deferred) {
+    if (pendingRequests)
+      *pendingRequests = requests;
+  } else {
+    QHash<QString, QString> provided;
+    const int count = qMin(providedRequests.size(), providedResults.size());
+    for (int i = 0; i < count; ++i)
+      provided.insert(formulaKey(providedRequests.at(i).first,
+                                 providedRequests.at(i).second),
+                      providedResults.at(i));
+    for (int i = 0; i < requests.size(); ++i)
+      renderedSvgs[i] = provided.value(
+          formulaKey(requests.at(i).first, requests.at(i).second));
+  }
 
   struct TokenOccurrence {
     int position = 0;
@@ -727,16 +749,17 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
   }
 }
 
-} // namespace
-
-void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
-                                  const QString &imageRoot,
-                                  const QFont &baseFont,
-                                  const QColor &textColor,
-                                  const QBrush &borderBrush,
-                                  ExternalPreviewStats *stats) {
+void renderPreviewImpl(
+    QTextDocument *doc, const QString &markdown, const QString &imageRoot,
+    const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
+    ExternalPreviewStats *stats, FormulaMode mode,
+    const QList<QPair<QString, bool>> &providedRequests,
+    const QVector<QString> &providedResults,
+    QList<QPair<QString, bool>> *pendingRequests) {
   if (stats)
     *stats = ExternalPreviewStats{};
+  if (pendingRequests)
+    pendingRequests->clear();
   if (!doc)
     return;
   QString placeholderText;
@@ -748,7 +771,40 @@ void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
     stats->formulaLimitReached = limitReached;
   }
   Markdown::readPreview(doc, placeholderText, imageRoot, borderBrush);
-  replaceFormulaTokens(doc, spans, baseFont, textColor, stats);
+  replaceFormulaTokens(doc, spans, baseFont, textColor, stats, mode,
+                       providedRequests, providedResults, pendingRequests);
   markFormulaTables(doc);
   resolvePreviewImages(doc, imageRoot);
+}
+
+} // namespace
+
+void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
+                                  const QString &imageRoot,
+                                  const QFont &baseFont,
+                                  const QColor &textColor,
+                                  const QBrush &borderBrush,
+                                  ExternalPreviewStats *stats) {
+  renderPreviewImpl(doc, markdown, imageRoot, baseFont, textColor, borderBrush,
+                    stats, FormulaMode::Sync, {}, {}, nullptr);
+}
+
+void buildExternalMarkdownPreviewDeferred(
+    QTextDocument *doc, const QString &markdown, const QString &imageRoot,
+    const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
+    ExternalPreviewStats *stats,
+    QList<QPair<QString, bool>> *pendingRequests) {
+  renderPreviewImpl(doc, markdown, imageRoot, baseFont, textColor, borderBrush,
+                    stats, FormulaMode::Deferred, {}, {}, pendingRequests);
+}
+
+void buildExternalMarkdownPreviewWithResults(
+    QTextDocument *doc, const QString &markdown, const QString &imageRoot,
+    const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
+    ExternalPreviewStats *stats,
+    const QList<QPair<QString, bool>> &requests,
+    const QVector<QString> &results) {
+  renderPreviewImpl(doc, markdown, imageRoot, baseFont, textColor, borderBrush,
+                    stats, FormulaMode::PreRendered, requests, results,
+                    nullptr);
 }
