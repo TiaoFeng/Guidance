@@ -41,6 +41,9 @@ class Diary : public QMainWindow {
   bool save(bool includeExternal = true);
   bool saveExternal(Item *item);
   bool confirmLeaveExternal(Item *item);
+  void discardExternalEdits(Item *item);
+  void refreshLinkedItemMarker(Item *item);
+  void refreshLinkedItemMarkers();
   void select(Item *item);
   void restoreSelection(Item *item);
   void updateWindowTitle();
@@ -63,6 +66,7 @@ class Diary : public QMainWindow {
   void saveLayoutState();
   void resetDefaultLayout();
   bool eventFilter(QObject *watched, QEvent *event) override;
+  void changeEvent(QEvent *event) override;
   void showEvent(QShowEvent *event) override;
   bool switchDataLocation(const QString &key);
   // In-memory references come from the loaded tree; the on-disk half

@@ -176,12 +176,45 @@ bool Diary::confirmLeaveExternal(Item *item) {
     if (box.clickedButton() == saveButton)
       return saveExternal(item);
     if (box.clickedButton() == discardButton) {
-      it->dirty = false;
-      it->pendingText = it->doc.text;
-      updateWindowTitle();
+      discardExternalEdits(item);
       return true;
     }
     return false;
+  }
+
+void Diary::discardExternalEdits(Item *item) {
+    auto it = externalStates.find(item);
+    if (it == externalStates.end())
+      return;
+    it->dirty = false;
+    it->pendingText = it->doc.text;
+    // Reset the live editor too: otherwise typing one more character would
+    // re-dirty the discarded text and write it back on the next save.
+    if (active == item && it->valid)
+      text->loadExternal(it->doc.text, QFileInfo(it->doc.path).absolutePath());
+    updateWindowTitle();
+  }
+
+void Diary::refreshLinkedItemMarker(Item *item) {
+    if (!item || !isLinkedItem(item))
+      return;
+    const QString link = item->data(0, EntryLink).toString();
+    const auto it = externalStates.constFind(item);
+    const bool forceOffline =
+        it != externalStates.constEnd() && !it->valid;
+    QSignalBlocker block(tree);
+    setItemLink(item, link, forceOffline);
+  }
+
+void Diary::refreshLinkedItemMarkers() {
+    std::function<void(Item *)> walk = [&](Item *parent) {
+      for (int i = 0; i < parent->childCount(); ++i) {
+        Item *child = parent->child(i);
+        refreshLinkedItemMarker(child);
+        walk(child);
+      }
+    };
+    walk(tree->invisibleRootItem());
   }
 
 bool Diary::saveExternal(Item *item) {
@@ -190,13 +223,33 @@ bool Diary::saveExternal(Item *item) {
     if (active == item)
       text->flushPendingEdits();
     auto it = externalStates.find(item);
-    if (it == externalStates.end() || !it->valid) {
+    if (it == externalStates.end()) {
       QMessageBox::warning(this, QStringLiteral("保存失败"),
                            QStringLiteral("外部文档当前不可用，请先重新定位文件。"));
       return false;
     }
     if (!it->dirty)
       return true;
+    if (!it->valid) {
+      QMessageBox box(QMessageBox::Warning,
+                      QStringLiteral("外部文档不可用"),
+                      QStringLiteral("外部文档当前不可用，无法保存未保存的更改。"),
+                      QMessageBox::NoButton, this);
+      box.setInformativeText(it->doc.path.isEmpty()
+                                 ? item->data(0, EntryLink).toString()
+                                 : it->doc.path);
+      QPushButton *discardButton = box.addButton(
+          QStringLiteral("放弃修改"), QMessageBox::DestructiveRole);
+      QPushButton *cancelButton =
+          box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+      box.setDefaultButton(cancelButton);
+      box.exec();
+      if (box.clickedButton() == discardButton) {
+        discardExternalEdits(item);
+        return true;
+      }
+      return false;
+    }
     if (it->pendingText == it->doc.text) {
       it->dirty = false;
       updateWindowTitle();
@@ -207,16 +260,41 @@ bool Diary::saveExternal(Item *item) {
     const bool unchanged = linkedDocumentMatchesDisk(it->doc, &missing, &error);
     if (!unchanged) {
       if (!error.isEmpty()) {
-        QMessageBox::critical(this, QStringLiteral("保存失败"), error);
+        QMessageBox box(QMessageBox::Critical, QStringLiteral("保存失败"),
+                        QStringLiteral("无法保存外部文档。"), QMessageBox::NoButton,
+                        this);
+        box.setInformativeText(error);
+        QPushButton *discardButton = box.addButton(
+            QStringLiteral("放弃修改"), QMessageBox::DestructiveRole);
+        QPushButton *cancelButton =
+            box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+        box.setDefaultButton(cancelButton);
+        box.exec();
+        if (box.clickedButton() == discardButton) {
+          discardExternalEdits(item);
+          return true;
+        }
         return false;
       }
       if (missing) {
-        if (QMessageBox::question(
-                this, QStringLiteral("外部文件缺失"),
-                QStringLiteral("外部文件已不存在：\n%1\n是否重新创建该文件？")
-                    .arg(it->doc.path),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
-            QMessageBox::Yes)
+        QMessageBox box(QMessageBox::Warning,
+                        QStringLiteral("外部文件缺失"),
+                        QStringLiteral("外部文件已不存在："), QMessageBox::NoButton,
+                        this);
+        box.setInformativeText(it->doc.path);
+        QPushButton *recreateButton = box.addButton(
+            QStringLiteral("重新创建"), QMessageBox::AcceptRole);
+        QPushButton *discardButton = box.addButton(
+            QStringLiteral("放弃修改"), QMessageBox::DestructiveRole);
+        QPushButton *cancelButton =
+            box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+        box.setDefaultButton(cancelButton);
+        box.exec();
+        if (box.clickedButton() == discardButton) {
+          discardExternalEdits(item);
+          return true;
+        }
+        if (box.clickedButton() != recreateButton)
           return false;
       } else {
         QMessageBox box(this);
@@ -295,8 +373,16 @@ void Diary::loadLinkedItem(Item *item) {
   }
 
 void Diary::select(Item *item) {
-    if (active && active == item)
+    if (active && active == item) {
+      if (item && isLinkedItem(item)) {
+        const auto it = externalStates.constFind(item);
+        if (it == externalStates.constEnd() || !it->valid)
+          loadLinkedItem(item);
+        else
+          refreshLinkedItemMarker(item);
+      }
       return;
+    }
     // Deliver the outgoing entry's pending edits to it before
     // active (and thus the edited callback's target) changes.
     text->flushPendingEdits();
@@ -307,6 +393,11 @@ void Diary::select(Item *item) {
         restoreSelection(active);
         return;
       }
+      // A clean external document does not need to keep its full text in
+      // memory while another entry is active; selecting it again reloads it.
+      const auto old = externalStates.find(active);
+      if (old != externalStates.end() && !old->dirty)
+        externalStates.remove(active);
     }
     active = item;
     if (!item) {
@@ -897,6 +988,12 @@ bool Diary::eventFilter(QObject *watched, QEvent *event) {
     return QMainWindow::eventFilter(watched, event);
   }
 
+void Diary::changeEvent(QEvent *event) {
+  QMainWindow::changeEvent(event);
+  if (event->type() == QEvent::ActivationChange && isActiveWindow())
+    refreshLinkedItemMarkers();
+}
+
 void Diary::showEvent(QShowEvent *event) {
     QMainWindow::showEvent(event);
     text->matchMenuBarStyle();
@@ -1052,6 +1149,11 @@ Diary::Diary(const QString &dir)
               select(index.isValid() ? tree->itemFromIndex(index)
                                      : tree->currentItem());
             });
+    connect(branch, &QTreeView::clicked, this, [this](const QModelIndex &index) {
+      Item *item = tree->itemFromIndex(index);
+      if (item && item == active && isLinkedItem(item))
+        select(item);
+    });
     connect(tree, &Tree::itemChanged, this, [this] {
       changed();
       if (active)

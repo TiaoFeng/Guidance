@@ -1466,6 +1466,217 @@ private slots:
     QCOMPARE(readFileBytes(external), QByteArray("# remote 2\n+third\n"));
   }
 
+  void diarySaveAndCloseAllowDiscardingUnavailableExternalEdits() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# v1\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QVERIFY(notebook && notebook->childCount() == 1);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QAction *save = diarySaveAction(diary);
+    QVERIFY(save);
+    auto editSource = [&](const QString &suffix) {
+      QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(suffix);
+      QVERIFY(widgets.editor->flushPendingEdits());
+      QApplication::processEvents();
+    };
+
+    // A missing target can be discarded instead of blocking the save.
+    editSource(QStringLiteral("missing edit\n"));
+    QVERIFY(QFile::remove(external));
+    answerMessageBoxTextLaterBounded(QStringLiteral("放弃修改"));
+    save->trigger();
+    QApplication::processEvents();
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+    QVERIFY(!QFile::exists(external));
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+
+    // A target replaced by a non-file (read error) is handled the same way.
+    editSource(QStringLiteral("directory edit\n"));
+    QVERIFY(QDir().mkpath(external));
+    answerMessageBoxTextLaterBounded(QStringLiteral("放弃修改"));
+    save->trigger();
+    QApplication::processEvents();
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+    QVERIFY(QDir(external).removeRecursively());
+
+    // Closing with unsaved edits to a missing target must not be a dead end.
+    editSource(QStringLiteral("close edit\n"));
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
+    answerMessageBoxTextLaterBounded(QStringLiteral("放弃修改"));
+    QVERIFY(diary.close());
+    QApplication::processEvents();
+    QVERIFY(!diary.isVisible());
+    QVERIFY(!QFile::exists(external));
+  }
+
+  void diaryDiscardResetsEditorBeforeLaterEdits() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# v1\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+
+    QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("discarded\n"));
+    QVERIFY(widgets.editor->flushPendingEdits());
+    QApplication::processEvents();
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
+
+    // Choose "不保存" for the dirty document, then decline the deletion.
+    QAction *del = branchDeleteAction(widgets.branch);
+    QVERIFY(del);
+    answerMessageBoxTextLaterBounded(QStringLiteral("不保存"));
+    answerMessageBoxLater(QMessageBox::No);
+    del->trigger();
+    QApplication::processEvents();
+
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+
+    // One more edit must save the reset text plus the new character, not the
+    // discarded text.
+    QTextCursor again(sourceDocumentOf(*widgets.editor));
+    again.movePosition(QTextCursor::End);
+    again.insertText(QStringLiteral("x\n"));
+    QVERIFY(widgets.editor->flushPendingEdits());
+    QApplication::processEvents();
+    QAction *save = diarySaveAction(diary);
+    QVERIFY(save);
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# v1\nx\n"));
+    diary.close();
+    QApplication::processEvents();
+  }
+
+  void diaryClickingActiveOfflineDocumentReloadsAfterRestore() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# v1\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+    QVERIFY(QFile::remove(external));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    Item *linked = notebook->child(0);
+    QVERIFY(linked->toolTip(0).contains(QStringLiteral("离线")));
+    widgets.branch->showBranch(notebook);
+    answerMessageBoxLater(QMessageBox::Ok);
+    widgets.branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(linked->toolTip(0).contains(QStringLiteral("离线")));
+
+    // Restore the target and click the already-current offline item: it must
+    // reload and clear the offline marker.
+    QVERIFY(writeFileBytes(external, "# restored\n"));
+    const QModelIndex index = widgets.tree->indexFromItem(linked);
+    QVERIFY(QMetaObject::invokeMethod(widgets.branch, "clicked",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QModelIndex, index)));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QVERIFY(widgets.editor->isEnabled());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# restored\n"));
+    QCOMPARE(linked->toolTip(0), link);
+    QVERIFY(!linked->data(0, Qt::ForegroundRole).isValid());
+    diary.close();
+    QApplication::processEvents();
+  }
+
   void diaryOfflineLinkedDocumentIsMarkedAndStillLoads() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
