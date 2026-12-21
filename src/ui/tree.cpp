@@ -466,6 +466,10 @@ Tree::Tree() {
             [this] { QTimer::singleShot(0, this, [this] { sortAbout(); }); });
   }
 
+// QTreeWidget's expansion helpers are not virtual; these definitions only
+// shadow the base names for statically typed Tree callers. The actual
+// guarantee that the notebook column stays collapsed is
+// setItemsExpandable(false) in the constructor.
 void Tree::expandItem(Item *) {}
 void Tree::expandAll() { collapseAll(); }
 void Tree::setExpanded(const QModelIndex &, bool) {}

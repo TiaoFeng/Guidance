@@ -275,10 +275,10 @@ void stripDerivedFontFamilies(QTextDocument *doc);
 // decodeMarkdownImageName() restores them on read.
 QString encodeMarkdownImageDestination(const QString &name);
 // Restore a percent-encoded image name (see above). Qt leaves
-// %XX sequences untouched when parsing, and legacy files may
-// contain literal '%' names (a%20b.png is a real file name), so
-// decoding applies only to names carrying the fallback markers
-// for '<', '>' or control characters.
+// %XX sequences untouched when parsing; every %XX sequence is decoded here
+// (a literal '%' is written as %25 by encodeMarkdownImageDestination()).
+// Legacy hand-written files with literal '%' names are decoded as well, so
+// such names must be written with %25 to stay literal.
 QString decodeMarkdownImageName(const QString &name);
 
 // Parse Markdown into doc. Tables are laid out with
@@ -287,6 +287,9 @@ QString decodeMarkdownImageName(const QString &name);
 // headless/test callers get the plain gray default).
 void read(QTextDocument *doc, QString source,
           const QBrush &borderBrush = QBrush(Qt::gray));
+
+// Shared bound on preview image references (external preview and readPreview).
+inline constexpr int kMaxPreviewImages = 256;
 
 // Read-only preview variant for an external Markdown document: image
 // references stay relative to the document and are kept only when they

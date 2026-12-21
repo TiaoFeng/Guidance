@@ -29,7 +29,6 @@ constexpr int kMaxFormulaSourceLength = 8192;
 constexpr int kMaxFormulaImageCacheEntries = 2048;
 constexpr qsizetype kMaxFormulaImageCacheBytes = 64 * 1024 * 1024;
 constexpr qsizetype kMaxPreviewFormulaRasterBytes = 128 * 1024 * 1024;
-constexpr int kMaxPreviewImages = 256;
 constexpr qsizetype kMaxPreviewImageBytes = 64 * 1024 * 1024;
 constexpr double kMaxFormulaDisplayWidth = 640.0;
 constexpr double kMaxFormulaRasterDimension = 8192.0;
@@ -945,7 +944,7 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
       Fix fix;
       fix.position = fragment.position();
       fix.format = imageFormat;
-      if (validCount >= kMaxPreviewImages) {
+      if (validCount >= Markdown::kMaxPreviewImages) {
         fix.remove = true;
         fixes.append(fix);
         continue;

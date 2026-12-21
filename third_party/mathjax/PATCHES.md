@@ -12,8 +12,8 @@ display)` for the C++ formula renderer (`src/ui/formula_renderer.*`).
 
 To regenerate the bundle, rebundle the same MathJax 3.2.2 modules into the
 same single-file CommonJS layout and append the bridge below, then run
-`ctest --preset local-dev` (the formula preview tests in
-`tests/test_external_docs.cpp` are the regression barrier).
+`ctest --preset dev` (or your local `local-dev` preset; the formula preview
+tests in `tests/test_external_docs.cpp` are the regression barrier).
 
 ## Guidance hooks
 

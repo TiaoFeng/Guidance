@@ -1334,7 +1334,6 @@ void read(QTextDocument *doc, QString source, const QBrush &borderBrush) {
 void readPreview(QTextDocument *doc, QString source, const QString &imageRoot,
                  const QBrush &borderBrush) {
   // Keep the preview image budget bounded even for documents full of images.
-  constexpr int kMaxPreviewImages = 256;
   readImpl(doc, std::move(source), borderBrush, imageRoot, kMaxPreviewImages);
 }
 
