@@ -785,6 +785,10 @@ void Diary::mountExternalFolder(Item *target) {
 void Diary::relocateExternal(Item *item) {
     if (!item || !isLinkedItem(item))
       return;
+    // Deliver any debounced source edit before checking/replacing the
+    // external state, so a stale pending flush cannot mark the reloaded
+    // document dirty with the previous text.
+    text->flushPendingEdits();
     if (active == item) {
       const auto state = externalStates.constFind(item);
       if (state != externalStates.constEnd() && state->dirty &&
@@ -818,6 +822,10 @@ void Diary::relocateExternal(Item *item) {
 void Diary::reloadExternal(Item *item) {
     if (!item || !isLinkedItem(item))
       return;
+    // Flush the 120 ms source debounce first: otherwise the pending edit
+    // would be delivered by loadExternal() after the freshly reloaded state
+    // was installed, marking that new state dirty with the old text.
+    text->flushPendingEdits();
     if (active == item) {
       const auto state = externalStates.constFind(item);
       if (state != externalStates.constEnd() && state->dirty &&

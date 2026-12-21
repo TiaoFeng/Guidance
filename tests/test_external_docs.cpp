@@ -3,8 +3,10 @@
 #include "external_preview.h"
 #include "linked_document.h"
 #include <QDir>
+#include <QFileDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMenu>
 #include <QtTest>
 #include <functional>
 
@@ -43,6 +45,157 @@ void answerMessageBoxTextLater(const QString &text) {
     QTimer::singleShot(20, poll);
   };
   QTimer::singleShot(20, poll);
+}
+
+// Bounded variant so a regression that removes the prompt cannot leave a
+// polling timer alive for later tests.
+void answerMessageBoxTextLaterBounded(const QString &text) {
+  auto *timer = new QTimer;
+  timer->setInterval(10);
+  auto *elapsed = new QElapsedTimer;
+  elapsed->start();
+  QObject::connect(timer, &QTimer::timeout, timer, [timer, elapsed, text] {
+    if (elapsed->elapsed() > 5000) {
+      timer->stop();
+      timer->deleteLater();
+      delete elapsed;
+      return;
+    }
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+      auto *box = qobject_cast<QMessageBox *>(widget);
+      if (!box || !box->isVisible())
+        continue;
+      for (QAbstractButton *button : box->buttons()) {
+        if (button->text() == text) {
+          QTimer::singleShot(0, button, [button] { button->click(); });
+          timer->stop();
+          timer->deleteLater();
+          delete elapsed;
+          return;
+        }
+      }
+    }
+  });
+  timer->start();
+}
+
+void answerMessageBoxAndOpenFileLater(const QString &buttonText,
+                                      const QString &filePath) {
+  auto *timer = new QTimer;
+  timer->setInterval(10);
+  auto *elapsed = new QElapsedTimer;
+  elapsed->start();
+  QObject::connect(timer, &QTimer::timeout, timer,
+                   [timer, elapsed, buttonText, filePath] {
+                     if (elapsed->elapsed() > 5000) {
+                       timer->stop();
+                       timer->deleteLater();
+                       delete elapsed;
+                       return;
+                     }
+                     for (QWidget *widget : QApplication::topLevelWidgets()) {
+                       auto *box = qobject_cast<QMessageBox *>(widget);
+                       if (!box || !box->isVisible())
+                         continue;
+                       for (QAbstractButton *button : box->buttons()) {
+                         if (button->text() == buttonText) {
+                           QTimer::singleShot(0, button,
+                                              [button] { button->click(); });
+                           return;
+                         }
+                       }
+                     }
+                     for (QWidget *widget : QApplication::topLevelWidgets()) {
+                       auto *dialog = qobject_cast<QFileDialog *>(widget);
+                       if (!dialog || !dialog->isVisible())
+                         continue;
+                       dialog->selectFile(filePath);
+                       static_cast<QDialog *>(dialog)->accept();
+                       timer->stop();
+                       timer->deleteLater();
+                       delete elapsed;
+                       return;
+                     }
+                   });
+  timer->start();
+}
+
+bool triggerContextMenuAction(QWidget *target, const QPoint &pos,
+                              const QString &text) {
+  auto fired = std::make_shared<bool>(false);
+  auto *timer = new QTimer;
+  timer->setInterval(0);
+  QObject::connect(timer, &QTimer::timeout, timer,
+                   [timer, text, fired] {
+                     auto *menu = qobject_cast<QMenu *>(
+                         QApplication::activePopupWidget());
+                     if (!menu) {
+                       for (QWidget *widget : QApplication::allWidgets()) {
+                         auto *candidate = qobject_cast<QMenu *>(widget);
+                         if (candidate && candidate->isVisible()) {
+                           menu = candidate;
+                           break;
+                         }
+                       }
+                     }
+                     if (!menu)
+                       return;
+                     for (QAction *action : menu->actions()) {
+                       if (action->text() != text)
+                         continue;
+                       *fired = true;
+                       timer->stop();
+                       timer->deleteLater();
+                       action->trigger();
+                       menu->close();
+                       return;
+                     }
+                     timer->stop();
+                     timer->deleteLater();
+                     menu->close();
+                   });
+  timer->start();
+  const QPoint globalPos = target->mapToGlobal(pos);
+  QContextMenuEvent event(QContextMenuEvent::Mouse, pos, globalPos);
+  QApplication::sendEvent(target, &event);
+  if (!*fired) {
+    timer->stop();
+    timer->deleteLater();
+  }
+  return *fired;
+}
+
+QAction *diarySaveAction(Diary &diary) {
+  for (QAction *action : diary.actions())
+    if (action->text() == QStringLiteral("保存"))
+      return action;
+  // QWidget::actions() may not include shortcut actions added only to the
+  // window; fall back to the unique Save-shortcut action.
+  for (QAction *action : diary.findChildren<QAction *>())
+    if (action->shortcut() == QKeySequence::Save)
+      return action;
+  return nullptr;
+}
+
+struct DontUseNativeDialogsGuard {
+  const bool previous =
+      QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+  DontUseNativeDialogsGuard() {
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
+  }
+  ~DontUseNativeDialogsGuard() {
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previous);
+  }
+};
+
+QByteArray readFileBytes(const QString &path) {
+  QFile file(path);
+  return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+bool writeFileBytes(const QString &path, const QByteArray &bytes) {
+  QFile file(path);
+  return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
 }
 
 struct DiaryWidgets {
@@ -1504,6 +1657,107 @@ private slots:
     }
     QVERIFY(QFile::exists(external1));
     QVERIFY(QFile::exists(external3));
+  }
+
+  void diaryReloadAndRelocateFlushPendingExternalEdits() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString external1 = QDir(docsDir).filePath("report1.md");
+    const QString external2 = QDir(docsDir).filePath("report2.md");
+    QVERIFY(writeFileBytes(external1, "# v1\n"));
+    QVERIFY(writeFileBytes(external2, "# other\n"));
+    QString error;
+    const QString link1 = normalizedExternalMarkdownPath(external1, &error);
+    QVERIFY2(!link1.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link1));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    Item *linked = notebook->child(0);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(linked);
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+    QAction *saveAction = diarySaveAction(diary);
+    QVERIFY(saveAction);
+    auto branchItemPos = [&] {
+      return widgets.branch
+          ->visualRect(widgets.tree->indexFromItem(linked))
+          .center();
+    };
+
+    // Reload while a debounced source edit is still pending and the file
+    // changed on disk: the pending edit must be offered for save/discard
+    // before the reload instead of being applied to the freshly loaded state.
+    QVERIFY(writeFileBytes(external1, "# version 2\n"));
+    {
+      QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(QStringLiteral("pending reload edit\n"));
+    }
+    answerMessageBoxTextLaterBounded(QStringLiteral("不保存"));
+    QVERIFY(triggerContextMenuAction(widgets.branch->viewport(), branchItemPos(),
+                                     QStringLiteral("重新加载")));
+    QApplication::processEvents();
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# version 2\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+    QVERIFY(!widgets.editor->flushPendingEdits());
+    saveAction->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external1), QByteArray("# version 2\n"));
+
+    // Relocate while another edit is pending: flush and prompt first, then
+    // open the new target and never write the old pending text to either file.
+    DontUseNativeDialogsGuard dialogGuard;
+    {
+      QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(QStringLiteral("pending relocate edit\n"));
+    }
+    answerMessageBoxAndOpenFileLater(QStringLiteral("不保存"), external2);
+    QVERIFY(triggerContextMenuAction(widgets.branch->viewport(), branchItemPos(),
+                                     QStringLiteral("重新定位…")));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# other\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+    QVERIFY(!widgets.editor->flushPendingEdits());
+    const QString link2 = normalizedExternalMarkdownPath(external2, &error);
+    QVERIFY2(!link2.isEmpty(), qPrintable(error));
+    QCOMPARE(linked->data(0, EntryLink).toString(), link2);
+    saveAction->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external1), QByteArray("# version 2\n"));
+    QCOMPARE(readFileBytes(external2), QByteArray("# other\n"));
+    diary.close();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external1), QByteArray("# version 2\n"));
+    QCOMPARE(readFileBytes(external2), QByteArray("# other\n"));
   }
 
   void editorExternalPreviewResolvesImagesAndNormalizesStyles() {
