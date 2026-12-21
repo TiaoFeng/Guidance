@@ -1929,7 +1929,8 @@ void Editor::followLink(const QString &href) {
 
 bool Editor::eventFilter(QObject *object, QEvent *event) {
     if (object == page->viewport() &&
-        event->type() == QEvent::MouseButtonDblClick) {
+        event->type() == QEvent::MouseButtonDblClick &&
+        !externalMode && !page->isReadOnly()) {
       auto c = page->cursorForPosition(
           static_cast<QMouseEvent *>(event)->position().toPoint());
       if (c.charFormat().isImageFormat() && !c.atBlockStart())
@@ -2000,6 +2001,10 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
         }
       }
     }
+    // Read-only previews must not run the rich editor's markdown auto-format
+    // shortcuts (space after #, -, etc.) or edit commands.
+    if (object == page && (externalMode || page->isReadOnly()))
+      return false;
     if (object != page || event->type() != QEvent::KeyPress)
       return false;
     auto *key = static_cast<QKeyEvent *>(event);

@@ -1093,7 +1093,7 @@ Diary::Diary(const QString &dir)
       if (it->dirty && it->pendingText == body)
         return;
       it->pendingText = body;
-      it->dirty = true;
+      it->dirty = (body != it->doc.text);
       updateWindowTitle();
     };
     auto *root = addAction("活页本", QKeySequence::New, this,

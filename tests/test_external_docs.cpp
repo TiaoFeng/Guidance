@@ -537,8 +537,14 @@ private slots:
     QVERIFY(!editor.isSourceMode());
     QVERIFY(editor.isExternalMode());
     QVERIFY(writingPageOf(editor)->isReadOnly());
-    // The rich preview renders content but is never serialized back.
+    // The rich preview renders content but is never serialized back, and
+    // read-only editing paths (typing/paste/drag) must not mutate it.
     QVERIFY(!richDocumentOf(editor)->isEmpty());
+    const QString previewText = richDocumentOf(editor)->toPlainText();
+    QTest::keyClicks(writingPageOf(editor), QStringLiteral("NO_EDIT"));
+    QApplication::clipboard()->setText(QStringLiteral("clipboard text"));
+    QTest::keyClick(writingPageOf(editor), Qt::Key_V, Qt::ControlModifier);
+    QCOMPARE(richDocumentOf(editor)->toPlainText(), previewText);
     QVERIFY(editor.flushPendingEdits() == false);
     QCOMPARE(internalEmits, 0);
 

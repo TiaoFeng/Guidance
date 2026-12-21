@@ -1690,6 +1690,10 @@ QString WritingPage::normalizeClipboardHtml(QString html) const {
   }
 
 void WritingPage::keyPressEvent(QKeyEvent *event) {
+    if (isReadOnly()) {
+      QTextEdit::keyPressEvent(event);
+      return;
+    }
     if (event->key() == Qt::Key_Escape &&
         (dragMode != None || imageMoveCandidate)) {
       cancelImageDrag();
@@ -1792,6 +1796,21 @@ void WritingPage::keyPressEvent(QKeyEvent *event) {
   }
 
 void WritingPage::contextMenuEvent(QContextMenuEvent *event) {
+    if (isReadOnly()) {
+      QMenu menu(this);
+      const bool hasSelection = textCursor().hasSelection();
+      auto *copyRichAction =
+          menu.addAction("复制（保留格式）", this, [this] { copyRich(); });
+      copyRichAction->setEnabled(hasSelection);
+      auto *copyPlainAction =
+          menu.addAction("复制为纯文本", this, [this] { copyPlain(); });
+      copyPlainAction->setEnabled(hasSelection);
+      menu.addSeparator();
+      menu.addAction("全选", this, [this] { selectAll(); });
+      menu.exec(event->globalPos());
+      event->accept();
+      return;
+    }
     QMenu menu(this);
     const bool hasSelection = textCursor().hasSelection();
     auto *undoAction = menu.addAction("撤销", this, [this] { undo(); });
@@ -1846,11 +1865,15 @@ void WritingPage::contextMenuEvent(QContextMenuEvent *event) {
   }
 
 bool WritingPage::canInsertFromMimeData(const QMimeData *data) const {
+    if (isReadOnly())
+      return false;
     return data->hasImage() || data->hasUrls() ||
            QTextEdit::canInsertFromMimeData(data);
   }
 
 void WritingPage::insertFromMimeData(const QMimeData *data) {
+    if (isReadOnly())
+      return;
     if (data->hasImage()) {
       if (insertPicture)
         insertPicture(qvariant_cast<QImage>(data->imageData()));
@@ -1923,6 +1946,12 @@ void WritingPage::paintEvent(QPaintEvent *event) {
   }
 
 void WritingPage::mousePressEvent(QMouseEvent *event) {
+    if (isReadOnly()) {
+      imageMoveCandidate = false;
+      clearImageSelection();
+      QTextEdit::mousePressEvent(event);
+      return;
+    }
     if (event->button() == Qt::LeftButton &&
         event->modifiers().testFlag(Qt::ShiftModifier)) {
       // Shift+click bypasses image selection/move/resize so the base
@@ -2043,6 +2072,10 @@ void WritingPage::mousePressEvent(QMouseEvent *event) {
   }
 
 void WritingPage::mouseMoveEvent(QMouseEvent *event) {
+    if (isReadOnly()) {
+      QTextEdit::mouseMoveEvent(event);
+      return;
+    }
     const QPoint pos = event->position().toPoint();
     if (dragMode == ImageResize) {
       resizeImageTo(pos);
@@ -2160,6 +2193,10 @@ bool WritingPage::eventFilter(QObject *watched, QEvent *event) {
   }
 
 void WritingPage::mouseReleaseEvent(QMouseEvent *event) {
+    if (isReadOnly()) {
+      QTextEdit::mouseReleaseEvent(event);
+      return;
+    }
     if (dragMode == ImageMove) {
       const QPoint pos = event->position().toPoint();
       updateImageMoveTarget(pos);
