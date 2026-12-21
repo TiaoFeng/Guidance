@@ -215,7 +215,11 @@ bool decodeRawBytes(const QByteArray &raw, QString *text, QString *encoding,
   QStringDecoder decoder(info.converter, QStringConverter::Flag::Stateless);
   const QString decoded = decoder.decode(QByteArrayView(raw.constData() + offset,
                                                         raw.size() - offset));
-  if (decoder.hasError())
+  // A BOM-less UTF-16/UTF-32 ASCII file is also structurally valid UTF-8
+  // (with interleaved NUL code units). Refuse any decoded NUL that was not
+  // explicitly declared by a UTF-16/UTF-32 BOM instead of silently treating
+  // it as UTF-8 and later rewriting the file in UTF-8.
+  if (decoder.hasError() || (!hasBom && decoded.contains(QChar('\0'))))
     return setError(error,
                     QStringLiteral("文件编码无法识别（仅支持 UTF-8 及带 BOM 的 "
                                    "UTF-16/UTF-32）"));

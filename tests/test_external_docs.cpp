@@ -267,6 +267,107 @@ private slots:
     QVERIFY(!error.isEmpty());
   }
 
+  void linkedDocumentRefusesBomlessUtf16AndRoundTripsBomEncodings() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    auto writeRaw = [&](const QString &path, const QByteArray &bytes) {
+      QFile file(path);
+      return file.open(QIODevice::WriteOnly) &&
+             file.write(bytes) == bytes.size();
+    };
+    auto readRaw = [&](const QString &path) {
+      QFile file(path);
+      return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    auto encoded = [](const QString &text, QStringConverter::Encoding encoding) {
+      QStringEncoder encoder(encoding);
+      const QByteArray payload = encoder.encode(QStringView(text));
+      return encoder.hasError() ? QByteArray() : payload;
+    };
+
+    // BOM-less UTF-16/UTF-32 ASCII text is valid UTF-8 with NUL code units.
+    // It must be refused instead of being decoded as UTF-8 and rewritten.
+    struct BomlessCase {
+      const char *name;
+      QStringConverter::Encoding encoding;
+    };
+    for (const BomlessCase &testCase :
+         {BomlessCase{"utf16le.md", QStringConverter::Utf16LE},
+          BomlessCase{"utf16be.md", QStringConverter::Utf16BE},
+          BomlessCase{"utf32le.md", QStringConverter::Utf32LE},
+          BomlessCase{"utf32be.md", QStringConverter::Utf32BE}}) {
+      const QString path = QDir(docsDir).filePath(QLatin1String(testCase.name));
+      const QByteArray bytes = encoded(QStringLiteral("a\r\nb\r\n"),
+                                       testCase.encoding);
+      QVERIFY(!bytes.isEmpty());
+      QVERIFY(writeRaw(path, bytes));
+      LinkedDocument doc;
+      QString error;
+      QVERIFY2(!readLinkedDocument(path, &doc, &error), testCase.name);
+      QVERIFY(!error.isEmpty());
+      QCOMPARE(readRaw(path), bytes);
+    }
+    const QString nulPath = QDir(docsDir).filePath("nul.md");
+    const QByteArray nulBytes("ok\0bad", 6);
+    QVERIFY(writeRaw(nulPath, nulBytes));
+    {
+      LinkedDocument doc;
+      QString error;
+      QVERIFY(!readLinkedDocument(nulPath, &doc, &error));
+      QVERIFY(!error.isEmpty());
+      QCOMPARE(readRaw(nulPath), nulBytes);
+    }
+
+    // BOM-marked UTF-16BE and UTF-32 round-trip with encoding, BOM and CRLF.
+    struct BomCase {
+      const char *name;
+      const char *encodingName;
+      const char *bomHex;
+      QStringConverter::Encoding encoding;
+    };
+    for (const BomCase &testCase :
+         {BomCase{"utf16be-bom.md", "UTF-16BE", "feff",
+                  QStringConverter::Utf16BE},
+          BomCase{"utf32le-bom.md", "UTF-32LE", "fffe0000",
+                  QStringConverter::Utf32LE},
+          BomCase{"utf32be-bom.md", "UTF-32BE", "0000feff",
+                  QStringConverter::Utf32BE}}) {
+      const QString path = QDir(docsDir).filePath(QLatin1String(testCase.name));
+      const QByteArray bom = QByteArray::fromHex(testCase.bomHex);
+      const QByteArray payload =
+          encoded(QStringLiteral("甲\r\n乙\r\n"), testCase.encoding);
+      QVERIFY(!payload.isEmpty());
+      QVERIFY(writeRaw(path, bom + payload));
+      LinkedDocument doc;
+      QString error;
+      QVERIFY2(readLinkedDocument(path, &doc, &error), qPrintable(error));
+      QCOMPARE(doc.encoding, QString::fromLatin1(testCase.encodingName));
+      QVERIFY(doc.bom);
+      QCOMPARE(doc.lineEnding, QStringLiteral("\r\n"));
+      QCOMPARE(doc.text, QStringLiteral("甲\n乙\n"));
+      QVERIFY2(writeLinkedDocument(&doc, QStringLiteral("甲\n丙\n"), &error),
+               qPrintable(error));
+      const QByteArray rewritten = readRaw(path);
+      QVERIFY(rewritten.startsWith(bom));
+      QStringDecoder decoder(testCase.encoding);
+      const QString decoded = decoder.decode(
+          QByteArrayView(rewritten.constData() + bom.size(),
+                         rewritten.size() - bom.size()));
+      QVERIFY(!decoder.hasError());
+      QCOMPARE(decoded, QStringLiteral("甲\r\n丙\r\n"));
+      bool missing = false;
+      QVERIFY2(linkedDocumentMatchesDisk(doc, &missing, &error),
+               qPrintable(error));
+    }
+  }
+
   void linkedDocumentDetectsExternalChangeAndMissingFile() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

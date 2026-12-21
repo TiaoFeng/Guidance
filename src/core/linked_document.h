@@ -32,8 +32,9 @@ bool validateExternalMarkdownPath(const QString &storedPath,
 
 // Bounded read (kMaxOpenedDocumentBytes) and decoding of a mounted document.
 // Supports UTF-8 (with or without BOM) and BOM-marked UTF-16/UTF-32; other
-// encodings are refused instead of being silently decoded as UTF-8. Line
-// endings are recorded and normalized to '\n' in document->text.
+// encodings, including BOM-less UTF-16/UTF-32 (detected by decoded NUL
+// characters), are refused instead of being silently decoded as UTF-8.
+// Line endings are recorded and normalized to '\n' in document->text.
 bool readLinkedDocument(const QString &path, LinkedDocument *document,
                         QString *error = nullptr);
 
