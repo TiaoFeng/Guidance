@@ -368,17 +368,19 @@ ctest --test-dir build --output-on-failure
   `EXTRA_PLATFORM_PLUGINS=libqoffscreen.so;`（仅用于不加载 xcb 的
   offscreen 冒烟测试，`AppRun` 与生成的 AppImage 均须运行至超时
   退出码 124）。打包分两阶段调用 `linuxdeploy`：第一阶段只部署
-  可执行文件、Qt 插件与桌面集成，不生成 AppImage；随后删除无用的
-  Qt 翻译 `usr/translations/`、6 个未被包内 ELF 引用的孤儿运行库
-  （`libXau`、`libXdmcp`、`libbrotlicommon`、`libbrotlidec`、
-  `libbz2`、`libpng`）及其 Debian copyright 目录，第二阶段再把裁剪后
-  的 AppDir 打成 AppImage。两次调用都传入 `--exclude-library` 并导出
-  `LINUXDEPLOY_EXCLUDED_LIBRARIES`；但固定版本的
-  `linuxdeploy-plugin-qt` 自带的旧版 liblinuxdeploy 不识别这两个
-  排除项，仍可能复制这些库，因此裁剪步骤会显式删除，并在裁剪后、
-  AppImage 输出后以及解包检查时断言这些路径不存在且剩余 ELF 不再
-  NEEDED 这些库，从而保证 AppImage 与 `tar.gz` 都来自同一个裁剪后的
-  AppDir。打包前按同一清单把
+  可执行文件、Qt 插件与桌面集成（不传 `--exclude-library`，避免误删
+  仍需部署的库），不生成 AppImage；随后删除无用的 Qt 翻译
+  `usr/translations/`，并对候选运行库（`libXau`、`libXdmcp`、
+  `libbrotlicommon`、`libbrotlidec`、`libbz2`、`libpng`）按 AppDir
+  内剩余 ELF 的实际 `DT_NEEDED` 迭代裁剪：只删除没有任何剩余 ELF
+  引用的库，并保护被保留符号链接的真实目标（例如 brotli 因
+  `libQt6Network`（`Qt6::Qml` 依赖链）引用而保留）；只有某包的候选库
+  全部被删时才删除其 Debian copyright 目录。第二阶段再把裁剪后的
+  AppDir 打成 AppImage，且只对第一阶段实际删除的库传
+  `--exclude-library` 并导出 `LINUXDEPLOY_EXCLUDED_LIBRARIES`，防止
+  打包扫描依赖时重新加入；裁剪后、AppImage 输出后以及解包检查时断言
+  实际删除的路径/库不存在且剩余 ELF 不再 NEEDED 它们，从而保证
+  AppImage 与 `tar.gz` 都来自同一个裁剪后的 AppDir。打包前按同一清单把
   许可材料复制到 AppDir 的 `usr/share/doc/guidance/licenses/`，并把
   `/usr/share/common-licenses` 放入其 `common-licenses/` 子目录
   （linuxdeploy 为捆绑的系统库附带 Debian copyright，这些文件引用的
