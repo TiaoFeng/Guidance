@@ -59,6 +59,11 @@ void setItemLink(Item *item, const QString &link, bool forceOffline = false);
 // notebook), preserving their relative order. Only the in-memory tree is
 // changed; no file system operation is performed.
 void moveEntriesToOwner(const QList<Item *> &items, Item *destination);
+// Move direct children of owner in items so they are inserted before
+// targetRow, where targetRow is an index in owner's child list before the
+// move (0..childCount). Non-child and duplicate items are ignored; relative
+// order is preserved. Returns true when the child order changed.
+bool moveEntriesToRow(Item *owner, const QList<Item *> &items, int targetRow);
 
 class TitleDelegate : public QStyledItemDelegate {
 public:

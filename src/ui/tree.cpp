@@ -4,6 +4,7 @@
 #include "preferences.h"
 #include <QCryptographicHash>
 #include <QtWidgets>
+#include <algorithm>
 #include <cstdint>
 
 namespace {
@@ -392,6 +393,55 @@ void moveEntriesToOwner(const QList<Item *> &items, Item *destination) {
   }
 }
 
+bool moveEntriesToRow(Item *owner, const QList<Item *> &items, int targetRow) {
+  if (!owner || items.isEmpty())
+    return false;
+  QList<Item *> moving;
+  QList<int> indices;
+  for (Item *item : items) {
+    if (!item || item->parent() != owner || moving.contains(item))
+      continue;
+    const int index = owner->indexOfChild(item);
+    if (index < 0)
+      continue;
+    moving.append(item);
+    indices.append(index);
+  }
+  if (moving.isEmpty())
+    return false;
+  // Sort by current position so relative order is preserved.
+  for (int i = 1; i < indices.size(); ++i) {
+    for (int j = i; j > 0 && indices.at(j) < indices.at(j - 1); --j) {
+      indices.swapItemsAt(j, j - 1);
+      moving.swapItemsAt(j, j - 1);
+    }
+  }
+  const int count = owner->childCount();
+  targetRow = qBound(0, targetRow, count);
+  int removedBefore = 0;
+  for (int index : indices)
+    if (index < targetRow)
+      ++removedBefore;
+  const int insertRow =
+      qBound(0, targetRow - removedBefore, count - moving.size());
+  QList<Item *> oldOrder;
+  oldOrder.reserve(count);
+  for (int i = 0; i < count; ++i)
+    oldOrder.append(owner->child(i));
+  QList<Item *> newOrder = oldOrder;
+  for (int i = indices.size() - 1; i >= 0; --i)
+    newOrder.removeAt(indices.at(i));
+  for (int i = 0; i < moving.size(); ++i)
+    newOrder.insert(insertRow + i, moving.at(i));
+  if (newOrder == oldOrder)
+    return false;
+  for (int i = indices.size() - 1; i >= 0; --i)
+    owner->takeChild(indices.at(i));
+  for (int i = 0; i < moving.size(); ++i)
+    owner->insertChild(insertRow + i, moving.at(i));
+  return true;
+}
+
 void TitleDelegate::initStyleOption(QStyleOptionViewItem *option,
                        const QModelIndex &index) const {
     QStyledItemDelegate::initStyleOption(option, index);
@@ -463,13 +513,27 @@ void Branch::selectItem(Item *item) {
 
 void Branch::dropEvent(QDropEvent *event) {
     auto *owner = tree->itemFromIndex(rootIndex());
-    auto *item = current();
-    auto *target = tree->itemFromIndex(indexAt(event->position().toPoint()));
     // Documents live directly under the notebook, so dragging may only
     // reorder sibling documents. Never turn a drop on an item into a nested
     // child document.
-    if (event->source() != this || !owner || !item ||
-        item->parent() != owner || (target && target->parent() != owner)) {
+    if (event->source() != this || !owner) {
+      event->ignore();
+      return;
+    }
+    QList<Item *> items;
+    for (const QModelIndex &index : selectionModel()->selectedIndexes()) {
+      Item *selected = tree->itemFromIndex(index);
+      if (selected && selected->parent() == owner &&
+          !items.contains(selected))
+        items.append(selected);
+    }
+    if (items.isEmpty()) {
+      Item *fallback = current();
+      if (fallback && fallback->parent() == owner)
+        items.append(fallback);
+    }
+    auto *target = tree->itemFromIndex(indexAt(event->position().toPoint()));
+    if (items.isEmpty() || (target && target->parent() != owner)) {
       event->ignore();
       return;
     }
@@ -479,34 +543,44 @@ void Branch::dropEvent(QDropEvent *event) {
         event->ignore();
         return;
       }
+      if (items.contains(target)) {
+        event->setDropAction(Qt::IgnoreAction);
+        event->accept();
+        return;
+      }
       row = owner->indexOfChild(target) +
             (dropIndicatorPosition() == BelowItem ? 1 : 0);
     }
-    int from = owner->indexOfChild(item);
-    if (from < 0) {
-      event->ignore();
-      return;
-    }
-    if (from < row)
-      --row;
-    row = qBound(0, row, owner->childCount() - 1);
-    if (row == from) {
-      event->setDropAction(Qt::IgnoreAction);
-      event->accept();
-      return;
-    }
-    bool expanded = isExpanded(currentIndex());
+    std::sort(items.begin(), items.end(), [owner](Item *a, Item *b) {
+      return owner->indexOfChild(a) < owner->indexOfChild(b);
+    });
+    QList<bool> expanded;
+    for (Item *item : items)
+      expanded.append(isExpanded(tree->indexFromItem(item)));
+    bool changed = false;
     {
       QSignalBlocker block(selectionModel());
-      owner->takeChild(from);
-      owner->insertChild(row, item);
-      setExpanded(tree->indexFromItem(item), expanded);
-      selectItem(item);
+      changed = moveEntriesToRow(owner, items, row);
+      if (changed) {
+        QItemSelection selection;
+        for (int i = 0; i < items.size(); ++i) {
+          const QModelIndex movedIndex = tree->indexFromItem(items.at(i));
+          setExpanded(movedIndex, expanded.at(i));
+          selection.select(movedIndex, movedIndex);
+        }
+        selectionModel()->select(
+            selection,
+            QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        const QModelIndex currentIndex = tree->indexFromItem(items.first());
+        setCurrentIndex(currentIndex);
+        scrollTo(currentIndex);
+      }
     }
-    // The item has already been moved; prevent a second removal by startDrag.
+    // The items have already been moved; prevent a second removal by startDrag.
     event->setDropAction(Qt::IgnoreAction);
     event->accept();
-    moved();
+    if (changed && moved)
+      moved();
   }
 
 void selectRestoredEntry(Tree *tree, Branch *branch, Item *item) {

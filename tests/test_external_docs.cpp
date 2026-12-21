@@ -1565,6 +1565,60 @@ private slots:
     QCOMPARE(recordB.children.at(1).title, QStringLiteral("内部文档"));
   }
 
+  void moveEntriesToRowMovesSelectedBlock() {
+    Tree tree;
+    auto *owner = new Entry(tree.invisibleRootItem(), QStringLiteral("活页本"));
+    QList<Item *> items;
+    for (const QString &title : {QStringLiteral("A"), QStringLiteral("B"),
+                                 QStringLiteral("C"), QStringLiteral("D"),
+                                 QStringLiteral("E")})
+      items.append(new Entry(owner, title));
+    auto titles = [owner] {
+      QStringList result;
+      for (int i = 0; i < owner->childCount(); ++i)
+        result.append(owner->child(i)->text(0));
+      return result;
+    };
+    QCOMPARE(titles(), QStringList({QStringLiteral("A"), QStringLiteral("B"),
+                                    QStringLiteral("C"), QStringLiteral("D"),
+                                    QStringLiteral("E")}));
+    // Non-contiguous selection moves as one block to the front, keeping its
+    // relative order.
+    QVERIFY(moveEntriesToRow(owner, {items.at(1), items.at(3)}, 0));
+    QCOMPARE(titles(), QStringList({QStringLiteral("B"), QStringLiteral("D"),
+                                    QStringLiteral("A"), QStringLiteral("C"),
+                                    QStringLiteral("E")}));
+    // And to the end (targetRow == childCount).
+    QVERIFY(moveEntriesToRow(owner, {items.at(1), items.at(3)}, 5));
+    QCOMPARE(titles(), QStringList({QStringLiteral("A"), QStringLiteral("C"),
+                                    QStringLiteral("E"), QStringLiteral("B"),
+                                    QStringLiteral("D")}));
+    // Unsorted input still moves the contiguous block E,B before A.
+    QVERIFY(moveEntriesToRow(owner, {items.at(4), items.at(1)}, 0));
+    QCOMPARE(titles(), QStringList({QStringLiteral("E"), QStringLiteral("B"),
+                                    QStringLiteral("A"), QStringLiteral("C"),
+                                    QStringLiteral("D")}));
+    // Dropping a contiguous block on its own boundary is a no-op.
+    QVERIFY(!moveEntriesToRow(owner, {items.at(1), items.at(0)}, 3));
+    QCOMPARE(titles(), QStringList({QStringLiteral("E"), QStringLiteral("B"),
+                                    QStringLiteral("A"), QStringLiteral("C"),
+                                    QStringLiteral("D")}));
+    // Items from another notebook are ignored.
+    auto *other = new Entry(tree.invisibleRootItem(), QStringLiteral("其他"));
+    auto *foreign = new Entry(other, QStringLiteral("X"));
+    QVERIFY(!moveEntriesToRow(owner, {foreign}, 0));
+    // Single-item moves and out-of-range targets clamp to the ends.
+    QVERIFY(moveEntriesToRow(owner, {items.at(2)}, 1));
+    QCOMPARE(titles(), QStringList({QStringLiteral("E"), QStringLiteral("C"),
+                                    QStringLiteral("B"), QStringLiteral("A"),
+                                    QStringLiteral("D")}));
+    QVERIFY(!moveEntriesToRow(owner, {items.at(3)}, 99));
+    QVERIFY(moveEntriesToRow(owner, {items.at(0)}, -5));
+    QCOMPARE(titles(), QStringList({QStringLiteral("A"), QStringLiteral("E"),
+                                    QStringLiteral("C"), QStringLiteral("B"),
+                                    QStringLiteral("D")}));
+  }
+
   void diaryUnmountAndDeleteNotebookNeverTouchExternalFiles() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
