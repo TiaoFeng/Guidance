@@ -788,6 +788,7 @@ void WritingPage::scheduleMonoApply() {
     QTimer::singleShot(0, this, [this] {
       monoApplyPending = false;
       applyMonoSpacingBlocks(false);
+      fitTablesToWidth();
     });
   }
 
@@ -947,7 +948,12 @@ void WritingPage::setExternalImageRoot(const QString &rootDir) {
     doc->setBaseUrl(base.isEmpty() ? QUrl() : QUrl::fromLocalFile(base));
   }
 
-void WritingPage::applyMonoSpacing() { applyMonoSpacingBlocks(true); }
+void WritingPage::applyMonoSpacing() {
+  applyMonoSpacingBlocks(true);
+  // List indentation and derived text spacing feed into table measurements;
+  // refit after the derived pass so preview formula tables settle in one go.
+  fitTablesToWidth();
+}
 
 QList<QPair<int, QTextBlockFormat>>
 WritingPage::imageParagraphChanges() const {
@@ -1075,6 +1081,11 @@ void WritingPage::fitLargeImages() {
         if (!cf.isImageFormat())
           continue;
         auto img = cf.toImageFormat();
+        // Preview table formulas are sized by the content-aware table pass
+        // from their immutable base dimensions; generic page-width fitting
+        // must not overwrite those bases or add stored-size metadata.
+        if (PreviewMeta::hasFormulaBase(img))
+          continue;
         // Dimensions from metadata, HTML width/height attributes
         // or an image header are untrusted magnitudes (1e308, a
         // header claiming 100000x100000): only a finite pair
@@ -1203,6 +1214,10 @@ void WritingPage::fitTablesToWidth() {
     DerivedStateGuard guard(this);
     applyWithoutUndo(doc, [&] {
       for (auto *table : Markdown::tables(doc)) {
+        if (table->format().property(PreviewMeta::FormulaTable).toBool()) {
+          Markdown::fitPreviewFormulaTable(table, available, imageZoomFactor());
+          continue;
+        }
         QList<QTextLength> original = Markdown::originalConstraints(table);
         if (original.size() != table->columns()) {
           original = table->format().columnWidthConstraints();

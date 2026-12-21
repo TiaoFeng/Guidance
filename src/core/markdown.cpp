@@ -3,11 +3,13 @@
 #include "image_utils.h"
 #include <QDir>
 #include <QFontMetricsF>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QTextCursor>
 #include <QTextList>
+#include <QUrl>
 #include <cmath>
 
 QString safeAssetRelativePath(const QString &name) {
@@ -601,6 +603,453 @@ QList<int> fitTableWidths(QList<int> widths, int availableWidth,
   return result;
 }
 
+namespace {
+
+struct ContentSegment {
+  double fixed = 0.0;
+  double formula = 0.0;
+
+  double widthAt(double scale) const { return fixed + formula * scale; }
+};
+
+struct ContentColumn {
+  QList<ContentSegment> minimumSegments;
+  QList<ContentSegment> preferredLines;
+  double overhead = 0.0;
+
+  double minimumAt(double scale) const {
+    double width = 0.0;
+    for (const ContentSegment &segment : minimumSegments)
+      width = qMax(width, segment.widthAt(scale));
+    return width;
+  }
+
+  double preferredAt(double scale) const {
+    double width = 0.0;
+    for (const ContentSegment &line : preferredLines)
+      width = qMax(width, line.widthAt(scale));
+    return width;
+  }
+};
+
+bool isBreakableCjk(QChar ch) {
+  const ushort u = ch.unicode();
+  return (u >= 0x3400 && u <= 0x9FFF) || (u >= 0xF900 && u <= 0xFAFF) ||
+         (u >= 0x3040 && u <= 0x30FF) || (u >= 0xAC00 && u <= 0xD7AF);
+}
+
+bool isBreakableSpace(QChar ch) {
+  const ushort u = ch.unicode();
+  // NBSP, figure space and narrow no-break space are non-breaking in Qt.
+  if (u == 0x00A0 || u == 0x2007 || u == 0x202F)
+    return false;
+  return ch.isSpace();
+}
+
+double positiveFinite(double value, double fallback) {
+  return std::isfinite(value) && value > 0 ? value : fallback;
+}
+
+double cellChrome(const QTextTableCell &cell, double tablePadding) {
+  const QTextTableCellFormat format = cell.format().toTableCellFormat();
+  const auto padding = [&format, tablePadding](int property) {
+    if (!format.hasProperty(property))
+      return tablePadding;
+    const double value = format.doubleProperty(property);
+    return std::isfinite(value) && value >= 0 ? value : tablePadding;
+  };
+  const auto border = [&format](int property) {
+    if (!format.hasProperty(property))
+      return 0.0;
+    const double value = format.doubleProperty(property);
+    return std::isfinite(value) && value > 0 ? value : 0.0;
+  };
+  // One pixel of rounding slack keeps ceil()'d column widths at or above
+  // the measured content once Qt subtracts padding and borders.
+  return padding(QTextFormat::TableCellLeftPadding) +
+         padding(QTextFormat::TableCellRightPadding) +
+         border(QTextFormat::TableCellLeftBorder) +
+         border(QTextFormat::TableCellRightBorder) + 1.0;
+}
+
+double contentImageWidth(const QTextDocument *doc,
+                         const QTextCharFormat &format, double zoomFactor) {
+  if (PreviewMeta::hasFormulaBase(format)) {
+    return positiveFinite(
+               format.property(PreviewMeta::FormulaBaseWidth).toDouble(),
+               1.0) *
+           zoomFactor;
+  }
+  const QTextImageFormat image = format.toImageFormat();
+  const double explicitWidth = image.width();
+  if (std::isfinite(explicitWidth) && explicitWidth > 0)
+    return explicitWidth;
+  if (doc) {
+    const QVariant resource = doc->resource(QTextDocument::ImageResource,
+                                           QUrl(image.name()));
+    if (resource.canConvert<QImage>()) {
+      const QSizeF natural =
+          resource.value<QImage>().deviceIndependentSize();
+      if (natural.width() > 0 && std::isfinite(natural.width()))
+        return natural.width();
+    }
+  }
+  return 1.0;
+}
+
+QFont resolvedFragmentFont(const QTextBlock &block,
+                           const QTextCharFormat &format,
+                           const QFont &defaultFont) {
+  return format.font()
+      .resolve(block.charFormat().font())
+      .resolve(defaultFont);
+}
+
+void measureTableColumns(QTextTable *table, QTextDocument *doc,
+                         double zoomFactor, QList<ContentColumn> *columns) {
+  const int count = table->columns();
+  columns->clear();
+  columns->resize(count);
+  if (count <= 0 || !doc)
+    return;
+  const QFont defaultFont = doc->defaultFont();
+  const double indentWidth = qMax(0.0, doc->indentWidth());
+  const double tablePadding =
+      qMax(0.0, positiveFinite(table->format().cellPadding(), 0.0));
+  for (int row = 0; row < table->rows(); ++row) {
+    for (int col = 0; col < count; ++col) {
+      const QTextTableCell cell = table->cellAt(row, col);
+      if (!cell.isValid() || cell.row() != row || cell.column() != col)
+        continue;
+      ContentColumn &column = (*columns)[col];
+      column.overhead =
+          qMax(column.overhead, cellChrome(cell, tablePadding));
+      QTextBlock block = cell.firstCursorPosition().block();
+      const QTextBlock last = cell.lastCursorPosition().block();
+      for (; block.isValid(); block = block.next()) {
+        const QTextBlockFormat blockFormat = block.blockFormat();
+        int indentUnits = blockFormat.indent();
+        if (QTextList *list = block.textList())
+          indentUnits += list->format().indent();
+        const double indent =
+            qMax(0.0, positiveFinite(blockFormat.leftMargin(), 0.0)) +
+            qMax(0.0, positiveFinite(blockFormat.rightMargin(), 0.0)) +
+            qMax(0.0, positiveFinite(blockFormat.textIndent(), 0.0)) +
+            qMax(0, indentUnits) * indentWidth;
+        const bool nonBreakable = blockFormat.nonBreakableLines();
+        ContentSegment preferred;
+        preferred.fixed = indent;
+        ContentSegment current;
+        const auto flush = [&] {
+          if (current.fixed > 0.0 || current.formula > 0.0) {
+            ContentSegment segment = current;
+            segment.fixed += indent;
+            column.minimumSegments.append(segment);
+          }
+          current = ContentSegment{};
+        };
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextFragment fragment = it.fragment();
+          if (!fragment.isValid())
+            continue;
+          const QTextCharFormat format = fragment.charFormat();
+          if (format.isImageFormat()) {
+            const double width = contentImageWidth(doc, format, zoomFactor);
+            if (PreviewMeta::hasFormulaBase(format)) {
+              current.formula += width;
+              preferred.formula += width;
+            } else {
+              current.fixed += width;
+              preferred.fixed += width;
+            }
+            continue;
+          }
+          const QFontMetricsF metrics(
+              resolvedFragmentFont(block, format, defaultFont));
+          const QString text = fragment.text();
+          preferred.fixed += metrics.horizontalAdvance(text);
+          for (int i = 0; i < text.size();) {
+            const bool surrogatePair =
+                text.at(i).isHighSurrogate() && i + 1 < text.size() &&
+                text.at(i + 1).isLowSurrogate();
+            const int length = surrogatePair ? 2 : 1;
+            const QString cluster = text.mid(i, length);
+            i += length;
+            const double advance = metrics.horizontalAdvance(cluster);
+            if (!nonBreakable && cluster.size() == 1 &&
+                isBreakableSpace(cluster.at(0))) {
+              // Include whitespace in the segment so leading/trailing
+              // preserved spaces cannot make a column narrower than its
+              // painted line.
+              current.fixed += advance;
+              flush();
+              continue;
+            }
+            if (!nonBreakable && cluster.size() == 1 &&
+                isBreakableCjk(cluster.at(0))) {
+              // Qt may not break between an inline image and adjacent CJK
+              // text; keep the CJK character attached to the formula segment
+              // and end the segment after it.
+              if (current.formula > 0.0) {
+                current.fixed += advance;
+                flush();
+              } else {
+                flush();
+                current.fixed += advance;
+              }
+              continue;
+            }
+            current.fixed += advance;
+          }
+        }
+        flush();
+        column.preferredLines.append(preferred);
+        if (block == last)
+          break;
+      }
+    }
+  }
+}
+
+int contentWidthAt(const ContentColumn &column, double scale,
+                   bool preferred, qint64 *sum) {
+  const double content = preferred ? column.preferredAt(scale)
+                                   : column.minimumAt(scale);
+  const double raw = content + column.overhead;
+  double value = 1.0;
+  if (std::isnan(raw) || raw < 1.0)
+    value = 1.0;
+  else if (std::isinf(raw) || raw > double(kMaxTableColumnWidth))
+    value = double(kMaxTableColumnWidth);
+  else
+    value = std::ceil(raw - 1e-6);
+  const int width = int(qBound(1.0, value, double(kMaxTableColumnWidth)));
+  if (sum)
+    *sum += width;
+  return width;
+}
+
+QList<int> minimumWidthsAt(const QList<ContentColumn> &columns, double scale,
+                           int availableWidth, bool *fits) {
+  QList<int> widths;
+  widths.reserve(columns.size());
+  qint64 total = 0;
+  for (const ContentColumn &column : columns)
+    widths.append(contentWidthAt(column, scale, false, &total));
+  if (fits)
+    *fits = total <= qint64(availableWidth);
+  return widths;
+}
+
+void distributeWidths(QList<int> *widths, const QList<int> &weights,
+                      qint64 extra) {
+  if (extra <= 0 || widths->isEmpty())
+    return;
+  const int count = widths->size();
+  qint64 weightSum = 0;
+  for (int weight : weights)
+    weightSum += qMax(0, weight);
+  if (weightSum <= 0) {
+    const qint64 even = extra / count;
+    int remainder = int(extra % count);
+    for (int i = 0; i < count; ++i) {
+      qint64 value = qint64(widths->at(i)) + even + (remainder > 0 ? 1 : 0);
+      if (remainder > 0)
+        --remainder;
+      (*widths)[i] = int(qMin<qint64>(value, kMaxTableColumnWidth));
+    }
+    return;
+  }
+  qint64 allocated = 0;
+  for (int i = 0; i < count; ++i) {
+    const int weight = qMax(0, weights.value(i));
+    const qint64 add = extra * qint64(weight) / weightSum;
+    const qint64 oldWidth = widths->at(i);
+    const qint64 value =
+        qMin<qint64>(oldWidth + add, kMaxTableColumnWidth);
+    (*widths)[i] = int(value);
+    allocated += value - oldWidth;
+  }
+  qint64 leftover = extra - allocated;
+  // The floor division leaves fewer pixels than columns; hand them out
+  // deterministically to columns that still have room to grow.
+  int passes = 0;
+  int index = 0;
+  while (leftover > 0 && passes < count * 2) {
+    if ((weights.value(index) > 0 || weightSum <= 0) &&
+        widths->at(index) < kMaxTableColumnWidth) {
+      ++(*widths)[index];
+      --leftover;
+    }
+    index = (index + 1) % count;
+    if (index == 0)
+      ++passes;
+  }
+}
+
+QList<int> allocateContentWidths(const QList<ContentColumn> &columns,
+                                 double formulaScale, int availableWidth) {
+  const int count = columns.size();
+  QList<int> minimum;
+  QList<int> preferred;
+  minimum.reserve(count);
+  preferred.reserve(count);
+  for (const ContentColumn &column : columns)
+    minimum.append(contentWidthAt(column, formulaScale, false, nullptr));
+  for (int i = 0; i < count; ++i) {
+    const int pref =
+        contentWidthAt(columns.at(i), formulaScale, true, nullptr);
+    preferred.append(qMax(minimum.at(i), pref));
+  }
+  qint64 minimumTotal = 0;
+  qint64 preferredTotal = 0;
+  for (int width : minimum)
+    minimumTotal += width;
+  for (int width : preferred)
+    preferredTotal += width;
+  const qint64 target = qMax(0, availableWidth);
+  if (minimumTotal >= target)
+    return minimum;
+  if (preferredTotal <= target) {
+    const QList<int> weights = preferred;
+    distributeWidths(&preferred, weights, target - preferredTotal);
+    return preferred;
+  }
+  QList<int> growth;
+  growth.reserve(count);
+  for (int i = 0; i < count; ++i)
+    growth.append(qMax(0, preferred.at(i) - minimum.at(i)));
+  distributeWidths(&minimum, growth, target - minimumTotal);
+  return minimum;
+}
+
+} // namespace
+
+void fitPreviewFormulaTable(QTextTable *table, int availableWidth,
+                            double zoomFactor) {
+  if (!table || availableWidth <= 0 || table->columns() <= 0)
+    return;
+  QTextDocument *doc = table->document();
+  if (!doc)
+    return;
+  if (originalConstraints(table).size() != table->columns()) {
+    const QList<QTextLength> current =
+        table->format().columnWidthConstraints();
+    if (current.size() == table->columns())
+      setOriginalConstraints(table, current);
+  }
+  const double zoom =
+      std::isfinite(zoomFactor) && zoomFactor > 0.01 ? zoomFactor : 1.0;
+  QList<ContentColumn> columns;
+  measureTableColumns(table, doc, zoom, &columns);
+  bool fitsAtFullSize = false;
+  minimumWidthsAt(columns, 1.0, availableWidth, &fitsAtFullSize);
+  double formulaScale = 1.0;
+  if (!fitsAtFullSize) {
+    bool fitsWithoutFormulas = false;
+    minimumWidthsAt(columns, 0.0, availableWidth, &fitsWithoutFormulas);
+    if (fitsWithoutFormulas) {
+      double low = 0.0;
+      double high = 1.0;
+      for (int i = 0; i < 48; ++i) {
+        const double mid = (low + high) / 2.0;
+        bool fits = false;
+        minimumWidthsAt(columns, mid, availableWidth, &fits);
+        if (fits)
+          low = mid;
+        else
+          high = mid;
+      }
+      formulaScale = low;
+    } else {
+      // Pathologically narrow pages: keep formula images inside their cells
+      // and fall back to the existing minimum-width compression below.
+      formulaScale = 0.0;
+    }
+  }
+  const QList<int> minimumWidths =
+      minimumWidthsAt(columns, formulaScale, availableWidth, nullptr);
+  if (minimumWidths.size() != table->columns())
+    return;
+  qint64 minimumTotal = 0;
+  for (int width : minimumWidths)
+    minimumTotal += width;
+  QList<int> widths =
+      allocateContentWidths(columns, formulaScale, availableWidth);
+  if (minimumTotal > availableWidth)
+    widths = fitTableWidths(widths, availableWidth, 1);
+  if (widths.size() != table->columns())
+    return;
+
+  struct FormulaChange {
+    int position = 0;
+    int length = 0;
+    QTextCharFormat format;
+  };
+  QList<FormulaChange> changes;
+  for (int row = 0; row < table->rows(); ++row) {
+    for (int col = 0; col < table->columns(); ++col) {
+      const QTextTableCell cell = table->cellAt(row, col);
+      if (!cell.isValid() || cell.row() != row || cell.column() != col)
+        continue;
+      const double chrome =
+          cellChrome(cell, qMax(0.0, positiveFinite(
+                                      table->format().cellPadding(), 0.0)));
+      const double contentWidth =
+          qMax(1.0, double(widths.at(col)) - std::ceil(chrome));
+      QTextBlock block = cell.firstCursorPosition().block();
+      const QTextBlock last = cell.lastCursorPosition().block();
+      for (; block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextFragment fragment = it.fragment();
+          if (!fragment.isValid())
+            continue;
+          const QTextCharFormat format = fragment.charFormat();
+          if (!format.isImageFormat() ||
+              !PreviewMeta::hasFormulaBase(format))
+            continue;
+          const double baseWidth = positiveFinite(
+              format.property(PreviewMeta::FormulaBaseWidth).toDouble(), 0.0);
+          const double baseHeight = positiveFinite(
+              format.property(PreviewMeta::FormulaBaseHeight).toDouble(), 0.0);
+          if (baseWidth <= 0.0 || baseHeight <= 0.0)
+            continue;
+          const double scaledWidth = baseWidth * zoom * formulaScale;
+          const double displayWidth =
+              qMax(1.0, qMin(scaledWidth, contentWidth));
+          const double displayHeight =
+              qMax(1.0, baseHeight * displayWidth / baseWidth);
+          QTextImageFormat image = format.toImageFormat();
+          if (qAbs(image.width() - displayWidth) < 1e-6 &&
+              qAbs(image.height() - displayHeight) < 1e-6)
+            continue;
+          image.setWidth(displayWidth);
+          image.setHeight(displayHeight);
+          changes.append({fragment.position(), fragment.length(), image});
+        }
+        if (block == last)
+          break;
+      }
+    }
+  }
+  if (!changes.isEmpty()) {
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (const FormulaChange &change : changes) {
+      edit.setPosition(change.position);
+      edit.setPosition(change.position + change.length,
+                       QTextCursor::KeepAnchor);
+      edit.setCharFormat(change.format);
+    }
+    edit.endEditBlock();
+  }
+  const QList<QTextLength> desired =
+      constraintsFromWidths(widths, table->columns());
+  if (desired != table->format().columnWidthConstraints() ||
+      tableWidthForConstraints(desired) != table->format().width())
+    applyConstraints(table, desired);
+}
+
 QList<int> stripInvalidImagesForRoot(QTextDocument *doc,
                                      const QString &imageRoot,
                                      int maxImages = -1) {
@@ -1076,6 +1525,19 @@ QString write(QTextDocument *doc) {
 }
 
 } // namespace Markdown
+
+namespace PreviewMeta {
+
+bool hasFormulaBase(const QTextCharFormat &format) {
+  if (!format.hasProperty(FormulaBaseWidth) ||
+      !format.hasProperty(FormulaBaseHeight))
+    return false;
+  const double width = format.property(FormulaBaseWidth).toDouble();
+  const double height = format.property(FormulaBaseHeight).toDouble();
+  return Markdown::storedImageSizeWithinBounds(width, height);
+}
+
+} // namespace PreviewMeta
 
 namespace ZoomMeta {
 

@@ -387,6 +387,14 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
       const QTextBlock block = doc->findBlock(pos);
       const bool standalone =
           span.display && block.text().trimmed() == span.token;
+      QTextCursor location(doc);
+      location.setPosition(pos);
+      QTextTable *containingTable = location.currentTable();
+      // Only top-level tables are fitted by the preview layout pass; nested
+      // tables keep the generic image behaviour instead of holding an
+      // unmanaged formula base.
+      const bool inTable = containingTable &&
+                           containingTable->parentFrame() == doc->rootFrame();
       QFont formulaFont = baseFont;
       const int headingLevel = block.blockFormat().headingLevel();
       if (headingLevel > 0 && baseFont.pointSizeF() > 0) {
@@ -445,6 +453,10 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
       format.setName(name);
       format.setWidth(width);
       format.setHeight(height);
+      if (inTable) {
+        format.setProperty(PreviewMeta::FormulaBaseWidth, width);
+        format.setProperty(PreviewMeta::FormulaBaseHeight, height);
+      }
       if (!standalone) {
         format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
         format.setProperty(PreviewMeta::FormulaImage, true);
@@ -462,6 +474,36 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
       }
       from = pos + 1;
     }
+  }
+}
+
+void markFormulaTables(QTextDocument *doc) {
+  for (QTextTable *table : Markdown::tables(doc)) {
+    bool hasFormula = false;
+    for (int row = 0; row < table->rows() && !hasFormula; ++row) {
+      for (int col = 0; col < table->columns() && !hasFormula; ++col) {
+        const QTextTableCell cell = table->cellAt(row, col);
+        if (!cell.isValid() || cell.row() != row || cell.column() != col)
+          continue;
+        QTextBlock block = cell.firstCursorPosition().block();
+        const QTextBlock last = cell.lastCursorPosition().block();
+        for (; block.isValid() && !hasFormula; block = block.next()) {
+          for (auto it = block.begin(); !it.atEnd(); ++it) {
+            if (PreviewMeta::hasFormulaBase(it.fragment().charFormat())) {
+              hasFormula = true;
+              break;
+            }
+          }
+          if (block == last)
+            break;
+        }
+      }
+    }
+    if (!hasFormula)
+      continue;
+    QTextTableFormat format = table->format();
+    format.setProperty(PreviewMeta::FormulaTable, true);
+    table->setFormat(format);
   }
 }
 
@@ -565,5 +607,6 @@ void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
   }
   Markdown::readPreview(doc, placeholderText, imageRoot, borderBrush);
   replaceFormulaTokens(doc, spans, baseFont, textColor, stats);
+  markFormulaTables(doc);
   resolvePreviewImages(doc, imageRoot);
 }

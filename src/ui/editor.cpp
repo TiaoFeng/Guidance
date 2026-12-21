@@ -293,6 +293,24 @@ void Editor::applyDocumentZoom(double factor) {
       };
       const auto scaleImageFormat = [&](QTextCharFormat &nf) {
         auto img = nf.toImageFormat();
+        if (PreviewMeta::hasFormulaBase(img)) {
+          const double baseW =
+              img.property(PreviewMeta::FormulaBaseWidth).toDouble();
+          const double baseH =
+              img.property(PreviewMeta::FormulaBaseHeight).toDouble();
+          if (std::isfinite(baseW) && baseW > 0 && std::isfinite(baseH) &&
+              baseH > 0) {
+            img.setWidth(baseW * factor);
+            img.setHeight(baseH * factor);
+            img.clearProperty(ImageMeta::WantedWidth);
+            img.clearProperty(ImageMeta::WantedHeight);
+            img.clearProperty(ZoomMeta::ImageWidth);
+            img.clearProperty(ZoomMeta::ImageHeight);
+            img.clearProperty(ZoomMeta::NaturalImage);
+            nf = img;
+            return;
+          }
+        }
         const bool hasZoomMeta =
             img.hasProperty(ZoomMeta::ImageWidth) ||
             img.hasProperty(ZoomMeta::ImageHeight) ||
@@ -465,6 +483,9 @@ void Editor::zoom(int steps) {
     refreshSourceHighlightFormats();
     applyCursorOptions();
     page->fitLargeImages();
+    // Preview formula tables depend on the zoom factor as well as the page
+    // width; their layout is idempotent for ordinary editable tables.
+    page->fitTablesToWidth();
     page->applyMonoSpacing();
     // Recompute the derived list gutter for the new default font size too;
     // applyMonoSpacing already includes it, this is the explicit hook for

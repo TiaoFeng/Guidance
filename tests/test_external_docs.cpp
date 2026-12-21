@@ -1024,6 +1024,225 @@ private slots:
              qPrintable(QStringLiteral("preview took %1 ms").arg(elapsedMs)));
   }
 
+  void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(dataDir));
+    QVERIFY(QDir().mkpath(root));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+
+    const QString markdown = QStringLiteral(
+        "| 项目 | 参数 | 电阻 | 输入 | 输出 | 增益 |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| 反相比例器 | $R_1 = 10\\,\\mathrm{k}\\Omega,\\ R_f = 20\\,\\mathrm{k}\\Omega$ | 6.8 kΩ | 100 mV 直流 | −200 mV | $A_u = -R_f/R_1 = -2$ |\n"
+        "| 同相比例器 | 同上 | 6.8 kΩ | 100 mV 直流 | +300 mV | $A_u = 1 + R_f/R_1 = 3$ |\n"
+        "| 反相加法器 | $R_1 = R_2 = R_f = 20\\,\\mathrm{k}\\Omega$ | 6.8 kΩ | 100 mV、200 mV | −300 mV | $v_o = -(v_{i1} + v_{i2})$ |\n"
+        "| 减法器 | $R_1 = R_2 = R = R_f = 20\\,\\mathrm{k}\\Omega$ | 不需另加 | 100 mV、200 mV | +100 mV | $v_o = v_{i2} - v_{i1}$ |\n"
+        "| 反相比例器（正弦） | 同反相比例器 | 6.8 kΩ | 1 kHz 正弦，幅值 100 mV | 幅值 200 mV，反相 180° | $v_o = -2v_i$ |\n"
+        "| 反相加法器（正弦） | 同反相加法器 | 6.8 kΩ | 1 kHz 正弦，100 mV 与 200 mV | 幅值 300 mV，反相 | $v_o = -(v_{i1} + v_{i2})$ |\n"
+        "| 减法器（正弦） | 同减法器 | 不需另加 | 1 kHz 正弦，同减法器 | 幅值 100 mV，反相 | $v_o = v_{i2} - v_{i1}$ |\n");
+
+    Editor editor;
+    editor.resize(1000, 720);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).at(0);
+    QVERIFY(table);
+    QVERIFY(table->format().property(PreviewMeta::FormulaTable).toBool());
+
+    struct Snapshot {
+      QList<int> widths;
+      QList<double> formulaWidths;
+      QList<double> baseWidths;
+      int available = 0;
+      bool ok = true;
+      QString error;
+    };
+    auto snapshot = [](QTextDocument *sourceDoc, QTextTable *sourceTable,
+                       int availableOverride = 0) {
+      Snapshot result;
+      result.available = availableOverride > 0
+                             ? availableOverride
+                             : qRound(sourceDoc->textWidth());
+      result.widths = Markdown::widths(sourceTable);
+      if (result.widths.size() != sourceTable->columns()) {
+        result.ok = false;
+        result.error = QStringLiteral("unexpected column count");
+        return result;
+      }
+      int total = 0;
+      for (int width : result.widths) {
+        if (width <= 0) {
+          result.ok = false;
+          result.error = QStringLiteral("non-positive column width");
+        }
+        total += width;
+      }
+      if (total > result.available) {
+        result.ok = false;
+        result.error = QStringLiteral("table %1 > page %2")
+                           .arg(total)
+                           .arg(result.available);
+      }
+      const double padding = sourceTable->format().cellPadding();
+      for (int row = 0; row < sourceTable->rows(); ++row) {
+        for (int col = 0; col < sourceTable->columns(); ++col) {
+          const QTextTableCell cell = sourceTable->cellAt(row, col);
+          if (!cell.isValid() || cell.row() != row || cell.column() != col)
+            continue;
+          QTextBlock block = cell.firstCursorPosition().block();
+          const QTextBlock last = cell.lastCursorPosition().block();
+          for (; block.isValid(); block = block.next()) {
+            for (auto it = block.begin(); !it.atEnd(); ++it) {
+              const QTextCharFormat cf = it.fragment().charFormat();
+              if (!cf.isImageFormat() ||
+                  !PreviewMeta::hasFormulaBase(cf))
+                continue;
+              const QTextImageFormat img = cf.toImageFormat();
+              const double contentWidth =
+                  result.widths.at(col) - 2.0 * padding - 2.0;
+              if (img.width() > contentWidth + 0.01) {
+                result.ok = false;
+                result.error = QStringLiteral("formula %1 > cell %2")
+                                   .arg(img.width())
+                                   .arg(contentWidth);
+              }
+              const double baseW =
+                  img.property(PreviewMeta::FormulaBaseWidth).toDouble();
+              const double baseH =
+                  img.property(PreviewMeta::FormulaBaseHeight).toDouble();
+              const double expectedHeight = img.width() * baseH / baseW;
+              if (!(baseW > 0 && baseH > 0) ||
+                  qAbs(img.height() - expectedHeight) >=
+                      qMax(0.05, expectedHeight * 0.01)) {
+                result.ok = false;
+                result.error = QStringLiteral("formula aspect mismatch");
+              }
+              result.formulaWidths << img.width();
+              result.baseWidths << baseW;
+            }
+            if (block == last)
+              break;
+          }
+        }
+      }
+      return result;
+    };
+    const Snapshot initial = snapshot(doc, table);
+    QVERIFY2(initial.ok, qPrintable(initial.error));
+    QCOMPARE(initial.formulaWidths.size(), 10);
+    QVERIFY(initial.widths.at(1) > initial.widths.at(2));
+    QVERIFY(initial.widths.at(5) > initial.widths.at(2));
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({0, 0, 0, 0, 0, 0}));
+
+    // Repeated fitting is idempotent.
+    writingPageOf(editor)->fitTablesToWidth();
+    const Snapshot repeated = snapshot(doc, table);
+    QVERIFY2(repeated.ok, qPrintable(repeated.error));
+    QCOMPARE(repeated.widths, initial.widths);
+    QCOMPARE(repeated.formulaWidths, initial.formulaWidths);
+
+    // Narrowing first wraps text while leaving formulas at natural size.
+    editor.resize(650, 720);
+    QCoreApplication::processEvents();
+    const Snapshot wrapped = snapshot(doc, table);
+    QVERIFY2(wrapped.ok, qPrintable(wrapped.error));
+    QVERIFY(wrapped.available < initial.available);
+    QCOMPARE(wrapped.formulaWidths, initial.formulaWidths);
+    QVERIFY(wrapped.widths.at(1) < initial.widths.at(1));
+
+    // When even the minimum content no longer fits, all formulas in the
+    // table shrink together; widening restores their natural sizes.
+    QTextDocument narrowDoc;
+    const QFont narrowFont = doc->defaultFont();
+    buildExternalMarkdownPreview(&narrowDoc, markdown, root, narrowFont,
+                                 QColor(Qt::black));
+    QCOMPARE(Markdown::tables(&narrowDoc).size(), 1);
+    QTextTable *narrowTable = Markdown::tables(&narrowDoc).at(0);
+    Markdown::fitPreviewFormulaTable(narrowTable, 300, 1.0);
+    const Snapshot narrow = snapshot(&narrowDoc, narrowTable, 300);
+    QVERIFY2(narrow.ok, qPrintable(narrow.error));
+    QVERIFY(narrow.available < wrapped.available);
+    double ratio = 0.0;
+    bool uniform = true;
+    bool anyShrunk = false;
+    for (int i = 0; i < qMin(narrow.formulaWidths.size(),
+                             initial.formulaWidths.size());
+         ++i) {
+      QVERIFY(narrow.formulaWidths.at(i) <= initial.formulaWidths.at(i) + 0.01);
+      if (narrow.formulaWidths.at(i) < initial.formulaWidths.at(i) - 0.01) {
+        anyShrunk = true;
+        const double currentRatio =
+            narrow.formulaWidths.at(i) / initial.formulaWidths.at(i);
+        if (ratio <= 0.0)
+          ratio = currentRatio;
+        else if (qAbs(currentRatio - ratio) > 0.001)
+          uniform = false;
+      }
+    }
+    QVERIFY(anyShrunk);
+    QVERIFY(uniform);
+
+    editor.resize(1000, 720);
+    QCoreApplication::processEvents();
+    const Snapshot restored = snapshot(doc, table);
+    QVERIFY2(restored.ok, qPrintable(restored.error));
+    QCOMPARE(restored.widths, initial.widths);
+    QCOMPARE(restored.formulaWidths, initial.formulaWidths);
+
+    // Zooming recomputes the table layout from the immutable base sizes.
+    QAction *grow = nullptr;
+    QAction *resetZoom = nullptr;
+    for (QAction *action : editor.findChildren<QAction *>()) {
+      if (action->text() == QStringLiteral("放大"))
+        grow = action;
+      else if (action->text() == QStringLiteral("恢复默认大小"))
+        resetZoom = action;
+    }
+    QVERIFY(grow);
+    QVERIFY(resetZoom);
+    grow->trigger();
+    QCoreApplication::processEvents();
+    const Snapshot zoomed = snapshot(doc, table);
+    QVERIFY2(zoomed.ok, qPrintable(zoomed.error));
+    QCOMPARE(zoomed.formulaWidths.size(), zoomed.baseWidths.size());
+    const double zoomFactor = ZoomMeta::factor(doc);
+    QVERIFY(zoomFactor > 1.0);
+    double zoomedRatio = 0.0;
+    for (int i = 0; i < zoomed.formulaWidths.size(); ++i) {
+      const double ratio = zoomed.formulaWidths.at(i) / zoomed.baseWidths.at(i);
+      QVERIFY(ratio > 1.0 && ratio <= zoomFactor + 0.001);
+      if (zoomedRatio <= 0.0)
+        zoomedRatio = ratio;
+      else
+        QVERIFY(qAbs(ratio - zoomedRatio) < 0.001);
+    }
+    QVERIFY(qAbs(zoomedRatio - zoomFactor) < 0.001);
+    resetZoom->trigger();
+    QCoreApplication::processEvents();
+    const Snapshot afterZoom = snapshot(doc, table);
+    QVERIFY2(afterZoom.ok, qPrintable(afterZoom.error));
+    QCOMPARE(afterZoom.widths, initial.widths);
+    QCOMPARE(afterZoom.formulaWidths, initial.formulaWidths);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({0, 0, 0, 0, 0, 0}));
+
+    // The source document is authoritative and untouched.
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+    QVERIFY(!sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("guidance-tables")));
+  }
+
   void notebookTreeOnlyShowsTopLevelNotebooks() {
     Tree tree;
     QVERIFY(!tree.rootIsDecorated());
