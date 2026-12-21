@@ -28,6 +28,8 @@ using Callback = std::function<void(const QVector<QString> &)>;
 
 constexpr int kMaxSvgCacheEntries = 4096;
 constexpr qsizetype kMaxSvgCacheBytes = 32 * 1024 * 1024;
+constexpr qsizetype kMaxBatchSvgBytes = 32 * 1024 * 1024;
+constexpr int kMaxBatchTimeMs = 30000;
 constexpr qsizetype kMaxTexSourceLength = 8192;
 constexpr int kDefaultTimeLimitMs = 2000;
 constexpr int kMaxWorkers = 4;
@@ -116,8 +118,11 @@ struct Batch {
   QVector<int> requestToUnique;
   QVector<QString> uniqueKeys;
   QVector<QString> uniqueResults;
+  qsizetype svgBytes = 0;
   int remaining = 0;
   std::atomic<bool> cancelled{false};
+  std::atomic<bool> expired{false};
+  Clock::time_point deadline = Clock::time_point::max();
   QObject *context = nullptr;
   Callback callback;
   std::mutex waitMutex;
@@ -212,9 +217,14 @@ void completeJob(const QSharedPointer<Job> &job, const QString &svg) {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (batch->cancelled.load())
       return;
-    if (!svg.isEmpty()) {
-      insertCacheLocked(job->key, svg);
-      batch->uniqueResults[job->uniqueIndex] = svg;
+    if (!svg.isEmpty() && !batch->expired.load()) {
+      const qsizetype bytes = svg.size() * qsizetype(sizeof(QChar));
+      if (bytes <= kMaxBatchSvgBytes &&
+          batch->svgBytes + bytes <= kMaxBatchSvgBytes) {
+        batch->svgBytes += bytes;
+        insertCacheLocked(job->key, svg);
+        batch->uniqueResults[job->uniqueIndex] = svg;
+      }
     }
     --batch->remaining;
     if (batch->remaining > 0)
@@ -257,6 +267,16 @@ void watchdogLoop() {
           worker->enginePtr->setInterrupted(true);
       } else if (worker->deadline < next) {
         next = worker->deadline;
+      }
+    }
+    for (auto &batch : s.batches) {
+      if (batch->expired.load() ||
+          batch->deadline == Clock::time_point::max())
+        continue;
+      if (batch->deadline <= now) {
+        batch->expired.store(true);
+      } else if (batch->deadline < next) {
+        next = batch->deadline;
       }
     }
     if (next != Clock::time_point::max()) {
@@ -312,6 +332,7 @@ void Worker::run() {
   }
   for (;;) {
     QSharedPointer<Job> job;
+    bool skipRender = false;
     {
       std::unique_lock<std::mutex> lock(s.mutex);
       s.workerCv.wait(lock, [&s] {
@@ -329,17 +350,24 @@ void Worker::run() {
           break;
         continue;
       }
-      engine.setInterrupted(false);
-      active = true;
-      activeCancelled = false;
-      timedOut = false;
-      activeBatchId = job->batch->id;
-      const int limit = g_timeLimitMs.load();
-      deadline = limit > 0
-                     ? Clock::now() + std::chrono::milliseconds(limit)
-                     : Clock::time_point::max();
-      s.watchdogWake = true;
-      s.watchdogCv.notify_all();
+      skipRender = job->batch->expired.load();
+      if (!skipRender) {
+        engine.setInterrupted(false);
+        active = true;
+        activeCancelled = false;
+        timedOut = false;
+        activeBatchId = job->batch->id;
+        const int limit = g_timeLimitMs.load();
+        deadline = limit > 0
+                       ? Clock::now() + std::chrono::milliseconds(limit)
+                       : Clock::time_point::max();
+        s.watchdogWake = true;
+        s.watchdogCv.notify_all();
+      }
+    }
+    if (skipRender) {
+      completeJob(job, QString());
+      continue;
     }
     const QJSValue out =
         ready ? function.call(QJSValueList{QJSValue(job->source),
@@ -444,6 +472,8 @@ quint64 submitBatch(const QList<QPair<QString, bool>> &requests,
       else
         desiredWorkers = 1;
       ensureWorkersLocked(desiredWorkers);
+      batch->deadline =
+          Clock::now() + std::chrono::milliseconds(kMaxBatchTimeMs);
       s.batches.insert(batch->id, batch);
       for (int u = 0; u < pendingUnique.size(); ++u) {
         auto job = QSharedPointer<Job>::create();

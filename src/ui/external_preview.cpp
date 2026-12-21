@@ -5,6 +5,7 @@
 #include <QFontMetricsF>
 #include <QHash>
 #include <QImage>
+#include <QImageReader>
 #include <QPainter>
 #include <QRegularExpression>
 #include <QSet>
@@ -86,6 +87,97 @@ bool isEscapedAt(const QString &text, int index) {
   for (int i = index - 1; i >= 0 && text.at(i) == QLatin1Char('\\'); --i)
     ++slashes;
   return (slashes % 2) == 1;
+}
+
+// If an HTML tag or comment starts at start, return the index just past it;
+// otherwise return start. Math inside tag attributes is not visible text.
+int skipHtmlTagAt(const QString &text, int start, int end) {
+  if (start >= end || text.at(start) != QLatin1Char('<'))
+    return start;
+  if (start + 3 < end && QStringView(text).mid(start, 4) == u"<!--") {
+    const int close = text.indexOf(QLatin1String("-->"), start + 4);
+    return close < 0 ? end : close + 3;
+  }
+  if (start + 1 >= end)
+    return start;
+  const QChar next = text.at(start + 1);
+  if (!(next.isLetter() || next == QLatin1Char('/') ||
+        next == QLatin1Char('!') || next == QLatin1Char('?')))
+    return start;
+  QChar quote;
+  for (int i = start + 1; i < end; ++i) {
+    const QChar c = text.at(i);
+    if (c == QLatin1Char('\n'))
+      return start;
+    if (!quote.isNull()) {
+      if (c == quote)
+        quote = QChar();
+      continue;
+    }
+    if (c == QLatin1Char('"') || c == QLatin1Char('\'')) {
+      quote = c;
+    } else if (c == QLatin1Char('>')) {
+      return i + 1;
+    }
+  }
+  return start;
+}
+
+// If an inline link/image destination starts at parenStart, return the index
+// just past its closing parenthesis; otherwise return parenStart. Destinations
+// and titles are not visible text and may legitimately contain '$'.
+int skipLinkDestinationAt(const QString &text, int parenStart, int end) {
+  if (parenStart >= end || text.at(parenStart) != QLatin1Char('('))
+    return parenStart;
+  int depth = 0;
+  QChar quote;
+  for (int i = parenStart; i < end; ++i) {
+    const QChar c = text.at(i);
+    if (c == QLatin1Char('\n'))
+      return parenStart;
+    if (!quote.isNull()) {
+      if (c == quote)
+        quote = QChar();
+      continue;
+    }
+    if (c == QLatin1Char('\\') && i + 1 < end) {
+      ++i;
+      continue;
+    }
+    if (c == QLatin1Char('"') || c == QLatin1Char('\'')) {
+      quote = c;
+    } else if (c == QLatin1Char('(')) {
+      ++depth;
+    } else if (c == QLatin1Char(')')) {
+      --depth;
+      if (depth == 0)
+        return i + 1;
+    }
+  }
+  return parenStart;
+}
+
+bool isLinkReferenceDefinitionLine(const QString &text, int start, int end) {
+  int p = start;
+  int spaces = 0;
+  while (p < end && spaces < 3 && text.at(p) == QLatin1Char(' ')) {
+    ++p;
+    ++spaces;
+  }
+  if (p >= end || text.at(p) != QLatin1Char('['))
+    return false;
+  for (int i = p + 1; i < end; ++i) {
+    const QChar c = text.at(i);
+    if (c == QLatin1Char('\\') && i + 1 < end) {
+      ++i;
+      continue;
+    }
+    if (c == QLatin1Char('['))
+      return false;
+    if (c == QLatin1Char(']'))
+      return i + 1 < end && text.at(i + 1) == QLatin1Char(':');
+  }
+  return false;
 }
 
 QString stripOptionalCarriageReturn(QStringView line) {
@@ -286,6 +378,31 @@ void extractMathSpans(const QString &markdown, QString *output,
       int next = i;
       if (copyCodeLine(markdown, i, end, &fence, &out, &next)) {
         i = next;
+        continue;
+      }
+      if (isLinkReferenceDefinitionLine(markdown, i, end)) {
+        out += QStringView(markdown).mid(i, end - i);
+        if (end < n)
+          out += QLatin1Char('\n');
+        i = end < n ? end + 1 : n;
+        continue;
+      }
+    }
+    if (markdown.at(i) == QLatin1Char('<')) {
+      const int after = skipHtmlTagAt(markdown, i, n);
+      if (after > i) {
+        out += QStringView(markdown).mid(i, after - i);
+        i = after;
+        continue;
+      }
+    }
+    if (markdown.at(i) == QLatin1Char(']') && i + 1 < n &&
+        markdown.at(i + 1) == QLatin1Char('(') &&
+        !isEscapedAt(markdown, i)) {
+      const int after = skipLinkDestinationAt(markdown, i + 1, n);
+      if (after > i + 1) {
+        out += QStringView(markdown).mid(i, after - i);
+        i = after;
         continue;
       }
     }
@@ -743,12 +860,13 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
                                           QStringLiteral("$$")
                                     : QStringLiteral("$") + span.source +
                                           QStringLiteral("$"),
-                      QTextCharFormat());
+                      tokenFormat);
       continue;
     }
     const QString name = QStringLiteral("guidance-formula-%1").arg(serial++);
     addPreviewImageResource(doc, QUrl(name), image);
     QTextImageFormat format;
+    format.merge(tokenFormat);
     format.setName(name);
     format.setWidth(width);
     format.setHeight(height);
@@ -843,6 +961,26 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
       if (cached != decodedByPath.constEnd()) {
         image = cached.value();
       } else {
+        // Reject images whose declared size alone would exceed the remaining
+        // decoded budget before allocating pixels for them.
+        QImageReader reader(file);
+        const QSize declared = reader.size();
+        if (declared.isValid()) {
+          if (!Markdown::storedImageSizeWithinBounds(declared.width(),
+                                                     declared.height())) {
+            fix.remove = true;
+            fixes.append(fix);
+            continue;
+          }
+          const qint64 estimated =
+              qint64(declared.width()) * declared.height() * 4;
+          if (estimated > 0 &&
+              qint64(decodedBytes) + estimated > kMaxPreviewImageBytes) {
+            fix.remove = true;
+            fixes.append(fix);
+            continue;
+          }
+        }
         if (!decodeBoundedImageFile(file, false, image) || image.isNull()) {
           fix.remove = true;
           fixes.append(fix);

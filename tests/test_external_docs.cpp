@@ -958,6 +958,53 @@ private slots:
     QVERIFY(inlineDoc.toPlainText().contains(QStringLiteral("$$")));
   }
 
+  void externalPreviewMathScanSkipsHtmlAndLinkDestinations() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+
+    const QString markdown = QStringLiteral(
+        "<span title=\"$attr$\">ok</span>\n\n"
+        "[x](notes/$HOME$.md)\n\n"
+        "[ref]: notes/$REF$.md\n\n"
+        "可见 $x^2$、[链接 $y^2$](https://example.com/$Z$) 与 **$b^2$**\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    QCOMPARE(stats.formulaCount, 3);
+    QCOMPARE(stats.renderedFormulaCount, 3);
+    QCOMPARE(countFormulaImages(&doc), 3);
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("$attr$")));
+
+    bool sawLiteralDestination = false;
+    bool sawLinkFormula = false;
+    bool sawBoldFormula = false;
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (cf.isAnchor() && cf.anchorHref().contains(QStringLiteral("$HOME$")) &&
+            !cf.anchorHref().contains(QChar(0xE100)))
+          sawLiteralDestination = true;
+        if (!cf.isImageFormat() ||
+            !cf.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-")))
+          continue;
+        if (cf.isAnchor() &&
+            cf.anchorHref() == QStringLiteral("https://example.com/$Z$"))
+          sawLinkFormula = true;
+        if (cf.fontWeight() >= QFont::Bold)
+          sawBoldFormula = true;
+      }
+    }
+    QVERIFY(sawLiteralDestination);
+    QVERIFY(sawLinkFormula);
+    QVERIFY(sawBoldFormula);
+  }
+
   void externalPreviewDeduplicatesAndBoundsDecodedImages() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -2794,16 +2841,16 @@ private slots:
     QFont font(QStringLiteral("Arial"));
     font.setPointSizeF(11);
 
-    // 5000 inline formulas inside a single-line HTML comment followed by a
-    // long tail. The comment vanishes from the parsed document, so token
-    // replacement is free, but math extraction still scans the whole line.
-    // Without a cached line end every formula start rescans the tail (O(n^2)).
-    QString markdown = QStringLiteral("<!-- ");
+    // 5000 inline formulas inside an image alt text followed by a long tail.
+    // The image is removed (missing destination), so token replacement is
+    // free, but math extraction still scans the whole line. Without a cached
+    // line end every formula start rescans the tail (O(n^2)).
+    QString markdown = QStringLiteral("![");
     markdown.reserve(12 * 1024 * 1024 + 30000);
     for (int i = 0; i < 5000; ++i)
       markdown += QStringLiteral("$a$ ");
     markdown += QString(12 * 1024 * 1024, QLatin1Char('x'));
-    markdown += QStringLiteral(" -->\n");
+    markdown += QStringLiteral("](missing.png)\n");
     QTextDocument doc;
     ExternalPreviewStats stats;
     QList<QPair<QString, bool>> pending;
