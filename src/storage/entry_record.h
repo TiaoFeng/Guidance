@@ -14,5 +14,8 @@ struct EntryRecord {
   QString rich;
   QString file;
   QString savedTitle;
+  // Canonical absolute path of a mounted external Markdown document; empty
+  // for ordinary internal entries.
+  QString link;
   QList<EntryRecord> children;
 };

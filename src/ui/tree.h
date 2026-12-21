@@ -8,7 +8,7 @@
 
 using Item = QTreeWidgetItem;
 // Tree item data roles used only by the UI layer.
-enum { Body = Qt::UserRole, Pinyin, Rich, EntryFile, EntryTitle };
+enum { Body = Qt::UserRole, Pinyin, Rich, EntryFile, EntryTitle, EntryLink };
 
 QString pronunciation(const QString &title);
 

@@ -74,7 +74,8 @@ bool DiaryStore::loadIndexFile(EntryRecord *root, const QString &indexPath,
       return fail(QStringLiteral("无法读取索引文件（不存在、过大或不可读）"));
     const QJsonDocument doc = QJsonDocument::fromJson(indexBytes);
     const auto obj = doc.object();
-    if (!doc.isObject() || obj["format"].toInt() != 2 ||
+    const int format = obj["format"].toInt();
+    if (!doc.isObject() || (format != 2 && format != 3) ||
         !obj["about"].isArray())
       return fail(QStringLiteral("索引 JSON 非法或格式不支持"));
     QSet<QString> loaded;
@@ -137,7 +138,10 @@ bool DiaryStore::save(EntryRecord *root, SaveStats *stats,
                              error, stats, 0, &written));
     if (!ok)
       return false;
-    const QJsonObject index{{"format", 2}, {"about", about}};
+    // Format 3 adds optional external-link metadata to entry payloads while
+    // keeping the index node shape unchanged. Format 2 indexes remain readable
+    // and are upgraded on the next save; older builds reject format 3.
+    const QJsonObject index{{"format", 3}, {"about", about}};
     // Write-side mirror of the load cap: never produce an index
     // the next start would refuse as oversized.
     if (QJsonDocument(index).toJson().size() > kMaxIndexJsonBytes)
@@ -250,10 +254,11 @@ bool DiaryStore::rebuildFromEntries(EntryRecord *root, int *skippedOut) {
       record.rich = payload.rich;
       record.file = rel;
       record.savedTitle = title;
+      record.link = payload.link;
       root->children.append(record);
       loaded.insert(rel);
       const QByteArray normalized =
-          canonicalEntryBytes({title, payload.body, payload.rich});
+          canonicalEntryBytes({title, payload.body, payload.rich, payload.link});
       if (diskBytes == normalized)
         cache.insert(rel, entryHash(normalized));
       ++created;
@@ -344,7 +349,9 @@ QJsonObject DiaryStore::saveEntry(EntryRecord &entry, QSet<QString> &used,
                   absolute);
     if (!QDir().mkpath(QFileInfo(absolute).absolutePath()))
       return fail(QStringLiteral("无法创建目录：\n") + absolute);
-    const EntryPayload payload{title, entry.body, entry.rich};
+    const bool linked = !entry.link.isEmpty();
+    const EntryPayload payload{title, linked ? QString() : entry.body,
+                               linked ? QString() : entry.rich, entry.link};
     const QJsonObject entryJson = entryPayloadJson(payload);
     // Incremental write: skip entries whose normalized bytes still
     // match the cache (and whose file is still there at that size).
@@ -446,6 +453,7 @@ bool DiaryStore::decodeFiles(EntryRecord *parent, const QJsonArray &array,
       record.rich = payload.rich;
       record.file = rel;
       record.savedTitle = title;
+      record.link = payload.link;
       parent->children.append(record);
       if (tracked)
         tracked->insert(rel);
@@ -455,7 +463,7 @@ bool DiaryStore::decodeFiles(EntryRecord *parent, const QJsonArray &array,
         // after an upgrade does not rewrite every entry. The cache
         // is provisional until the whole load succeeds.
         const QByteArray normalized = canonicalEntryBytes(
-            {title, payload.body, payload.rich});
+            {title, payload.body, payload.rich, payload.link});
         if (diskBytes == normalized)
           cache->insert(rel, entryHash(normalized));
       }

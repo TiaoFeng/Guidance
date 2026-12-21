@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
       {"MonoUndoTests", createMonoUndoTests},
       {"AssetsExportTests", createAssetsExportTests},
       {"EditorTests", createEditorTests},
+      {"ExternalDocumentTests", createExternalDocumentTests},
       {"SearchTablesTests", createSearchTablesTests},
       {"StorageRecoveryTests", createStorageRecoveryTests},
       {"NamingTests", createNamingTests},

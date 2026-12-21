@@ -198,6 +198,7 @@ EntryRecord entryRecordFromItem(const Item *item) {
   record.rich = item->data(0, Rich).toString();
   record.file = item->data(0, EntryFile).toString();
   record.savedTitle = item->data(0, EntryTitle).toString();
+  record.link = item->data(0, EntryLink).toString();
   record.children.reserve(item->childCount());
   for (int i = 0; i < item->childCount(); ++i)
     record.children.append(entryRecordFromItem(item->child(i)));
@@ -211,6 +212,7 @@ void appendRecordItems(const EntryRecord &record, Item *parent) {
     item->setData(0, Rich, childRecord.rich);
     item->setData(0, EntryFile, childRecord.file);
     item->setData(0, EntryTitle, childRecord.savedTitle);
+    item->setData(0, EntryLink, childRecord.link);
     appendRecordItems(childRecord, item);
   }
 }
@@ -218,6 +220,7 @@ void appendRecordItems(const EntryRecord &record, Item *parent) {
 void syncRecordToItem(const EntryRecord &record, Item *item) {
   item->setData(0, EntryFile, record.file);
   item->setData(0, EntryTitle, record.savedTitle);
+  item->setData(0, EntryLink, record.link);
   const int count = qMin(record.children.size(), item->childCount());
   for (int i = 0; i < count; ++i)
     syncRecordToItem(record.children.at(i), item->child(i));

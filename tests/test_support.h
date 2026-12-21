@@ -177,6 +177,7 @@ QObject *createMarkdownDocumentTests();
 QObject *createMonoUndoTests();
 QObject *createAssetsExportTests();
 QObject *createEditorTests();
+QObject *createExternalDocumentTests();
 QObject *createSearchTablesTests();
 QObject *createStorageRecoveryTests();
 QObject *createNamingTests();

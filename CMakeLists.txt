@@ -40,6 +40,7 @@ endfunction()
 add_library(guidance_core STATIC
     src/core/document.cpp
     src/core/image_utils.cpp
+    src/core/linked_document.cpp
     src/core/markdown.cpp
     src/core/monometrics.cpp
     src/core/path_utils.cpp
@@ -141,6 +142,7 @@ if(GUIDANCE_BUILD_TESTS)
         tests/test_assets_export.cpp
         tests/test_core.cpp
         tests/test_editor.cpp
+        tests/test_external_docs.cpp
         tests/test_markdown_document.cpp
         tests/test_mono_undo.cpp
         tests/test_naming.cpp
