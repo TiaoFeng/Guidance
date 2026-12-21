@@ -997,16 +997,19 @@ private slots:
                 .contains(QStringLiteral("](assets/照片.png)")));
     QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a<b>.png")).get())
                 .contains(QStringLiteral("](assets/a%3Cb%3E.png)")));
+    QVERIFY(Markdown::write(docWithImage(QStringLiteral("assets/a%20b.png")).get())
+                .contains(QStringLiteral("](assets/a%2520b.png)")));
 
-    // Legacy forms still read: a literal %20 file name stays
-    // literal, angle destinations and percent fallbacks decode,
-    // and the size comment keeps working throughout.
+    // Percent escapes decode; angle destinations still read, and literal
+    // percent characters are written as %25 so they round-trip.
     auto readOne = [&imageNames](const QString &source) {
       QTextDocument doc;
       Markdown::read(&doc, source + QStringLiteral("\n"));
       return imageNames(&doc);
     };
     QCOMPARE(readOne(QStringLiteral("![x|42](assets/a%20b.png)")),
+             QStringList{QStringLiteral("assets/a b.png")});
+    QCOMPARE(readOne(QStringLiteral("![x|42](assets/a%2520b.png)")),
              QStringList{QStringLiteral("assets/a%20b.png")});
     QCOMPARE(readOne(QStringLiteral("![x](<assets/a b.png>)")),
              QStringList{QStringLiteral("assets/a b.png")});

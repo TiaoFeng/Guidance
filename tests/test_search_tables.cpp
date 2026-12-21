@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include <QFontMetricsF>
 #include <QtTest>
 
 class SearchTablesTests : public QObject {
@@ -601,6 +602,281 @@ private slots:
   }
 
 
+
+  void previewFormulaTableLayoutIsContentAwareAndIdempotent() {
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+    doc.setDefaultFont(font);
+    QTextCursor cursor(&doc);
+    QTextTable *table = cursor.insertTable(3, 2);
+    QVERIFY(table);
+    Markdown::layoutTable(table, QList<int>(), 5, QBrush(Qt::gray));
+    const auto setText = [](const QTextTableCell &cell, const QString &text) {
+      cell.firstCursorPosition().insertText(text);
+    };
+    setText(table->cellAt(0, 0), QStringLiteral("项目"));
+    setText(table->cellAt(1, 0), QStringLiteral("说明文字"));
+    setText(table->cellAt(2, 0), QStringLiteral("反相比例器"));
+    struct FormulaSpec {
+      int row;
+      double width;
+      double height;
+      QString name;
+    };
+    const QList<FormulaSpec> formulas = {
+        {0, 200.0, 40.0, QStringLiteral("guidance-formula-0")},
+        {1, 100.0, 20.0, QStringLiteral("guidance-formula-1")},
+        {2, 160.0, 32.0, QStringLiteral("guidance-formula-2")}};
+    for (const FormulaSpec &spec : formulas) {
+      QTextImageFormat image;
+      image.setName(spec.name);
+      image.setWidth(spec.width);
+      image.setHeight(spec.height);
+      image.setProperty(PreviewMeta::FormulaBaseWidth, spec.width);
+      image.setProperty(PreviewMeta::FormulaBaseHeight, spec.height);
+      table->cellAt(spec.row, 1).firstCursorPosition().insertImage(image);
+    }
+    const auto snapshot = [&](int available) {
+      struct Result {
+        QList<int> widths;
+        QList<QPair<double, double>> sizes;
+        bool ok = true;
+      };
+      Result result;
+      int total = 0;
+      for (int width : Markdown::widths(table)) {
+        result.widths << width;
+        total += width;
+      }
+      if (total > available)
+        result.ok = false;
+      const double padding = table->format().cellPadding();
+      for (int row = 0; row < table->rows(); ++row) {
+        const QTextTableCell cell = table->cellAt(row, 1);
+        QTextBlock block = cell.firstCursorPosition().block();
+        const QTextBlock last = cell.lastCursorPosition().block();
+        for (; block.isValid(); block = block.next()) {
+          for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextCharFormat cf = it.fragment().charFormat();
+            if (!cf.isImageFormat() || !PreviewMeta::hasFormulaBase(cf))
+              continue;
+            const QTextImageFormat image = cf.toImageFormat();
+            result.sizes << qMakePair(image.width(), image.height());
+            const double contentWidth =
+                result.widths.at(1) - 2.0 * padding - 2.0;
+            if (image.width() > contentWidth + 0.01)
+              result.ok = false;
+          }
+          if (block == last)
+            break;
+        }
+      }
+      return result;
+    };
+
+    Markdown::fitPreviewFormulaTable(table, 180, 1.0);
+    const auto narrow = snapshot(180);
+    QVERIFY(narrow.ok);
+    QCOMPARE(narrow.widths.size(), 2);
+    QCOMPARE(narrow.sizes.size(), 3);
+    QVERIFY(narrow.widths.at(1) > narrow.widths.at(0));
+    double ratio = 0.0;
+    for (int i = 0; i < narrow.sizes.size(); ++i) {
+      const double currentRatio =
+          narrow.sizes.at(i).first / formulas.at(i).width;
+      QVERIFY(currentRatio > 0.0 && currentRatio < 1.0);
+      if (ratio <= 0.0)
+        ratio = currentRatio;
+      else
+        QVERIFY(qAbs(currentRatio - ratio) < 0.001);
+      const double expectedHeight =
+          narrow.sizes.at(i).first * formulas.at(i).height /
+          formulas.at(i).width;
+      QVERIFY(qAbs(narrow.sizes.at(i).second - expectedHeight) <
+              qMax(0.05, expectedHeight * 0.01));
+    }
+    // The display fit snapshots the source constraints once, so fitted
+    // display widths never become the stored/original widths.
+    QCOMPARE(Markdown::originalConstraints(table).size(), 2);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({0, 0}));
+
+    // Repeating the fit changes nothing and emits no document edit.
+    int changes = 0;
+    const auto connection = QObject::connect(
+        &doc, &QTextDocument::contentsChanged, [&changes] { ++changes; });
+    Markdown::fitPreviewFormulaTable(table, 180, 1.0);
+    QCOMPARE(changes, 0);
+    QObject::disconnect(connection);
+    const auto repeated = snapshot(180);
+    QCOMPARE(repeated.widths, narrow.widths);
+    QCOMPARE(repeated.sizes, narrow.sizes);
+
+    // Enough width restores natural sizes and fills the available width;
+    // returning to the narrow width produces the exact previous result.
+    Markdown::fitPreviewFormulaTable(table, 600, 1.0);
+    const auto wide = snapshot(600);
+    QVERIFY(wide.ok);
+    QCOMPARE(wide.widths.at(0) + wide.widths.at(1), 600);
+    for (int i = 0; i < wide.sizes.size(); ++i) {
+      QCOMPARE(wide.sizes.at(i).first, formulas.at(i).width);
+      QCOMPARE(wide.sizes.at(i).second, formulas.at(i).height);
+    }
+    Markdown::fitPreviewFormulaTable(table, 180, 1.0);
+    const auto narrowAgain = snapshot(180);
+    QCOMPARE(narrowAgain.widths, narrow.widths);
+    QCOMPARE(narrowAgain.sizes, narrow.sizes);
+
+    // Zoom scales from the immutable base sizes, not from the last fitted
+    // display size, and is fully reversible.
+    Markdown::fitPreviewFormulaTable(table, 700, 2.0);
+    const auto zoomed = snapshot(700);
+    QVERIFY(zoomed.ok);
+    for (int i = 0; i < zoomed.sizes.size(); ++i) {
+      QCOMPARE(zoomed.sizes.at(i).first, formulas.at(i).width * 2.0);
+      QCOMPARE(zoomed.sizes.at(i).second, formulas.at(i).height * 2.0);
+    }
+    Markdown::fitPreviewFormulaTable(table, 180, 1.0);
+    const auto unzoomed = snapshot(180);
+    QCOMPARE(unzoomed.widths, narrow.widths);
+    QCOMPARE(unzoomed.sizes, narrow.sizes);
+    QCOMPARE(Markdown::storedWidths(table), QList<int>({0, 0}));
+
+    // Restoring stored widths on a serialization/copy clone uses the source
+    // constraints, never the fitted display widths.
+    std::unique_ptr<QTextDocument> copy(doc.clone());
+    Markdown::restoreTableWidths(copy.get());
+    QCOMPARE(Markdown::tables(copy.get()).size(), 1);
+    QTextTable *copyTable = Markdown::tables(copy.get()).at(0);
+    QCOMPARE(Markdown::widths(copyTable), QList<int>({0, 0}));
+    QCOMPARE(Markdown::storedWidths(copyTable), QList<int>({0, 0}));
+  }
+
+  void previewFormulaTableKeepsUnbreakableTextWidth() {
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+    doc.setDefaultFont(font);
+    QTextCursor cursor(&doc);
+    QTextTable *table = cursor.insertTable(1, 2);
+    QVERIFY(table);
+    Markdown::layoutTable(table, QList<int>(), 5, QBrush(Qt::gray));
+    const QString longToken =
+        QStringLiteral("supercalifragilisticexpialidocious");
+    table->cellAt(0, 0).firstCursorPosition().insertText(longToken);
+    QTextImageFormat image;
+    image.setName(QStringLiteral("guidance-formula-long"));
+    image.setWidth(120.0);
+    image.setHeight(24.0);
+    image.setProperty(PreviewMeta::FormulaBaseWidth, 120.0);
+    image.setProperty(PreviewMeta::FormulaBaseHeight, 24.0);
+    table->cellAt(0, 1).firstCursorPosition().insertImage(image);
+
+    const double tokenWidth = QFontMetricsF(font).horizontalAdvance(longToken);
+    Markdown::fitPreviewFormulaTable(table, 420, 1.0);
+    QList<int> widths = Markdown::widths(table);
+    QCOMPARE(widths.size(), 2);
+    QVERIFY(widths.at(0) + widths.at(1) <= 420);
+    QVERIFY(widths.at(0) >= tokenWidth);
+    QVERIFY(widths.at(1) >= 120.0);
+
+    // In a very narrow page the formula gives way, never the unbreakable
+    // word; the formula stays inside its cell.
+    const int narrow = int(std::ceil(tokenWidth)) + 30;
+    Markdown::fitPreviewFormulaTable(table, narrow, 1.0);
+    widths = Markdown::widths(table);
+    QVERIFY(widths.at(0) + widths.at(1) <= narrow);
+    QVERIFY(widths.at(0) >= tokenWidth);
+    double formulaWidth = 0.0;
+    for (int row = 0; row < table->rows(); ++row) {
+      const QTextTableCell cell = table->cellAt(row, 1);
+      QTextBlock block = cell.firstCursorPosition().block();
+      const QTextBlock last = cell.lastCursorPosition().block();
+      for (; block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat cf = it.fragment().charFormat();
+          if (cf.isImageFormat() && PreviewMeta::hasFormulaBase(cf))
+            formulaWidth = cf.toImageFormat().width();
+        }
+        if (block == last)
+          break;
+      }
+    }
+    QVERIFY(formulaWidth > 0.0 && formulaWidth < 120.0);
+    QVERIFY(formulaWidth <= widths.at(1) - 2.0 * 5.0 - 2.0 + 0.01);
+
+    // Non-breaking spaces keep adjacent formulas in one unbreakable segment.
+    QTextDocument nbspDoc;
+    nbspDoc.setDefaultFont(font);
+    QTextCursor nbspCursor(&nbspDoc);
+    QTextTable *nbspTable = nbspCursor.insertTable(1, 2);
+    Markdown::layoutTable(nbspTable, QList<int>(), 5, QBrush(Qt::gray));
+    const auto insertFormula = [](QTextCursor &at, const QString &name,
+                                  double width) {
+      QTextImageFormat image;
+      image.setName(name);
+      image.setWidth(width);
+      image.setHeight(width / 4.0);
+      image.setProperty(PreviewMeta::FormulaBaseWidth, width);
+      image.setProperty(PreviewMeta::FormulaBaseHeight, width / 4.0);
+      at.insertImage(image);
+    };
+    QTextCursor nbspCell = nbspTable->cellAt(0, 0).firstCursorPosition();
+    insertFormula(nbspCell, QStringLiteral("guidance-formula-nbsp-a"), 80.0);
+    nbspCell.insertText(QString(QChar(0x00A0)));
+    insertFormula(nbspCell, QStringLiteral("guidance-formula-nbsp-b"), 80.0);
+    nbspTable->cellAt(0, 1).firstCursorPosition().insertText(
+        QStringLiteral("x"));
+    Markdown::fitPreviewFormulaTable(nbspTable, 180, 1.0);
+    const QList<int> nbspWidths = Markdown::widths(nbspTable);
+    QVERIFY(nbspWidths.at(0) + nbspWidths.at(1) <= 180);
+    QList<double> nbspFormulas;
+    for (int row = 0; row < nbspTable->rows(); ++row) {
+      const QTextTableCell cell = nbspTable->cellAt(row, 0);
+      QTextBlock block = cell.firstCursorPosition().block();
+      const QTextBlock last = cell.lastCursorPosition().block();
+      for (; block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat cf = it.fragment().charFormat();
+          if (cf.isImageFormat() && PreviewMeta::hasFormulaBase(cf))
+            nbspFormulas << cf.toImageFormat().width();
+        }
+        if (block == last)
+          break;
+      }
+    }
+    QCOMPARE(nbspFormulas.size(), 2);
+    QVERIFY(qAbs(nbspFormulas.at(0) - nbspFormulas.at(1)) < 0.01);
+    QVERIFY(2.0 * nbspFormulas.at(0) <=
+            nbspWidths.at(0) - 2.0 * 5.0 - 2.0 + 0.01);
+
+    // A formula inside a list item reserves the list indentation as well.
+    QTextDocument listDoc;
+    listDoc.setDefaultFont(font);
+    QTextCursor listCursor(&listDoc);
+    QTextTable *listTable = listCursor.insertTable(1, 2);
+    Markdown::layoutTable(listTable, QList<int>(), 5, QBrush(Qt::gray));
+    QTextCursor listCell = listTable->cellAt(0, 0).firstCursorPosition();
+    listCell.createList(QTextListFormat::ListDisc);
+    insertFormula(listCell, QStringLiteral("guidance-formula-list"), 100.0);
+    listTable->cellAt(0, 1).firstCursorPosition().insertText(
+        QStringLiteral("x"));
+    Markdown::fitPreviewFormulaTable(listTable, 200, 1.0);
+    const QList<int> listWidths = Markdown::widths(listTable);
+    QVERIFY(listWidths.at(0) + listWidths.at(1) <= 200);
+    const double indent = listDoc.indentWidth();
+    QVERIFY(indent > 0.0);
+    QVERIFY(listWidths.at(0) >= indent + 100.0 + 2.0 * 5.0 + 2.0 - 0.01);
+    const QTextImageFormat listImage =
+        listTable->cellAt(0, 0)
+            .firstCursorPosition()
+            .block()
+            .begin()
+            .fragment()
+            .charFormat()
+            .toImageFormat();
+    QVERIFY(qAbs(listImage.width() - 100.0) < 0.01);
+  }
 
   void overWideTableFitsEditorWidthOnLoadResizeAndInsert() {
     QTemporaryDir dir;

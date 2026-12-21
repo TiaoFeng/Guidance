@@ -68,6 +68,14 @@ jobs:
           path: ${{ runner.temp }}\Qt
           key: ${{ steps.qt-cache.outputs.cache-primary-key }}
 
+      - name: Verify Qt Qml runtime
+        shell: pwsh
+        run: |
+          $qml = Join-Path $env:QT_INSTALL_DIR "bin\Qt6Qml.dll"
+          if (-not (Test-Path -LiteralPath $qml -PathType Leaf)) {
+            throw "Qt6Qml.dll is missing from $env:QT_INSTALL_DIR. Qt Declarative belongs to the aqt base desktop archives (no --modules argument); only bump the cache key if an old cache is stale."
+          }
+
       - name: Configure (Release, tests on)
         shell: pwsh
         run: |
@@ -191,6 +199,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/Qt
           key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+      - name: Verify Qt Qml runtime
+        run: |
+          qml="$QT_ROOT/$QT_VERSION/gcc_64/lib/libQt6Qml.so.6"
+          if [ ! -f "$qml" ]; then
+            echo "::error::libQt6Qml.so.6 is missing from $QT_ROOT/$QT_VERSION/gcc_64. Qt Declarative belongs to the aqt base desktop archives (no --modules argument); only bump the cache key if an old cache is stale."
+            exit 1
+          fi
 
       - name: Configure (Release, tests on)
         run: |

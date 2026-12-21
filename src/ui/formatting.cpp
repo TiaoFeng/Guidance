@@ -174,6 +174,8 @@ QColor Formatting::textColor(bool highlight) {
 }
 
 void Formatting::changeSelection(std::function<void(QTextCharFormat &)> update) {
+    if (page->isReadOnly())
+      return;
     auto c = page->textCursor();
     if (!c.hasSelection())
       return;
@@ -418,6 +420,8 @@ void Formatting::applyFontConfig(const QStringList &primary, const QString &engl
   }
 
 void Formatting::fonts(std::function<void()> applyGlobal) {
+    if (page->isReadOnly())
+      return;
     auto all = QFontDatabase::families();
     if (!all.contains(QApplication::font().family()))
       all.prepend(QApplication::font().family());
@@ -715,6 +719,8 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
   }
 
 void Formatting::picture(QImage image, QTextCursor target) {
+    if (page->isReadOnly())
+      return;
     bool editing = !target.isNull();
     if (!editing)
       target = page->textCursor();
@@ -1018,6 +1024,8 @@ bool Formatting::applyTableChoice(QTextCursor &cursor, QTextTable *table,
   }
 
 void Formatting::table() {
+    if (page->isReadOnly())
+      return;
     auto cursor = page->textCursor();
     if (Markdown::code(cursor.block()))
       return;

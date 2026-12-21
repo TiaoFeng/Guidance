@@ -22,6 +22,14 @@ QString storeImageAsset(const QImage &image);
 // link), so a dangling symlink is rejected on every platform.
 QString resolveAssetFile(const QString &name);
 
+// Resolve an image reference relative to the directory of an external
+// Markdown document. Only relative paths whose canonical target stays inside
+// canonical rootDir are accepted; absolute paths, URLs/schemes, Windows drive
+// or ADS colons, device names, backslashes and parent traversal are refused.
+// The caller applies the normal bounded image decode afterwards.
+QString resolveExternalDocumentImage(const QString &rootDir,
+                                     const QString &name);
+
 inline constexpr int kMaxImageBytes = 32 * 1024 * 1024;
 inline constexpr qint64 kMaxImagePixels = 50'000'000;
 // Pixel-count check written as a division so extreme dimensions
@@ -133,9 +141,16 @@ QString embedAssetImagesInHtml(const QString &html,
 // everything else (including data: URIs and local files outside
 // assets/) prevents QTextDocument's default data:/file fallback
 // from loading resources the document should never reference.
+// When an external image root is set (read-only preview of a mounted
+// Markdown file), only relative images inside that canonical directory
+// subtree are accepted instead; the data assets directory is not used.
 class GuidanceDocument : public QTextDocument {
+  QString externalImageRoot_;
+
 public:
   using QTextDocument::QTextDocument;
+  void setExternalImageRoot(const QString &rootDir);
+  QString externalImageRoot() const { return externalImageRoot_; }
   QVariant loadResource(int type, const QUrl &name) override;
 };
 

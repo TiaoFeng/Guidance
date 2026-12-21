@@ -62,6 +62,48 @@ QString storeImageAsset(const QImage &image) {
   return name;
 }
 
+QString resolveExternalDocumentImage(const QString &rootDir,
+                                     const QString &name) {
+  if (rootDir.isEmpty() || name.isEmpty() || name.contains(QChar('\0')) ||
+      name.contains(QChar('\\')) || QDir::isAbsolutePath(name) ||
+      name.startsWith(QLatin1Char('/')) || name.contains(QLatin1Char(':')))
+    return {};
+  const QFileInfo rootInfo(rootDir);
+  if (!rootInfo.exists() || !rootInfo.isDir())
+    return {};
+  const QString canonicalRoot = rootInfo.canonicalFilePath();
+  if (canonicalRoot.isEmpty())
+    return {};
+  const QString clean = QDir::cleanPath(name);
+  if (clean.isEmpty() || clean == QLatin1String(".") ||
+      clean == QLatin1String("..") || clean.startsWith(QLatin1String("../")) ||
+      QDir::isAbsolutePath(clean))
+    return {};
+  // Reject Windows device names in any path component even on other
+  // platforms so a mounted document behaves the same everywhere.
+  static const QRegularExpression deviceName(
+      QStringLiteral(R"(^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$)"),
+      QRegularExpression::CaseInsensitiveOption);
+  for (const QString &part : clean.split(QLatin1Char('/'))) {
+    if (part.isEmpty() || part == QLatin1String(".") ||
+        part == QLatin1String("..") || deviceName.match(part).hasMatch())
+      return {};
+  }
+  const QString absolute = QDir(canonicalRoot).filePath(clean);
+  const QFileInfo info(absolute);
+  if (!info.exists() || !info.isFile())
+    return {};
+  const QString canonicalTarget = info.canonicalFilePath();
+  if (canonicalTarget.isEmpty())
+    return {};
+  const QFileInfo targetInfo(canonicalTarget);
+  if (!targetInfo.exists() || !targetInfo.isFile() || targetInfo.isSymLink())
+    return {};
+  if (!pathInsideCanonicalDirectory(canonicalRoot, canonicalTarget))
+    return {};
+  return canonicalTarget;
+}
+
 QString resolveAssetFile(const QString &name) {
   const QString rel = safeAssetRelativePath(name);
   if (rel.isEmpty())
@@ -600,9 +642,47 @@ QString embedAssetImagesInHtml(const QString &html,
   return result;
 }
 
+void GuidanceDocument::setExternalImageRoot(const QString &rootDir) {
+    const QString canonical =
+        rootDir.isEmpty() ? QString() : QFileInfo(rootDir).canonicalFilePath();
+    externalImageRoot_ = canonical;
+  }
+
 QVariant GuidanceDocument::loadResource(int type, const QUrl &name) {
     if (type != QTextDocument::ImageResource)
       return {};
+    if (!externalImageRoot_.isEmpty()) {
+      QString relative;
+      if (name.isRelative() && name.scheme().isEmpty() &&
+          name.host().isEmpty()) {
+        relative = name.path();
+      } else if (name.isLocalFile()) {
+        // QTextDocument resolves relative image names against baseUrl()
+        // before consulting the resource cache or calling loadResource().
+        // Accept that resolved local URL only when its canonical target stays
+        // inside the external document's directory subtree.
+        const QString local = QFileInfo(name.toLocalFile()).canonicalFilePath();
+        if (local.isEmpty())
+          return {};
+        const QString rel =
+            QDir(externalImageRoot_).relativeFilePath(local);
+        if (rel.isEmpty() || rel == QLatin1String(".") ||
+            rel == QLatin1String("..") ||
+            rel.startsWith(QLatin1String("../")) ||
+            QDir::isAbsolutePath(rel))
+          return {};
+        relative = rel;
+      } else {
+        return {};
+      }
+      const QString file =
+          resolveExternalDocumentImage(externalImageRoot_, relative);
+      if (file.isEmpty())
+        return {};
+      QImage image;
+      return decodeBoundedImageFile(file, false, image) ? QVariant(image)
+                                                       : QVariant();
+    }
     const QUrl resolved = baseUrl().resolved(name);
     QString localPath;
     if (resolved.isLocalFile())

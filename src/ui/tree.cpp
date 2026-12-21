@@ -4,6 +4,7 @@
 #include "preferences.h"
 #include <QCryptographicHash>
 #include <QtWidgets>
+#include <algorithm>
 #include <cstdint>
 
 namespace {
@@ -198,6 +199,7 @@ EntryRecord entryRecordFromItem(const Item *item) {
   record.rich = item->data(0, Rich).toString();
   record.file = item->data(0, EntryFile).toString();
   record.savedTitle = item->data(0, EntryTitle).toString();
+  record.link = item->data(0, EntryLink).toString();
   record.children.reserve(item->childCount());
   for (int i = 0; i < item->childCount(); ++i)
     record.children.append(entryRecordFromItem(item->child(i)));
@@ -211,6 +213,7 @@ void appendRecordItems(const EntryRecord &record, Item *parent) {
     item->setData(0, Rich, childRecord.rich);
     item->setData(0, EntryFile, childRecord.file);
     item->setData(0, EntryTitle, childRecord.savedTitle);
+    setItemLink(item, childRecord.link);
     appendRecordItems(childRecord, item);
   }
 }
@@ -218,11 +221,45 @@ void appendRecordItems(const EntryRecord &record, Item *parent) {
 void syncRecordToItem(const EntryRecord &record, Item *item) {
   item->setData(0, EntryFile, record.file);
   item->setData(0, EntryTitle, record.savedTitle);
+  setItemLink(item, record.link);
   const int count = qMin(record.children.size(), item->childCount());
   for (int i = 0; i < count; ++i)
     syncRecordToItem(record.children.at(i), item->child(i));
 }
 } // namespace
+
+void setItemLink(Item *item, const QString &link, bool forceOffline) {
+  if (!item)
+    return;
+  if (item->data(0, EntryLink).toString() != link)
+    item->setData(0, EntryLink, link);
+  if (link.isEmpty()) {
+    item->setIcon(0, QIcon());
+    item->setToolTip(0, QString());
+    item->setData(0, Qt::ForegroundRole, QVariant());
+    return;
+  }
+  const QFileInfo info(link);
+  const bool online =
+      !forceOffline && info.exists() && info.isFile() && !info.isSymLink();
+  const QIcon icon(QStringLiteral(":/icons/oxygen/document-open.png"));
+  if (online) {
+    item->setIcon(0, icon);
+    item->setToolTip(0, link);
+    item->setData(0, Qt::ForegroundRole, QVariant());
+    return;
+  }
+  QIcon offlineIcon;
+  for (const QSize &size : {QSize(16, 16), QSize(22, 22), QSize(32, 32)}) {
+    const QPixmap pixmap = icon.pixmap(size, QIcon::Disabled);
+    if (!pixmap.isNull())
+      offlineIcon.addPixmap(pixmap);
+  }
+  item->setIcon(0, offlineIcon.isNull() ? icon : offlineIcon);
+  item->setToolTip(0, QStringLiteral("离线（外部文件不可用）：\n%1\n右键可重新定位")
+                          .arg(link));
+  item->setForeground(0, QBrush(QColor(128, 128, 128)));
+}
 
 EntryRecord collectEntryRecords(const Item *rootItem) {
   EntryRecord root;
@@ -341,26 +378,101 @@ Item *topLevelEntryAncestor(Item *item) {
   return item;
 }
 
+void moveEntriesToOwner(const QList<Item *> &items, Item *destination) {
+  if (!destination || destination->parent())
+    return;
+  for (Item *item : items) {
+    Item *oldParent = item ? item->parent() : nullptr;
+    if (!item || !oldParent || oldParent == destination)
+      continue;
+    const int index = oldParent->indexOfChild(item);
+    if (index < 0)
+      continue;
+    oldParent->takeChild(index);
+    destination->addChild(item);
+  }
+}
+
+bool moveEntriesToRow(Item *owner, const QList<Item *> &items, int targetRow) {
+  if (!owner || items.isEmpty())
+    return false;
+  QList<Item *> moving;
+  QList<int> indices;
+  for (Item *item : items) {
+    if (!item || item->parent() != owner || moving.contains(item))
+      continue;
+    const int index = owner->indexOfChild(item);
+    if (index < 0)
+      continue;
+    moving.append(item);
+    indices.append(index);
+  }
+  if (moving.isEmpty())
+    return false;
+  // Sort by current position so relative order is preserved.
+  for (int i = 1; i < indices.size(); ++i) {
+    for (int j = i; j > 0 && indices.at(j) < indices.at(j - 1); --j) {
+      indices.swapItemsAt(j, j - 1);
+      moving.swapItemsAt(j, j - 1);
+    }
+  }
+  const int count = owner->childCount();
+  targetRow = qBound(0, targetRow, count);
+  int removedBefore = 0;
+  for (int index : indices)
+    if (index < targetRow)
+      ++removedBefore;
+  const int insertRow =
+      qBound(0, targetRow - removedBefore, count - moving.size());
+  QList<Item *> oldOrder;
+  oldOrder.reserve(count);
+  for (int i = 0; i < count; ++i)
+    oldOrder.append(owner->child(i));
+  QList<Item *> newOrder = oldOrder;
+  for (int i = indices.size() - 1; i >= 0; --i)
+    newOrder.removeAt(indices.at(i));
+  for (int i = 0; i < moving.size(); ++i)
+    newOrder.insert(insertRow + i, moving.at(i));
+  if (newOrder == oldOrder)
+    return false;
+  for (int i = indices.size() - 1; i >= 0; --i)
+    owner->takeChild(indices.at(i));
+  for (int i = 0; i < moving.size(); ++i)
+    owner->insertChild(insertRow + i, moving.at(i));
+  return true;
+}
+
 void TitleDelegate::initStyleOption(QStyleOptionViewItem *option,
                        const QModelIndex &index) const {
     QStyledItemDelegate::initStyleOption(option, index);
+    // First-level items are notebooks; second-level items are documents.
+    // No "关于 ... ......" wrapper is shown for the notebook tree.
     if (option->text.isEmpty())
-      option->text = "未命名";
-    if (!index.parent().isValid())
-      option->text = "关于 " + option->text + "......";
+      option->text = index.parent().isValid() ? QStringLiteral("未命名")
+                                              : QStringLiteral("未命名活页本");
   }
 
 Tree::Tree() {
     setHeaderHidden(true);
-    setRootIsDecorated(true);
-    setItemsExpandable(true);
-    setIndentation(14);
+    // The left column lists notebooks only; second-level documents are shown
+    // by Branch. Keep items collapsed even if future code tries to expand them.
+    setRootIsDecorated(false);
+    setItemsExpandable(false);
+    setIndentation(0);
     setItemDelegate(new TitleDelegate(this));
     setEditTriggers(DoubleClicked | EditKeyPressed);
     setExpandsOnDoubleClick(false);
     connect(itemDelegate(), &QAbstractItemDelegate::commitData, this,
             [this] { QTimer::singleShot(0, this, [this] { sortAbout(); }); });
   }
+
+// QTreeWidget's expansion helpers are not virtual; these definitions only
+// shadow the base names for statically typed Tree callers. The actual
+// guarantee that the notebook column stays collapsed is
+// setItemsExpandable(false) in the constructor.
+void Tree::expandItem(Item *) {}
+void Tree::expandAll() { collapseAll(); }
+void Tree::setExpanded(const QModelIndex &, bool) {}
 
 void Tree::sortAbout() { invisibleRootItem()->sortChildren(0, Qt::AscendingOrder); }
 
@@ -381,6 +493,7 @@ Branch::Branch(Tree *owner) : tree(owner) {
     setItemDelegate(new TitleDelegate(this));
     setEditTriggers(DoubleClicked | EditKeyPressed);
     setExpandsOnDoubleClick(false);
+    setSelectionMode(QAbstractItemView::ExtendedSelection);
     setDragDropMode(InternalMove);
     setDefaultDropAction(Qt::MoveAction);
     setIndentation(14);
@@ -403,40 +516,75 @@ void Branch::selectItem(Item *item) {
   }
 
 void Branch::dropEvent(QDropEvent *event) {
-    auto *item = current();
-    auto *target = tree->itemFromIndex(indexAt(event->position().toPoint()));
-    if (event->source() != this || !item || !item->parent())
+    auto *owner = tree->itemFromIndex(rootIndex());
+    // Documents live directly under the notebook, so dragging may only
+    // reorder sibling documents. Never turn a drop on an item into a nested
+    // child document.
+    if (event->source() != this || !owner) {
+      event->ignore();
       return;
-    auto *parent = target ? target : tree->itemFromIndex(rootIndex());
-    if (!parent)
-      return;
-    int row = parent->childCount();
-    if (target && target->parent() && dropIndicatorPosition() != OnItem) {
-      parent = target->parent();
-      row =
-          parent->indexOfChild(target) + (dropIndicatorPosition() == BelowItem);
     }
-    for (auto *p = parent; p; p = p->parent())
-      if (p == item)
+    QList<Item *> items;
+    for (const QModelIndex &index : selectionModel()->selectedIndexes()) {
+      Item *selected = tree->itemFromIndex(index);
+      if (selected && selected->parent() == owner &&
+          !items.contains(selected))
+        items.append(selected);
+    }
+    if (items.isEmpty()) {
+      Item *fallback = current();
+      if (fallback && fallback->parent() == owner)
+        items.append(fallback);
+    }
+    auto *target = tree->itemFromIndex(indexAt(event->position().toPoint()));
+    if (items.isEmpty() || (target && target->parent() != owner)) {
+      event->ignore();
+      return;
+    }
+    int row = owner->childCount();
+    if (target) {
+      if (dropIndicatorPosition() == OnItem) {
+        event->ignore();
         return;
-    auto *old = item->parent();
-    int from = old->indexOfChild(item);
-    if (old == parent && from < row)
-      --row;
-    bool expanded = isExpanded(currentIndex());
+      }
+      if (items.contains(target)) {
+        event->setDropAction(Qt::IgnoreAction);
+        event->accept();
+        return;
+      }
+      row = owner->indexOfChild(target) +
+            (dropIndicatorPosition() == BelowItem ? 1 : 0);
+    }
+    std::sort(items.begin(), items.end(), [owner](Item *a, Item *b) {
+      return owner->indexOfChild(a) < owner->indexOfChild(b);
+    });
+    QList<bool> expanded;
+    for (Item *item : items)
+      expanded.append(isExpanded(tree->indexFromItem(item)));
+    bool changed = false;
     {
       QSignalBlocker block(selectionModel());
-      old->takeChild(from);
-      parent->insertChild(row, item);
-      if (parent->parent())
-        expand(tree->indexFromItem(parent));
-      setExpanded(tree->indexFromItem(item), expanded);
-      selectItem(item);
+      changed = moveEntriesToRow(owner, items, row);
+      if (changed) {
+        QItemSelection selection;
+        for (int i = 0; i < items.size(); ++i) {
+          const QModelIndex movedIndex = tree->indexFromItem(items.at(i));
+          setExpanded(movedIndex, expanded.at(i));
+          selection.select(movedIndex, movedIndex);
+        }
+        selectionModel()->select(
+            selection,
+            QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        const QModelIndex currentIndex = tree->indexFromItem(items.first());
+        setCurrentIndex(currentIndex);
+        scrollTo(currentIndex);
+      }
     }
-    // The item has already been moved; prevent a second removal by startDrag.
+    // The items have already been moved; prevent a second removal by startDrag.
     event->setDropAction(Qt::IgnoreAction);
     event->accept();
-    moved();
+    if (changed && moved)
+      moved();
   }
 
 void selectRestoredEntry(Tree *tree, Branch *branch, Item *item) {
@@ -448,7 +596,6 @@ void selectRestoredEntry(Tree *tree, Branch *branch, Item *item) {
   if (branch)
     branch->showBranch(top);
   tree->setCurrentItem(top);
-  tree->expandItem(top);
   if (branch && item != top)
     branch->selectItem(item);
   tree->scrollToItem(item);

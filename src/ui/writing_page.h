@@ -204,6 +204,10 @@ public:
   // Force a full recompute of the runtime CJK spacing (load, font,
   // size, zoom and view switches call this from Editor).
   void applyMonoSpacing();
+  // Configure the document for read-only external Markdown preview: resource
+  // loading is limited to relative images inside the canonical root subtree.
+  // Passing an empty string restores the normal dataDirectory()/assets mode.
+  void setExternalImageRoot(const QString &rootDir);
   // Normalize the line height of every image paragraph (and restore
   // blocks normalized before whose image was removed) as derived
   // state: no undo step, no dirty mark, no edited() callback. Runs on
