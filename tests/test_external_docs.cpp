@@ -777,6 +777,15 @@ private slots:
       QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("escape.png"))
                   .isEmpty());
     }
+    // A symlinked directory inside the document root pointing outside it must
+    // not let a relative image escape the canonical subtree.
+    const QString escapeDir = QDir(root).filePath("escape-dir");
+    if (createSymlinkFile(outside, escapeDir, true)) {
+      SymlinkCleanup cleanup(escapeDir, true);
+      QVERIFY(resolveExternalDocumentImage(
+                  root, QStringLiteral("escape-dir/secret.png"))
+                  .isEmpty());
+    }
 
     GuidanceDocument externalDoc;
     externalDoc.setExternalImageRoot(root);
@@ -1329,11 +1338,17 @@ private slots:
     QTextCursor cursor(sourceDocumentOf(*editor));
     cursor.movePosition(QTextCursor::End);
     cursor.insertText(QStringLiteral("修改\n"));
+    QVERIFY(editor->flushPendingEdits());
     QApplication::processEvents();
-    // The debounced auto-save only saves the internal diary; it must never
-    // write the mounted external file without an explicit save.
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
+    // Renaming the notebook dirties the internal diary and schedules its
+    // 350ms auto-save. That save must write the index without writing the
+    // dirty mounted external file.
+    notebook->setText(0, QStringLiteral("实验报告2"));
+    QApplication::processEvents();
     QTest::qWait(500);
     QApplication::processEvents();
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
     {
       QFile file(external);
       QVERIFY(file.open(QIODevice::ReadOnly));
@@ -1361,6 +1376,94 @@ private slots:
     diary.close();
     QApplication::processEvents();
     QVERIFY(QFile::exists(external));
+  }
+
+  void diaryExternalSaveHandlesConflictOverwriteReloadCancel() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dataDir = QDir(dir.path()).filePath("data");
+    const QString docsDir = QDir(dir.path()).filePath("docs");
+    QVERIFY(QDir().mkpath(QDir(dataDir).filePath("entries")));
+    QVERIFY(QDir().mkpath(docsDir));
+    RestoreDir guard(dataDirectory());
+    dataDirectory() = dataDir;
+    const QString external = QDir(docsDir).filePath("report.md");
+    QVERIFY(writeFileBytes(external, "# v1\n"));
+    QString error;
+    const QString link = normalizedExternalMarkdownPath(external, &error);
+    QVERIFY2(!link.isEmpty(), qPrintable(error));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/notebook.json",
+                               QStringLiteral("实验报告"), QStringLiteral("封面")));
+    QVERIFY(writeDiaryDocument(dataDir, "entries/l1.json", QStringLiteral("L1"),
+                               QString(), link));
+    QVERIFY(writeDiaryIndex(
+        dataDir,
+        QJsonArray{diaryDocumentRef(
+            QStringLiteral("实验报告"), QStringLiteral("entries/notebook.json"),
+            QJsonArray{diaryDocumentRef(QStringLiteral("L1"),
+                                        QStringLiteral("entries/l1.json"))})}));
+
+    Diary diary(dataDir);
+    QVERIFY(diary.start());
+    diary.show();
+    QApplication::processEvents();
+    const DiaryWidgets widgets = findDiaryWidgets(diary);
+    QVERIFY(widgets.tree && widgets.branch && widgets.editor);
+    Item *notebook = widgets.tree->topLevelItem(0);
+    QVERIFY(notebook && notebook->childCount() == 1);
+    widgets.branch->showBranch(notebook);
+    widgets.branch->selectItem(notebook->child(0));
+    QApplication::processEvents();
+    QVERIFY(widgets.editor->isExternalMode());
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# v1\n"));
+    QAction *save = diarySaveAction(diary);
+    QVERIFY(save);
+    auto editSource = [&](const QString &suffix) {
+      QTextCursor cursor(sourceDocumentOf(*widgets.editor));
+      cursor.movePosition(QTextCursor::End);
+      cursor.insertText(suffix);
+      QVERIFY(widgets.editor->flushPendingEdits());
+      QApplication::processEvents();
+    };
+
+    // Overwrite resolves the conflict with the locally edited text.
+    editSource(QStringLiteral("+local\n"));
+    QVERIFY(writeFileBytes(external, "# remote\n"));
+    answerMessageBoxTextLater(QStringLiteral("覆盖文件"));
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# v1\n+local\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+
+    // Reload discards the pending text and adopts the on-disk version.
+    editSource(QStringLiteral("+second\n"));
+    QVERIFY(writeFileBytes(external, "# remote 2\n"));
+    answerMessageBoxTextLater(QStringLiteral("重新加载"));
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# remote 2\n"));
+    QCOMPARE(sourceDocumentOf(*widgets.editor)->toPlainText(),
+             QStringLiteral("# remote 2\n"));
+    QVERIFY(!diary.windowTitle().contains(QLatin1Char('*')));
+
+    // Cancel keeps both the on-disk change and the pending edits untouched.
+    editSource(QStringLiteral("+third\n"));
+    QVERIFY(writeFileBytes(external, "# remote 3\n"));
+    answerMessageBoxTextLater(QStringLiteral("取消"));
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# remote 3\n"));
+    QVERIFY(diary.windowTitle().contains(QLatin1Char('*')));
+
+    // Resolve the remaining conflict with overwrite so closing saves cleanly.
+    answerMessageBoxTextLater(QStringLiteral("覆盖文件"));
+    save->trigger();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# remote 2\n+third\n"));
+    diary.close();
+    QApplication::processEvents();
+    QCOMPARE(readFileBytes(external), QByteArray("# remote 2\n+third\n"));
   }
 
   void diaryOfflineLinkedDocumentIsMarkedAndStillLoads() {
@@ -1628,11 +1731,17 @@ private slots:
     children.append(diaryDocumentRef(QStringLiteral("挂载L"),
                                      QStringLiteral("entries/l.json"),
                                      QJsonArray{nestedC}));
-    QVERIFY(writeDiaryIndex(
-        dataDir,
-        QJsonArray{diaryDocumentRef(QStringLiteral("实验报告"),
-                                    QStringLiteral("entries/notebook.json"),
-                                    children)}));
+    // A legacy format-2 index with both nested documents and an external link
+    // loads, flattens and later saves as format 3.
+    DiaryStore legacyStore(dataDir);
+    QVERIFY(writeJson(
+        legacyStore.indexPath(),
+        QJsonObject{{"format", 2},
+                    {"about", QJsonArray{diaryDocumentRef(
+                                  QStringLiteral("实验报告"),
+                                  QStringLiteral("entries/notebook.json"),
+                                  children)}}},
+        &error));
 
     Diary diary(dataDir);
     QVERIFY(diary.start());
@@ -1678,6 +1787,7 @@ private slots:
     QFile index(store.indexPath());
     QVERIFY(index.open(QIODevice::ReadOnly));
     const QJsonObject saved = QJsonDocument::fromJson(index.readAll()).object();
+    QCOMPARE(saved["format"].toInt(), 3);
     const QJsonArray about = saved["about"].toArray();
     QCOMPARE(about.size(), 1);
     const QJsonArray savedChildren =
