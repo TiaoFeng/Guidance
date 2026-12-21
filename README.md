@@ -59,7 +59,7 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。所有�
 
 ## 构建与运行
 
-需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）和 CMake ≥ 3.22。
+需要 Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate、Qml）和 CMake ≥ 3.22。
 
 日常开发用 CMake 预设：复制 `CMakeUserPresets.json.example` 为 `CMakeUserPresets.json`（已在 `.gitignore` 中，仅本机使用），填入 Qt 前缀后：
 
@@ -122,7 +122,8 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 │       └── guidance_highlighter.{h,cpp}  # 应用侧源码高亮
 ├── tests/                        # Qt Test 回归测试（按领域拆分为 9 个套件）
 ├── third_party/qmarkdowntextedit/  # vendored 编辑器与高亮器（补丁见 PATCHES.md）
-├── third_party/qt-6.10.3/        # Qt 6.10.3 官方 SBOM（qtbase / qtsvg）
+├── third_party/mathjax/          # 公式预览用 MathJax TeX→SVG bundle（Apache-2.0）
+├── third_party/qt-6.10.3/        # Qt 6.10.3 官方 SBOM（qtbase / qtsvg / qtdeclarative）
 ├── packaging/                    # Windows ZIP / Linux AppImage、tar.gz 打包脚本、许可清单与桌面集成文件
 ├── resources/                    # 工具栏图标与许可文件、Windows 版本资源模板（应用图标由 packaging/guidance.png 提供 Linux 集成）
 ├── docs/                         # 开发说明与上游分叉说明
@@ -148,5 +149,6 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 - 本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance)（MIT License，Copyright (c) 2026 Guidance contributors）；
 - 使用 [Qt 6](https://www.qt.io/) 开源版（LGPL-3.0）；
 - 源码高亮与编辑器组件来自 [qmarkdowntextedit](https://github.com/pbek/qmarkdowntextedit)（MIT）；
+- 公式预览使用内置的 [MathJax](https://www.mathjax.org/) TeX→SVG 组件（Apache-2.0）；
 - 图标来自 KDE 的 [Breeze](https://invent.kde.org/frameworks/breeze-icons) 与 [Oxygen](https://github.com/KDE/oxygen-icons) 图标主题（LGPL-3.0-or-later）；
 - 更多第三方组件的版权与许可证见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

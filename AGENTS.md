@@ -8,7 +8,7 @@
 - 更详细的模块、分支与 CI 说明见 `docs/development.md` 和 `docs/upstream.md`。
 
 ## 构建与测试
-- 依赖：Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate）、CMake ≥ 3.22；Windows 本地验证环境为 MSVC 2022（预设默认 Visual Studio 多配置，Ninja 需 Developer PowerShell 提供 `cl.exe` 环境）。
+- 依赖：Qt 6.10.3（Widgets、Svg、PrintSupport、GuiPrivate、Qml）、CMake ≥ 3.22；Windows 本地验证环境为 MSVC 2022（预设默认 Visual Studio 多配置，Ninja 需 Developer PowerShell 提供 `cl.exe` 环境）。
 - 标准流程（预设）：复制 `CMakeUserPresets.json.example` 为 `CMakeUserPresets.json` 填入本机路径，再 `cmake --preset local-dev` / `cmake --build --preset local-dev` / `ctest --preset local-dev`，或 `just build` / `just test` / `just run`。仓库预设 `dev`/`debug`/`package` 读 `QT_ROOT`。
 - 不使用预设的标准流程：
   ```bash

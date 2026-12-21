@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "external_preview.h"
 #include "linked_document.h"
 #include <QtTest>
 
@@ -351,6 +352,138 @@ private slots:
     QCOMPARE(root.children.size(), 1);
     QCOMPARE(root.children.at(0).link, link);
     QVERIFY(QFile::exists(external));
+  }
+
+  void externalImageResolverEnforcesDirectoryContainment() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    const QString outside = QDir(dir.path()).filePath("outside");
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    QVERIFY(QDir().mkpath(outside));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::red);
+    const QString rootImage = QDir(root).filePath("images/pic.png");
+    const QString outsideImage = QDir(outside).filePath("secret.png");
+    QVERIFY(image.save(rootImage, "PNG"));
+    QVERIFY(image.save(outsideImage, "PNG"));
+
+    const QString canonicalRootImage =
+        QDir::cleanPath(QFileInfo(rootImage).canonicalFilePath());
+    QCOMPARE(resolveExternalDocumentImage(root, QStringLiteral("images/pic.png")),
+             canonicalRootImage);
+    QCOMPARE(
+        resolveExternalDocumentImage(root, QStringLiteral("./images/pic.png")),
+        canonicalRootImage);
+    QCOMPARE(resolveExternalDocumentImage(
+                 root, QStringLiteral("images/../images/pic.png")),
+             canonicalRootImage);
+
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("../outside/secret.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, rootImage).isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("/etc/passwd"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("https://x/a.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("file:///a.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("data:image/png;base64,AA"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("images\\pic.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("images/pic.png:ads"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("images/missing.png"))
+                .isEmpty());
+    QVERIFY(resolveExternalDocumentImage(QString(), QStringLiteral("images/pic.png"))
+                .isEmpty());
+
+    const QString escapeLink = QDir(root).filePath("escape.png");
+    if (createSymlinkFile(outsideImage, escapeLink)) {
+      SymlinkCleanup cleanup(escapeLink, false);
+      QVERIFY(resolveExternalDocumentImage(root, QStringLiteral("escape.png"))
+                  .isEmpty());
+    }
+
+    GuidanceDocument externalDoc;
+    externalDoc.setExternalImageRoot(root);
+    const QVariant loaded = externalDoc.loadResource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("images/pic.png")));
+    QVERIFY(loaded.isValid());
+    QVERIFY(!loaded.value<QImage>().isNull());
+    const QVariant escaped = externalDoc.loadResource(
+        QTextDocument::ImageResource,
+        QUrl(QStringLiteral("../outside/secret.png")));
+    QVERIFY(!escaped.isValid());
+
+    // Default (diary) documents must not load external relative images.
+    GuidanceDocument diaryDoc;
+    const QVariant diaryImage = diaryDoc.loadResource(
+        QTextDocument::ImageResource, QUrl(QStringLiteral("images/pic.png")));
+    QVERIFY(!diaryImage.isValid());
+  }
+
+  void externalPreviewRendersRelativeImagesAndFormulasWithoutRewriting() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    const QString outside = QDir(dir.path()).filePath("outside");
+    QVERIFY(QDir().mkpath(QDir(root).filePath("images")));
+    QVERIFY(QDir().mkpath(outside));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::blue);
+    QVERIFY(image.save(QDir(root).filePath("images/pic.png"), "PNG"));
+    QVERIFY(image.save(QDir(outside).filePath("secret.png"), "PNG"));
+
+    const QString markdown = QStringLiteral(
+        "# 标题\n\n"
+        "相对图片 ![图](images/pic.png) 与非法图片 ![](../outside/secret.png)\n\n"
+        "行内公式 $E=mc^2$ 与代码 `$notmath$`。\n\n"
+        "$$\n\\frac{a}{b}\n$$\n\n"
+        "```\n$x$\n```\n");
+    const QString original = markdown;
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black));
+    QCOMPARE(markdown, original);
+
+    int relativeImages = 0, formulaImages = 0, invalidImages = 0;
+    QStringList formulaNames;
+    for (QTextBlock b = doc.begin(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QString name = cf.toImageFormat().name();
+        if (name == QLatin1String("images/pic.png")) {
+          ++relativeImages;
+          const QVariant res =
+              doc.resource(QTextDocument::ImageResource, QUrl(name));
+          QVERIFY(res.isValid());
+          QVERIFY(!res.value<QImage>().isNull());
+        } else if (name.startsWith(QLatin1String("guidance-formula-"))) {
+          ++formulaImages;
+          formulaNames << name;
+          const QVariant res =
+              doc.resource(QTextDocument::ImageResource, QUrl(name));
+          QVERIFY(res.isValid());
+          QVERIFY(!res.value<QImage>().isNull());
+        } else if (name.contains(QLatin1String("secret.png"))) {
+          ++invalidImages;
+        }
+      }
+    }
+    QCOMPARE(relativeImages, 1);
+    QVERIFY(formulaImages >= 2);
+    QCOMPARE(formulaNames.removeDuplicates(), 0);
+    QVERIFY(invalidImages == 0);
+    // Inline code and fenced code must keep their literal dollar source.
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("`$notmath$`")) ||
+            doc.toPlainText().contains(QStringLiteral("$notmath$")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("$x$")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("$E=mc^2$")));
   }
 
   void treeAdapterPreservesLinkRole() {

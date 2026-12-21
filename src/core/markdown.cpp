@@ -1,5 +1,6 @@
 #include "markdown.h"
 #include "document.h"
+#include "image_utils.h"
 #include <QDir>
 #include <QFontMetricsF>
 #include <QJsonArray>
@@ -597,15 +598,29 @@ QList<int> fitTableWidths(QList<int> widths, int availableWidth,
   return result;
 }
 
-QList<int> stripInvalidImages(QTextDocument *doc) {
+QList<int> stripInvalidImagesForRoot(QTextDocument *doc,
+                                     const QString &imageRoot,
+                                     int maxImages = -1) {
   QList<int> invalid;
+  int kept = 0;
   for (auto b = doc->begin(); b.isValid(); b = b.next()) {
     for (auto it = b.begin(); !it.atEnd(); ++it) {
       const auto frag = it.fragment();
       const auto format = frag.charFormat();
       if (!format.isImageFormat())
         continue;
-      if (safeAssetRelativePath(format.toImageFormat().name()).isEmpty())
+      bool valid = false;
+      if (imageRoot.isEmpty()) {
+        valid =
+            !safeAssetRelativePath(format.toImageFormat().name()).isEmpty();
+      } else if (maxImages < 0 || kept < maxImages) {
+        valid = !resolveExternalDocumentImage(
+                     imageRoot, format.toImageFormat().name())
+                     .isEmpty();
+        if (valid)
+          ++kept;
+      }
+      if (!valid)
         invalid << frag.position();
     }
   }
@@ -616,6 +631,10 @@ QList<int> stripInvalidImages(QTextDocument *doc) {
     cursor.removeSelectedText();
   }
   return invalid;
+}
+
+QList<int> stripInvalidImages(QTextDocument *doc) {
+  return stripInvalidImagesForRoot(doc, QString());
 }
 
 bool hasMonoSpacing(const QTextDocument *doc) {
@@ -757,7 +776,8 @@ QString decodeMarkdownImageName(const QString &name) {
   return QUrl::fromPercentEncoding(name.toUtf8());
 }
 
-void read(QTextDocument *doc, QString source, const QBrush &borderBrush) {
+void readImpl(QTextDocument *doc, QString source, const QBrush &borderBrush,
+              const QString &imageRoot, int maxImages) {
   // Table layout is an optional comment; the table itself stays ordinary GFM.
   static const QRegularExpression layout(
       R"(\n*<!--guidance-tables:(\[[^\n]*\])-->\s*$)");
@@ -852,7 +872,18 @@ void read(QTextDocument *doc, QString source, const QBrush &borderBrush) {
       c.setCharFormat(image);
     }
   }
-  stripInvalidImages(doc);
+  stripInvalidImagesForRoot(doc, imageRoot, maxImages);
+}
+
+void read(QTextDocument *doc, QString source, const QBrush &borderBrush) {
+  readImpl(doc, std::move(source), borderBrush, QString(), -1);
+}
+
+void readPreview(QTextDocument *doc, QString source, const QString &imageRoot,
+                 const QBrush &borderBrush) {
+  // Keep the preview image budget bounded even for documents full of images.
+  constexpr int kMaxPreviewImages = 256;
+  readImpl(doc, std::move(source), borderBrush, imageRoot, kMaxPreviewImages);
 }
 
 QString span(const QTextFragment &frag) {

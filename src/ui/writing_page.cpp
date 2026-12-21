@@ -931,6 +931,12 @@ WritingPage::WritingPage() {
     });
   }
 
+void WritingPage::setExternalImageRoot(const QString &rootDir) {
+    auto *doc = static_cast<GuidanceDocument *>(document());
+    if (doc)
+      doc->setExternalImageRoot(rootDir);
+  }
+
 void WritingPage::applyMonoSpacing() { applyMonoSpacingBlocks(true); }
 
 QList<QPair<int, QTextBlockFormat>>

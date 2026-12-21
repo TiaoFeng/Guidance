@@ -261,6 +261,13 @@ QString decodeMarkdownImageName(const QString &name);
 void read(QTextDocument *doc, QString source,
           const QBrush &borderBrush = QBrush(Qt::gray));
 
+// Read-only preview variant for an external Markdown document: image
+// references stay relative to the document and are kept only when they
+// resolve inside imageRoot's canonical subtree (bounded count). The default
+// assets-only behavior of read() is unchanged.
+void readPreview(QTextDocument *doc, QString source, const QString &imageRoot,
+                 const QBrush &borderBrush = QBrush(Qt::gray));
+
 QString span(const QTextFragment &frag);
 
 // Let Qt write the Markdown structure. Replace only runs its writer cannot
