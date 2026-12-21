@@ -3,19 +3,19 @@
 [![Latest Release](https://img.shields.io/github/v/release/TiaoFeng/Guidance)](https://github.com/TiaoFeng/Guidance/releases/latest)
 [![License: BSD 3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-yellow.svg)](LICENSE)
 
-Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。一级词条是活页本，二级词条是文档；支持挂载本地 Markdown 文档原地编辑与只读公式预览、富文本编辑、源码切换和多种导出格式。
+Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。一级是活页本，二级是文档；支持挂载本地 Markdown 文档原地编辑与只读公式预览、富文本编辑、源码切换和多种导出格式。
 
 ![Guidance 界面截图](screenshot.png)
 
 ## 特性
 
 - **完全离线**：词条、素材与偏好设置全部保存在本地，不依赖在线服务，也不会联网下载远程图片。
-- **活页本与文档**：左侧按拼音排序活页本并支持 A–Z 索引，右侧按手动顺序排列文档；支持挂载本地 Markdown 文档原地读写与离线公式预览。
+- **活页本与文档**：左侧按拼音排序活页本并支持 A–Z 索引，右侧按手动顺序排列文档；支持挂载本地 Markdown 文档原地读写与后台离线公式预览。
 - **双模式编辑**：所见即所得富文本与 Markdown 源码随时切换，源码模式下查找、替换与状态栏仍可用。
 - **丰富的排版能力**：字体队列与中英文覆盖、标题、列表、任务列表、引用、代码块、行内代码、高亮与文字颜色；代码中的中文和全角字符按两个等宽字符格对齐。
 - **图片与表格**：图片支持移动、缩放、旋转和素材管理；表格支持列宽拖动、增删行列与合并单元格，显示适配不改变保存尺寸。
 - **多种导出与打印**：支持 HTML、ODT、PDF、Markdown 与纯文本导出，打印/打印预览会自动适配超宽表格和图片。
-- **数据安全与恢复**：图片仅使用本地素材，导出前校验素材路径与尺寸；索引会自动备份，损坏时可从备份恢复或从词条文件重建。
+- **数据安全与恢复**：图片仅使用本地素材，导出前校验素材路径与尺寸；索引会自动备份，损坏时可从备份恢复或从文档文件重建。
 
 ## 安装
 
@@ -46,9 +46,9 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。一级�
 ## 功能介绍
 
 - 最左侧活页本列表按拼音自动排序，只显示一级活页本（不展开文档）；A–Z 快速索引。选中活页本后，右侧第二栏按手动顺序显示直接挂在该活页本下的文档；结构固定为两级，文档下不能再挂文档。旧索引中已有的嵌套文档会在加载时按原顺序扁平化到所属活页本，不丢失内容或外部链接。
-- 支持「挂载本地 Markdown…」/「挂载文件夹中的 Markdown…」：把本地各处的 Markdown 文件直接挂到活页本下原地读写，不复制进数据目录。默认标题为「文件夹名-文件名」，可重命名显示标题而不改外部文件名；同一活页本内重复挂载自动去重。右键可「重新加载」「重新定位…」「解除挂载」；多选文档后可「移动到…」其他活页本或批量删除。删除活页本会删除其下文档并解除外部挂载，解除挂载/删除文档只移除 Guidance 的链接元数据，绝不会删除外部文件。
-- 外部挂载文档默认以源码模式编辑，可切换到只读排版预览；源码是唯一权威内容，预览不会回写，预览期间格式工具栏与替换操作均被禁用，仅保留查找、复制和缩放。相对路径图片只允许解析到该文档所在目录的规范子树内（拒绝绝对路径、URL、符号链接逃逸并沿用素材大小/解码上限）；`$...$` / `$$...$$` 公式使用内置的离线 MathJax TeX→SVG 组件在预览中渲染，公式数量、扫描量、图片尺寸和缓存均有上限，超限时保留源码显示。
-- 外部挂载文档通过 `Ctrl+S` 手动保存（不会随内部词条自动保存写回）；保存前检测外部修改冲突并提供覆盖/重新加载/取消，写入使用原子替换并保留原编码（UTF-8/带 BOM 的 UTF-16/UTF-32）、BOM、换行风格与权限。索引格式为 3（新版本可读取格式 2 并升级，旧版本会拒绝）。
+- 支持「挂载本地 Markdown…」/「挂载文件夹中的 Markdown…」：把本地各处的 Markdown 文件直接挂到活页本下原地读写，不复制进数据目录。默认标题为「文件夹名-文件名」，可重命名显示标题而不改外部文件名；同一活页本内重复挂载自动去重。右键可「重新加载」「重新定位…」「解除挂载」；多选文档后可「移动到…」其他活页本或批量删除。删除活页本会删除其下文档并解除外部挂载，解除挂载/删除文档只移除 Guidance 的链接元数据，绝不会删除外部文件。缺失、变成符号链接或无法读取的外部文件会在列表中显示离线标记（灰化图标/文字与离线提示），索引仍可正常加载，恢复文件后选择或「重新加载」即可恢复。
+- 外部挂载文档默认以源码模式编辑（`Ctrl+S` 或「文件 → 保存」保存），可切换到只读排版预览；源码是唯一权威内容，预览不会回写，预览期间格式工具栏、格式菜单快捷键与替换操作均被禁用，仅保留查找、复制和缩放。相对路径图片先做百分号解码（`%XX`，字面 `%` 写入为 `%25`），再限制在文档所在目录的规范子树内（拒绝绝对路径、URL、符号链接逃逸并沿用素材大小/解码上限），预览按规范路径去重解码并限制每文档 256 个图片引用与 64 MiB 总解码预算；`$...$` / `$$...$$` 公式由内置的离线 MathJax 3.2.2 TeX→SVG 组件在后台工作线程异步渲染（先显示源码，结果到达后回填；切换文档/离开预览会取消，单公式 2 秒超时），公式数量、扫描量、图片尺寸和缓存均有上限，超时或超限时保留源码显示。
+- 外部挂载文档通过 `Ctrl+S` / 「文件 → 保存」手动保存，关闭窗口时会保存未保存的外部文档；不会随内部文档的 350ms 自动保存写回外部文件。保存或离开前检测外部修改冲突并提供覆盖/重新加载/取消，写入使用原子替换并尽量保留原编码（UTF-8 或带 BOM 的 UTF-16/UTF-32）、BOM、换行风格与权限（原子替换不保证 Windows ACL/属主原样保留）。索引格式为 3（新版本可读取格式 2 并升级，旧版本会拒绝）。
 - 右侧正文支持所见即所得编辑与 Markdown 源码切换，支持 HTML、ODT、PDF、Markdown 和纯文本导出；源码模式下查找、替换与状态栏仍可用。
 - 字体设置支持字体队列 fallback、中英文不同字体覆盖（英文字体覆盖）、字号和默认字体设置；列表编号/项目符号的字体与缩进会随当前格式自动对齐。
 - 支持标题书签与导航窗格、高亮、文字颜色、上下标、列表、引用、任务列表、行内代码与代码块；高亮与文字颜色按钮带预设调色板，可再次点击切换或从菜单清除；代码中的中文与全角字符按两个等宽字符格对齐（运行时计算，不写入保存文件）。
@@ -57,7 +57,7 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。一级�
 - 表格支持鼠标拖动列边界调整列宽，以及增删行列、合并单元格等操作；窗口变窄时表格仅在显示时压缩，保存与导出的仍是原列宽，变宽后自动恢复且不触发保存。打印/PDF 导出时超出页面宽度的表格与图片会按页面宽度适配，不改变文档保存尺寸。
 - 剪贴板支持保留格式或纯文本复制粘贴；粘贴 Chromium HTML 时保留格式；默认保留格式与撤销历史步数可设置。
 - 图片仅支持本地文件插入/拖放与已有素材；粘贴 HTML 时只把内嵌的 `data:` 图片保存到素材目录（单次最多转换 20 张，超出部分会被丢弃；若在「视图」中关闭该选项，内嵌图片同样会被丢弃），远程（http/https）、协议相对与 `file://` 图片不会联网下载或读取本地文件，会被丢弃，粘贴时丢弃的图片数量会在状态栏提示；素材使用引用管理，会话结束时清理未引用素材，Ctrl+Z 可恢复。导出时会把无法解析的图片（不在素材目录中、经符号链接指向外部、过大或无法解码）剔除并提示；Markdown 源码中含空格或括号的素材名以尖括号目的地保存（如 `](<assets/a b.png>)`），重新打开自动还原。
-- 数据默认保存在 `~/.Guidance`，可在「文件」→「数据保存位置」切换为当前目录的 `./.Guidance` 或自定义目录；首次保存索引时及之后至少间隔 10 分钟会自动备份为 `diary.before-<时间戳>.json`（保留最近 5 份），索引损坏时可从备份恢复或从词条文件重建。注意备份内容仅限索引文件，不包含历史词条内容与素材；恢复备份时若其引用的词条文件已不存在，恢复会失败，请改用重建。恢复后自动保存只会清理本次会话加载过的词条文件，备份之后新建的词条文件不会被删除。
+- 数据默认保存在 `~/.Guidance`，可在「文件」→「数据保存位置」切换为当前目录的 `./.Guidance` 或自定义目录；首次保存索引时及之后至少间隔 10 分钟会自动备份为 `diary.before-<时间戳>.json`（保留最近 5 份），索引损坏时可从备份恢复或从文档文件重建。注意备份内容仅限索引文件，不包含历史文档内容与素材；恢复备份时若其引用的文档文件已不存在，恢复会失败，请改用重建。恢复后自动保存只会清理本次会话加载过的文档文件，备份之后新建的文档文件不会被删除。
 - 工具栏可拖动停靠和浮动，布局与界面样式自动保存；「视图」菜单可恢复默认布局、调整左右留白和光标样式。
 
 ## 构建与运行
@@ -85,7 +85,7 @@ ctest --test-dir build --output-on-failure
 ./build/Guidance
 ```
 
-开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（216 个测试槽，按领域拆分；测试进程检查 `:/icons`、`:/media` 资源链接成功；完整基线见 `docs/development.md`）。符号链接测试默认在无权限环境中按环境跳过；设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1` 后建链失败直接失败（Windows 可先尝试开发者模式下的非提权建链，CI 的 Windows/Linux 测试步骤均开启严格模式），部分 Unix 权限用例在 Windows 上跳过。
+开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（224 个测试槽，按领域拆分；测试进程检查 `:/icons`、`:/media` 资源链接成功；完整基线见 `docs/development.md`）。符号链接测试默认在无权限环境中按环境跳过；设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1` 后建链失败直接失败（Windows 可先尝试开发者模式下的非提权建链，CI 的 Windows/Linux 测试步骤均开启严格模式），部分 Unix 权限用例在 Windows 上跳过。
 
 GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和测试（`.github/workflows/ci.yml` → `.github/workflows/build.yml`）。向 `origin` 推送 `v*` 标签会触发 `.github/workflows/release.yml`，打包并发布 Windows 便携 ZIP、Linux AppImage 与 tar.gz 到 GitHub Releases；也可在 Actions 页面手动运行 `Release` 且不勾选 `publish`，只下载打包产物做验证。Windows/Linux 的打包逻辑分别在 `packaging/package-windows.ps1` 与 `packaging/package-linux.sh` 中（workflow 只传参调用），Windows 便携 ZIP 在干净暂存目录里重新部署 Qt 并附带 MSVC CRT，不含测试程序与 PDB。
 
@@ -121,14 +121,14 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 │       ├── editor.{h,cpp}        # 模式切换、缩放与操作接线
 │       ├── office.{h,cpp}        # 菜单/工具栏、搜索、导出与打印适配
 │       ├── formatting.{h,cpp}    # 格式、颜色、图片与表格对话框
-│       ├── external_preview.{h,cpp} # 外部文档只读预览（相对图片、公式占位替换）
-│       ├── formula_renderer.{h,cpp} # MathJax TeX→SVG 渲染（QJSEngine 工作线程）
-│       ├── tree.{h,cpp}          # 词条树（全拼排序键、数字自然排序）、记录适配与选择恢复
+│       ├── external_preview.{h,cpp} # 外部文档只读预览（相对图片、公式占位与结果回填）
+│       ├── formula_renderer.{h,cpp} # MathJax TeX→SVG 异步渲染（QJSEngine 工作线程、超时与缓存）
+│       ├── tree.{h,cpp}          # 活页本树（全拼排序键、数字自然排序）、记录适配、离线标记与选择恢复
 │       ├── pinyin_readings.inc   # 汉字全拼读音表
 │       └── guidance_highlighter.{h,cpp}  # 应用侧源码高亮
 ├── tests/                        # Qt Test 回归测试（按领域拆分为 10 个套件）
 ├── third_party/qmarkdowntextedit/  # vendored 编辑器与高亮器（补丁见 PATCHES.md）
-├── third_party/mathjax/          # 公式预览用 MathJax TeX→SVG bundle（Apache-2.0）
+├── third_party/mathjax/          # 公式预览用 MathJax 3.2.2 TeX→SVG bundle（Apache-2.0，补丁见 PATCHES.md）
 ├── third_party/qt-6.10.3/        # Qt 6.10.3 官方 SBOM（qtbase / qtsvg / qtdeclarative）
 ├── packaging/                    # Windows ZIP / Linux AppImage、tar.gz 打包脚本、许可清单与桌面集成文件
 ├── resources/                    # 工具栏图标与许可文件、Windows 版本资源模板（应用图标由 packaging/guidance.png 提供 Linux 集成）
@@ -155,6 +155,6 @@ GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和�
 - 本项目基于 [serial2007/Guidance](https://github.com/serial2007/Guidance)（MIT License，Copyright (c) 2026 Guidance contributors）；
 - 使用 [Qt 6](https://www.qt.io/) 开源版（LGPL-3.0）；
 - 源码高亮与编辑器组件来自 [qmarkdowntextedit](https://github.com/pbek/qmarkdowntextedit)（MIT）；
-- 公式预览使用内置的 [MathJax](https://www.mathjax.org/) TeX→SVG 组件（Apache-2.0）；
+- 公式预览使用内置的 [MathJax](https://www.mathjax.org/) 3.2.2 TeX→SVG 组件（Apache-2.0，本地补丁见 `third_party/mathjax/PATCHES.md`）；
 - 图标来自 KDE 的 [Breeze](https://invent.kde.org/frameworks/breeze-icons) 与 [Oxygen](https://github.com/KDE/oxygen-icons) 图标主题（LGPL-3.0-or-later）；
 - 更多第三方组件的版权与许可证见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

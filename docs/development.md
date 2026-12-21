@@ -121,34 +121,55 @@ packaging/
 - 索引格式为 3；新加载器仍可读取格式 2 并在下一次保存时升级，旧版本会
   拒绝格式 3。外部挂载条目的链接路径、显示标题保存在对应的
   `entries/*.json` 的可选 `link` 字段中（`diary.json` 节点形状不变），
-  外部正文绝不写入内部词条文件；`DiaryStore::save()` 不读写外部文件。
+  外部正文绝不写入内部文档文件；`DiaryStore::save()` 不读写外部文件。
 - 外部路径在挂载时规范化且必须是 `.md`/`.markdown` 常规文件，拒绝
   Guidance 数据目录内部目标。每次读写前重新验证规范路径未被替换为
-  符号链接或移走；缺失只将条目标为离线并允许重新定位，不使索引加载失败。
-- 外部写入只由 `Ctrl+S` / 保存/离开提示触发：`linked_document.*` 记录
-  编码、BOM、行尾并做 SHA-256 冲突检测，`QSaveFile` 原子写并尽量保留
-  权限；内部词条的 350ms 自动保存不会写回外部文件。
+  符号链接或移走；缺失、变成符号链接或无法读取（含编码不支持）时，
+  条目在列表中显示离线标记（灰化图标/文字与离线提示），链接保持不变、
+  索引仍可正常加载并可重新定位；恢复文件后选择或「重新加载」即恢复在线。
+- 外部写入只由 `Ctrl+S` /「文件 → 保存」/ 关闭窗口保存/离开提示触发：
+  `linked_document.*` 记录编码、BOM、行尾并做 SHA-256 冲突检测，
+  `QSaveFile` 原子写并尽量保留权限（原子替换不保证 Windows ACL/属主
+  原样保留）；内部文档的 350ms 自动保存不会写回外部文件。关闭窗口会
+  保存未保存的外部文档，遇外部修改冲突时同样提示覆盖/重新加载/取消。
 - 外部文档的源码文本是唯一权威内容；富文本页面为只读预览
   （`Editor::renderExternalPreview()`），不可回写或序列化。预览期间
-  `Editor::syncModeAvailability()` 统一关闭格式工具栏、额外格式动作和替换
-  动作/按钮，只保留查找、复制与缩放；`Office::runReplace()` /
-  `runReplaceAll()` 另有只读守卫。预览中的相对图片通过
-  `resolveExternalDocumentImage()` 限制在文档所在目录的规范子树内，并沿用
-  `kMaxImageBytes`/像素/解码上限与每文档图片数量上限；预览期间文档
-  `baseUrl()` 指向外部文档目录、资源同时按相对名与解析后的 URL 缓存
-  （离开预览恢复数据目录），并沿用内部排版的段落/标题/代码块归一化与
-  字体队列；公式解析的安全预算为 5000 个公式 / 512 KiB 总源码，另有
-  解析扫描预算（`max(512 KiB, 4 × 源码长度)`）防止异常分隔符导致平方级
-  扫描，超出时状态栏提示并保留剩余源码显示；块引用中的围栏代码保持原文。
-  公式按唯一 `(TeX, display)` 批量在最多 4 个 QJSEngine 工作线程并行渲染，
-  替换占位符时单次遍历文档并从后往前替换；SVG 缓存上限 4096 项 / 32 MiB，
-  QImage 缓存按字号/颜色/显示模式缓存上限 2048 项 / 64 MiB，单张公式栅格
-  不超过 4M 像素和 8192 边长，单次预览公式栅格总量上限 128 MiB；再调用
-  内置 MathJax bundle 生成 SVG 后栅格化，不联网也不保存公式编辑状态；
-  行内公式图片带运行时标记，避免被图片段落行高逻辑误判。表格内公式
-  以未缩放渲染尺寸为不可变基准，按单元格内容和页面宽度派生列宽；
-  文本可换行，空间不足时整表公式统一等比缩放，窗口与缩放变化后
-  从基准重算，不写回源 Markdown 或表格存储元数据。
+  `Editor::syncModeAvailability()` 统一关闭格式工具栏、额外格式动作、
+  所有菜单动作快捷键与替换动作/按钮，只保留查找、复制与缩放；`heading()`、
+  `list()`、`task()`、`blockStyle()`、`setInlineCode()`、`insertLink()`、
+  `Formatting::changeSelection()`/`picture()`/`table()`/`fonts()`、
+  `Office::changeFont()`/`paragraph()` 以及段落对齐/缩进/行距动作均有
+  只读守卫，格式刷在只读页面禁用并复位。外部源码模式下「文件 → 保存」
+  与标准工具栏保存动作可用；`Office::runReplace()` / `runReplaceAll()`
+  另有只读守卫。预览中的相对图片先对 Markdown 目的地做百分号解码
+  （`%XX`；字面 `%` 写入时编码为 `%25`），再通过
+  `resolveExternalDocumentImage()` 限制在文档所在目录的规范子树内，并
+  沿用 `kMaxImageBytes`/像素/解码上限；拒绝绝对路径、URL、`..`、反斜杠、
+  冒号和符号链接逃逸。预览图片按规范路径去重解码（同一文件的不同写法
+  共享一个 QImage），每文档最多 256 个图片引用且总解码预算 64 MiB，
+  超出预算的图片被丢弃。预览期间文档 `baseUrl()` 指向外部文档目录、
+  资源同时按相对名与解析后的 URL 缓存（离开预览恢复数据目录），并沿用
+  内部排版的段落/标题/代码块归一化与字体队列；公式解析的安全预算为
+  5000 个公式 / 512 KiB 总源码，另有解析扫描预算
+  （`max(512 KiB, 4 × 源码长度)`）防止异常分隔符导致平方级扫描，超出时
+  状态栏提示并保留剩余源码显示；闭合分隔符搜索跳过围栏代码块与行内代码
+  （含块引用内围栏），块引用中的围栏代码保持原文。
+- 公式按唯一 `(TeX, display)` 批量在最多 4 个 QJSEngine 工作线程异步渲染，
+  每次转换创建新的 MathJax 输入 jax 与文档实例以隔离 `\def`/`\newcommand`
+  等状态；单公式默认 2 秒超时，由 watchdog 线程调用
+  `QJSEngine::setInterrupted()` 中断后按渲染失败处理。预览先同步生成可读
+  文本（公式暂以源码显示）并立即显示，结果到达后按文档代次校验再重建
+  回填；离开预览、切换或加载文档、销毁编辑器都会取消未完成批次，旧结果
+  不会再应用。替换占位符时单次遍历文档并从后往前替换；SVG 缓存只保存
+  非空结果，上限 4096 项 / 32 MiB（按 UTF-16 实际字节计），QImage 缓存按
+  字号/颜色/显示模式缓存上限 2048 项 / 64 MiB，单张公式栅格不超过 4M
+  像素和 8192 边长，单次预览公式栅格总量上限 128 MiB；再调用内置
+  MathJax 3.2.2 bundle 生成 SVG 后栅格化，超时或失败公式保留 `$...$`
+  源码并给出状态栏提示，不联网也不保存公式编辑状态；行内公式图片带
+  运行时标记，避免被图片段落行高逻辑误判。表格内公式以未缩放渲染尺寸
+  为不可变基准，按单元格内容和页面宽度派生列宽；文本可换行，空间不足时
+  整表公式统一等比缩放，窗口与缩放变化后从基准重算，不写回源 Markdown
+  或表格存储元数据。
 - 左侧 `Tree` 只显示一级活页本并强制保持折叠（不显示展开箭头），
   当前活页本的文档只在右侧 `Branch` 中显示与操作；结构固定为
   活页本 → 文档两级，文档下不能再挂文档，`Branch` 拖放只允许同级重排，
@@ -216,7 +237,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 216 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 224 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -228,7 +249,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 216 个槽中 205 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 224 个槽中 213 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
@@ -310,8 +331,8 @@ ctest --test-dir build --output-on-failure
   --no-system-d3d-compiler --no-system-dxc-compiler
   --skip-plugin-types generic`
   （不打包 `build/Release` 里的测试程序与 PDB，也不带入当前许可声明未覆盖的
-  Mesa 软件 OpenGL 与 D3D/DXC 编译器）；公式预览依赖的 `Qt6Qml` 会由
-  `windeployqt` 连同 `Qt6Quick`、`Qt6Network` 及 QML/网络支持插件一起部署。
+  Mesa 软件 OpenGL 与 D3D/DXC 编译器）；公式预览依赖的 `Qt6Qml`（及其
+  `Qt6Network` 依赖）会由 `windeployqt` 随 QML 运行时一起部署。
   再复制 Visual Studio 的
   `Microsoft.VC143.CRT` 运行库，缺失时脚本直接报错；CI 用 7-Zip，本地无 7-Zip 时回退
   `Compress-Archive`。`windeployqt` 仍会为 Qt6Core 部署系统自带的约 36 KB
@@ -431,9 +452,9 @@ CJK 间距经 `applyMonoSpacing` 钩子，代码格式的字号/等宽
 均为既有存量（头文件实现与 vendored 上游代码中同名变量），
 不属于新增代码。基线清单：
 
-- `src/ui/editor.cpp:775` C4458 `scale` 隐藏成员；
-- `src/ui/office.cpp:569` C4458 `data` 隐藏成员；
-- `src/ui/writing_page.cpp:1877/:1884` C4458 `data` 隐藏成员；
+- `src/ui/editor.cpp:797` C4458 `scale` 隐藏成员；
+- `src/ui/office.cpp:573` C4458 `data` 隐藏成员；
+- `src/ui/writing_page.cpp:1892/:1899` C4458 `data` 隐藏成员；
 - `third_party/qmarkdowntextedit/markdownhighlighter.cpp:2263`
   C4456 `i` 隐藏先前局部声明；
 - `third_party/qmarkdowntextedit/qmarkdowntextedit.cpp:1194/:1201`
