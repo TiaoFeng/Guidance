@@ -68,6 +68,12 @@ public:
   Tree();
   void sortAbout();
   void jump(QChar letter);
+  // The notebook column is intentionally limited to top-level rows. Hide the
+  // base-class expansion helpers so no caller can reveal child documents here;
+  // Branch is the only view allowed to show them.
+  void expandItem(Item *item);
+  void expandAll();
+  void setExpanded(const QModelIndex &index, bool expand);
 };
 
 // Both columns use the same model. Only the second view can move children.

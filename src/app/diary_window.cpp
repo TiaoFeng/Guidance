@@ -126,7 +126,6 @@ void Diary::restoreSelection(Item *item) {
     QSignalBlocker branchBlock(branch->selectionModel());
     branch->showBranch(top);
     tree->setCurrentItem(top);
-    tree->expandItem(top);
     if (item != top)
       branch->selectItem(item);
     tree->scrollToItem(item);
@@ -298,7 +297,6 @@ void Diary::select(Item *item) {
 void Diary::add(Item *parent) {
     auto *item = new Entry(parent ? parent : tree->invisibleRootItem(), "");
     if (parent) {
-      tree->expandItem(parent);
       tree->scrollToItem(item);
       if (parent->parent())
         branch->expand(tree->indexFromItem(parent));
@@ -474,7 +472,6 @@ void Diary::removeInternalChild(Item *item) {
       } else {
         tree->setCurrentItem(nullptr);
       }
-      tree->expandItem(parent);
     } else if (next) {
       branch->selectItem(next);
     } else if (parent->parent()) {
@@ -669,7 +666,6 @@ void Diary::moveSelectedEntries() {
     if (!chooseMoveDestination(&destination) || !destination)
       return;
     moveEntriesToOwner(items, destination);
-    tree->expandItem(destination);
     changed();
     if (active)
       restoreSelection(active);
@@ -719,7 +715,6 @@ void Diary::mountExternalPaths(Item *notebook,
       mounted.append(item);
     }
     if (!mounted.isEmpty()) {
-      tree->expandItem(notebook);
       changed();
       const bool activeDirtyExternal =
           active && isLinkedItem(active) &&
@@ -1106,10 +1101,6 @@ Diary::Diary(const QString &dir)
             add(tree->currentItem());
         });
     child->setToolTip("新建文档");
-    auto *leftChild = addAction("新建文档", this, [this] {
-      if (tree->currentItem())
-        add(tree->currentItem());
-    });
     auto *nested = addAction("新建子词条", this, [this] {
       if (branch->current())
         add(branch->current());
@@ -1124,11 +1115,9 @@ Diary::Diary(const QString &dir)
                   [this] { mountExternalFolder(tree->currentItem()); });
     root->setIcon(text->icon("M4 12h16M12 4v16"));
     child->setIcon(root->icon());
-    leftChild->setIcon(text->icon("M5 3v11h8M16 10v9M11 14.5h10"));
-    nested->setIcon(leftChild->icon());
-    auto refresh = [this, child, leftChild, nested] {
+    nested->setIcon(text->icon("M5 3v11h8M16 10v9M11 14.5h10"));
+    auto refresh = [this, child, nested] {
       child->setEnabled(tree->currentItem());
-      leftChild->setEnabled(tree->currentItem());
       nested->setEnabled(branch->current());
     };
     connect(tree, &Tree::currentItemChanged, this, refresh);
@@ -1144,10 +1133,6 @@ Diary::Diary(const QString &dir)
           qobject_cast<QToolButton *>(bar->widgetForAction(createAction));
       button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
       if (view == tree) {
-        bar->addAction(leftChild);
-        if (auto *childButton = qobject_cast<QToolButton *>(
-                bar->widgetForAction(leftChild)))
-          childButton->setToolTip("新建文档");
         bar->addAction(mountFiles);
         if (auto *b = qobject_cast<QToolButton *>(
                 bar->widgetForAction(mountFiles)))
@@ -1444,7 +1429,6 @@ bool Diary::start() {
       }
     }
     tree->sortAbout();
-    tree->expandAll();
     if (Item *restored = restoredLastSelectedEntry(
             tree->invisibleRootItem(), store.directory()))
       selectRestoredEntry(tree, branch, restored);

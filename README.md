@@ -45,7 +45,7 @@ Guidance 是一个使用 C++ / Qt 6 编写的离线文本编辑软件。所有�
 
 ## 功能介绍
 
-- 左侧「关于……」词条树按拼音排序，支持二级及嵌套词条；A–Z 快速索引；第二个列表按手动顺序排列。一级词条同时作为活页本，二级词条是文档。
+- 最左侧活页本列表按拼音自动排序，只显示一级活页本（不展开子文档）；A–Z 快速索引。选中活页本后，右侧第二栏按手动顺序显示挂在该活页本下的文档，并支持嵌套文档。一级词条同时作为活页本，二级词条是文档。
 - 支持「挂载本地 Markdown…」/「挂载文件夹中的 Markdown…」：把本地各处的 Markdown 文件挂到活页本下原地读写，不复制进数据目录。默认标题为「文件夹名-文件名」，可重命名显示标题而不改外部文件名；同一活页本内重复挂载自动去重。右键可「重新加载」「重新定位…」「解除挂载」；多选文档后可「移动到…」其他活页本或批量删除。删除活页本会删除其内部词条并解除外部挂载，但绝不会删除外部文件。
 - 外部挂载文档默认以源码模式编辑，可切换到只读排版预览；源码是唯一权威内容，预览不会回写。相对路径图片只允许解析到该文档所在目录的规范子树内（拒绝绝对路径、URL、符号链接逃逸并沿用素材大小/解码上限）；`$...$` / `$$...$$` 公式使用内置的离线 MathJax TeX→SVG 组件在预览中渲染。
 - 外部挂载文档通过 `Ctrl+S` 手动保存（不会随内部词条自动保存写回）；保存前检测外部修改冲突并提供覆盖/重新加载/取消，写入使用原子替换并保留原编码（UTF-8/带 BOM 的 UTF-16/UTF-32）、BOM、换行风格与权限。索引格式为 3（新版本可读取格式 2 并升级，旧版本会拒绝）。
@@ -85,7 +85,7 @@ ctest --test-dir build --output-on-failure
 ./build/Guidance
 ```
 
-开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（206 个测试槽，按领域拆分；测试进程检查 `:/icons`、`:/media` 资源链接成功；完整基线见 `docs/development.md`）。符号链接测试默认在无权限环境中按环境跳过；设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1` 后建链失败直接失败（Windows 可先尝试开发者模式下的非提权建链，CI 的 Windows/Linux 测试步骤均开启严格模式），部分 Unix 权限用例在 Windows 上跳过。
+开发构建已在 Qt 6.10.3（MSVC 2022）上验证；`src/core/undohistory.cpp` 使用 Qt 私有头文件，升级 Qt 后需重新验证。`-DGUIDANCE_BUILD_TESTS=ON` 构建回归测试 `guidance_tests`（207 个测试槽，按领域拆分；测试进程检查 `:/icons`、`:/media` 资源链接成功；完整基线见 `docs/development.md`）。符号链接测试默认在无权限环境中按环境跳过；设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1` 后建链失败直接失败（Windows 可先尝试开发者模式下的非提权建链，CI 的 Windows/Linux 测试步骤均开启严格模式），部分 Unix 权限用例在 Windows 上跳过。
 
 GitHub Actions 按同一组命令运行 Windows 与 Linux 的 Release 构建和测试（`.github/workflows/ci.yml` → `.github/workflows/build.yml`）。向 `origin` 推送 `v*` 标签会触发 `.github/workflows/release.yml`，打包并发布 Windows 便携 ZIP、Linux AppImage 与 tar.gz 到 GitHub Releases；也可在 Actions 页面手动运行 `Release` 且不勾选 `publish`，只下载打包产物做验证。Windows/Linux 的打包逻辑分别在 `packaging/package-windows.ps1` 与 `packaging/package-linux.sh` 中（workflow 只传参调用），Windows 便携 ZIP 在干净暂存目录里重新部署 Qt 并附带 MSVC CRT，不含测试程序与 PDB。
 

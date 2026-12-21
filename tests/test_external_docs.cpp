@@ -673,6 +673,7 @@ private slots:
     Item *notebook = tree->topLevelItem(0);
     QCOMPARE(notebook->text(0), QStringLiteral("实验报告"));
     QCOMPARE(notebook->childCount(), 1);
+    QVERIFY(!tree->isExpanded(tree->indexFromItem(notebook)));
     Item *linked = notebook->child(0);
     QVERIFY(!linked->data(0, EntryLink).toString().isEmpty());
     branch->showBranch(notebook);
@@ -1021,6 +1022,34 @@ private slots:
     QVERIFY(!doc.toPlainText().contains(QLatin1Char('$')));
     QVERIFY2(elapsedMs < 30000,
              qPrintable(QStringLiteral("preview took %1 ms").arg(elapsedMs)));
+  }
+
+  void notebookTreeOnlyShowsTopLevelNotebooks() {
+    Tree tree;
+    QVERIFY(!tree.rootIsDecorated());
+    QVERIFY(!tree.itemsExpandable());
+    auto *notebook = new Entry(tree.invisibleRootItem(),
+                               QStringLiteral("活页本"));
+    auto *document = new Entry(notebook, QStringLiteral("文档"));
+    QCOMPARE(notebook->childCount(), 1);
+    // The model still holds documents for Branch, but the notebook column
+    // must not show them even when expansion is requested programmatically.
+    tree.expandItem(notebook);
+    QApplication::processEvents();
+    QVERIFY(!tree.isExpanded(tree.indexFromItem(notebook)));
+    tree.expandAll();
+    QApplication::processEvents();
+    QVERIFY(!tree.isExpanded(tree.indexFromItem(notebook)));
+    Branch branch(&tree);
+    branch.showBranch(notebook);
+    QVERIFY(branch.rootIndex().isValid());
+    QCOMPARE(tree.model()->rowCount(branch.rootIndex()), 1);
+    tree.setCurrentItem(notebook);
+    branch.selectItem(document);
+    selectRestoredEntry(&tree, &branch, document);
+    QVERIFY(!tree.isExpanded(tree.indexFromItem(notebook)));
+    QCOMPARE(tree.currentItem(), notebook);
+    QCOMPARE(branch.current(), document);
   }
 
   void treeAdapterPreservesLinkRole() {

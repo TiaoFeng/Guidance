@@ -382,15 +382,21 @@ void TitleDelegate::initStyleOption(QStyleOptionViewItem *option,
 
 Tree::Tree() {
     setHeaderHidden(true);
-    setRootIsDecorated(true);
-    setItemsExpandable(true);
-    setIndentation(14);
+    // The left column lists notebooks only; second-level documents are shown
+    // by Branch. Keep items collapsed even if future code tries to expand them.
+    setRootIsDecorated(false);
+    setItemsExpandable(false);
+    setIndentation(0);
     setItemDelegate(new TitleDelegate(this));
     setEditTriggers(DoubleClicked | EditKeyPressed);
     setExpandsOnDoubleClick(false);
     connect(itemDelegate(), &QAbstractItemDelegate::commitData, this,
             [this] { QTimer::singleShot(0, this, [this] { sortAbout(); }); });
   }
+
+void Tree::expandItem(Item *) {}
+void Tree::expandAll() { collapseAll(); }
+void Tree::setExpanded(const QModelIndex &, bool) {}
 
 void Tree::sortAbout() { invisibleRootItem()->sortChildren(0, Qt::AscendingOrder); }
 
@@ -479,7 +485,6 @@ void selectRestoredEntry(Tree *tree, Branch *branch, Item *item) {
   if (branch)
     branch->showBranch(top);
   tree->setCurrentItem(top);
-  tree->expandItem(top);
   if (branch && item != top)
     branch->selectItem(item);
   tree->scrollToItem(item);
