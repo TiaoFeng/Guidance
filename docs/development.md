@@ -129,27 +129,38 @@ packaging/
   编码、BOM、行尾并做 SHA-256 冲突检测，`QSaveFile` 原子写并尽量保留
   权限；内部词条的 350ms 自动保存不会写回外部文件。
 - 外部文档的源码文本是唯一权威内容；富文本页面为只读预览
-  （`Editor::renderExternalPreview()`），不可回写或序列化。预览中的
-  相对图片通过 `resolveExternalDocumentImage()` 限制在文档所在目录的
-  规范子树内，并沿用 `kMaxImageBytes`/像素/解码上限与每文档图片数量上限；
-  预览期间文档 `baseUrl()` 指向外部文档目录、资源同时按相对名与解析后的
-  URL 缓存（离开预览恢复数据目录），并沿用内部排版的段落/标题/代码块
-  归一化与字体队列；公式解析的安全预算为 5000 个公式 / 512 KiB 总源码
-  （普通长实验报告远低于此；超出时状态栏提示并保留剩余源码显示）。
+  （`Editor::renderExternalPreview()`），不可回写或序列化。预览期间
+  `Editor::syncModeAvailability()` 统一关闭格式工具栏、额外格式动作和替换
+  动作/按钮，只保留查找、复制与缩放；`Office::runReplace()` /
+  `runReplaceAll()` 另有只读守卫。预览中的相对图片通过
+  `resolveExternalDocumentImage()` 限制在文档所在目录的规范子树内，并沿用
+  `kMaxImageBytes`/像素/解码上限与每文档图片数量上限；预览期间文档
+  `baseUrl()` 指向外部文档目录、资源同时按相对名与解析后的 URL 缓存
+  （离开预览恢复数据目录），并沿用内部排版的段落/标题/代码块归一化与
+  字体队列；公式解析的安全预算为 5000 个公式 / 512 KiB 总源码，另有
+  解析扫描预算（`max(512 KiB, 4 × 源码长度)`）防止异常分隔符导致平方级
+  扫描，超出时状态栏提示并保留剩余源码显示；块引用中的围栏代码保持原文。
   公式按唯一 `(TeX, display)` 批量在最多 4 个 QJSEngine 工作线程并行渲染，
-  SVG 缓存 4096 项、按字号/颜色/显示模式缓存 QImage 2048 项；再调用内置
-  MathJax bundle 生成 SVG 后栅格化，不联网也不保存公式编辑状态；
+  替换占位符时单次遍历文档并从后往前替换；SVG 缓存上限 4096 项 / 32 MiB，
+  QImage 缓存按字号/颜色/显示模式缓存上限 2048 项 / 64 MiB，单张公式栅格
+  不超过 4M 像素和 8192 边长，单次预览公式栅格总量上限 128 MiB；再调用
+  内置 MathJax bundle 生成 SVG 后栅格化，不联网也不保存公式编辑状态；
   行内公式图片带运行时标记，避免被图片段落行高逻辑误判。表格内公式
   以未缩放渲染尺寸为不可变基准，按单元格内容和页面宽度派生列宽；
   文本可换行，空间不足时整表公式统一等比缩放，窗口与缩放变化后
   从基准重算，不写回源 Markdown 或表格存储元数据。
 - 左侧 `Tree` 只显示一级活页本并强制保持折叠（不显示展开箭头），
-  当前活页本的文档只在右侧 `Branch` 中显示与操作；移动/排序/嵌套均
-  通过 `Branch` 完成，选中或恢复二级文档不会展开左侧活页本。
-- 删除活页本会递归删除内部词条并解除外部挂载；删除/解除挂载外部文档只
-  移除 Guidance 的链接元数据，外部文件永远不删除。多选「移动到…」仅
-  改动索引中的父节点与顺序，不移动/重命名磁盘文件。相关回归测试见
-  `tests/test_external_docs.cpp`。
+  当前活页本的文档只在右侧 `Branch` 中显示与操作；结构固定为
+  活页本 → 文档两级，文档下不能再挂文档，`Branch` 拖放只允许同级重排，
+  “新建文档”和挂载/重新定位只作用于活页本。旧格式 2/3 索引若含
+  文档嵌套文档，会在 `Diary::start()` 中按深度优先顺序扁平化到所属活页本，
+  保留文档内容与外部链接并标记索引可保存。选中或恢复二级文档不会展开
+  左侧活页本。
+- 删除活页本会递归删除其下文档并解除外部挂载；删除内部文档或解除挂载
+  外部文档只移除该文档自身及其 Guidance 链接元数据，不删除外部文件，
+  也不会清理其他存活文档的外部状态。多选删除/「移动到…」只操作当前
+  活页本的直接文档，仅改动索引中的父节点与顺序，不移动/重命名磁盘文件。
+  相关回归测试见 `tests/test_external_docs.cpp`。
 
 ## 构建与测试
 
@@ -205,7 +216,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 210 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 216 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -217,7 +228,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 210 个槽中 199 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 216 个槽中 205 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux

@@ -1,3 +1,9 @@
+/*
+ * MathJax TeX-to-SVG bundle (MathJax v3, https://www.mathjax.org/)
+ * Copyright (c) 2021 The MathJax Consortium
+ * Licensed under the Apache License, Version 2.0 (see LICENSE in this directory).
+ * Adapted for Guidance's QJSEngine formula bridge (__guidanceRenderFormula).
+ */
 (function(){
 var __mods = {
 "adaptors/NodeMixin.js": function(module, exports, require){

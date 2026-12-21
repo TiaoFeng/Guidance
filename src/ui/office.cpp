@@ -1771,7 +1771,7 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
     help->addAction("快捷键", this, [this] {
       QMessageBox::information(
           this, "Guidance",
-          "新建词条：Ctrl+N\n新建二级词条：Ctrl+Alt+N\n加粗/斜体/下划线："
+          "新建活页本：Ctrl+N\n新建文档：Ctrl+Alt+N\n加粗/斜体/下划线："
           "Ctrl+B / Ctrl+I / Ctrl+U\n对齐：Ctrl+L / Ctrl+E / Ctrl+R / "
           "Ctrl+J\n行距：Ctrl+1 / Ctrl+5 / Ctrl+2\n缩进：Ctrl+M / "
           "Ctrl+Shift+M\n字体：Ctrl+D\n复制/粘贴格式：Ctrl+Shift+C / "
