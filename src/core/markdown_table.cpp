@@ -2,6 +2,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QVector>
 #include <QtGlobal>
 
 namespace MarkdownTableEdit {
@@ -12,6 +13,36 @@ bool escapedAt(const QString &text, int index) {
   for (int i = index - 1; i >= 0 && text.at(i) == QLatin1Char('\\'); --i)
     ++slashes;
   return (slashes % 2) == 1;
+}
+
+struct EscapedCell {
+  QString text;
+  // originalOffsets[i] is the original cell offset for written boundary i.
+  QVector<int> originalOffsets;
+};
+
+EscapedCell escapeCellWithOffsets(const QString &cell) {
+  QString normalized = cell;
+  normalized.replace(QLatin1Char('\n'), QLatin1Char(' '));
+  normalized.replace(QLatin1Char('\r'), QLatin1Char(' '));
+  int start = 0;
+  while (start < normalized.size() && normalized.at(start).isSpace())
+    ++start;
+  int end = normalized.size();
+  while (end > start && normalized.at(end - 1).isSpace())
+    --end;
+  EscapedCell result;
+  for (int i = start; i < end; ++i) {
+    const QChar ch = normalized.at(i);
+    if (ch == QLatin1Char('|') && !escapedAt(normalized, i)) {
+      result.originalOffsets.append(i);
+      result.text += QLatin1Char('\\');
+    }
+    result.originalOffsets.append(i);
+    result.text += ch;
+  }
+  result.originalOffsets.append(end);
+  return result;
 }
 
 bool hasUnescapedPipe(const QString &line) {
@@ -307,17 +338,8 @@ QString writeTable(const MarkdownTable &table) {
   if (table.rows.isEmpty())
     return {};
   const int columns = qMax(1, int(table.rows.first().size()));
-  auto escapeCell = [](QString cell) {
-    cell.replace(QLatin1Char('\n'), QLatin1Char(' '));
-    cell.replace(QLatin1Char('\r'), QLatin1Char(' '));
-    cell = cell.trimmed();
-    QString escaped;
-    for (int i = 0; i < cell.size(); ++i) {
-      if (cell.at(i) == QLatin1Char('|') && !escapedAt(cell, i))
-        escaped += QLatin1Char('\\');
-      escaped += cell.at(i);
-    }
-    return escaped;
+  auto escapeCell = [](const QString &cell) {
+    return escapeCellWithOffsets(cell).text;
   };
   auto rowLine = [&](const QStringList &row) {
     QStringList cells;
@@ -345,6 +367,57 @@ QString writeTable(const MarkdownTable &table) {
   for (int r = 1; r < table.rows.size(); ++r)
     lines << rowLine(table.rows.at(r));
   return lines.join(QLatin1Char('\n'));
+}
+
+QList<QList<TableCellRange>> writeTableCellRanges(const MarkdownTable &table) {
+  QList<QList<TableCellRange>> ranges;
+  if (table.rows.isEmpty())
+    return ranges;
+  const int columns = qMax(1, int(table.rows.first().size()));
+  int lineStart = 0;
+  auto addRow = [&](const QStringList &row) {
+    QList<TableCellRange> cellRanges;
+    QStringList cells;
+    int cursor = lineStart + 2;
+    for (int c = 0; c < columns; ++c) {
+      const QString cell = escapeCellWithOffsets(row.value(c)).text;
+      cells << cell;
+      cellRanges.append({cursor, cursor + int(cell.size())});
+      cursor += int(cell.size()) + 3;
+    }
+    ranges.append(cellRanges);
+    const QString line = QStringLiteral("| ") +
+                         cells.join(QStringLiteral(" | ")) +
+                         QStringLiteral(" |");
+    lineStart += int(line.size()) + 1;
+  };
+  addRow(table.rows.first());
+  QStringList delimiter;
+  for (int c = 0; c < columns; ++c) {
+    const int alignment = table.alignments.value(c, 0);
+    if (alignment == 1)
+      delimiter << QStringLiteral(":---");
+    else if (alignment == 2)
+      delimiter << QStringLiteral(":---:");
+    else if (alignment == 3)
+      delimiter << QStringLiteral("---:");
+    else
+      delimiter << QStringLiteral("---");
+  }
+  const QString delimiterLine = QStringLiteral("| ") +
+                                delimiter.join(QStringLiteral(" | ")) +
+                                QStringLiteral(" |");
+  lineStart += int(delimiterLine.size()) + 1;
+  for (int r = 1; r < table.rows.size(); ++r)
+    addRow(table.rows.at(r));
+  return ranges;
+}
+
+int writtenCellOffsetToOriginal(const QString &cell, int writtenOffset) {
+  const EscapedCell escaped = escapeCellWithOffsets(cell);
+  if (writtenOffset < 0 || writtenOffset >= escaped.originalOffsets.size())
+    return -1;
+  return escaped.originalOffsets.at(writtenOffset);
 }
 
 QString updateMetadata(const QString &markdown, int ordinal, int columns,

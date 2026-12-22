@@ -794,6 +794,45 @@ private slots:
                             "| a \\| b | x \\| y |\n"
                             "| c | d |"));
 
+    MarkdownTable mapped;
+    mapped.rows = {{QStringLiteral(" A "), QStringLiteral("x | y")},
+                   {QStringLiteral("$z$"), QStringLiteral("b\nc")}};
+    mapped.alignments = {2, 0};
+    const QString mappedText = MarkdownTableEdit::writeTable(mapped);
+    QCOMPARE(mappedText,
+             QStringLiteral("| A | x \\| y |\n"
+                            "| :---: | --- |\n"
+                            "| $z$ | b c |"));
+    const auto ranges = MarkdownTableEdit::writeTableCellRanges(mapped);
+    QCOMPARE(ranges.size(), 2);
+    QCOMPARE(ranges.at(0).size(), 2);
+    QCOMPARE(ranges.at(1).size(), 2);
+    QCOMPARE(mappedText.mid(ranges.at(0).at(0).start,
+                           ranges.at(0).at(0).end - ranges.at(0).at(0).start),
+             QStringLiteral("A"));
+    QCOMPARE(mappedText.mid(ranges.at(0).at(1).start,
+                           ranges.at(0).at(1).end - ranges.at(0).at(1).start),
+             QStringLiteral("x \\| y"));
+    QCOMPARE(mappedText.mid(ranges.at(1).at(0).start,
+                           ranges.at(1).at(0).end - ranges.at(1).at(0).start),
+             QStringLiteral("$z$"));
+    QCOMPARE(mappedText.mid(ranges.at(1).at(1).start,
+                           ranges.at(1).at(1).end - ranges.at(1).at(1).start),
+             QStringLiteral("b c"));
+
+    const QString rawCell = QStringLiteral("  a | b $x$  ");
+    const QString writtenCell = QStringLiteral("a \\| b $x$");
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(rawCell, 0), 2);
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(rawCell, 7),
+             int(rawCell.indexOf(QStringLiteral("$x$"))));
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(
+                 rawCell, int(writtenCell.size())),
+             int(rawCell.indexOf(QStringLiteral("$x$"))) + 3);
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(rawCell,
+                                                             writtenCell.size() + 1),
+             -1);
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(rawCell, -1), -1);
+
     const QString doc = QStringLiteral(
         "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
         "<!--guidance-tables:[[5,100,200],[4,50]]-->");

@@ -1,18 +1,85 @@
 #include "table_editor_dialog.h"
-#include "external_preview.h"
+#include "formula_editor_dialog.h"
+#include "formula_renderer.h"
+#include "markdown_math.h"
+#include <QApplication>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QMouseEvent>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSignalBlocker>
+#include <QStyledItemDelegate>
 #include <QTableWidget>
 #include <QTextBrowser>
 #include <QTextDocument>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <functional>
+
+namespace {
+
+class LiveCellDelegate : public QStyledItemDelegate {
+public:
+  using Edited = std::function<void(const QModelIndex &, const QString &)>;
+  LiveCellDelegate(QObject *parent, Edited edited)
+      : QStyledItemDelegate(parent), edited(std::move(edited)) {}
+
+  QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &option,
+                        const QModelIndex &index) const override {
+    QWidget *editor = QStyledItemDelegate::createEditor(parent, option, index);
+    if (auto *line = qobject_cast<QLineEdit *>(editor)) {
+      const QPersistentModelIndex persistent(index);
+      connect(line, &QLineEdit::textEdited, line,
+              [this, persistent](const QString &text) {
+                if (persistent.isValid() && edited)
+                  edited(QModelIndex(persistent), text);
+              });
+    }
+    return editor;
+  }
+
+private:
+  Edited edited;
+};
+
+// Matches Editor's preview formula hit test: image and literal fallback
+// fragments both carry the runtime SourceStart/SourceEnd range.
+bool previewFormulaRangeAt(QTextDocument *doc, int position, int *sourceStart,
+                           int *sourceEnd) {
+  if (!doc)
+    return false;
+  for (int delta : {0, -1, 1}) {
+    const int pos = position + delta;
+    if (pos < 0 || pos >= doc->characterCount())
+      continue;
+    const QTextBlock block = doc->findBlock(pos);
+    if (!block.isValid())
+      continue;
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      if (pos < fragment.position() ||
+          pos >= fragment.position() + fragment.length())
+        continue;
+      const QTextCharFormat format = fragment.charFormat();
+      if (!format.hasProperty(PreviewMeta::SourceStart) ||
+          !format.hasProperty(PreviewMeta::SourceEnd))
+        continue;
+      *sourceStart = format.property(PreviewMeta::SourceStart).toInt();
+      *sourceEnd = format.property(PreviewMeta::SourceEnd).toInt();
+      return *sourceStart <= *sourceEnd;
+    }
+  }
+  return false;
+}
+
+} // namespace
 
 TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table,
                                      const QFont &pviewFont,
@@ -111,6 +178,7 @@ TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table
   preview->setObjectName(QStringLiteral("tableEditorPreview"));
   preview->setMinimumHeight(140);
   preview->setOpenLinks(false);
+  preview->viewport()->installEventFilter(this);
   layout->addWidget(preview, 1);
 
   auto *box =
@@ -123,6 +191,24 @@ TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table
   debounce->setSingleShot(true);
   debounce->setInterval(220);
   connect(debounce, &QTimer::timeout, this, [this] { refreshPreview(); });
+  auto *delegate = new LiveCellDelegate(
+      grid, [this](const QModelIndex &index, const QString &text) {
+        if (!index.isValid() || populating)
+          return;
+        liveRow = index.row();
+        liveColumn = index.column();
+        liveText = text;
+        if (debounce)
+          debounce->start();
+      });
+  grid->setItemDelegate(delegate);
+  connect(delegate, &QAbstractItemDelegate::closeEditor, this,
+          [this](QWidget *, QAbstractItemDelegate::EndEditHint) {
+            liveRow = liveColumn = -1;
+            liveText.clear();
+            if (debounce && !populating)
+              debounce->start();
+          });
   connect(grid, &QTableWidget::itemChanged, this,
           [this](QTableWidgetItem *) {
             if (!populating)
@@ -174,7 +260,12 @@ TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table
   refreshPreview();
 }
 
-TableEditorDialog::~TableEditorDialog() = default;
+TableEditorDialog::~TableEditorDialog() {
+  if (previewBatchId != 0) {
+    FormulaRenderer::cancelBatch(previewBatchId);
+    previewBatchId = 0;
+  }
+}
 
 void TableEditorDialog::syncAlignmentFromCell(int, int column) {
   if (!alignment || column < 0 || column >= alignments.size())
@@ -192,7 +283,10 @@ MarkdownTable TableEditorDialog::currentTable() const {
     QStringList row;
     for (int c = 0; c < columns; ++c) {
       const QTableWidgetItem *item = grid->item(r, c);
-      row << (item ? item->text() : QString());
+      QString text = item ? item->text() : QString();
+      if (r == liveRow && c == liveColumn)
+        text = liveText;
+      row << text;
     }
     table.rows << row;
   }
@@ -211,12 +305,152 @@ QString TableEditorDialog::markdownTable() const {
 void TableEditorDialog::refreshPreview() {
   if (!preview)
     return;
-  const QString markdown = markdownTable();
-  auto *doc = new QTextDocument(preview);
+  if (previewBatchId != 0) {
+    FormulaRenderer::cancelBatch(previewBatchId);
+    previewBatchId = 0;
+  }
+  const quint64 generation = ++previewGeneration;
+  const MarkdownTable table = currentTable();
+  const QString markdown = MarkdownTableEdit::writeTable(table);
+  previewTable = table;
+  previewMarkdown = markdown;
+  previewCellRanges = MarkdownTableEdit::writeTableCellRanges(table);
+
+  const int previousScroll =
+      preview->verticalScrollBar() ? preview->verticalScrollBar()->value() : 0;
+  auto *doc = new QTextDocument(this);
   doc->setDocumentMargin(8.0);
   doc->setDefaultFont(previewFont);
   const QColor textColor = palette().color(QPalette::Text);
-  buildExternalMarkdownPreview(doc, markdown, imageRoot, previewFont, textColor,
-                               palette().mid());
+  previewStats = ExternalPreviewStats{};
+  pendingFormulaRequests.clear();
+  formulaState = ExternalPreviewFormulaState{};
+  buildExternalMarkdownPreviewDeferred(
+      doc, markdown, imageRoot, previewFont, textColor, palette().mid(),
+      &previewStats, &pendingFormulaRequests);
+  QTextDocument *oldDocument = previewDocument;
+  previewDocument = doc;
   preview->setDocument(doc);
+  if (oldDocument)
+    oldDocument->deleteLater();
+  if (preview->verticalScrollBar())
+    preview->verticalScrollBar()->setValue(previousScroll);
+  if (pendingFormulaRequests.isEmpty())
+    return;
+
+  const QList<QPair<QString, bool>> requests = pendingFormulaRequests;
+  previewBatchId = FormulaRenderer::renderBatchAsync(
+      requests, this,
+      [this, generation, requests, doc](const QVector<QString> &results) {
+        if (generation != previewGeneration || doc != previewDocument)
+          return;
+        previewBatchId = 0;
+        QHash<int, QString> rendered;
+        for (int i = 0; i < results.size(); ++i)
+          if (!results.at(i).isEmpty())
+            rendered.insert(i, results.at(i));
+        if (rendered.isEmpty())
+          return;
+        bool touchedTable = false;
+        applyExternalPreviewFormulaResults(
+            doc, previewFont, palette().color(QPalette::Text), 1.0, requests,
+            rendered, &formulaState, &previewStats, &touchedTable);
+        if (preview && preview->viewport())
+          preview->viewport()->update();
+      });
+}
+
+bool TableEditorDialog::eventFilter(QObject *watched, QEvent *event) {
+  if (watched == preview->viewport() &&
+      event->type() == QEvent::MouseButtonDblClick) {
+    auto *mouse = static_cast<QMouseEvent *>(event);
+    if (mouse->button() == Qt::LeftButton &&
+        openFormulaAtPreviewPosition(mouse->position().toPoint())) {
+      event->accept();
+      return true;
+    }
+  }
+  return QDialog::eventFilter(watched, event);
+}
+
+bool TableEditorDialog::openFormulaAtPreviewPosition(const QPoint &position) {
+  if (!preview || !previewDocument || previewMarkdown.isEmpty())
+    return false;
+  const QTextCursor hit = preview->cursorForPosition(position);
+  int sourceStart = -1;
+  int sourceEnd = -1;
+  if (!previewFormulaRangeAt(previewDocument, hit.position(), &sourceStart,
+                             &sourceEnd))
+    return false;
+  if (sourceStart < 0 || sourceEnd > previewMarkdown.size() ||
+      sourceStart >= sourceEnd)
+    return false;
+
+  int row = -1;
+  int column = -1;
+  MarkdownTableEdit::TableCellRange matched;
+  for (int r = 0; r < previewCellRanges.size() && row < 0; ++r) {
+    const auto &cellRanges = previewCellRanges.at(r);
+    for (int c = 0; c < cellRanges.size(); ++c) {
+      const auto range = cellRanges.at(c);
+      if (sourceStart >= range.start && sourceEnd <= range.end) {
+        row = r;
+        column = c;
+        matched = range;
+        break;
+      }
+    }
+  }
+  if (row < 0 || column < 0)
+    return false;
+  if (QTextTable *table = hit.currentTable()) {
+    const QTextTableCell cell = table->cellAt(hit);
+    if (cell.isValid() &&
+        (cell.row() != row || cell.column() != column))
+      return false;
+  }
+  if (row >= grid->rowCount() || column >= grid->columnCount())
+    return false;
+
+  const QString cellText = previewTable.rows.value(row).value(column);
+  const int writtenStart = sourceStart - matched.start;
+  const int writtenEnd = sourceEnd - matched.start;
+  const int localStart =
+      MarkdownTableEdit::writtenCellOffsetToOriginal(cellText, writtenStart);
+  const int localEnd =
+      MarkdownTableEdit::writtenCellOffsetToOriginal(cellText, writtenEnd);
+  if (localStart < 0 || localEnd < localStart || localEnd > cellText.size())
+    return false;
+  MathSpan span;
+  if (!MarkdownMath::spanAt(cellText, localStart, localStart, &span) ||
+      span.start != localStart || span.end != localEnd)
+    return false;
+
+  FormulaEditorDialog dialog(this, span.source, span.display, previewFont);
+  if (dialog.exec() != QDialog::Accepted)
+    return true;
+  const QString body = dialog.formulaSource();
+  if (body == span.source)
+    return true;
+  if (body.contains(QLatin1Char('\n')) || body.contains(QLatin1Char('\r'))) {
+    QMessageBox::warning(
+        this, QStringLiteral("编辑公式"),
+        QStringLiteral("表格单元格中的公式不能包含换行。"));
+    return true;
+  }
+  const QString updated =
+      cellText.left(span.sourceStart) + body + cellText.mid(span.sourceEnd);
+  if (liveRow == row && liveColumn == column) {
+    liveRow = liveColumn = -1;
+    liveText.clear();
+  }
+  if (QTableWidgetItem *item = grid->item(row, column)) {
+    QSignalBlocker block(grid);
+    item->setText(updated);
+  }
+  grid->setCurrentCell(row, column);
+  if (debounce)
+    debounce->stop();
+  refreshPreview();
+  return true;
 }

@@ -14,11 +14,15 @@
 #include <QFontDatabase>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QPrinter>
 #include <QPushButton>
 #include <QTableWidget>
+#include <QTextBrowser>
+#include <QTextDocument>
 #include <QScopeGuard>
 #include <QSet>
 #include <QtTest>
@@ -1601,6 +1605,167 @@ private slots:
     deleteColumn->click();
     QCOMPARE(dialog.columnOrigins(),
              QList<int>({0, 2, -1}));
+  }
+
+  void tableEditorLivePreviewUpdatesWhileTyping() {
+    MarkdownTable model;
+    model.rows = {{QStringLiteral("H1"), QStringLiteral("H2")},
+                  {QStringLiteral("alpha"), QStringLiteral("beta")}};
+    model.alignments = {0, 0};
+    TableEditorDialog dialog(nullptr, model, QFont(), QString());
+    dialog.show();
+    QApplication::processEvents();
+    auto *grid = dialog.findChild<QTableWidget *>(
+        QStringLiteral("tableEditorGrid"));
+    auto *preview = dialog.findChild<QTextBrowser *>(
+        QStringLiteral("tableEditorPreview"));
+    QVERIFY(grid && preview);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("alpha")),
+        3000);
+    auto activeEditor = [&]() -> QLineEdit * {
+      if (auto *line = qobject_cast<QLineEdit *>(QApplication::focusWidget()))
+        return line;
+      for (QLineEdit *line : grid->viewport()->findChildren<QLineEdit *>())
+        if (line->isVisible())
+          return line;
+      return nullptr;
+    };
+    QTableWidgetItem *item = grid->item(1, 0);
+    QVERIFY(item);
+    grid->setCurrentCell(1, 0);
+    grid->editItem(item);
+    QApplication::processEvents();
+    QLineEdit *line = activeEditor();
+    QVERIFY(line);
+    line->selectAll();
+    QTest::keyClicks(line, QStringLiteral("gamma"));
+    // No Enter/commit needed: the live delegate text reaches the preview.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("gamma")),
+        3000);
+    QVERIFY(!preview->document()->toPlainText().contains(
+        QStringLiteral("alpha")));
+    QTest::keyClicks(line, QStringLiteral("2"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("gamma2")),
+        3000);
+    // Esc cancels the edit and reverts the live preview overlay.
+    QTest::keyClick(line, Qt::Key_Escape);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("alpha")),
+        3000);
+    QCOMPARE(item->text(), QStringLiteral("alpha"));
+    grid->editItem(item);
+    QApplication::processEvents();
+    line = activeEditor();
+    QVERIFY(line);
+    line->selectAll();
+    QTest::keyClicks(line, QStringLiteral("delta"));
+    QTest::keyClick(line, Qt::Key_Return);
+    QApplication::processEvents();
+    QCOMPARE(item->text(), QStringLiteral("delta"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("delta")),
+        3000);
+  }
+
+  void tableEditorDoubleClickFormulaEditsCellAndPreview() {
+    MarkdownTable model;
+    model.rows = {{QStringLiteral("H1"), QStringLiteral("H2")},
+                  {QStringLiteral("a | b $x^2$ tail"),
+                   QStringLiteral("other")},
+                  {QStringLiteral("plain"), QStringLiteral("two")}};
+    model.alignments = {0, 0};
+    TableEditorDialog dialog(nullptr, model, QFont(), QString());
+    dialog.show();
+    QApplication::processEvents();
+    auto *grid = dialog.findChild<QTableWidget *>(
+        QStringLiteral("tableEditorGrid"));
+    auto *preview = dialog.findChild<QTextBrowser *>(
+        QStringLiteral("tableEditorPreview"));
+    QVERIFY(grid && preview);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(preview->document()) == 1, 5000);
+    auto formulaName = [preview]() -> QString {
+      for (QTextBlock block = preview->document()->begin();
+           block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat format = it.fragment().charFormat();
+          if (!format.isImageFormat())
+            continue;
+          const QString name = format.toImageFormat().name();
+          if (name.startsWith(QLatin1String("guidance-formula-")))
+            return name;
+        }
+      }
+      return {};
+    };
+    const QString beforeName = formulaName();
+    QVERIFY(!beforeName.isEmpty());
+    int formulaPos = -1;
+    for (QTextBlock block = preview->document()->begin();
+         block.isValid() && formulaPos < 0; block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        const QTextCharFormat format = fragment.charFormat();
+        if (format.isImageFormat() &&
+            format.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-"))) {
+          formulaPos = fragment.position();
+          break;
+        }
+      }
+    }
+    QVERIFY(formulaPos >= 0);
+    QTextCursor formulaCursor(preview->document());
+    formulaCursor.setPosition(formulaPos);
+    preview->setTextCursor(formulaCursor);
+    preview->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect formulaRect = preview->cursorRect(formulaCursor);
+
+    QTimer timer;
+    timer.setInterval(10);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    bool edited = false;
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      if (elapsed.elapsed() > 5000) {
+        timer.stop();
+        return;
+      }
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *editorDialog = qobject_cast<QDialog *>(widget);
+        if (!editorDialog || !editorDialog->isVisible() ||
+            editorDialog->windowTitle() != QStringLiteral("编辑公式"))
+          continue;
+        auto *code = editorDialog->findChild<QPlainTextEdit *>(
+            QStringLiteral("formulaSourceEditor"));
+        auto *buttons =
+            editorDialog->findChild<QDialogButtonBox *>();
+        if (!code || !buttons)
+          continue;
+        code->setPlainText(QStringLiteral("y^3"));
+        buttons->button(QDialogButtonBox::Ok)->click();
+        edited = true;
+        timer.stop();
+        return;
+      }
+    });
+    timer.start();
+    QTest::mouseDClick(preview->viewport(), Qt::LeftButton,
+                       Qt::NoModifier,
+                       QPoint(formulaRect.left() + 4,
+                              formulaRect.center().y()));
+    timer.stop();
+    QVERIFY(edited);
+    QCOMPARE(grid->item(1, 0)->text(),
+             QStringLiteral("a | b $y^3$ tail"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(preview->document()) == 1 &&
+            formulaName() != beforeName,
+        5000);
   }
 
   void externalMarkdownOutputAppliesExportStyleOverrides() {

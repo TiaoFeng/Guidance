@@ -29,6 +29,19 @@ bool findTableAt(const QString &markdown, int selectionStart, int selectionEnd,
 // Serialize a table with normalized cell spacing and escaped cell pipes.
 QString writeTable(const MarkdownTable &table);
 
+// A serialized cell's content range within writeTable() output. start/end
+// address the escaped, trimmed single-line cell text (not the surrounding
+// pipes or separators).
+struct TableCellRange {
+  int start = 0;
+  int end = 0;
+};
+QList<QList<TableCellRange>> writeTableCellRanges(const MarkdownTable &table);
+// Map an offset in escapeCell()'s serialized cell text back to the original
+// grid cell text (undoing trim/newline replacement/escaped pipe insertion).
+// Returns -1 when writtenOffset is outside the serialized cell.
+int writtenCellOffsetToOriginal(const QString &cell, int writtenOffset);
+
 // Update the hidden guidance-tables metadata entry for one table after its
 // column count changed. columnOrigins, when provided, maps each resulting
 // column back to its original index so deleting a middle column preserves
