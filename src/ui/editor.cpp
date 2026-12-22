@@ -2559,6 +2559,43 @@ bool Editor::openTableEditorAtCursor() {
   return true;
 }
 
+void Editor::sourceTableInserted() {
+  if (!source || source->isReadOnly())
+    return;
+  const QString text = source->toPlainText();
+  const int cursorPosition = source->textCursor().position();
+  if (!text.contains(QStringLiteral("<!--guidance-tables:")))
+    return;
+  MarkdownTable table;
+  if (!MarkdownTableEdit::findTableAt(text, cursorPosition, cursorPosition,
+                                      &table))
+    return;
+  const QString updated =
+      MarkdownTableEdit::insertMetadataEntry(text, table.ordinal);
+  if (updated == text)
+    return;
+  int prefix = 0;
+  const int common = qMin(int(text.size()), int(updated.size()));
+  while (prefix < common && text.at(prefix) == updated.at(prefix))
+    ++prefix;
+  int suffix = 0;
+  while (suffix < common - prefix &&
+         text.at(int(text.size()) - 1 - suffix) ==
+             updated.at(int(updated.size()) - 1 - suffix))
+    ++suffix;
+  QTextCursor edit(source->document());
+  edit.joinPreviousEditBlock();
+  edit.setPosition(prefix);
+  edit.setPosition(int(text.size()) - suffix, QTextCursor::KeepAnchor);
+  edit.insertText(updated.mid(prefix, int(updated.size()) - prefix - suffix));
+  edit.endEditBlock();
+  QTextCursor result(source->document());
+  result.setPosition(qBound(0, cursorPosition, int(updated.size())));
+  source->setTextCursor(result);
+  source->ensureCursorVisible();
+  source->setFocus();
+}
+
 QString Editor::sourceImageMarkdown() {
   if (!source || source->isReadOnly())
     return {};
@@ -2903,6 +2940,7 @@ Editor::Editor() {
     sourceBar = new SourceMarkdownBar(source, this);
     sourceBar->setImageInserter([this] { return sourceImageMarkdown(); });
     sourceBar->setTableEditor([this] { return openTableEditorAtCursor(); });
+    sourceBar->setTableInserted([this] { sourceTableInserted(); });
     if (QAction *editFormula = sourceBar->addAction(QStringLiteral("编辑公式…"))) {
       editFormula->setToolTip(QStringLiteral("编辑光标所在公式 (Ctrl+Shift+E)"));
       editFormula->setShortcut(QKeySequence("Ctrl+Shift+E"));

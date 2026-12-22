@@ -35,4 +35,7 @@ QString writeTable(const MarkdownTable &table);
 // the surviving columns' widths (new columns copy the preceding width).
 QString updateMetadata(const QString &markdown, int ordinal, int columns,
                        const QList<int> &columnOrigins = QList<int>());
+// Insert a default metadata row for a newly inserted table so existing
+// tables keep their recorded widths at their shifted ordinals.
+QString insertMetadataEntry(const QString &markdown, int ordinal);
 } // namespace MarkdownTableEdit

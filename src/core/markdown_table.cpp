@@ -393,4 +393,27 @@ QString updateMetadata(const QString &markdown, int ordinal, int columns,
          markdown.mid(match.capturedEnd(2));
 }
 
+QString insertMetadataEntry(const QString &markdown, int ordinal) {
+  static const QRegularExpression metadata(
+      QStringLiteral("(\\n*<!--guidance-tables:)(\\[[^\\n]*\\])(-->\\s*)$"));
+  const auto match = metadata.match(markdown);
+  if (!match.hasMatch() || ordinal < 0)
+    return markdown;
+  QJsonParseError error;
+  const QJsonDocument document =
+      QJsonDocument::fromJson(match.captured(2).toUtf8(), &error);
+  if (error.error != QJsonParseError::NoError || !document.isArray())
+    return markdown;
+  QJsonArray tables = document.array();
+  if (ordinal > tables.size())
+    return markdown;
+  QJsonArray newRow;
+  newRow.append(5);
+  tables.insert(ordinal, newRow);
+  const QByteArray compact =
+      QJsonDocument(tables).toJson(QJsonDocument::Compact);
+  return markdown.left(match.capturedStart(2)) + QString::fromUtf8(compact) +
+         markdown.mid(match.capturedEnd(2));
+}
+
 } // namespace MarkdownTableEdit

@@ -324,4 +324,6 @@ void SourceMarkdownBar::insertTable() {
       MarkdownEdit::markdownTable(rows->value(), columns->value());
   const int firstCellOffset = 2; // after "| "
   insertBlock(table, firstCellOffset);
+  if (tableInserted)
+    tableInserted();
 }

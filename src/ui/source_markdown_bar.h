@@ -21,6 +21,9 @@ public:
   void setTableEditor(std::function<bool()> handler) {
     tableEditor = std::move(handler);
   }
+  void setTableInserted(std::function<void()> handler) {
+    tableInserted = std::move(handler);
+  }
   QAction *action(const QString &text) const;
 
 private:
@@ -28,6 +31,7 @@ private:
   QComboBox *headingCombo = nullptr;
   std::function<QString()> imageInserter;
   std::function<bool()> tableEditor;
+  std::function<void()> tableInserted;
   void insertBlock(const QString &block, int cursorOffsetInBlock = 0);
   void insertLink();
   void insertTable();

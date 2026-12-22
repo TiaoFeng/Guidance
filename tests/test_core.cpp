@@ -835,6 +835,12 @@ private slots:
         widthsDoc, 0, 2, QList<int>({0, 2}));
     QVERIFY(widthsUpdated.contains(
         QStringLiteral("<!--guidance-tables:[[5,100,300]]-->")));
+    const QString insertedMetadata = MarkdownTableEdit::insertMetadataEntry(
+        QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                       "<!--guidance-tables:[[4,50,60]]-->"),
+        0);
+    QVERIFY(insertedMetadata.contains(
+        QStringLiteral("<!--guidance-tables:[[5],[4,50,60]]-->")));
   }
 
   void storeImageAssetRejectsEncodedImageOverLimit() {

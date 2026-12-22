@@ -1503,6 +1503,63 @@ private slots:
     QCOMPARE(editor.activeCursor().selectedText(), QStringLiteral("$$x^2$$"));
   }
 
+  void sourceTableInsertUpdatesMetadataInOneUndo() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "intro\n\n"
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n\n"
+        "<!--guidance-tables:[[4,50,60]]-->\n");
+    editor.loadExternal(markdown, QString());
+    auto *bar = editor.findChild<QToolBar *>(
+        QStringLiteral("sourceMarkdownToolbar"));
+    QVERIFY(bar);
+    QAction *insertTable = nullptr;
+    for (QAction *candidate : bar->actions())
+      if (candidate && candidate->text() == QStringLiteral("插入表格"))
+        insertTable = candidate;
+    QVERIFY(insertTable);
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(0);
+    sourceEdit->setTextCursor(cursor);
+
+    QTimer::singleShot(0, this, [] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (!dialog || !dialog->isVisible() ||
+            dialog->windowTitle() != QStringLiteral("插入表格"))
+          continue;
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        if (!buttons)
+          continue;
+        buttons->button(QDialogButtonBox::Ok)->click();
+        return;
+      }
+      QTimer::singleShot(20, qApp, [] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          auto *dialog = qobject_cast<QDialog *>(widget);
+          if (!dialog || !dialog->isVisible() ||
+              dialog->windowTitle() != QStringLiteral("插入表格"))
+            continue;
+          auto *buttons = dialog->findChild<QDialogButtonBox *>();
+          if (!buttons)
+            continue;
+          buttons->button(QDialogButtonBox::Ok)->click();
+          return;
+        }
+      });
+    });
+    insertTable->trigger();
+    const QString edited = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY(edited.contains(
+        QStringLiteral("<!--guidance-tables:[[5],[4,50,60]]-->")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
   void tableEditorProtectsHeaderAndTracksColumnOrigins() {
     MarkdownTable model;
     model.rows = {{QStringLiteral("H1"), QStringLiteral("H2"),

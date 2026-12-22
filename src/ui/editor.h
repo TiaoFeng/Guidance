@@ -209,6 +209,7 @@ private:
   void insertLink();
   void openFormulaEditorAtCursor();
   bool openTableEditorAtCursor();
+  void sourceTableInserted();
   QString sourceImageMarkdown();
   bool eventFilter(QObject *object, QEvent *event) override;
 
