@@ -921,6 +921,46 @@ private slots:
     QVERIFY(!doc.toPlainText().contains(QStringLiteral("$E=mc^2$")));
   }
 
+  void externalPreviewKeepsUserImageNamedLikeFormula() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(root).filePath("guidance-formula-0.png"), "PNG"));
+
+    const QString markdown = QStringLiteral(
+        "用户图片 ![](guidance-formula-0.png) 与公式 $x^2$\n");
+    QTextDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(root + "/"));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black));
+
+    int userImages = 0, formulaImages = 0;
+    for (QTextBlock b = doc.begin(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QTextImageFormat img = cf.toImageFormat();
+        if (PreviewMeta::hasFormulaBase(img)) {
+          ++formulaImages;
+          QVERIFY(img.name() != QLatin1String("guidance-formula-0.png"));
+        } else if (img.name() == QLatin1String("guidance-formula-0.png")) {
+          ++userImages;
+          const QVariant res =
+              doc.resource(QTextDocument::ImageResource, QUrl(img.name()));
+          QVERIFY(res.isValid());
+          QCOMPARE(res.value<QImage>().pixelColor(0, 0), QColor(Qt::green));
+        }
+      }
+    }
+    QCOMPARE(userImages, 1);
+    QCOMPARE(formulaImages, 1);
+  }
+
   void externalPreviewMathScanSkipsCodeRegions() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

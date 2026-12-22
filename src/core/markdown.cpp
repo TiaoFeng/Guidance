@@ -1076,12 +1076,16 @@ QList<int> stripInvalidImagesForRoot(QTextDocument *doc,
         invalid << frag.position();
     }
   }
+  if (invalid.isEmpty())
+    return invalid;
+  QTextCursor cursor(doc);
+  cursor.beginEditBlock();
   for (int i = invalid.size() - 1; i >= 0; --i) {
-    QTextCursor cursor(doc);
     cursor.setPosition(invalid.at(i));
     cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
     cursor.removeSelectedText();
   }
+  cursor.endEditBlock();
   return invalid;
 }
 

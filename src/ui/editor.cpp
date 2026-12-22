@@ -18,6 +18,24 @@
 #include <cmath>
 
 namespace {
+// Suspend document layout while derived block/fragment passes run. The caller
+// re-enables it before operations that need measured document geometry.
+struct LayoutSuspension {
+  QTextDocument *doc = nullptr;
+  bool previous = true;
+  explicit LayoutSuspension(QTextDocument *document)
+      : doc(document), previous(document && document->isLayoutEnabled()) {
+    if (doc)
+      doc->setLayoutEnabled(false);
+  }
+  ~LayoutSuspension() {
+    if (doc)
+      doc->setLayoutEnabled(previous);
+  }
+  LayoutSuspension(const LayoutSuspension &) = delete;
+  LayoutSuspension &operator=(const LayoutSuspension &) = delete;
+};
+
 struct ViewAnchor {
   bool valid = false;
   int position = 0;
@@ -650,7 +668,8 @@ void Editor::applyDefaultScriptFonts() {
           nf.clearProperty(FontMeta::Queue);
           nf.clearProperty(FontMeta::English);
           nf.setProperty(FontMeta::AutoFamily, true);
-          changes.append({frag.position() + i, frag.position() + j, nf});
+          if (nf != f)
+            changes.append({frag.position() + i, frag.position() + j, nf});
           i = j;
         }
       }
@@ -760,38 +779,49 @@ QIcon Editor::icon(const QString &path) const {
   }
 
 void Editor::spaceParagraphs() {
-    QTextCursor edit(page->document());
-    edit.beginEditBlock();
-    for (auto b = page->document()->begin(); b.isValid(); b = b.next()) {
-      QTextCursor cursor(b);
-      auto format = b.blockFormat();
-      format.setTopMargin(0);
-      if (!Markdown::code(b)) {
-        if (Markdown::hasImage(b)) {
-          // The body leading does not belong on an image line;
-          // the marker lets the derived pass restore the body height
-          // once the image is gone.
-          format.setLineHeight(Markdown::kImageLineHeightPercent,
-                               QTextBlockFormat::ProportionalHeight);
-          format.setProperty(BlockMeta::ImageLineHeight, true);
-        } else {
-          format.setLineHeight(
-              format.headingLevel() ? Markdown::kHeadingLineHeightPercent
-                                    : Markdown::kBodyLineHeightPercent,
-              QTextBlockFormat::ProportionalHeight);
-          format.clearProperty(BlockMeta::ImageLineHeight);
-        }
-      }
-      format.setBottomMargin(b.textList() ? 2 : Markdown::kBodyBottomMargin);
-      if (Markdown::code(b)) {
-        codeAppearance(format);
+  struct Change {
+    int position = 0;
+    QTextBlockFormat format;
+  };
+  QList<Change> changes;
+  for (auto b = page->document()->begin(); b.isValid(); b = b.next()) {
+    auto format = b.blockFormat();
+    format.setTopMargin(0);
+    if (!Markdown::code(b)) {
+      if (Markdown::hasImage(b)) {
+        // The body leading does not belong on an image line;
+        // the marker lets the derived pass restore the body height
+        // once the image is gone.
+        format.setLineHeight(Markdown::kImageLineHeightPercent,
+                             QTextBlockFormat::ProportionalHeight);
+        format.setProperty(BlockMeta::ImageLineHeight, true);
+      } else {
+        format.setLineHeight(
+            format.headingLevel() ? Markdown::kHeadingLineHeightPercent
+                                  : Markdown::kBodyLineHeightPercent,
+            QTextBlockFormat::ProportionalHeight);
         format.clearProperty(BlockMeta::ImageLineHeight);
       }
-      cursor.setBlockFormat(format);
     }
-    edit.endEditBlock();
-    page->document()->clearUndoRedoStacks();
+    format.setBottomMargin(b.textList() ? 2 : Markdown::kBodyBottomMargin);
+    if (Markdown::code(b)) {
+      codeAppearance(format);
+      format.clearProperty(BlockMeta::ImageLineHeight);
+    }
+    if (format != b.blockFormat())
+      changes.append({b.position(), format});
   }
+  if (changes.isEmpty())
+    return;
+  QTextCursor edit(page->document());
+  edit.beginEditBlock();
+  for (const auto &change : changes) {
+    edit.setPosition(change.position);
+    edit.setBlockFormat(change.format);
+  }
+  edit.endEditBlock();
+  page->document()->clearUndoRedoStacks();
+}
 
 double Editor::headingSize(int level) const {
     static const double scale[] = {2.0, 1.6, 1.35, 1.2, 1.1, 1.0};
@@ -970,18 +1000,24 @@ void Editor::render() {
 void Editor::layoutExternalPreview(double logicalBase) {
     // Mirror the rich editor's layout normalization so code blocks, headings,
     // paragraph spacing and configured font fallbacks match internal entries.
-    spaceParagraphs();
-    normalizeHeadings();
-    normalizeCodeBlocks();
-    page->normalizeImageParagraphs();
-    applyDefaultScriptFonts();
-    const double zoomFactor = (logicalBase + zoomSteps) / logicalBase;
-    if (qAbs(zoomFactor - 1.0) > 1e-9)
-      applyDocumentZoom(zoomFactor);
-    page->fitLargeImages();
-    page->fitTablesToWidth();
-    page->applyMonoSpacing();
-    page->applyListLayout();
+    // Layout stays suspended for the derived passes; updateScrollPastEnd()
+    // below needs measured geometry and runs after it is restored.
+    {
+      LayoutSuspension layout(page->document());
+      spaceParagraphs();
+      normalizeHeadings();
+      normalizeCodeBlocks();
+      page->normalizeImageParagraphs();
+      applyDefaultScriptFonts();
+      const double zoomFactor = (logicalBase + zoomSteps) / logicalBase;
+      if (qAbs(zoomFactor - 1.0) > 1e-9)
+        applyDocumentZoom(zoomFactor);
+      page->fitLargeImages();
+      // applyMonoSpacing() already ends with fitTablesToWidth(), so the
+      // standalone table pass here would measure every table twice.
+      page->applyMonoSpacing();
+      page->applyListLayout();
+    }
     page->updateScrollPastEnd();
     updateContext();
     updateOutline();

@@ -16,10 +16,31 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextImageFormat>
+#include <QUuid>
 #include <QUrl>
 #include <cmath>
 
 namespace {
+
+// Suspend QTextDocument layout while a preview is being assembled or patched:
+// layout is derived state and recomputing it after every cursor edit makes
+// formula-heavy documents unnecessarily slow. The previous state is restored
+// on scope exit, including for documents whose layout was already disabled.
+struct LayoutSuspension {
+  QTextDocument *doc = nullptr;
+  bool previous = true;
+  explicit LayoutSuspension(QTextDocument *document)
+      : doc(document), previous(document && document->isLayoutEnabled()) {
+    if (doc)
+      doc->setLayoutEnabled(false);
+  }
+  ~LayoutSuspension() {
+    if (doc)
+      doc->setLayoutEnabled(previous);
+  }
+  LayoutSuspension(const LayoutSuspension &) = delete;
+  LayoutSuspension &operator=(const LayoutSuspension &) = delete;
+};
 
 // High safety budgets for pathological input; normal documents (including
 // long lab reports with ~1000 formulas) stay far below these limits.
@@ -782,11 +803,18 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     }
   }
 
+  const QString formulaNamePrefix =
+      QStringLiteral("guidance-formula-") +
+      QUuid::createUuid().toString(QUuid::WithoutBraces) + QLatin1Char('-');
   int serial = 0;
   qsizetype previewRasterBytes = 0;
   QSet<QString> billedFormulaImages;
   auto &imageCache = formulaImageCache();
   // Replace from the end so earlier token positions stay valid in one pass.
+  // All edits share one edit block so the document is laid out once, not once
+  // per formula.
+  QTextCursor edit(doc);
+  edit.beginEditBlock();
   for (int oi = occurrences.size() - 1; oi >= 0; --oi) {
     const TokenOccurrence &occurrence = occurrences.at(oi);
     const int pos = occurrence.position;
@@ -851,7 +879,6 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
         }
       }
     }
-    QTextCursor edit(doc);
     edit.setPosition(pos);
     edit.setPosition(pos + span.token.size(), QTextCursor::KeepAnchor);
     if (image.isNull()) {
@@ -862,7 +889,7 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
                       tokenFormat);
       continue;
     }
-    const QString name = QStringLiteral("guidance-formula-%1").arg(serial++);
+    const QString name = formulaNamePrefix + QString::number(serial++);
     addPreviewImageResource(doc, QUrl(name), image);
     QTextImageFormat format;
     format.merge(tokenFormat);
@@ -884,11 +911,11 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
       const QTextBlock updated = doc->findBlock(pos);
       QTextBlockFormat blockFormat = updated.blockFormat();
       blockFormat.setAlignment(Qt::AlignHCenter);
-      QTextCursor apply(doc);
-      apply.setPosition(updated.position());
-      apply.setBlockFormat(blockFormat);
+      edit.setPosition(updated.position());
+      edit.setBlockFormat(blockFormat);
     }
   }
+  edit.endEditBlock();
 }
 
 void markFormulaTables(QTextDocument *doc) {
@@ -939,7 +966,7 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
         continue;
       QTextImageFormat imageFormat = charFormat.toImageFormat();
       const QString name = imageFormat.name();
-      if (name.startsWith(QLatin1String("guidance-formula-")))
+      if (PreviewMeta::hasFormulaBase(imageFormat))
         continue;
       Fix fix;
       fix.position = fragment.position();
@@ -1030,11 +1057,14 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
       fixes.append(fix);
     }
   }
+  if (fixes.isEmpty())
+    return;
+  QTextCursor cursor(doc);
+  cursor.beginEditBlock();
   for (int i = fixes.size() - 1; i >= 0; --i) {
     const Fix &fix = fixes.at(i);
     if (fix.position < 0 || fix.position + 1 > doc->characterCount())
       continue;
-    QTextCursor cursor(doc);
     cursor.setPosition(fix.position);
     cursor.setPosition(fix.position + 1, QTextCursor::KeepAnchor);
     if (fix.remove)
@@ -1042,6 +1072,7 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
     else
       cursor.setCharFormat(fix.format);
   }
+  cursor.endEditBlock();
 }
 
 void renderPreviewImpl(
@@ -1057,6 +1088,7 @@ void renderPreviewImpl(
     pendingRequests->clear();
   if (!doc)
     return;
+  LayoutSuspension layout(doc);
   QString placeholderText;
   QList<MathSpan> spans;
   bool limitReached = false;
