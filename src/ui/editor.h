@@ -129,6 +129,11 @@ class Editor : public QFrame {
   bool hasMarkdownPreviewFontOverride() const;
   QFont externalPreviewBaseFont(double logicalBase);
   QFont mainDefaultFont(double pointSize) const;
+  QStringList sourceStandardFontFamilies() const;
+  QStringList sourceCodeFontFamilies() const;
+  QFont sourceStandardFont(double pointSize) const;
+  QFont sourceCodeFont(double pointSize) const;
+  void sourceFontChanged();
   void applyOutputScriptFonts(QTextDocument *doc, const QStringList &primary,
                               const QString &english);
   void applyDefaultScriptFonts(bool preview = false);

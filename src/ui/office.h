@@ -183,6 +183,7 @@ public:
   std::function<void(int)> setMarginPreset;
   std::function<void()> editMarginPresets, openFontOptions, configureUndoLimit;
   std::function<void()> openPreviewFontOptions;
+  std::function<void()> openSourceFontOptions;
   // Active script-font configuration for the visible editor (preview font
   // when a Markdown preview is shown, normal document font otherwise).
   std::function<std::pair<QStringList, QString>()> activeScriptFonts;

@@ -12,17 +12,18 @@ public:
   explicit GuidanceMarkdownHighlighter(QTextDocument *parent = nullptr);
 
   // Hides MarkdownHighlighter::refreshTextFormats: refreshes the
-  // vendored formats, then re-applies Guidance code-format sizes
-  // (synced default size + fixed pitch) so source view matches the
-  // rich view's code size (fractional point sizes included) at every
-  // zoom level.
-  static void refreshTextFormats(double defaultFontSize);
+  // vendored formats, then re-applies Guidance code-format sizes and the
+  // configured monospace families so source view matches the rich view's
+  // code size (fractional point sizes included) at every zoom level.
+  static void refreshTextFormats(double defaultFontSize,
+                                 const QStringList &codeFamilies = {});
 
 protected:
   void applyMonoSpacing(const QString &text) override;
 
 private:
-  static void applyGuidanceCodeFormats(double defaultFontSize);
+  static void applyGuidanceCodeFormats(double defaultFontSize,
+                                       const QStringList &codeFamilies);
 };
 
 // Source-mode edit widget that creates the Guidance highlighter
@@ -45,6 +46,13 @@ public:
     // not expose that feature; disable it so document and painted geometry
     // always agree.
     setHangingIndentEnabled(false);
+  }
+
+  // Recompute the line-number gutter after the editor font changes so its
+  // width and painted digits use the same font metrics.
+  void refreshLineNumberArea() {
+    QMetaObject::invokeMethod(this, "updateLineNumberAreaWidth",
+                              Qt::DirectConnection, Q_ARG(int, 0));
   }
 
 protected:

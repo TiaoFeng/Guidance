@@ -117,11 +117,12 @@ int &Editor::cursorFlashDefault() {
 void Editor::refreshSourceHighlightFormats() {
     if (!source || !source->highlighter())
       return;
-    // Source view uses the same code font at the same size as the
-    // rich view: the system fixed font at the document default
-    // size (zoom lives there). Syncing the widget font also keeps
-    // the line-number area (which measures this font) in step.
-    double size = page->document()->defaultFont().pointSizeF();
+    // Source view uses the configured standard font for all Markdown text
+    // and the configured monospace queue for code ranges. Both share the
+    // synced display size (zoom lives in the base size + zoom step).
+    double size = baseSize > 0.1 ? baseSize + zoomSteps : 0.0;
+    if (size <= 0)
+      size = page->document()->defaultFont().pointSizeF();
     if (size <= 0)
       size = baseSize;
     if (size <= 0)
@@ -130,14 +131,21 @@ void Editor::refreshSourceHighlightFormats() {
       size = source->document()->defaultFont().pointSizeF();
     if (size <= 0)
       return;
-    QFont codeFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    codeFont.setFixedPitch(true);
-    codeFont.setStyleHint(QFont::Monospace);
-    codeFont.setPointSizeF(size);
-    source->setFont(codeFont);
-    source->document()->setDefaultFont(codeFont);
-    GuidanceMarkdownHighlighter::refreshTextFormats(size);
+    const QFont bodyFont = sourceStandardFont(size);
+    const QFont codeFont = sourceCodeFont(size);
+    source->setFont(bodyFont);
+    source->document()->setDefaultFont(bodyFont);
+    const qreal codeSpace =
+        QFontMetricsF(codeFont).horizontalAdvance(QLatin1Char(' '));
+    if (codeSpace > 0)
+      source->setTabStopDistance(4.0 * codeSpace);
+    GuidanceMarkdownHighlighter::refreshTextFormats(
+        size, sourceCodeFontFamilies());
     source->highlighter()->rehighlight();
+    auto *guidanceSource = static_cast<GuidanceSourceEdit *>(source);
+    if (guidanceSource)
+      guidanceSource->refreshLineNumberArea();
+    applyCursorOptions();
   }
 
 void Editor::applyCursorOptions() {
@@ -146,8 +154,11 @@ void Editor::applyCursorOptions() {
     if (block) {
       pageWidth = qMax(
           2, QFontMetrics(page->document()->defaultFont()).horizontalAdvance('M'));
+      const QFont sourceBodyFont = source->document()->defaultFont();
+      const QFont sourceCode = sourceCodeFont(sourceBodyFont.pointSizeF());
       sourceWidth = qMax(
-          2, QFontMetrics(source->document()->defaultFont()).horizontalAdvance('M'));
+          2, qMax(QFontMetrics(sourceBodyFont).horizontalAdvance('M'),
+                  QFontMetrics(sourceCode).horizontalAdvance('M')));
     }
     page->setCursorWidth(pageWidth);
     source->setCursorWidth(sourceWidth);
@@ -581,6 +592,93 @@ QFont Editor::mainDefaultFont(double pointSize) const {
   return font;
 }
 
+QStringList Editor::sourceStandardFontFamilies() const {
+  if (preferences().value(PreferenceKey::kSourceFontOverride, false).toBool()) {
+    QStringList families =
+        preferences().value(PreferenceKey::kSourceFontQueue).toStringList();
+    families.removeAll(QString());
+    if (!families.isEmpty())
+      return families;
+  }
+  const QFont font = mainDefaultFont(0);
+  QStringList families = font.families();
+  if (families.isEmpty() && !font.family().isEmpty())
+    families << font.family();
+  if (families.isEmpty())
+    families << QApplication::font().family();
+  return families;
+}
+
+QStringList Editor::sourceCodeFontFamilies() const {
+  if (preferences()
+          .value(PreferenceKey::kSourceCodeFontOverride, false)
+          .toBool()) {
+    QStringList families =
+        preferences().value(PreferenceKey::kSourceCodeFontQueue).toStringList();
+    families.removeAll(QString());
+    if (!families.isEmpty())
+      return families;
+  }
+  const QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+  QStringList families = fixed.families();
+  if (families.isEmpty() && !fixed.family().isEmpty())
+    families << fixed.family();
+  return families;
+}
+
+QFont Editor::sourceStandardFont(double pointSize) const {
+  QFont font = mainDefaultFont(pointSize);
+  if (preferences().value(PreferenceKey::kSourceFontOverride, false).toBool()) {
+    QStringList families =
+        preferences().value(PreferenceKey::kSourceFontQueue).toStringList();
+    families.removeAll(QString());
+    if (!families.isEmpty()) {
+      font = QApplication::font();
+      font.setFamilies(families);
+      if (pointSize > 0)
+        font.setPointSizeF(pointSize);
+    }
+  }
+  return font;
+}
+
+QFont Editor::sourceCodeFont(double pointSize) const {
+  QFont font;
+  if (preferences()
+          .value(PreferenceKey::kSourceCodeFontOverride, false)
+          .toBool()) {
+    QStringList families =
+        preferences().value(PreferenceKey::kSourceCodeFontQueue).toStringList();
+    families.removeAll(QString());
+    if (!families.isEmpty()) {
+      font = QApplication::font();
+      font.setFamilies(families);
+    }
+  }
+  if (font.families().isEmpty())
+    font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+  font.setFixedPitch(true);
+  font.setStyleHint(QFont::Monospace);
+  if (pointSize > 0)
+    font.setPointSizeF(pointSize);
+  return font;
+}
+
+void Editor::sourceFontChanged() {
+  if (!source)
+    return;
+  const ViewAnchor anchor = captureViewAnchor(source);
+  const int vertical = source->verticalScrollBar()->value();
+  const int horizontal = source->horizontalScrollBar()->value();
+  refreshSourceHighlightFormats();
+  source->verticalScrollBar()->setValue(vertical);
+  source->horizontalScrollBar()->setValue(horizontal);
+  if (pages->currentWidget() == source) {
+    restoreViewAnchor(source, anchor);
+    source->viewport()->update();
+  }
+}
+
 QFont Editor::externalPreviewBaseFont(double logicalBase) {
   // Always start from the normal document font so removing the Markdown-only
   // override (or following the normal font) cannot retain a stale preview
@@ -798,6 +896,7 @@ void Editor::applyGlobal() {
       richReady = false;
       if (pages->currentWidget() == page)
         renderExternalPreview();
+      refreshSourceHighlightFormats();
       return;
     }
     // Put the live document back at logical sizes before replacing the
@@ -2688,6 +2787,9 @@ Editor::Editor() {
     };
     office->openPreviewFontOptions = [this] {
       formatting.previewFonts([this] { previewFontChanged(); });
+    };
+    office->openSourceFontOptions = [this] {
+      formatting.sourceFonts([this] { sourceFontChanged(); });
     };
     office->activeScriptFonts = [this] {
       return defaultScriptFonts(externalMode && !isSourceMode());

@@ -1793,6 +1793,10 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
       if (openPreviewFontOptions)
         openPreviewFontOptions();
     });
+    view->addAction(QStringLiteral("源码模式字体…"), this, [this] {
+      if (openSourceFontOptions)
+        openSourceFontOptions();
+    });
     if (systemStyleName().isEmpty())
       systemStyleName() = QApplication::style()->objectName();
     auto *styleMenu = view->addMenu("界面样式");

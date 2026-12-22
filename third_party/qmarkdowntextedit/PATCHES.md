@@ -36,14 +36,15 @@ additions on top of it.
    in source mode (covered by the mono tests in
    `tests/test_mono_undo.cpp`).
 
-4. Code-format font sizes (application-side, no vendored change):
-   Guidance source view uses the synced default size (including
-   fractional zoom sizes) + fixed pitch for the code formats
-   (`CodeBlock`, `InlineCodeBlock`, `Table`, `CodeKeyWord`,
-   `CodeString`, `CodeComment`, `CodeType`,
-   `CodeOther`, `CodeNumLiteral`, `CodeBuiltIn`) so it matches the
-   rich view at every zoom level. This used to be patched directly
-   into vendored `initTextFormats()` (9 sites); it now lives in
+4. Code-format font sizes and families (application-side, no vendored
+   change): Guidance source view uses the synced default size (including
+   fractional zoom sizes), fixed pitch and the configured monospace font
+   queue for the code formats (`CodeBlock`, `InlineCodeBlock`,
+   `CodeKeyWord`, `CodeString`, `CodeComment`, `CodeType`,
+   `CodeOther`, `CodeNumLiteral`, `CodeBuiltIn`), and explicitly clears
+   the vendored `Table` fixed font so table text inherits the standard
+   source font. This used to be patched directly into vendored
+   `initTextFormats()` (9 sites); it now lives in
    `GuidanceMarkdownHighlighter::applyGuidanceCodeFormats()` in
    `src/ui/guidance_highlighter.cpp`, applied from the subclass
    constructor (default size 12, mirroring the base constructor's
@@ -52,15 +53,22 @@ additions on top of it.
    which the editor calls instead of the base one. The vendored
    `initTextFormats()` is back to its upstream shape.
 
+5. Line-number gutter font (`qmarkdowntextedit.cpp`,
+   `updateLineNumberAreaWidth()`): the gutter is given the editor's current
+   font instead of only copying the integer point size. This keeps the
+   painted line numbers and `lineNumAreaWidth()` (which measures
+   `textEdit->fontMetrics()`) on the same family/metrics when the source
+   view uses a user-selected standard font.
+
 Everything else in this directory is unmodified upstream code.
 `grep -rn "Guidance" third_party/qmarkdowntextedit` finds every
-remaining touch point (the three hooks above).
+remaining touch point (the hooks above).
 
 ## Upgrading / replaying the patch
 
 1. Replace this directory with the new upstream snapshot (keep
    `LICENSE`).
-2. Re-apply the three hooks above — they are small and each is
+2. Re-apply the four vendored hooks above — they are small and each is
    marked with a `Guidance hook` comment, so
    `grep -rn "Guidance" third_party/qmarkdowntextedit` finds every
    touch point. Item 4 needs no vendored change; just keep calling

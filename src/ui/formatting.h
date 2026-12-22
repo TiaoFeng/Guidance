@@ -52,6 +52,10 @@ public:
   // preview. Does not require an editable page and never changes document
   // selection formatting; applyPreviewFont() is invoked after saving.
   void previewFonts(std::function<void()> applyPreviewFont);
+  // Configure the standard and monospace font queues used by the Markdown
+  // source editor. Does not require an editable page; applySourceFont() is
+  // invoked after saving.
+  void sourceFonts(std::function<void()> applySourceFont);
 
   void picture(QImage image = {}, QTextCursor target = {});
 
