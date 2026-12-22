@@ -2,6 +2,7 @@
 #include "formula_renderer.h"
 #include "image_utils.h"
 #include "markdown.h"
+#include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QHash>
 #include <QImage>
@@ -1174,6 +1175,85 @@ bool buildExternalMarkdownOutputDocument(
   Markdown::stripZoomState(doc);
   doc->setIndentWidth(Markdown::listIndentWidth(doc));
   return true;
+}
+
+void applyExternalPreviewCodeFont(QTextDocument *doc,
+                                  const QStringList &codeFamilies) {
+  if (!doc)
+    return;
+  QStringList families = codeFamilies;
+  families.removeAll(QString());
+  if (families.isEmpty()) {
+    const QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    families = fixed.families();
+    if (families.isEmpty() && !fixed.family().isEmpty())
+      families << fixed.family();
+  }
+  if (families.isEmpty())
+    return;
+
+  struct FragmentChange {
+    int from = 0;
+    int to = 0;
+    QTextCharFormat format;
+  };
+  struct BlockChange {
+    int position = 0;
+    QTextCharFormat format;
+  };
+  QList<FragmentChange> fragments;
+  QList<BlockChange> blocks;
+  auto codeFormat = [&](QTextCharFormat format) {
+    format.setFontFamilies(families);
+    format.setFontFixedPitch(true);
+    format.setFontStyleHint(QFont::Monospace);
+    format.clearProperty(QTextFormat::FontFamily);
+    return format;
+  };
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    if (Markdown::code(block)) {
+      const QTextCharFormat blockFormat = block.charFormat();
+      const QTextCharFormat wanted = codeFormat(blockFormat);
+      if (wanted != blockFormat)
+        blocks.append({block.position(), wanted});
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        const QTextCharFormat format = fragment.charFormat();
+        if (format.isImageFormat())
+          continue;
+        const QTextCharFormat updated = codeFormat(format);
+        if (updated != format)
+          fragments.append({fragment.position(),
+                            fragment.position() + fragment.length(), updated});
+      }
+      continue;
+    }
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      const QTextCharFormat format = fragment.charFormat();
+      if (format.isImageFormat() || !format.fontFixedPitch())
+        continue;
+      const QTextCharFormat updated = codeFormat(format);
+      if (updated != format)
+        fragments.append({fragment.position(),
+                          fragment.position() + fragment.length(), updated});
+    }
+  }
+  if (fragments.isEmpty() && blocks.isEmpty())
+    return;
+  LayoutSuspension layout(doc);
+  QTextCursor edit(doc);
+  edit.beginEditBlock();
+  for (const FragmentChange &change : fragments) {
+    edit.setPosition(change.from);
+    edit.setPosition(change.to, QTextCursor::KeepAnchor);
+    edit.setCharFormat(change.format);
+  }
+  for (const BlockChange &change : blocks) {
+    edit.setPosition(change.position);
+    edit.setBlockCharFormat(change.format);
+  }
+  edit.endEditBlock();
 }
 
 bool applyExternalPreviewFormulaResults(

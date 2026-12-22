@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileDialog>
+#include <QFontDatabase>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMenu>
@@ -999,6 +1000,129 @@ private slots:
     preferences().remove(PreferenceKey::kFontQueue);
     preferences().remove(PreferenceKey::kEnglishFontOverride);
     preferences().remove(PreferenceKey::kFontSize);
+  }
+
+  void externalPreviewCodeBlocksUseConfiguredMonospaceFont() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "# 标题\n\n"
+        "正文 `inline_code` 与 `inline 中` 结束\n\n"
+        "```cpp\n"
+        "int value = 1;\n"
+        "int 中 = 2;\n"
+        "```\n\n"
+        "| A | B |\n"
+        "|---|---|\n"
+        "| table | text |\n");
+    auto fixedFamilies = [] {
+      const QFont fixed =
+          QFontDatabase::systemFont(QFontDatabase::FixedFont);
+      QStringList families = fixed.families();
+      if (families.isEmpty() && !fixed.family().isEmpty())
+        families << fixed.family();
+      return families;
+    };
+    auto checkPreview = [&](const QStringList &expectedCodeFamilies) {
+      editor.setSourceMode(false);
+      QApplication::processEvents();
+      QTextDocument *doc = richDocumentOf(editor);
+      QVERIFY(doc);
+      int codeBlocks = 0, codeCjk = 0, inlineCode = 0, inlineCjk = 0;
+      bool tableChecked = false, normalChecked = false;
+      for (QTextBlock block = doc->begin(); block.isValid();
+           block = block.next()) {
+        if (Markdown::code(block)) {
+          ++codeBlocks;
+          for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (fragment.text().trimmed().isEmpty())
+              continue;
+            const QTextCharFormat cf = fragment.charFormat();
+            QVERIFY(cf.fontFixedPitch());
+            QCOMPARE(cf.fontFamilies().toStringList(), expectedCodeFamilies);
+            if (fragment.text().contains(QStringLiteral("中"))) {
+              ++codeCjk;
+              QVERIFY(cf.hasProperty(MonoMeta::CjkSpacing));
+            }
+          }
+          continue;
+        }
+        const QString text = block.text();
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextFragment fragment = it.fragment();
+          const QTextCharFormat cf = fragment.charFormat();
+          if (fragment.text().contains(QStringLiteral("inline_code"))) {
+            ++inlineCode;
+            QVERIFY(cf.fontFixedPitch());
+            QCOMPARE(cf.fontFamilies().toStringList(), expectedCodeFamilies);
+          }
+          if (text.contains(QStringLiteral("inline 中")) &&
+              fragment.text().contains(QStringLiteral("中"))) {
+            ++inlineCjk;
+            QVERIFY(cf.fontFixedPitch());
+            QCOMPARE(cf.fontFamilies().toStringList(), expectedCodeFamilies);
+            QVERIFY(cf.hasProperty(MonoMeta::CjkSpacing));
+          }
+          if (text.contains(QStringLiteral("table")) &&
+              fragment.text().contains(QStringLiteral("table"))) {
+            tableChecked = true;
+            QVERIFY(!cf.fontFixedPitch());
+            QVERIFY(cf.fontFamilies().toStringList() != expectedCodeFamilies);
+            QVERIFY(!cf.hasProperty(MonoMeta::CjkSpacing));
+          }
+          if (text.startsWith(QStringLiteral("正文")) &&
+              fragment.text().contains(QStringLiteral("正文"))) {
+            normalChecked = true;
+            QVERIFY(!cf.fontFixedPitch());
+            QVERIFY(cf.fontFamilies().toStringList() != expectedCodeFamilies);
+          }
+        }
+      }
+      QVERIFY(codeBlocks >= 1);
+      QVERIFY(codeCjk >= 1);
+      QCOMPARE(inlineCode, 1);
+      QCOMPARE(inlineCjk, 1);
+      QVERIFY(tableChecked);
+      QVERIFY(normalChecked);
+    };
+
+    // Default: preview code is still monospace via the system fixed font.
+    editor.loadExternal(markdown, QString());
+    checkPreview(fixedFamilies());
+
+    // A configured code queue is shared by source, preview and PDF export.
+    const QStringList codeQueue{
+        QStringLiteral("PreviewCodeTestFont"),
+        QStringLiteral("PreviewCodeFallbackFont")};
+    preferences().setValue(PreferenceKey::kSourceCodeFontOverride, true);
+    preferences().setValue(PreferenceKey::kSourceCodeFontQueue, codeQueue);
+    auto cleanup = qScopeGuard([] {
+      preferences().remove(PreferenceKey::kSourceCodeFontOverride);
+      preferences().remove(PreferenceKey::kSourceCodeFontQueue);
+    });
+    editor.loadExternal(markdown, QString());
+    checkPreview(codeQueue);
+
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+    int outputCodeFragments = 0;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      if (!Markdown::code(block))
+        continue;
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        if (fragment.text().trimmed().isEmpty())
+          continue;
+        ++outputCodeFragments;
+        QCOMPARE(fragment.charFormat().fontFamilies().toStringList(),
+                 codeQueue);
+        QVERIFY(fragment.charFormat().fontFixedPitch());
+      }
+    }
+    QVERIFY(outputCodeFragments >= 1);
   }
 
   void externalMarkdownOutputDocumentKeepsImagesFormulasAndPreviewFont() {

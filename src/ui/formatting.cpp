@@ -760,6 +760,10 @@ void Formatting::previewFonts(std::function<void()> applyPreviewFont) {
     auto *layout = new QVBoxLayout(&dialog);
     auto *form = new QFormLayout;
     layout->addLayout(form);
+    auto *codeHint = new QLabel(QStringLiteral(
+        "代码块和行内代码使用「源码模式字体…」中配置的代码/等宽字体。"));
+    codeHint->setWordWrap(true);
+    layout->addWidget(codeHint);
 
     auto *followMain = new QCheckBox(QStringLiteral("跟随正文默认字体"));
     followMain->setChecked(!hasOverride);
@@ -1072,7 +1076,7 @@ void Formatting::sourceFonts(std::function<void()> applySourceFont) {
     auto *layout = new QVBoxLayout(&dialog);
     auto *hint = new QLabel(QStringLiteral(
         "源码标准字体用于正文、标题、列表、引用、表格和 Markdown 语法；"
-        "只有围栏/缩进代码块和行内代码使用代码等宽字体。"));
+        "代码/等宽字体用于源码和 Markdown 预览中的围栏/缩进代码块及行内代码。"));
     hint->setWordWrap(true);
     layout->addWidget(hint);
     auto *form = new QFormLayout;
@@ -1094,7 +1098,7 @@ void Formatting::sourceFonts(std::function<void()> applySourceFont) {
     form->addRow(QString(), codeOverrideBox);
     auto *codeEditor = new FontQueueEditor(codeQueue, all, &dialog);
     codeEditor->setEnabled(codeOverride);
-    form->addRow(QStringLiteral("代码字体队列"), codeEditor);
+    form->addRow(QStringLiteral("代码字体队列（源码与预览）"), codeEditor);
     QObject::connect(codeOverrideBox, &QCheckBox::toggled, codeEditor,
                      &QWidget::setEnabled);
 

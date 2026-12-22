@@ -677,6 +677,17 @@ void Editor::sourceFontChanged() {
     restoreViewAnchor(source, anchor);
     source->viewport()->update();
   }
+  if (externalMode && pages->currentWidget() == page) {
+    // The configured code font is shared by the source editor and the
+    // read-only Markdown preview, so refresh the preview's code blocks too.
+    const int previewVertical = page->verticalScrollBar()->value();
+    const int previewHorizontal = page->horizontalScrollBar()->value();
+    applyExternalPreviewCodeFont(page->document(), sourceCodeFontFamilies());
+    layoutExternalPreview(baseSize > 0.1 ? baseSize : 11.0);
+    page->verticalScrollBar()->setValue(previewVertical);
+    page->horizontalScrollBar()->setValue(previewHorizontal);
+    page->viewport()->update();
+  }
 }
 
 QFont Editor::externalPreviewBaseFont(double logicalBase) {
@@ -1365,6 +1376,7 @@ void Editor::renderExternalPreview() {
     buildExternalMarkdownPreviewDeferred(
         doc, markdown, externalRootDir, baseFont, textColor,
         page->palette().mid(), &stats, &requests);
+    applyExternalPreviewCodeFont(doc, sourceCodeFontFamilies());
     externalPreviewStats = stats;
     externalFormulaState = ExternalPreviewFormulaState{};
     pendingFormulaRequests = requests;
@@ -2996,6 +3008,7 @@ bool Editor::prepareExternalOutputDocument(QTextDocument *out,
       page->palette().color(QPalette::Text), page->palette().mid(), &stats);
   if (!built)
     return false;
+  applyExternalPreviewCodeFont(out, sourceCodeFontFamilies());
   const auto [primary, english] = defaultScriptFonts(true);
   applyOutputScriptFonts(out, primary, english);
   out->setIndentWidth(Markdown::listIndentWidth(out));

@@ -71,6 +71,14 @@ bool buildExternalMarkdownOutputDocument(
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
     ExternalPreviewStats *stats = nullptr);
 
+// Apply the configured code/monospace font queue to every fenced/indented
+// code block and inline code span in a preview or export document. Code blocks
+// and inline code are identified by Markdown::code() and FontFixedPitch; all
+// other text keeps the preview's standard font. An empty queue falls back to
+// the system fixed font.
+void applyExternalPreviewCodeFont(QTextDocument *doc,
+                                  const QStringList &codeFamilies);
+
 // Replace the marked literal formula source runs of a deferred preview with
 // rendered images for the given request results. `requests` is the full unique
 // request list used to build the deferred preview; `renderedSvgs` maps request
