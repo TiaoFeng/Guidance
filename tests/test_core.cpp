@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "markdown_edit.h"
 #include <QtTest>
 
 class CoreTests : public QObject {
@@ -635,6 +636,67 @@ private slots:
     QFile after(outside);
     QVERIFY(after.open(QIODevice::ReadOnly));
     QCOMPARE(after.readAll(), QByteArrayLiteral("outside-bytes"));
+  }
+
+  void markdownSourceInlineAndLineEdits() {
+    using namespace MarkdownEdit;
+    auto wrapped = toggleInline(QStringLiteral("  hello "), 2, 7,
+                                QStringLiteral("**"), QStringLiteral("**"));
+    QCOMPARE(wrapped.text, QStringLiteral("  **hello** "));
+    QCOMPARE(wrapped.selectionStart, 4);
+    QCOMPARE(wrapped.selectionEnd, 9);
+    auto unwrapped = toggleInline(wrapped.text, wrapped.selectionStart,
+                                  wrapped.selectionEnd, QStringLiteral("**"),
+                                  QStringLiteral("**"));
+    QCOMPARE(unwrapped.text, QStringLiteral("  hello "));
+    QCOMPARE(unwrapped.selectionStart, 2);
+    QCOMPARE(unwrapped.selectionEnd, 7);
+
+    auto italicInBold = toggleInline(QStringLiteral("**abc**"), 2, 5,
+                                    QStringLiteral("*"), QStringLiteral("*"));
+    QCOMPARE(italicInBold.text, QStringLiteral("***abc***"));
+    auto boldInItalic = toggleInline(QStringLiteral("*abc*"), 1, 4,
+                                     QStringLiteral("**"),
+                                     QStringLiteral("**"));
+    QCOMPARE(boldInItalic.text, QStringLiteral("***abc***"));
+    auto removeItalic = toggleInline(italicInBold.text, 3, 6,
+                                     QStringLiteral("*"), QStringLiteral("*"));
+    QCOMPARE(removeItalic.text, QStringLiteral("**abc**"));
+    auto cursorPair = toggleInline(QStringLiteral("ab"), 1, 1,
+                                   QStringLiteral("`"), QStringLiteral("`"));
+    QCOMPARE(cursorPair.text, QStringLiteral("a``b"));
+    QCOMPARE(cursorPair.selectionStart, 2);
+
+    auto list = toggleLineStyle(QStringLiteral("one\ntwo\n\nfour"), 0, 10,
+                                LineStyle::UnorderedList);
+    QCOMPARE(list.text, QStringLiteral("- one\n- two\n\n- four"));
+    auto ordered = toggleLineStyle(QStringLiteral("one\ntwo"), 0, 7,
+                                   LineStyle::OrderedList);
+    QCOMPARE(ordered.text, QStringLiteral("1. one\n2. two"));
+    auto toggledOff = toggleLineStyle(ordered.text, 0, 11,
+                                      LineStyle::OrderedList);
+    QCOMPARE(toggledOff.text, QStringLiteral("one\ntwo"));
+    auto quote = toggleLineStyle(QStringLiteral("one\ntwo"), 0, 7,
+                                 LineStyle::Quote);
+    QCOMPARE(quote.text, QStringLiteral("> one\n> two"));
+    auto heading = toggleLineStyle(QStringLiteral("# one\ntwo"), 0, 9,
+                                   LineStyle::Heading2);
+    QCOMPARE(heading.text, QStringLiteral("## one\n## two"));
+    auto body = toggleLineStyle(heading.text, 0, 12, LineStyle::Body);
+    QCOMPARE(body.text, QStringLiteral("one\ntwo"));
+    auto cursorAfterPrefix = toggleLineStyle(QStringLiteral("abc"), 2, 2,
+                                             LineStyle::UnorderedList);
+    QCOMPARE(cursorAfterPrefix.text, QStringLiteral("- abc"));
+    QCOMPARE(cursorAfterPrefix.selectionStart, 4);
+
+    auto fenced = wrapCodeFence(QStringLiteral("before\n```\ncode\nafter"),
+                                7, 15, QStringLiteral("cpp"));
+    QCOMPARE(fenced.text,
+             QStringLiteral("before\n````cpp\n```\ncode\n````\nafter"));
+    QCOMPARE(fenced.selectionStart, 15);
+    QCOMPARE(fenced.selectionEnd, 23);
+    const QString table = markdownTable(3, 2);
+    QCOMPARE(table, QStringLiteral("|  |  |\n| --- | --- |\n|  |  |\n|  |  |"));
   }
 
   void storeImageAssetRejectsEncodedImageOverLimit() {

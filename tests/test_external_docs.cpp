@@ -3,6 +3,7 @@
 #include "external_preview.h"
 #include "formula_renderer.h"
 #include "linked_document.h"
+#include <QComboBox>
 #include <QDir>
 #include <QDialog>
 #include <QElapsedTimer>
@@ -12,6 +13,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMenu>
+#include <QPlainTextEdit>
 #include <QPrinter>
 #include <QScopeGuard>
 #include <QSet>
@@ -1201,6 +1203,60 @@ private slots:
       }
     }
     QCOMPARE(formulas, 1);
+  }
+
+  void sourceMarkdownToolbarEditsSourceAndHidesInPreview() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "# Title\n\nparagraph text\n\n```\ncode\n```\n");
+    editor.loadExternal(markdown, QString());
+    auto *bar = editor.findChild<QToolBar *>(
+        QStringLiteral("sourceMarkdownToolbar"));
+    QVERIFY(bar);
+    QVERIFY(!bar->isHidden());
+    QVERIFY(bar->isEnabled());
+    auto action = [bar](const QString &text) -> QAction * {
+      for (QAction *candidate : bar->actions())
+        if (candidate && candidate->text() == text)
+          return candidate;
+      return nullptr;
+    };
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(2);
+    cursor.setPosition(5, QTextCursor::KeepAnchor); // "Tit"
+    sourceEdit->setTextCursor(cursor);
+    QAction *bold = action(QStringLiteral("粗体"));
+    QVERIFY(bold);
+    bold->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().startsWith(
+        QStringLiteral("# **Tit**le")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    sourceEdit->setTextCursor(
+        QTextCursor(sourceDocumentOf(editor)->findBlockByNumber(2)));
+    action(QStringLiteral("代码围栏"))->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("```\nparagraph text\n```")));
+    sourceEdit->undo();
+
+    auto *heading = bar->findChild<QComboBox *>(
+        QStringLiteral("sourceHeadingCombo"));
+    QVERIFY(heading);
+    heading->setCurrentIndex(2);
+    QMetaObject::invokeMethod(heading, "activated", Q_ARG(int, 2));
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().startsWith(
+        QStringLiteral("## Title")));
+    sourceEdit->undo();
+
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QVERIFY(bar->isHidden());
+    QVERIFY(!bar->isEnabled());
+    bold->trigger();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
   }
 
   void externalMarkdownOutputAppliesExportStyleOverrides() {

@@ -28,6 +28,7 @@ class QTextDocument;
 class QAction;
 class Office;
 class QProgressDialog;
+class SourceMarkdownBar;
 
 class Editor : public QFrame {
   WritingPage *page = new WritingPage;
@@ -40,6 +41,7 @@ class Editor : public QFrame {
   QToolBar *codeTools = new QToolBar;
   QToolBar *inlineTools = new QToolBar;
   QToolBar *sourceExtraTools = nullptr;
+  SourceMarkdownBar *sourceBar = nullptr;
   QToolButton *modeButton = nullptr;
   QAction *language = nullptr;
   // Debounce intervals for the outline rebuild and for
@@ -190,6 +192,7 @@ private:
   QAction *toggle(const QString &name, QKeySequence key,
                   StyleChange change, StyleActive active);
   void insertLink();
+  QString sourceImageMarkdown();
   bool eventFilter(QObject *object, QEvent *event) override;
 
 public:

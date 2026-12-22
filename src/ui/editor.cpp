@@ -9,6 +9,7 @@
 #include "office.h"
 #include "path_utils.h"
 #include "preferences.h"
+#include "source_markdown_bar.h"
 #include "undohistory.h"
 #include "writing_page.h"
 #include <QSvgRenderer>
@@ -1299,6 +1300,8 @@ void Editor::syncModeAvailability(bool raw) {
     tools->setEnabled(richEditable);
     if (sourceExtraTools)
       sourceExtraTools->setDisabled(!richEditable);
+    if (sourceBar)
+      sourceBar->setActive(raw && !source->isReadOnly());
     if (!richEditable) {
       for (auto it = savedModeActionEnabled.constBegin();
            it != savedModeActionEnabled.constEnd(); ++it)
@@ -2232,6 +2235,54 @@ void Editor::applyCharStyle(StyleChange change, StyleActive active, bool on) {
     page->setFocus();
   }
 
+QString Editor::sourceImageMarkdown() {
+  if (!source || source->isReadOnly())
+    return {};
+  const QString startDir = externalMode ? externalRootDir : dataDirectory();
+  const QString file = QFileDialog::getOpenFileName(
+      this, QStringLiteral("插入图片"), startDir,
+      QStringLiteral("图片 (*.png *.jpg *.jpeg *.bmp *.gif *.webp)"));
+  if (file.isEmpty())
+    return {};
+  QString alt = QFileInfo(file).completeBaseName().trimmed();
+  alt.replace(QLatin1Char(']'), QStringLiteral("&#93;"));
+  alt.replace(QLatin1Char('\n'), QLatin1Char(' '));
+  if (!externalMode) {
+    QImage image;
+    if (!decodeBoundedImageFile(file, false, image) || image.isNull()) {
+      QMessageBox::warning(this, QStringLiteral("插入图片"),
+                           QStringLiteral("图片无法读取、尺寸超限或格式不受支持。"));
+      return {};
+    }
+    const QString stored = storeImageAsset(image);
+    if (stored.isEmpty()) {
+      QMessageBox::warning(this, QStringLiteral("插入图片"),
+                           QStringLiteral("无法保存图片到素材目录。"));
+      return {};
+    }
+    return QStringLiteral("![%1](%2)")
+        .arg(alt, Markdown::encodeMarkdownImageDestination(stored));
+  }
+  const QString root = QFileInfo(externalRootDir).canonicalFilePath();
+  const QString target = QFileInfo(file).canonicalFilePath();
+  const QString relative =
+      root.isEmpty() || target.isEmpty()
+          ? QString()
+          : QDir(root).relativeFilePath(target);
+  if (relative.isEmpty() || relative == QLatin1String(".") ||
+      relative == QLatin1String("..") ||
+      relative.startsWith(QStringLiteral("../")) ||
+      QDir::isAbsolutePath(relative)) {
+    QMessageBox::warning(
+        this, QStringLiteral("插入图片"),
+        QStringLiteral("外部 Markdown 只能引用该文档所在目录内的已有图片；"
+                       "不会复制或写入其他文件。"));
+    return {};
+  }
+  return QStringLiteral("![%1](%2)")
+      .arg(alt, Markdown::encodeMarkdownImageDestination(relative));
+}
+
 void Editor::insertLink() {
     if (page->isReadOnly())
       return;
@@ -2499,6 +2550,9 @@ Editor::Editor() {
     line->setFrameShape(QFrame::HLine);
     line->setFrameShadow(QFrame::Sunken);
     layout->addWidget(line);
+    sourceBar = new SourceMarkdownBar(source, this);
+    sourceBar->setImageInserter([this] { return sourceImageMarkdown(); });
+    layout->addWidget(sourceBar);
     auto *navLayout = new QVBoxLayout(navPane);
     navLayout->setContentsMargins(4, 4, 4, 4);
     auto *navTitle = new QLabel("导航");
