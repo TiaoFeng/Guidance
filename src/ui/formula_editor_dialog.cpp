@@ -1,6 +1,7 @@
 #include "formula_editor_dialog.h"
 #include "formula_renderer.h"
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QImage>
@@ -193,6 +194,7 @@ void FormulaEditorDialog::renderPreview() {
     batchId = 0;
   }
   if (source.trimmed().isEmpty()) {
+    renderedSvg.clear();
     preview->setPixmap(QPixmap());
     preview->setText(QStringLiteral("输入 TeX 公式后在此预览"));
     status->clear();
@@ -211,6 +213,7 @@ void FormulaEditorDialog::renderPreview() {
         if (!results.isEmpty() && !results.first().isEmpty()) {
           showSvg(results.first());
         } else {
+          renderedSvg.clear();
           preview->setPixmap(QPixmap());
           preview->setText(QStringLiteral("无法渲染，请检查 TeX 语法"));
           status->setText(
@@ -222,6 +225,7 @@ void FormulaEditorDialog::renderPreview() {
 void FormulaEditorDialog::showSvg(const QString &svg) {
   double viewW = 0.0, viewH = 0.0;
   if (!svgSize(svg, &viewW, &viewH)) {
+    renderedSvg.clear();
     preview->setPixmap(QPixmap());
     preview->setText(QStringLiteral("无法渲染，请检查 TeX 语法"));
     return;
@@ -237,13 +241,16 @@ void FormulaEditorDialog::showSvg(const QString &svg) {
     height = 300.0;
     width = height / ratio;
   }
-  const int pixelW = qMax(1, int(std::ceil(width * 2.0)));
-  const int pixelH = qMax(1, int(std::ceil(height * 2.0)));
+  const double pixelRatio =
+      preview->devicePixelRatioF() > 0.0 ? preview->devicePixelRatioF() : 1.0;
+  const int pixelW = qMax(1, int(std::lround(width * pixelRatio)));
+  const int pixelH = qMax(1, int(std::lround(height * pixelRatio)));
   QImage image(pixelW, pixelH, QImage::Format_ARGB32_Premultiplied);
   image.fill(Qt::transparent);
   QSvgRenderer renderer(
       replaceCurrentColor(svg, palette().color(QPalette::Text)).toUtf8());
   if (!renderer.isValid()) {
+    renderedSvg.clear();
     preview->setPixmap(QPixmap());
     preview->setText(QStringLiteral("无法渲染，请检查 TeX 语法"));
     return;
@@ -253,8 +260,19 @@ void FormulaEditorDialog::showSvg(const QString &svg) {
   renderer.render(&painter, QRectF(0, 0, pixelW, pixelH));
   painter.end();
   QPixmap pixmap = QPixmap::fromImage(image);
-  pixmap.setDevicePixelRatio(2.0);
+  pixmap.setDevicePixelRatio(pixelRatio);
+  renderedSvg = svg;
   preview->setText(QString());
   preview->setPixmap(pixmap);
   status->clear();
+}
+
+bool FormulaEditorDialog::event(QEvent *event) {
+  if (event->type() == QEvent::DevicePixelRatioChange && !renderedSvg.isEmpty()) {
+    QTimer::singleShot(0, this, [this] {
+      if (!renderedSvg.isEmpty())
+        showSvg(renderedSvg);
+    });
+  }
+  return QDialog::event(event);
 }

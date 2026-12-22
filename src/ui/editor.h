@@ -78,6 +78,7 @@ class Editor : public QFrame {
   quint64 formulaRenderGeneration = 0;
   quint64 formulaRenderBatchId = 0;
   bool formulaRenderPending = false;
+  bool formulaRasterRefreshPending = false;
   int formulaCompletedRequests = 0;
   QList<QPair<QString, bool>> pendingFormulaRequests;
   ExternalPreviewStats externalPreviewStats;
@@ -165,6 +166,7 @@ private:
   void render();
   void renderExternalPreview();
   void layoutExternalPreview(double logicalBase);
+  void refreshPreviewFormulaRasters();
   void rebuildExternalSourceMap();
   int previewFormulaPosition(int sourceStart, int sourceEnd) const;
   bool previewFormulaRangeAt(int position, int *sourceStart,

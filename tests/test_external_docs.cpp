@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include "diary_window.h"
 #include "external_preview.h"
+#include "formula_editor_dialog.h"
 #include "formula_renderer.h"
 #include "linked_document.h"
 #include "table_editor_dialog.h"
@@ -28,6 +29,7 @@
 #include <QScopeGuard>
 #include <QSet>
 #include <QtTest>
+#include <cmath>
 #include <functional>
 
 namespace {
@@ -276,6 +278,49 @@ int countFormulaImages(QTextDocument *doc) {
     }
   }
   return count;
+}
+
+struct FormulaImageSnapshot {
+  QString name;
+  QImage image;
+  double width = 0;
+  double height = 0;
+  double baseWidth = 0;
+  double baseHeight = 0;
+  QString source;
+  bool display = false;
+};
+
+QList<FormulaImageSnapshot> formulaImageSnapshots(QTextDocument *doc) {
+  QList<FormulaImageSnapshot> result;
+  if (!doc)
+    return result;
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextCharFormat cf = it.fragment().charFormat();
+      if (!cf.isImageFormat() ||
+          !PreviewMeta::hasFormulaBase(cf))
+        continue;
+      const QTextImageFormat img = cf.toImageFormat();
+      FormulaImageSnapshot snapshot;
+      snapshot.name = img.name();
+      snapshot.image = doc->resource(QTextDocument::ImageResource,
+                                     QUrl(img.name()))
+                           .value<QImage>();
+      snapshot.width = img.width();
+      snapshot.height = img.height();
+      snapshot.baseWidth =
+          cf.property(PreviewMeta::FormulaBaseWidth).toDouble();
+      snapshot.baseHeight =
+          cf.property(PreviewMeta::FormulaBaseHeight).toDouble();
+      snapshot.source =
+          cf.property(PreviewMeta::FormulaSource).toString();
+      snapshot.display =
+          cf.property(PreviewMeta::FormulaDisplay).toBool();
+      result.append(snapshot);
+    }
+  }
+  return result;
 }
 
 struct FormulaTimeLimitScope {
@@ -1404,6 +1449,180 @@ private slots:
              QStringLiteral("before $y^2$ after\n\n$$\na+b\n$$\n"));
     sourceEdit->undo();
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void formulaPreviewRasterUsesTargetPixelRatio() {
+    const QString markdown = QStringLiteral(
+        "正文 $x^2 + y^2$\n\n$$\n\\frac{a}{b}\n$$\n");
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    const QList<double> ratios = {1.0, 1.25, 1.5, 2.0};
+    QList<int> inlineWidths;
+    QList<int> displayWidths;
+    for (double ratio : ratios) {
+      QTextDocument doc;
+      ExternalPreviewStats stats;
+      buildExternalMarkdownPreview(&doc, markdown, QString(), font,
+                                   QColor(Qt::black), QBrush(Qt::gray), &stats,
+                                   ratio);
+      QCOMPARE(stats.formulaCount, 2);
+      QCOMPARE(stats.renderedFormulaCount, 2);
+      const QList<FormulaImageSnapshot> images = formulaImageSnapshots(&doc);
+      QCOMPARE(images.size(), 2);
+      const FormulaImageSnapshot *inlineImage = nullptr;
+      const FormulaImageSnapshot *displayImage = nullptr;
+      for (const FormulaImageSnapshot &image : images) {
+        QVERIFY(!image.image.isNull());
+        QVERIFY(!image.source.isEmpty());
+        const int logicalWidth = qMax(1, qRound(image.baseWidth));
+        const int logicalHeight = qMax(1, qRound(image.baseHeight));
+        QCOMPARE(image.image.width(),
+                 int(std::lround(logicalWidth * ratio)));
+        QCOMPARE(image.image.height(),
+                 int(std::lround(logicalHeight * ratio)));
+        if (image.display)
+          displayImage = &image;
+        else
+          inlineImage = &image;
+      }
+      QVERIFY(inlineImage && displayImage);
+      QCOMPARE(inlineImage->source, QStringLiteral("x^2 + y^2"));
+      QCOMPARE(displayImage->source, QStringLiteral("\\frac{a}{b}"));
+      inlineWidths << inlineImage->image.width();
+      displayWidths << displayImage->image.width();
+    }
+    for (int i = 1; i < ratios.size(); ++i) {
+      QVERIFY(inlineWidths.at(i) > inlineWidths.at(i - 1));
+      QVERIFY(displayWidths.at(i) > displayWidths.at(i - 1));
+    }
+
+    // The refresh path re-rasterizes existing images from the cached SVG at
+    // the new pixel ratio without rebuilding the document.
+    QTextDocument refreshedDoc;
+    ExternalPreviewStats refreshedStats;
+    buildExternalMarkdownPreview(&refreshedDoc, markdown, QString(), font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &refreshedStats, 1.0);
+    const QList<FormulaImageSnapshot> beforeRefresh =
+        formulaImageSnapshots(&refreshedDoc);
+    QCOMPARE(beforeRefresh.size(), 2);
+    const FormulaImageSnapshot beforeInline =
+        beforeRefresh.first().display ? beforeRefresh.at(1)
+                                      : beforeRefresh.first();
+    QVERIFY(refreshExternalPreviewFormulaImages(
+        &refreshedDoc, QColor(Qt::black), 2.0));
+    const QList<FormulaImageSnapshot> afterRefresh =
+        formulaImageSnapshots(&refreshedDoc);
+    QCOMPARE(afterRefresh.size(), 2);
+    const FormulaImageSnapshot afterInline =
+        afterRefresh.first().display ? afterRefresh.at(1)
+                                     : afterRefresh.first();
+    QCOMPARE(afterInline.image.width(),
+             int(std::lround(qRound(beforeInline.baseWidth) * 2.0)));
+    QCOMPARE(afterInline.image.height(),
+             int(std::lround(qRound(beforeInline.baseHeight) * 2.0)));
+    QVERIFY(afterInline.image.width() > beforeInline.image.width());
+  }
+
+  void externalPreviewFormulaRasterRefreshesOnZoom() {
+    const QVariant oldZoom = preferences().value(PreferenceKey::kZoom);
+    QScopeGuard restoreZoom([&] {
+      if (oldZoom.isValid())
+        preferences().setValue(PreferenceKey::kZoom, oldZoom);
+      else
+        preferences().remove(PreferenceKey::kZoom);
+    });
+    preferences().setValue(PreferenceKey::kZoom, 0);
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+    const QString markdown = QStringLiteral("正文 $\\frac{a+b}{c}$\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 1, 5000);
+
+    auto dpr = [&editor] {
+      const double value = writingPageOf(editor)->devicePixelRatioF();
+      return value > 0.0 ? value : 1.0;
+    };
+    auto expectedWidth = [&](const FormulaImageSnapshot &snap) {
+      return int(std::lround(qRound(snap.width) * dpr()));
+    };
+    auto expectedHeight = [&](const FormulaImageSnapshot &snap) {
+      return int(std::lround(qRound(snap.height) * dpr()));
+    };
+    const QList<FormulaImageSnapshot> initialImages =
+        formulaImageSnapshots(doc);
+    QCOMPARE(initialImages.size(), 1);
+    const FormulaImageSnapshot initial = initialImages.first();
+    QVERIFY(!initial.image.isNull());
+    QCOMPARE(initial.image.width(), expectedWidth(initial));
+    QCOMPARE(initial.image.height(), expectedHeight(initial));
+
+    QAction *grow = nullptr;
+    QAction *resetZoom = nullptr;
+    for (QAction *action : editor.findChildren<QAction *>()) {
+      if (action->text() == QStringLiteral("放大"))
+        grow = action;
+      else if (action->text() == QStringLiteral("恢复默认大小"))
+        resetZoom = action;
+    }
+    QVERIFY(grow && resetZoom);
+
+    grow->trigger();
+    QApplication::processEvents();
+    const FormulaImageSnapshot zoomed =
+        formulaImageSnapshots(doc).first();
+    QVERIFY(zoomed.width > initial.width);
+    QVERIFY(zoomed.image.width() > initial.image.width());
+    QCOMPARE(zoomed.image.width(), expectedWidth(zoomed));
+    QCOMPARE(zoomed.image.height(), expectedHeight(zoomed));
+    QCOMPARE(zoomed.baseWidth, initial.baseWidth);
+    QCOMPARE(zoomed.baseHeight, initial.baseHeight);
+
+    // Zooming while the source editor is visible must refresh the hidden
+    // preview document too, so returning to preview stays sharp.
+    resetZoom->trigger();
+    QApplication::processEvents();
+    const FormulaImageSnapshot restored =
+        formulaImageSnapshots(doc).first();
+    QCOMPARE(restored.image.width(), initial.image.width());
+    QCOMPARE(restored.image.height(), initial.image.height());
+    editor.setSourceMode(true);
+    grow->trigger();
+    QApplication::processEvents();
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    const FormulaImageSnapshot sourceZoomed =
+        formulaImageSnapshots(doc).first();
+    QVERIFY(sourceZoomed.width > initial.width);
+    QCOMPARE(sourceZoomed.image.width(), expectedWidth(sourceZoomed));
+    QCOMPARE(sourceZoomed.image.height(), expectedHeight(sourceZoomed));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void formulaEditorPreviewUsesWidgetPixelRatio() {
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    FormulaEditorDialog dialog(nullptr, QStringLiteral("x^2 + 1"), false,
+                               font);
+    dialog.show();
+    QApplication::processEvents();
+    auto *preview =
+        dialog.findChild<QLabel *>(QStringLiteral("formulaPreview"));
+    QVERIFY(preview);
+    QTRY_VERIFY_WITH_TIMEOUT(!preview->pixmap().isNull(), 5000);
+    const double expectedRatio = preview->devicePixelRatioF() > 0.0
+                                     ? preview->devicePixelRatioF()
+                                     : 1.0;
+    QVERIFY(qAbs(preview->pixmap().devicePixelRatio() - expectedRatio) <
+            0.01);
+    QVERIFY(preview->pixmap().width() > 0);
+    QVERIFY(preview->pixmap().height() > 0);
   }
 
   void sourceTableEditorEditsCellsColumnsAndMetadata() {

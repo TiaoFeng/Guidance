@@ -52,7 +52,8 @@ void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
                                   const QString &imageRoot,
                                   const QFont &baseFont, const QColor &textColor,
                                   const QBrush &borderBrush = QBrush(Qt::gray),
-                                  ExternalPreviewStats *stats = nullptr);
+                                  ExternalPreviewStats *stats = nullptr,
+                                  double pixelRatio = 1.0);
 
 // Same preview without waiting for formula rendering: every formula is shown
 // as its literal $...$ / $$...$$ source and the unique (TeX, display) requests
@@ -75,7 +76,8 @@ bool buildExternalMarkdownOutputDocument(
     QTextDocument *doc, const QString &markdown, const QString &imageRoot,
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
     ExternalPreviewStats *stats = nullptr,
-    int bodyLineHeightPercent = Markdown::kBodyLineHeightPercent);
+    int bodyLineHeightPercent = Markdown::kBodyLineHeightPercent,
+    double pixelRatio = 2.0);
 
 // Apply the configured code/monospace font queue to every fenced/indented
 // code block and inline code span in a preview or export document. Code blocks
@@ -93,8 +95,19 @@ void applyExternalPreviewCodeFont(QTextDocument *doc,
 // one formula image was inserted and a table was touched.
 bool applyExternalPreviewFormulaResults(
     QTextDocument *doc, const QFont &baseFont, const QColor &textColor,
-    double zoomFactor,
+    double zoomFactor, double pixelRatio,
     const QList<QPair<QString, bool>> &requests,
     const QHash<int, QString> &renderedSvgs,
     ExternalPreviewFormulaState *state, ExternalPreviewStats *stats = nullptr,
     bool *touchedTable = nullptr);
+
+// Re-rasterize the formula images already present in a preview document for
+// the current physical pixel ratio and the logical sizes recorded on their
+// formats (which include preview zoom and any table fitting). Vector SVGs are
+// re-fetched from the formula renderer cache; callers normally invoke this
+// after zoom or devicePixelRatio changes. Returns true when an image resource
+// was updated. Runtime-only; does not change Markdown/source content.
+bool refreshExternalPreviewFormulaImages(
+    QTextDocument *doc, const QColor &textColor, double pixelRatio,
+    ExternalPreviewFormulaState *state = nullptr,
+    ExternalPreviewStats *stats = nullptr, bool *touchedTable = nullptr);

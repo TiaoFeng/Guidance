@@ -90,6 +90,11 @@ constexpr int FormulaStandalone = QTextFormat::UserProperty + 111;
 // for source/preview navigation. Never serialized.
 constexpr int SourceStart = QTextFormat::UserProperty + 112;
 constexpr int SourceEnd = QTextFormat::UserProperty + 113;
+// Runtime-only TeX source and display flag kept on rendered formula images so
+// zoom or screen-DPR changes can re-rasterize the cached vector result at the
+// new physical resolution without reparsing the Markdown. Never serialized.
+constexpr int FormulaSource = QTextFormat::UserProperty + 114;
+constexpr int FormulaDisplay = QTextFormat::UserProperty + 115;
 // True for a valid table-formula image format whose recorded base dimensions
 // satisfy the same stored-image bounds as every other image path.
 bool hasFormulaBase(const QTextCharFormat &format);

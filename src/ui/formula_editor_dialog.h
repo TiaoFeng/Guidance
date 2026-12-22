@@ -16,6 +16,7 @@ public:
                       const QFont &previewFont);
   ~FormulaEditorDialog() override;
   QString formulaSource() const;
+  bool event(QEvent *event) override;
 
 private:
   bool display = false;
@@ -26,6 +27,7 @@ private:
   QTimer *debounce = nullptr;
   quint64 generation = 0;
   quint64 batchId = 0;
+  QString renderedSvg;
   void schedulePreview();
   void renderPreview();
   void showSvg(const QString &svg);

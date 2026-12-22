@@ -120,10 +120,8 @@ double formulaBasePx(const QFont &font) {
              : qMax(10.0, QFontMetricsF(font).height());
 }
 
-bool rasterizeFormulaImage(const MathSpan &span, double basePx,
-                           const QColor &textColor, const QString &svg,
-                           bool standalone, QImage *image, double *width,
-                           double *height) {
+bool formulaBaseSize(const MathSpan &span, double basePx, const QString &svg,
+                     bool standalone, double *width, double *height) {
   if (svg.isEmpty())
     return false;
   double viewW = 0, viewH = 0;
@@ -141,18 +139,53 @@ bool rasterizeFormulaImage(const MathSpan &span, double basePx,
   }
   if (!(std::isfinite(w) && std::isfinite(h) && w >= 1 && h >= 1))
     return false;
-  QString colored = svg;
-  colored.replace(QLatin1String("currentColor"), textColor.name());
-  QSvgRenderer renderer(colored.toUtf8());
-  if (!renderer.isValid())
+  *width = w;
+  *height = h;
+  return true;
+}
+
+// Rasterize directly at the physical pixel size the widget will paint the
+// formula image at (logical display size times devicePixelRatio). Qt paints
+// document images without SmoothPixmapTransform, so matching the target pixel
+// grid is what keeps glyph edges sharp at 1x, fractional and HiDPI scales.
+bool rasterizeFormulaImage(const QString &svg, double logicalWidth,
+                           double logicalHeight, double pixelRatio,
+                           const QColor &textColor, QImage *image) {
+  if (svg.isEmpty() || !image || !std::isfinite(logicalWidth) ||
+      !std::isfinite(logicalHeight) || logicalWidth <= 0 ||
+      logicalHeight <= 0)
     return false;
-  const double rawPixelW = std::ceil(w * 2.0);
-  const double rawPixelH = std::ceil(h * 2.0);
+  if (!std::isfinite(pixelRatio) || pixelRatio <= 0)
+    pixelRatio = 1.0;
+  const double maxByDimension =
+      qMin((kMaxFormulaRasterDimension - 1.0) / logicalWidth,
+           (kMaxFormulaRasterDimension - 1.0) / logicalHeight);
+  const double maxByPixels =
+      std::sqrt(double(kMaxFormulaRasterPixels) /
+                (logicalWidth * logicalHeight));
+  const double maxRatio = qMin(maxByDimension, maxByPixels);
+  double ratio = pixelRatio;
+  if (ratio > maxRatio) {
+    // Never drop the formula just because a high-DPI target exceeds the
+    // raster budget: cap the scale to what the existing budgets allow.
+    // Extremely large formulas that cannot even fit at 1x keep their old
+    // graceful literal-source fallback.
+    if (maxRatio < qMin(1.0, pixelRatio))
+      return false;
+    ratio = maxRatio;
+  }
+  const double rawPixelW = std::round(logicalWidth * ratio);
+  const double rawPixelH = std::round(logicalHeight * ratio);
   if (!(std::isfinite(rawPixelW) && std::isfinite(rawPixelH) &&
         rawPixelW >= 1.0 && rawPixelH >= 1.0 &&
         rawPixelW <= kMaxFormulaRasterDimension &&
         rawPixelH <= kMaxFormulaRasterDimension &&
         rawPixelW * rawPixelH <= double(kMaxFormulaRasterPixels)))
+    return false;
+  QString colored = svg;
+  colored.replace(QLatin1String("currentColor"), textColor.name());
+  QSvgRenderer renderer(colored.toUtf8());
+  if (!renderer.isValid())
     return false;
   const int pixelW = int(rawPixelW);
   const int pixelH = int(rawPixelH);
@@ -166,17 +199,33 @@ bool rasterizeFormulaImage(const MathSpan &span, double basePx,
   if (rendered.isNull())
     return false;
   *image = rendered;
-  *width = w;
-  *height = h;
   return true;
+}
+
+QString formulaImageCacheKey(const QString &source, bool display,
+                             double baseWidth, double baseHeight,
+                             double logicalWidth, double logicalHeight,
+                             double pixelRatio, const QColor &textColor) {
+  return QStringLiteral("%1|%2|%3|%4|%5|%6|%7|%8")
+      .arg(display ? 1 : 0)
+      .arg(source)
+      .arg(baseWidth, 0, 'g', 17)
+      .arg(baseHeight, 0, 'g', 17)
+      .arg(logicalWidth, 0, 'g', 17)
+      .arg(logicalHeight, 0, 'g', 17)
+      .arg(pixelRatio, 0, 'g', 17)
+      .arg(static_cast<qulonglong>(textColor.rgba()));
 }
 
 void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
                           const QFont &baseFont, const QColor &textColor,
                           ExternalPreviewStats *stats, FormulaMode mode,
+                          double pixelRatio,
                           QList<QPair<QString, bool>> *pendingRequests) {
   if (spans.isEmpty())
     return;
+  if (!std::isfinite(pixelRatio) || pixelRatio <= 0.01)
+    pixelRatio = 1.0;
   // Render all unique formulas once; repeated formulas reuse the cached SVG
   // and rasterized image.
   QList<QPair<QString, bool>> requests;
@@ -270,33 +319,40 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     QString cacheKey;
     if (!svg.isEmpty()) {
       const double basePx = formulaBasePx(formulaFont);
-      cacheKey = QStringLiteral("%1|%2|%3|%4|%5")
-                     .arg(span.display ? 1 : 0)
-                     .arg(span.source)
-                     .arg(basePx, 0, 'g', 17)
-                     .arg(occurrence.standalone ? 1 : 0)
-                     .arg(static_cast<qulonglong>(textColor.rgba()));
-      const auto cached = imageCache.entries.constFind(cacheKey);
-      if (cached != imageCache.entries.constEnd()) {
-        image = cached.value().image;
-        width = cached.value().width;
-        height = cached.value().height;
-      } else {
-        CachedFormulaImage computed;
-        if (rasterizeFormulaImage(span, basePx, textColor, svg,
-                                  occurrence.standalone, &computed.image,
-                                  &computed.width, &computed.height)) {
-          const qsizetype bytes = computed.image.sizeInBytes();
-          if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
-              imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
-            imageCache.entries.clear();
-            imageCache.bytes = 0;
+      double baseWidth = 0, baseHeight = 0;
+      if (formulaBaseSize(span, basePx, svg, occurrence.standalone,
+                          &baseWidth, &baseHeight)) {
+        const double logicalWidth =
+            qMax(1.0, double(qRound(baseWidth)));
+        const double logicalHeight =
+            qMax(1.0, double(qRound(baseHeight)));
+        cacheKey = formulaImageCacheKey(
+            span.source, span.display, baseWidth, baseHeight, logicalWidth,
+            logicalHeight, pixelRatio, textColor);
+        const auto cached = imageCache.entries.constFind(cacheKey);
+        if (cached != imageCache.entries.constEnd()) {
+          image = cached.value().image;
+          width = baseWidth;
+          height = baseHeight;
+        } else {
+          CachedFormulaImage computed;
+          computed.width = baseWidth;
+          computed.height = baseHeight;
+          if (rasterizeFormulaImage(svg, logicalWidth, logicalHeight,
+                                    pixelRatio, textColor,
+                                    &computed.image)) {
+            const qsizetype bytes = computed.image.sizeInBytes();
+            if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
+                imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
+              imageCache.entries.clear();
+              imageCache.bytes = 0;
+            }
+            imageCache.entries.insert(cacheKey, computed);
+            imageCache.bytes += bytes;
+            image = computed.image;
+            width = baseWidth;
+            height = baseHeight;
           }
-          imageCache.entries.insert(cacheKey, computed);
-          imageCache.bytes += bytes;
-          image = computed.image;
-          width = computed.width;
-          height = computed.height;
         }
       }
       if (!image.isNull() && !billedFormulaImages.contains(cacheKey)) {
@@ -347,6 +403,8 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     // document zoom scales body formulas as well as table formulas.
     format.setProperty(PreviewMeta::FormulaBaseWidth, width);
     format.setProperty(PreviewMeta::FormulaBaseHeight, height);
+    format.setProperty(PreviewMeta::FormulaSource, span.source);
+    format.setProperty(PreviewMeta::FormulaDisplay, span.display);
     if (!occurrence.standalone) {
       format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
       format.setProperty(PreviewMeta::FormulaImage, true);
@@ -531,7 +589,7 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot,
 void renderPreviewImpl(
     QTextDocument *doc, const QString &markdown, const QString &imageRoot,
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
-    ExternalPreviewStats *stats, FormulaMode mode,
+    ExternalPreviewStats *stats, FormulaMode mode, double pixelRatio,
     QList<QPair<QString, bool>> *pendingRequests) {
   if (stats)
     *stats = ExternalPreviewStats{};
@@ -551,7 +609,7 @@ void renderPreviewImpl(
   Markdown::readPreview(doc, placeholderText, imageRoot, borderBrush,
                         stats ? &stats->removedImageCount : nullptr);
   replaceFormulaTokens(doc, spans, baseFont, textColor, stats, mode,
-                       pendingRequests);
+                       pixelRatio, pendingRequests);
   markFormulaTables(doc);
   resolvePreviewImages(doc, imageRoot, stats);
 }
@@ -563,9 +621,10 @@ void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
                                   const QFont &baseFont,
                                   const QColor &textColor,
                                   const QBrush &borderBrush,
-                                  ExternalPreviewStats *stats) {
+                                  ExternalPreviewStats *stats,
+                                  double pixelRatio) {
   renderPreviewImpl(doc, markdown, imageRoot, baseFont, textColor, borderBrush,
-                    stats, FormulaMode::Sync, nullptr);
+                    stats, FormulaMode::Sync, pixelRatio, nullptr);
 }
 
 void buildExternalMarkdownPreviewDeferred(
@@ -574,18 +633,19 @@ void buildExternalMarkdownPreviewDeferred(
     ExternalPreviewStats *stats,
     QList<QPair<QString, bool>> *pendingRequests) {
   renderPreviewImpl(doc, markdown, imageRoot, baseFont, textColor, borderBrush,
-                    stats, FormulaMode::Deferred, pendingRequests);
+                    stats, FormulaMode::Deferred, 1.0, pendingRequests);
 }
 
 bool buildExternalMarkdownOutputDocument(
     QTextDocument *doc, const QString &markdown, const QString &imageRoot,
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
-    ExternalPreviewStats *stats, int bodyLineHeightPercent) {
+    ExternalPreviewStats *stats, int bodyLineHeightPercent,
+    double pixelRatio) {
   if (!doc)
     return false;
   doc->setDefaultFont(baseFont);
   buildExternalMarkdownPreview(doc, markdown, imageRoot, baseFont, textColor,
-                               borderBrush, stats);
+                               borderBrush, stats, pixelRatio);
   {
     LayoutSuspension layout(doc);
     // Match the live preview's derived layout (print/export always uses a
@@ -691,7 +751,8 @@ void applyExternalPreviewCodeFont(QTextDocument *doc,
 
 bool applyExternalPreviewFormulaResults(
     QTextDocument *doc, const QFont &baseFont, const QColor &textColor,
-    double zoomFactor, const QList<QPair<QString, bool>> &requests,
+    double zoomFactor, double pixelRatio,
+    const QList<QPair<QString, bool>> &requests,
     const QHash<int, QString> &renderedSvgs,
     ExternalPreviewFormulaState *state, ExternalPreviewStats *stats,
     bool *touchedTable) {
@@ -699,6 +760,8 @@ bool applyExternalPreviewFormulaResults(
     return false;
   if (!std::isfinite(zoomFactor) || zoomFactor <= 0.01)
     zoomFactor = 1.0;
+  if (!std::isfinite(pixelRatio) || pixelRatio <= 0.01)
+    pixelRatio = 1.0;
   if (state->namePrefix.isEmpty()) {
     state->namePrefix = QStringLiteral("guidance-formula-") +
                         QUuid::createUuid().toString(QUuid::WithoutBraces) +
@@ -781,39 +844,45 @@ bool applyExternalPreviewFormulaResults(
         formulaFont.setPointSizeF(logicalSize);
     }
     const double basePx = formulaBasePx(formulaFont);
-    const QString cacheKey =
-        QStringLiteral("%1|%2|%3|%4|%5")
-            .arg(display ? 1 : 0)
-            .arg(source)
-            .arg(basePx, 0, 'g', 17)
-            .arg(occurrence.standalone ? 1 : 0)
-            .arg(static_cast<qulonglong>(textColor.rgba()));
     QImage image;
     double width = 0, height = 0;
-    const auto cached = imageCache.entries.constFind(cacheKey);
-    if (cached != imageCache.entries.constEnd()) {
-      image = cached.value().image;
-      width = cached.value().width;
-      height = cached.value().height;
-    } else {
-      CachedFormulaImage computed;
-      MathSpan rasterSpan;
-      rasterSpan.source = source;
-      rasterSpan.display = display;
-      if (rasterizeFormulaImage(rasterSpan, basePx, textColor, svg,
-                                occurrence.standalone, &computed.image,
-                                &computed.width, &computed.height)) {
-        const qsizetype bytes = computed.image.sizeInBytes();
-        if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
-            imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
-          imageCache.entries.clear();
-          imageCache.bytes = 0;
+    QString cacheKey;
+    MathSpan rasterSpan;
+    rasterSpan.source = source;
+    rasterSpan.display = display;
+    double baseWidth = 0, baseHeight = 0;
+    if (formulaBaseSize(rasterSpan, basePx, svg, occurrence.standalone,
+                        &baseWidth, &baseHeight)) {
+      const double logicalWidth =
+          qMax(1.0, double(qRound(baseWidth * zoomFactor)));
+      const double logicalHeight =
+          qMax(1.0, double(qRound(baseHeight * zoomFactor)));
+      cacheKey = formulaImageCacheKey(
+          source, display, baseWidth, baseHeight, logicalWidth, logicalHeight,
+          pixelRatio, textColor);
+      const auto cached = imageCache.entries.constFind(cacheKey);
+      if (cached != imageCache.entries.constEnd()) {
+        image = cached.value().image;
+        width = baseWidth;
+        height = baseHeight;
+      } else {
+        CachedFormulaImage computed;
+        computed.width = baseWidth;
+        computed.height = baseHeight;
+        if (rasterizeFormulaImage(svg, logicalWidth, logicalHeight,
+                                  pixelRatio, textColor, &computed.image)) {
+          const qsizetype bytes = computed.image.sizeInBytes();
+          if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
+              imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
+            imageCache.entries.clear();
+            imageCache.bytes = 0;
+          }
+          imageCache.entries.insert(cacheKey, computed);
+          imageCache.bytes += bytes;
+          image = computed.image;
+          width = baseWidth;
+          height = baseHeight;
         }
-        imageCache.entries.insert(cacheKey, computed);
-        imageCache.bytes += bytes;
-        image = computed.image;
-        width = computed.width;
-        height = computed.height;
       }
     }
     if (!image.isNull() && !state->billedImages.contains(cacheKey)) {
@@ -846,6 +915,8 @@ bool applyExternalPreviewFormulaResults(
     format.setHeight(height * zoomFactor);
     format.setProperty(PreviewMeta::FormulaBaseWidth, width);
     format.setProperty(PreviewMeta::FormulaBaseHeight, height);
+    format.setProperty(PreviewMeta::FormulaSource, source);
+    format.setProperty(PreviewMeta::FormulaDisplay, display);
     if (!occurrence.standalone) {
       format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
       format.setProperty(PreviewMeta::FormulaImage, true);
@@ -876,4 +947,139 @@ bool applyExternalPreviewFormulaResults(
   if (touchedTable)
     *touchedTable = tableTouched;
   return insertedAny;
+}
+
+bool refreshExternalPreviewFormulaImages(
+    QTextDocument *doc, const QColor &textColor, double pixelRatio,
+    ExternalPreviewFormulaState *state, ExternalPreviewStats *stats,
+    bool *touchedTable) {
+  if (touchedTable)
+    *touchedTable = false;
+  Q_UNUSED(stats);
+  if (!doc)
+    return false;
+  if (!std::isfinite(pixelRatio) || pixelRatio <= 0.01)
+    pixelRatio = 1.0;
+
+  struct FormulaImageRef {
+    QString name;
+    QString source;
+    bool display = false;
+    double baseWidth = 0;
+    double baseHeight = 0;
+    double logicalWidth = 0;
+    double logicalHeight = 0;
+    int request = -1;
+  };
+  QList<FormulaImageRef> refs;
+  QList<QPair<QString, bool>> requests;
+  QHash<QString, int> requestIndex;
+  auto requestFor = [&](const QString &source, bool display) {
+    const QString key = formulaKey(source, display);
+    const auto existing = requestIndex.constFind(key);
+    if (existing != requestIndex.constEnd())
+      return existing.value();
+    const int index = requests.size();
+    requestIndex.insert(key, index);
+    requests.append(qMakePair(source, display));
+    return index;
+  };
+  QSet<QString> seenNames;
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextCharFormat format = it.fragment().charFormat();
+      if (!format.isImageFormat() || !PreviewMeta::hasFormulaBase(format) ||
+          !format.hasProperty(PreviewMeta::FormulaSource))
+        continue;
+      const QTextImageFormat imageFormat = format.toImageFormat();
+      const QString name = imageFormat.name();
+      const QString source = format.property(PreviewMeta::FormulaSource).toString();
+      if (name.isEmpty() || source.isEmpty() || seenNames.contains(name))
+        continue;
+      const double baseWidth =
+          format.property(PreviewMeta::FormulaBaseWidth).toDouble();
+      const double baseHeight =
+          format.property(PreviewMeta::FormulaBaseHeight).toDouble();
+      if (!(std::isfinite(baseWidth) && std::isfinite(baseHeight) &&
+            baseWidth > 0 && baseHeight > 0))
+        continue;
+      const double logicalWidth =
+          std::isfinite(imageFormat.width()) && imageFormat.width() > 0
+              ? imageFormat.width()
+              : baseWidth;
+      const double logicalHeight =
+          std::isfinite(imageFormat.height()) && imageFormat.height() > 0
+              ? imageFormat.height()
+              : baseHeight;
+      FormulaImageRef ref;
+      ref.name = name;
+      ref.source = source;
+      ref.display = format.property(PreviewMeta::FormulaDisplay).toBool();
+      ref.baseWidth = baseWidth;
+      ref.baseHeight = baseHeight;
+      ref.logicalWidth = logicalWidth;
+      ref.logicalHeight = logicalHeight;
+      ref.request = requestFor(source, ref.display);
+      seenNames.insert(name);
+      refs.append(ref);
+    }
+  }
+  if (refs.isEmpty())
+    return false;
+
+  const QVector<QString> svgs = FormulaRenderer::renderBatch(requests);
+  QList<QPair<QString, QImage>> updates;
+  QSet<QString> billedKeys;
+  qsizetype newBytes = 0;
+  auto &imageCache = formulaImageCache();
+  for (const FormulaImageRef &ref : refs) {
+    const QString svg = svgs.value(ref.request);
+    if (svg.isEmpty())
+      continue;
+    const double logicalWidth = qMax(1.0, double(qRound(ref.logicalWidth)));
+    const double logicalHeight = qMax(1.0, double(qRound(ref.logicalHeight)));
+    const QString cacheKey = formulaImageCacheKey(
+        ref.source, ref.display, ref.baseWidth, ref.baseHeight, logicalWidth,
+        logicalHeight, pixelRatio, textColor);
+    QImage image;
+    const auto cached = imageCache.entries.constFind(cacheKey);
+    if (cached != imageCache.entries.constEnd()) {
+      image = cached.value().image;
+    } else {
+      CachedFormulaImage computed;
+      computed.width = ref.baseWidth;
+      computed.height = ref.baseHeight;
+      if (rasterizeFormulaImage(svg, logicalWidth, logicalHeight, pixelRatio,
+                                textColor, &computed.image)) {
+        const qsizetype bytes = computed.image.sizeInBytes();
+        if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
+            imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
+          imageCache.entries.clear();
+          imageCache.bytes = 0;
+        }
+        imageCache.entries.insert(cacheKey, computed);
+        imageCache.bytes += bytes;
+        image = computed.image;
+      }
+    }
+    if (image.isNull())
+      continue;
+    if (!billedKeys.contains(cacheKey)) {
+      const qsizetype bytes = image.sizeInBytes();
+      if (newBytes + bytes > kMaxPreviewFormulaRasterBytes)
+        continue;
+      newBytes += bytes;
+      billedKeys.insert(cacheKey);
+    }
+    updates.append(qMakePair(ref.name, image));
+  }
+  if (updates.isEmpty())
+    return false;
+  for (const auto &update : updates)
+    addPreviewImageResource(doc, QUrl(update.first), update.second);
+  if (state) {
+    state->rasterBytes = newBytes;
+    state->billedImages = billedKeys;
+  }
+  return true;
 }

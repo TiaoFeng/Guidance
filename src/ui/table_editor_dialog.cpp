@@ -179,6 +179,7 @@ TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table
   preview->setMinimumHeight(140);
   preview->setOpenLinks(false);
   preview->viewport()->installEventFilter(this);
+  preview->installEventFilter(this);
   layout->addWidget(preview, 1);
 
   auto *box =
@@ -353,14 +354,28 @@ void TableEditorDialog::refreshPreview() {
           return;
         bool touchedTable = false;
         applyExternalPreviewFormulaResults(
-            doc, previewFont, palette().color(QPalette::Text), 1.0, requests,
-            rendered, &formulaState, &previewStats, &touchedTable);
+            doc, previewFont, palette().color(QPalette::Text), 1.0,
+            preview ? preview->devicePixelRatioF() : 1.0, requests, rendered,
+            &formulaState, &previewStats, &touchedTable);
         if (preview && preview->viewport())
           preview->viewport()->update();
       });
 }
 
 bool TableEditorDialog::eventFilter(QObject *watched, QEvent *event) {
+  if ((watched == preview || watched == preview->viewport()) &&
+      event->type() == QEvent::DevicePixelRatioChange) {
+    QTimer::singleShot(0, this, [this] {
+      if (!preview || !previewDocument)
+        return;
+      refreshExternalPreviewFormulaImages(
+          previewDocument, palette().color(QPalette::Text),
+          preview ? preview->devicePixelRatioF() : 1.0, &formulaState,
+          &previewStats);
+      if (preview && preview->viewport())
+        preview->viewport()->update();
+    });
+  }
   if (watched == preview->viewport() &&
       event->type() == QEvent::MouseButtonDblClick) {
     auto *mouse = static_cast<QMouseEvent *>(event);

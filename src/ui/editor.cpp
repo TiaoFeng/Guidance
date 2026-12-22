@@ -565,6 +565,7 @@ void Editor::zoom(int steps) {
     // applyMonoSpacing already includes it, this is the explicit hook for
     // zoom implementations that replace that pass.
     page->applyListLayout();
+    refreshPreviewFormulaRasters();
     scale->setText(QString::number(qRound(100 * (baseSize + next) / baseSize)) +
                    "%");
     restoreViewAnchor(page, richAnchor);
@@ -1114,6 +1115,19 @@ void Editor::layoutExternalPreview(double logicalBase) {
     updateOutline();
   }
 
+void Editor::refreshPreviewFormulaRasters() {
+    if (!externalMode)
+      return;
+    auto *doc = page->document();
+    if (!doc)
+      return;
+    if (refreshExternalPreviewFormulaImages(
+            doc, page->palette().color(QPalette::Text),
+            page->devicePixelRatioF(), &externalFormulaState)) {
+      page->viewport()->update();
+    }
+  }
+
 void Editor::closeExternalPreviewProgress() {
     if (!formulaProgress)
       return;
@@ -1195,8 +1209,8 @@ void Editor::applyExternalPreviewFormulaChunk(
     bool touchedTable = false;
     applyExternalPreviewFormulaResults(
         doc, baseFont, page->palette().color(QPalette::Text), zoomFactor,
-        pendingFormulaRequests, renderedSvgs, &externalFormulaState,
-        &externalPreviewStats, &touchedTable);
+        page->devicePixelRatioF(), pendingFormulaRequests, renderedSvgs,
+        &externalFormulaState, &externalPreviewStats, &touchedTable);
     if (touchedTable)
       page->fitTablesToWidth();
     page->updateScrollPastEnd();
@@ -1240,6 +1254,9 @@ void Editor::finishExternalPreviewFormulaRendering() {
     }
     richReady = true;
     renderedMarkdown = markdown;
+    // Tables are fitted after each formula chunk; re-rasterize once at the
+    // final displayed logical sizes so fitted table formulas stay sharp too.
+    refreshPreviewFormulaRasters();
     rebuildExternalSourceMap();
     office->sync();
     if (!externalPreviewNotice.isEmpty())
@@ -2950,6 +2967,16 @@ void Editor::followLink(const QString &href) {
   }
 
 bool Editor::eventFilter(QObject *object, QEvent *event) {
+    if (object == page && externalMode &&
+        (event->type() == QEvent::DevicePixelRatioChange ||
+         event->type() == QEvent::ScreenChangeInternal) &&
+        !formulaRasterRefreshPending) {
+      formulaRasterRefreshPending = true;
+      QTimer::singleShot(0, this, [this] {
+        formulaRasterRefreshPending = false;
+        refreshPreviewFormulaRasters();
+      });
+    }
     if (object == source->viewport() &&
         event->type() == QEvent::MouseButtonDblClick && isSourceMode() &&
         !source->isReadOnly()) {
