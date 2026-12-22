@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "app_language.h"
 #include <QApplication>
 #include <QFile>
 #include <cstdio>
@@ -24,6 +25,7 @@ int main(int argc, char **argv) {
   // native elsewhere); forcing offscreen here breaks when the plugin
   // is not deployed next to the test binary.
   QApplication app(argc, argv);
+  installChineseStandardButtons(&app);
   app.setOrganizationName(QStringLiteral("Guidance"));
   app.setApplicationName(QStringLiteral("Guidance"));
 

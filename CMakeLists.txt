@@ -103,7 +103,9 @@ target_precompile_headers(guidance_ui PRIVATE
     <QtSvg>
     <QtPrintSupport>)
 
-add_library(guidance_app STATIC src/app/diary_window.cpp)
+add_library(guidance_app STATIC
+    src/app/diary_window.cpp
+    src/app/app_language.cpp)
 guidance_target_defaults(guidance_app)
 target_include_directories(guidance_app PUBLIC
     ${CMAKE_SOURCE_DIR}/src/app)

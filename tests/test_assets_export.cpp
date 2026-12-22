@@ -4,6 +4,7 @@
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QFileDialog>
+#include <QMessageBox>
 #include <QPageSize>
 #include <QPushButton>
 #include <QTimer>
@@ -1196,6 +1197,40 @@ private slots:
     QCOMPARE(restored.lineHeight, 1.5);
   }
 
+  void standardDialogButtonsUseChineseText() {
+    QDialogButtonBox box(QDialogButtonBox::Ok | QDialogButtonBox::Cancel |
+                         QDialogButtonBox::Yes | QDialogButtonBox::No |
+                         QDialogButtonBox::Close | QDialogButtonBox::Apply |
+                         QDialogButtonBox::Reset |
+                         QDialogButtonBox::RestoreDefaults |
+                         QDialogButtonBox::Save | QDialogButtonBox::Discard);
+    auto text = [&box](QDialogButtonBox::StandardButton button) {
+      const QPushButton *push = box.button(button);
+      return push ? push->text() : QString();
+    };
+    QCOMPARE(text(QDialogButtonBox::Ok), QStringLiteral("确定"));
+    QCOMPARE(text(QDialogButtonBox::Cancel), QStringLiteral("取消"));
+    QCOMPARE(text(QDialogButtonBox::Yes), QStringLiteral("是"));
+    QCOMPARE(text(QDialogButtonBox::No), QStringLiteral("否"));
+    QCOMPARE(text(QDialogButtonBox::Close), QStringLiteral("关闭"));
+    QCOMPARE(text(QDialogButtonBox::Apply), QStringLiteral("应用"));
+    QCOMPARE(text(QDialogButtonBox::Reset), QStringLiteral("重置"));
+    QCOMPARE(text(QDialogButtonBox::RestoreDefaults),
+             QStringLiteral("恢复默认"));
+    QCOMPARE(text(QDialogButtonBox::Save), QStringLiteral("保存"));
+    QCOMPARE(text(QDialogButtonBox::Discard), QStringLiteral("放弃"));
+
+    QMessageBox warning(QMessageBox::Warning, QStringLiteral("提示"),
+                        QStringLiteral("内容"), QMessageBox::Ok);
+    QCOMPARE(warning.button(QMessageBox::Ok)->text(),
+             QStringLiteral("确定"));
+    QMessageBox question(QMessageBox::Question, QStringLiteral("确认"),
+                         QStringLiteral("继续？"),
+                         QMessageBox::Yes | QMessageBox::No);
+    QCOMPARE(question.button(QMessageBox::Yes)->text(), QStringLiteral("是"));
+    QCOMPARE(question.button(QMessageBox::No)->text(), QStringLiteral("否"));
+  }
+
   void pdfExportShowsOptionsBeforeSaveLocation() {
     struct DialogGuard {
       bool previous =
@@ -1244,8 +1279,11 @@ private slots:
           auto *buttons = options->findChild<QDialogButtonBox *>();
           QPushButton *next =
               buttons ? buttons->button(QDialogButtonBox::Ok) : nullptr;
-          if (!next || next->text() != QStringLiteral("下一步")) {
-            order = QStringLiteral("bad-next-button");
+          QPushButton *cancel =
+              buttons ? buttons->button(QDialogButtonBox::Cancel) : nullptr;
+          if (!next || next->text() != QStringLiteral("下一步") || !cancel ||
+              cancel->text() != QStringLiteral("取消")) {
+            order = QStringLiteral("bad-options-buttons");
             timer.stop();
             return;
           }

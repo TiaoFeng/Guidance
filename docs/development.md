@@ -10,6 +10,7 @@
 src/
   app/
     main.cpp                  # 参数解析、资源初始化、启动
+    app_language.{h,cpp}      # 内置 QTranslator：统一 Qt 标准按钮中文文案
     diary_window.{h,cpp}      # Diary 主窗口（对话框与 UI 调度）
   core/
     preference_keys.h         # 集中定义的偏好键与默认值
@@ -99,7 +100,11 @@ packaging/
 公开），不再有全局根目录 include。Qt 资源经 `guidance_res` OBJECT 库
 链接，避免静态库吞掉 `.qrc` 初始化。`windeployqt` 只挂在 `Guidance`
 可执行目标上，由 `GUIDANCE_DEPLOY_RUNTIME` 控制（默认关闭，`package`
-预设开启）。
+预设开启）。`app_language.cpp` 在 `QApplication` 创建后立即安装一个只处理
+`QPlatformTheme` 标准按钮源字符串的内置 `QTranslator`，使 `QMessageBox`、
+`QDialogButtonBox`、`QInputDialog`、`QColorDialog` 和非原生 `QFileDialog`
+的 OK/Cancel/Yes/No 等按钮与自定义中文按钮一致；不依赖外部 `.qm` 文件，
+也不改变操作系统原生对话框跟随系统语言的行为。
 
 ## 派生视图状态与存储边界
 
