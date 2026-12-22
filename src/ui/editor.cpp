@@ -2,9 +2,11 @@
 #include "document.h"
 #include "entry_files.h"
 #include "external_preview.h"
+#include "formula_editor_dialog.h"
 #include "formula_renderer.h"
 #include "image_utils.h"
 #include "markdown.h"
+#include "markdown_math.h"
 #include "monometrics.h"
 #include "office.h"
 #include "path_utils.h"
@@ -2235,6 +2237,44 @@ void Editor::applyCharStyle(StyleChange change, StyleActive active, bool on) {
     page->setFocus();
   }
 
+void Editor::openFormulaEditorAtCursor() {
+  if (!source || source->isReadOnly() || !isSourceMode())
+    return;
+  const QString oldText = source->toPlainText();
+  const QTextCursor cursor = source->textCursor();
+  MathSpan span;
+  bool limited = false;
+  if (!MarkdownMath::spanAt(oldText, cursor.selectionStart(),
+                            cursor.selectionEnd(), &span, &limited)) {
+    if (office)
+      office->flashStatus(limited
+                              ? QStringLiteral("公式数量超过扫描上限。")
+                              : QStringLiteral("请将光标放在 $…$ 或 $$…$$ 公式内。"));
+    return;
+  }
+  const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+  FormulaEditorDialog dialog(this, span.source, span.display,
+                             externalPreviewBaseFont(logicalBase));
+  if (dialog.exec() != QDialog::Accepted)
+    return;
+  const QString body = dialog.formulaSource();
+  if (body == span.source)
+    return;
+  QTextCursor edit(source->document());
+  edit.beginEditBlock();
+  edit.setPosition(span.sourceStart);
+  edit.setPosition(span.sourceEnd, QTextCursor::KeepAnchor);
+  edit.insertText(body);
+  edit.endEditBlock();
+  QTextCursor result(source->document());
+  result.setPosition(span.sourceStart);
+  result.setPosition(span.sourceStart + int(body.size()),
+                     QTextCursor::KeepAnchor);
+  source->setTextCursor(result);
+  source->ensureCursorVisible();
+  source->setFocus();
+}
+
 QString Editor::sourceImageMarkdown() {
   if (!source || source->isReadOnly())
     return {};
@@ -2310,6 +2350,22 @@ void Editor::followLink(const QString &href) {
   }
 
 bool Editor::eventFilter(QObject *object, QEvent *event) {
+    if (object == source->viewport() &&
+        event->type() == QEvent::MouseButtonDblClick && isSourceMode() &&
+        !source->isReadOnly()) {
+      const QPoint pos =
+          static_cast<QMouseEvent *>(event)->position().toPoint();
+      const QTextCursor clicked = source->cursorForPosition(pos);
+      MathSpan span;
+      if (MarkdownMath::spanAt(source->toPlainText(), clicked.position(),
+                               clicked.position(), &span)) {
+        QTextCursor at = clicked;
+        at.setPosition(qBound(span.start, clicked.position(), span.end));
+        source->setTextCursor(at);
+        openFormulaEditorAtCursor();
+        return true;
+      }
+    }
     if (object == page->viewport() &&
         event->type() == QEvent::MouseButtonDblClick &&
         !externalMode && !page->isReadOnly()) {
@@ -2552,6 +2608,13 @@ Editor::Editor() {
     layout->addWidget(line);
     sourceBar = new SourceMarkdownBar(source, this);
     sourceBar->setImageInserter([this] { return sourceImageMarkdown(); });
+    if (QAction *editFormula = sourceBar->addAction(QStringLiteral("编辑公式…"))) {
+      editFormula->setToolTip(QStringLiteral("编辑光标所在公式 (Ctrl+Shift+E)"));
+      editFormula->setShortcut(QKeySequence("Ctrl+Shift+E"));
+      connect(editFormula, &QAction::triggered, this,
+              [this] { openFormulaEditorAtCursor(); });
+    }
+    sourceBar->setActive(false);
     layout->addWidget(sourceBar);
     auto *navLayout = new QVBoxLayout(navPane);
     navLayout->setContentsMargins(4, 4, 4, 4);

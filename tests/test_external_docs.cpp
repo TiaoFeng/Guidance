@@ -6,6 +6,7 @@
 #include <QComboBox>
 #include <QDir>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileDialog>
@@ -1256,6 +1257,67 @@ private slots:
     QVERIFY(bar->isHidden());
     QVERIFY(!bar->isEnabled());
     bold->trigger();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void sourceFormulaEditorReplacesSpanInOneUndoStep() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "before $x + 1$ after\n\n$$\na+b\n$$\n");
+    editor.loadExternal(markdown, QString());
+    auto *bar = editor.findChild<QToolBar *>(
+        QStringLiteral("sourceMarkdownToolbar"));
+    QVERIFY(bar);
+    QAction *editFormula = nullptr;
+    for (QAction *candidate : bar->actions())
+      if (candidate && candidate->text() == QStringLiteral("编辑公式…"))
+        editFormula = candidate;
+    QVERIFY(editFormula);
+    QVERIFY(editFormula->isEnabled());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    const int inside = int(sourceDocumentOf(editor)->toPlainText().indexOf(
+        QStringLiteral("x + 1"))) + 1;
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(inside);
+    sourceEdit->setTextCursor(cursor);
+
+    QTimer::singleShot(0, this, [] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (!dialog || !dialog->isVisible() ||
+            dialog->windowTitle() != QStringLiteral("编辑公式"))
+          continue;
+        auto *code = dialog->findChild<QPlainTextEdit *>(
+            QStringLiteral("formulaSourceEditor"));
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        if (!code || !buttons)
+          continue;
+        code->setPlainText(QStringLiteral("y^2"));
+        buttons->button(QDialogButtonBox::Ok)->click();
+        return;
+      }
+      QTimer::singleShot(20, qApp, [] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          auto *dialog = qobject_cast<QDialog *>(widget);
+          if (!dialog || !dialog->isVisible() ||
+              dialog->windowTitle() != QStringLiteral("编辑公式"))
+            continue;
+          auto *code = dialog->findChild<QPlainTextEdit *>(
+              QStringLiteral("formulaSourceEditor"));
+          auto *buttons = dialog->findChild<QDialogButtonBox *>();
+          if (!code || !buttons)
+            continue;
+          code->setPlainText(QStringLiteral("y^2"));
+          buttons->button(QDialogButtonBox::Ok)->click();
+          return;
+        }
+      });
+    });
+    editFormula->trigger();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
+             QStringLiteral("before $y^2$ after\n\n$$\na+b\n$$\n"));
+    sourceEdit->undo();
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
   }
 

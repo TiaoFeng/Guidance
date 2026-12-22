@@ -43,6 +43,7 @@ add_library(guidance_core STATIC
     src/core/linked_document.cpp
     src/core/markdown.cpp
     src/core/markdown_edit.cpp
+    src/core/markdown_math.cpp
     src/core/monometrics.cpp
     src/core/path_utils.cpp
     src/core/preference_keys.h
@@ -73,6 +74,7 @@ add_library(guidance_ui STATIC
     src/ui/editor.cpp
     src/ui/external_preview.cpp
     src/ui/formatting.cpp
+    src/ui/formula_editor_dialog.cpp
     src/ui/formula_renderer.cpp
     src/ui/guidance_highlighter.cpp
     src/ui/office.cpp

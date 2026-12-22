@@ -1,5 +1,6 @@
 #include "test_support.h"
 #include "markdown_edit.h"
+#include "markdown_math.h"
 #include <QtTest>
 
 class CoreTests : public QObject {
@@ -697,6 +698,38 @@ private slots:
     QCOMPARE(fenced.selectionEnd, 23);
     const QString table = markdownTable(3, 2);
     QCOMPARE(table, QStringLiteral("|  |  |\n| --- | --- |\n|  |  |\n|  |  |"));
+  }
+
+  void markdownMathScannerRangesAndExclusions() {
+    const QString text = QStringLiteral(
+        "a $x+1$ b\n\n$$\n  y = 2  \n$$\n\n`$inline_code$`\n\n```\n$fenced$\n```\n\n"
+        "![alt]($link$)\n\n\\$escaped\\$\n");
+    MathSpan span;
+    const int inlinePos = int(text.indexOf(QStringLiteral("x+1")));
+    QVERIFY(MarkdownMath::spanAt(text, inlinePos, inlinePos, &span));
+    QVERIFY(!span.display);
+    QCOMPARE(span.source, QStringLiteral("x+1"));
+    QCOMPARE(text.mid(span.start, span.end - span.start), QStringLiteral("$x+1$"));
+    QCOMPARE(span.sourceStart, inlinePos);
+    QCOMPARE(span.sourceEnd, inlinePos + 3);
+
+    const int displayPos = int(text.indexOf(QStringLiteral("y = 2")));
+    QVERIFY(MarkdownMath::spanAt(text, displayPos, displayPos, &span));
+    QVERIFY(span.display);
+    QCOMPARE(span.source, QStringLiteral("y = 2"));
+    QCOMPARE(span.sourceStart, displayPos);
+    QCOMPARE(span.sourceEnd, displayPos + 5);
+    QCOMPARE(text.mid(span.start, 2), QStringLiteral("$$"));
+    QCOMPARE(text.mid(span.end - 2, 2), QStringLiteral("$$"));
+
+    for (const QString &needle :
+         {QStringLiteral("inline_code"), QStringLiteral("fenced"),
+          QStringLiteral("link"), QStringLiteral("escaped")}) {
+      const int pos = int(text.indexOf(needle));
+      QVERIFY(pos >= 0);
+      QVERIFY2(!MarkdownMath::spanAt(text, pos, pos, &span),
+               qPrintable(needle));
+    }
   }
 
   void storeImageAssetRejectsEncodedImageOverLimit() {

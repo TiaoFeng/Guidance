@@ -192,6 +192,7 @@ private:
   QAction *toggle(const QString &name, QKeySequence key,
                   StyleChange change, StyleActive active);
   void insertLink();
+  void openFormulaEditorAtCursor();
   QString sourceImageMarkdown();
   bool eventFilter(QObject *object, QEvent *event) override;
 
