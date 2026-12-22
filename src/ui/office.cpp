@@ -597,6 +597,8 @@ void Office::exportFile(QString type) {
       if (dialog.exec() != QDialog::Accepted)
         return;
       pdfSettings = dialog.settings();
+      if (!markdownDocument)
+        pdfSettings = pdfSettings.withFontOverridesFrom(initial);
       savePdfExportSettings(pdfSettings);
       hasPdfSettings = true;
     }

@@ -3,6 +3,8 @@
 #include <QAbstractTextDocumentLayout>
 #include <QPageSize>
 #include <QFontDatabase>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QPrinter>
 #include <QRawFont>
 #include <QtTest>
@@ -1039,6 +1041,9 @@ private slots:
     }
 
     stabilizeVariableFontWeights(&doc);
+    // Export, print and print preview can each reach the final output
+    // boundary; repeated calls must not strip the synthesized bold outline.
+    stabilizeVariableFontWeights(&doc);
 
     bool sawRegular = false, sawBold = false, sawBlack = false;
     bool sawStatic = false;
@@ -1119,6 +1124,56 @@ private slots:
     QCOMPARE(style.baseSizePx, 14.0);
     QVERIFY(style.overrideLineHeight);
     QCOMPARE(style.lineHeight, 1.5);
+
+    // Rich-text PDF exports only choose page fields; they must not disable
+    // the Markdown font overrides remembered in the previous settings.
+    PdfExportSettings pageOnly = settings;
+    pageOnly.pageSizePreset = 2;
+    pageOnly.customWidthMm = 148.0;
+    pageOnly.customHeightMm = 210.0;
+    pageOnly.landscape = false;
+    pageOnly.overrideFonts = false;
+    pageOnly.bodyFamilies.clear();
+    pageOnly.englishFamily.clear();
+    pageOnly.codeFamilies.clear();
+    pageOnly.overrideBaseSize = false;
+    pageOnly.baseSizePx = 12.0;
+    pageOnly.overrideLineHeight = false;
+    pageOnly.lineHeight = 1.2;
+    const PdfExportSettings merged = pageOnly.withFontOverridesFrom(settings);
+    QCOMPARE(merged.pageSizePreset, 2);
+    QCOMPARE(merged.customWidthMm, 148.0);
+    QVERIFY(!merged.landscape);
+    QVERIFY(merged.overrideFonts);
+    QCOMPARE(merged.bodyFamilies, settings.bodyFamilies);
+    QCOMPARE(merged.englishFamily, settings.englishFamily);
+    QCOMPARE(merged.codeFamilies, settings.codeFamilies);
+    QVERIFY(merged.overrideBaseSize);
+    QCOMPARE(merged.baseSizePx, 14.0);
+    QVERIFY(merged.overrideLineHeight);
+    QCOMPARE(merged.lineHeight, 1.5);
+
+    // Margin inheritance that would leave no printable area is replaced by
+    // safe default margins instead of silently producing an empty page.
+    const QPageLayout wideMargins(
+        QPageSize(QPageSize::A4), QPageLayout::Portrait,
+        QMarginsF(90.0, 90.0, 90.0, 90.0), QPageLayout::Millimeter);
+    PdfExportSettings a5 = defaults;
+    a5.pageSizePreset = 2;
+    const QPageLayout a5Layout = a5.buildPageLayout(wideMargins);
+    QVERIFY(a5Layout.margins(QPageLayout::Millimeter) ==
+            QMarginsF(20.0, 20.0, 20.0, 20.0));
+    QVERIFY(!a5Layout.paintRectPixels(1200).isEmpty());
+
+    // Malformed/empty font arrays fall back to the current defaults.
+    QJsonObject emptyFonts = settings.toJson();
+    emptyFonts.insert(QStringLiteral("bodyFamilies"), QJsonArray());
+    emptyFonts.insert(QStringLiteral("codeFamilies"), QJsonArray());
+    const PdfExportSettings fallbackFonts =
+        PdfExportSettings::fromJson(emptyFonts, defaults);
+    QVERIFY(fallbackFonts.overrideFonts);
+    QCOMPARE(fallbackFonts.bodyFamilies, defaults.bodyFamilies);
+    QCOMPARE(fallbackFonts.codeFamilies, defaults.codeFamilies);
 
     const PdfExportSettings restored =
         PdfExportSettings::fromJson(settings.toJson(), defaults);

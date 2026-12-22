@@ -12,6 +12,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPageSize>
 #include <QPushButton>
 #include <QVBoxLayout>
@@ -150,12 +151,34 @@ QPageSize presetPageSize(int preset, double widthMm, double heightMm) {
 QPageLayout PdfExportSettings::buildPageLayout(const QPageLayout &fallback) const {
   const QPageLayout::Orientation pageOrientation =
       landscape ? QPageLayout::Landscape : QPageLayout::Portrait;
-  QMarginsF margins = fallback.margins(QPageLayout::Millimeter);
-  if (!fallback.isValid())
+  const QPageSize size =
+      presetPageSize(pageSizePreset, customWidthMm, customHeightMm);
+  QMarginsF margins = fallback.isValid()
+                           ? fallback.margins(QPageLayout::Millimeter)
+                           : QMarginsF(20.0, 20.0, 20.0, 20.0);
+  const QSizeF pageMm = pageOrientation == QPageLayout::Landscape
+                            ? size.size(QPageSize::Millimeter).transposed()
+                            : size.size(QPageSize::Millimeter);
+  // Keep a positive printable area when a custom page is smaller than the
+  // inherited printer margins; QPageLayout would otherwise clamp silently.
+  if (margins.left() + margins.right() > pageMm.width() - 10.0 ||
+      margins.top() + margins.bottom() > pageMm.height() - 10.0)
     margins = QMarginsF(20.0, 20.0, 20.0, 20.0);
-  return QPageLayout(presetPageSize(pageSizePreset, customWidthMm,
-                                   customHeightMm),
-                     pageOrientation, margins, QPageLayout::Millimeter);
+  return QPageLayout(size, pageOrientation, margins, QPageLayout::Millimeter);
+}
+
+PdfExportSettings PdfExportSettings::withFontOverridesFrom(
+    const PdfExportSettings &previous) const {
+  PdfExportSettings result = *this;
+  result.overrideFonts = previous.overrideFonts;
+  result.bodyFamilies = previous.bodyFamilies;
+  result.englishFamily = previous.englishFamily;
+  result.codeFamilies = previous.codeFamilies;
+  result.overrideBaseSize = previous.overrideBaseSize;
+  result.baseSizePx = previous.baseSizePx;
+  result.overrideLineHeight = previous.overrideLineHeight;
+  result.lineHeight = previous.lineHeight;
+  return result;
 }
 
 ExternalMarkdownExportStyle PdfExportSettings::toExternalStyle() const {
@@ -221,6 +244,12 @@ PdfExportSettings PdfExportSettings::fromJson(const QJsonObject &object,
         object.value(QStringLiteral("englishFamily")).toString().trimmed();
   result.codeFamilies = stringListValue(object.value(QStringLiteral("codeFamilies")),
                                         fallback.codeFamilies);
+  if (result.overrideFonts) {
+    if (result.bodyFamilies.isEmpty())
+      result.bodyFamilies = fallback.bodyFamilies;
+    if (result.codeFamilies.isEmpty())
+      result.codeFamilies = fallback.codeFamilies;
+  }
   if (object.value(QStringLiteral("overrideBaseSize")).isBool())
     result.overrideBaseSize =
         object.value(QStringLiteral("overrideBaseSize")).toBool();
@@ -433,16 +462,21 @@ PdfExportDialog::PdfExportDialog(QWidget *parent, bool isMarkdownDocument,
     lineHeight->setValue(restore.lineHeight);
     refreshControls();
   });
-  connect(buttons, &QDialogButtonBox::accepted, this, [this, refreshControls] {
+  connect(buttons, &QDialogButtonBox::accepted, this, [this] {
     if (pagePreset->currentIndex() == 3 &&
-        (!customWidth->isEnabled() ||
-         customWidth->value() < kMinCustomPageMm ||
-         customHeight->value() < kMinCustomPageMm))
+        (customWidth->value() < kMinCustomPageMm ||
+         customHeight->value() < kMinCustomPageMm)) {
+      QMessageBox::warning(this, QStringLiteral("导出 PDF"),
+                           QStringLiteral("自定义页面宽高不能小于 50 mm。"));
       return;
+    }
     if (markdownDocument && overrideFonts->isChecked() &&
         (bodyFont->currentText().trimmed().isEmpty() ||
-         codeFont->currentText().trimmed().isEmpty()))
+         codeFont->currentText().trimmed().isEmpty())) {
+      QMessageBox::warning(this, QStringLiteral("导出 PDF"),
+                           QStringLiteral("覆盖字体时正文字体和等宽字体不能为空。"));
       return;
+    }
     accept();
   });
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);

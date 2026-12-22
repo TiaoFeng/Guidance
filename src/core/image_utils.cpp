@@ -342,8 +342,12 @@ QSize intrinsicOutputImageSize(QTextDocument *doc, const QString &name) {
 } // namespace
 
 void stabilizeVariableFontWeights(QTextDocument *doc) {
-  if (!doc)
+  if (!doc || doc->property("guidanceVariableFontWeightsStabilized").toBool())
     return;
+  // Runtime-only marker used to keep repeated calls (export, print and print
+  // preview all reach final output through different paths) idempotent. The
+  // original effective weight survives a QTextDocument clone with the format.
+  constexpr int kOriginalWeightProperty = QTextFormat::UserProperty + 140;
   // Qt 6.10's PDF engine caches one embedded subset per QFontEngine::FaceId.
   // All weights of a variable font share a face id because QTextCharFormat
   // does not carry QFont variable axes, so the first text weight in the
@@ -401,9 +405,16 @@ void stabilizeVariableFontWeights(QTextDocument *doc) {
     *changed = false;
     if (!isVariable(format))
       return format;
-    const int weight = format.hasProperty(QTextFormat::FontWeight)
-                           ? format.fontWeight()
-                           : inheritedWeight;
+    const int weight =
+        format.hasProperty(kOriginalWeightProperty)
+            ? format.property(kOriginalWeightProperty).toInt()
+            : (format.hasProperty(QTextFormat::FontWeight)
+                   ? format.fontWeight()
+                   : inheritedWeight);
+    if (!format.hasProperty(kOriginalWeightProperty)) {
+      format.setProperty(kOriginalWeightProperty, weight);
+      *changed = true;
+    }
     if (format.fontWeight() != int(QFont::Normal)) {
       format.setFontWeight(int(QFont::Normal));
       *changed = true;
@@ -428,8 +439,11 @@ void stabilizeVariableFontWeights(QTextDocument *doc) {
     QPen outline(outlineBrush, qBound(0.25, pixelSize * strength, 2.0));
     outline.setJoinStyle(Qt::RoundJoin);
     outline.setCapStyle(Qt::RoundCap);
-    format.setTextOutline(outline);
-    *changed = true;
+    if (!format.hasProperty(QTextFormat::TextOutline) ||
+        format.textOutline() != outline) {
+      format.setTextOutline(outline);
+      *changed = true;
+    }
     return format;
   };
 
@@ -464,6 +478,7 @@ void stabilizeVariableFontWeights(QTextDocument *doc) {
                           fragment.position() + fragment.length(), updated});
     }
   }
+  doc->setProperty("guidanceVariableFontWeightsStabilized", true);
   if (fragments.isEmpty() && blocks.isEmpty())
     return;
   QTextCursor edit(doc);

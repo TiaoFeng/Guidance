@@ -25,9 +25,12 @@ struct PdfExportSettings {
   bool overrideBaseSize = false;
   double baseSizePx = 14.0;
   bool overrideLineHeight = false;
-  double lineHeight = 1.5;
+  double lineHeight = 1.55;
 
   QPageLayout buildPageLayout(const QPageLayout &fallback) const;
+  // Page-only exports (rich-text documents) must not disable the Markdown
+  // font/size/line-height overrides remembered from a previous PDF export.
+  PdfExportSettings withFontOverridesFrom(const PdfExportSettings &previous) const;
   ExternalMarkdownExportStyle toExternalStyle() const;
   QJsonObject toJson() const;
   static PdfExportSettings fromJson(const QJsonObject &object,
