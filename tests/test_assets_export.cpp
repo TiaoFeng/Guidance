@@ -1,7 +1,12 @@
 #include "test_support.h"
 #include "pdf_export_dialog.h"
 #include <QAbstractTextDocumentLayout>
+#include <QDialogButtonBox>
+#include <QElapsedTimer>
+#include <QFileDialog>
 #include <QPageSize>
+#include <QPushButton>
+#include <QTimer>
 #include <QFontDatabase>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -1189,6 +1194,89 @@ private slots:
     QCOMPARE(restored.baseSizePx, 14.0);
     QVERIFY(restored.overrideLineHeight);
     QCOMPARE(restored.lineHeight, 1.5);
+  }
+
+  void pdfExportShowsOptionsBeforeSaveLocation() {
+    struct DialogGuard {
+      bool previous =
+          QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+      DialogGuard() {
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
+      }
+      ~DialogGuard() {
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previous);
+      }
+    } guard;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    Editor editor;
+    editor.load(QStringLiteral("正文\n"), QStringLiteral("<p>正文</p>"));
+    editor.show();
+    QApplication::processEvents();
+    Office *office = editor.officeWidget();
+    QVERIFY(office);
+    QAction *pdfAction = nullptr;
+    for (QAction *action : office->findChildren<QAction *>())
+      if (action->text() == QStringLiteral("PDF…"))
+        pdfAction = action;
+    QVERIFY(pdfAction && pdfAction->isEnabled());
+
+    const QString pdfPath = QDir(dir.path()).filePath("ordered.pdf");
+    QString order;
+    bool optionsButtonChecked = false;
+    QTimer timer;
+    timer.setInterval(10);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      if (elapsed.elapsed() > 10000) {
+        timer.stop();
+        return;
+      }
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *options = dynamic_cast<PdfExportDialog *>(widget);
+        if (options && options->isVisible()) {
+          if (!order.isEmpty()) {
+            order = QStringLiteral("file-before-options");
+            timer.stop();
+            return;
+          }
+          auto *buttons = options->findChild<QDialogButtonBox *>();
+          QPushButton *next =
+              buttons ? buttons->button(QDialogButtonBox::Ok) : nullptr;
+          if (!next || next->text() != QStringLiteral("下一步")) {
+            order = QStringLiteral("bad-next-button");
+            timer.stop();
+            return;
+          }
+          order = QStringLiteral("options");
+          optionsButtonChecked = true;
+          next->click();
+          return;
+        }
+        auto *file = qobject_cast<QFileDialog *>(widget);
+        if (file && file->isVisible()) {
+          if (order != QStringLiteral("options")) {
+            order = QStringLiteral("file-before-options");
+            timer.stop();
+            return;
+          }
+          order = QStringLiteral("options-then-file");
+          file->selectFile(pdfPath);
+          static_cast<QDialog *>(file)->accept();
+          timer.stop();
+          return;
+        }
+      }
+    });
+    timer.start();
+    pdfAction->trigger();
+    timer.stop();
+    QVERIFY(optionsButtonChecked);
+    QCOMPARE(order, QStringLiteral("options-then-file"));
+    QFile pdfFile(pdfPath);
+    QVERIFY(pdfFile.open(QIODevice::ReadOnly));
+    QVERIFY(pdfFile.readAll().startsWith("%PDF-"));
   }
 
   void pagedOutputHelperFitsPdfAndGeometry() {

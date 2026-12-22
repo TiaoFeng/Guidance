@@ -439,6 +439,8 @@ PdfExportDialog::PdfExportDialog(QWidget *parent, bool isMarkdownDocument,
 
   auto *buttons = new QDialogButtonBox(
       QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+  if (QPushButton *next = buttons->button(QDialogButtonBox::Ok))
+    next->setText(QStringLiteral("下一步"));
   auto *resetButton =
       buttons->addButton(QStringLiteral("恢复默认"), QDialogButtonBox::ResetRole);
   root->addWidget(buttons);

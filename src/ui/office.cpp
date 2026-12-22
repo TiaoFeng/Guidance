@@ -580,16 +580,10 @@ void Office::exportFile(QString type) {
     const bool external = externalMarkdown && externalMarkdown();
     if (external && type != QLatin1String("pdf"))
       return;
-    auto name = QFileDialog::getSaveFileName(this, "导出当前文档",
-                                             "日记." + type, "*." + type);
-    if (name.isEmpty())
-      return;
-    if (!name.endsWith("." + type, Qt::CaseInsensitive))
-      name += "." + type;
     PdfExportSettings pdfSettings;
     bool hasPdfSettings = false;
     if (type == "pdf") {
-      const bool markdownDocument = externalMarkdown && externalMarkdown();
+      const bool markdownDocument = external;
       const PdfExportSettings initial =
           loadPdfExportSettings(printer.pageLayout());
       PdfExportDialog dialog(this, markdownDocument, printer.pageLayout(),
@@ -602,6 +596,12 @@ void Office::exportFile(QString type) {
       savePdfExportSettings(pdfSettings);
       hasPdfSettings = true;
     }
+    auto name = QFileDialog::getSaveFileName(this, "导出当前文档",
+                                             "日记." + type, "*." + type);
+    if (name.isEmpty())
+      return;
+    if (!name.endsWith("." + type, Qt::CaseInsensitive))
+      name += "." + type;
     std::unique_ptr<QTextDocument> cleaned;
     ExternalMarkdownExportStyle exportStyle;
     if (hasPdfSettings)
