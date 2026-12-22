@@ -13,7 +13,9 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QPageLayout>
+#include <QPair>
 #include <QPrinter>
+#include <QStringList>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QToolBar>
@@ -170,6 +172,10 @@ public:
   std::function<void()> save, newEntry, resetLayout;
   std::function<void(int)> setMarginPreset;
   std::function<void()> editMarginPresets, openFontOptions, configureUndoLimit;
+  std::function<void()> openPreviewFontOptions;
+  // Active script-font configuration for the visible editor (preview font
+  // when a Markdown preview is shown, normal document font otherwise).
+  std::function<std::pair<QStringList, QString>()> activeScriptFonts;
   std::function<void(bool)> setFitLargeImages;
   std::function<void()> copyRich, copyPlain, pasteRich, pastePlain;
   std::function<bool(const QString &)> chooseDataLocation;

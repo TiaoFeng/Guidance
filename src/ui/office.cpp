@@ -742,22 +742,30 @@ void Office::sync() {
         if (!english.isEmpty())
           display += "+" + english;
       } else if (f.property(FontMeta::AutoFamily).toBool()) {
-        QStringList queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
+        QStringList queue;
+        QString english;
+        if (activeScriptFonts) {
+          const auto fonts = activeScriptFonts();
+          queue = fonts.first;
+          english = fonts.second;
+        }
         if (queue.isEmpty())
           queue = defaultFont().families();
         display = queue.join(",");
-        const QString english =
-            preferences().value(PreferenceKey::kEnglishFontOverride).toString();
         if (!english.isEmpty())
           display += "+" + english;
       } else {
         QStringList families = f.fontFamilies().toStringList();
         if (families.isEmpty()) {
-          QStringList queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
+          QStringList queue;
+          QString english;
+          if (activeScriptFonts) {
+            const auto fonts = activeScriptFonts();
+            queue = fonts.first;
+            english = fonts.second;
+          }
           if (!queue.isEmpty()) {
             display = queue.join(",");
-            const QString english =
-                preferences().value(PreferenceKey::kEnglishFontOverride).toString();
             if (!english.isEmpty())
               display += "+" + english;
           } else {
@@ -1729,6 +1737,10 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
       preferences().setValue(PreferenceKey::kNavigation, on);
       if (navigation)
         navigation(on);
+    });
+    view->addAction(QStringLiteral("Markdown 预览字体…"), this, [this] {
+      if (openPreviewFontOptions)
+        openPreviewFontOptions();
     });
     if (systemStyleName().isEmpty())
       systemStyleName() = QApplication::style()->objectName();

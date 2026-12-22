@@ -10,6 +10,14 @@ inline constexpr auto kFontQueue = "fontQueue";
 inline constexpr auto kEnglishFontOverride = "englishFontOverride";
 inline constexpr auto kFont = "font";
 inline constexpr auto kFontSize = "fontSize";
+inline constexpr auto kMarkdownPreviewFontOverride =
+    "markdownPreviewFontOverride";
+inline constexpr auto kMarkdownPreviewFontQueue =
+    "markdownPreviewFontQueue";
+inline constexpr auto kMarkdownPreviewEnglishFontOverride =
+    "markdownPreviewEnglishFontOverride";
+inline constexpr auto kMarkdownPreviewUseFontQueue =
+    "markdownPreviewUseFontQueue";
 inline constexpr auto kRecentFonts = "recentFonts";
 inline constexpr auto kCopyRichByDefault = "copyRichByDefault";
 inline constexpr auto kPasteRichByDefault = "pasteRichByDefault";

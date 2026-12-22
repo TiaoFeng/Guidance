@@ -48,6 +48,10 @@ public:
                        double points);
 
   void fonts(std::function<void()> applyGlobal);
+  // Configure the font family/queue used only by the read-only Markdown
+  // preview. Does not require an editable page and never changes document
+  // selection formatting; applyPreviewFont() is invoked after saving.
+  void previewFonts(std::function<void()> applyPreviewFont);
 
   void picture(QImage image = {}, QTextCursor target = {});
 

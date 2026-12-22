@@ -92,6 +92,9 @@ class Editor : public QFrame {
   QStringList appliedDefaultQueue;
   QString appliedEnglishOverride;
   bool applyingScriptFonts = false;
+  // True when the preview document currently carries a Markdown-only font
+  // override; leaving external mode must restore the normal document font.
+  bool externalPreviewFontApplied = false;
   qreal baseSize = QFontInfo(page->font()).pointSizeF();
   int zoomSteps = 0;
   int wheelDelta = 0;
@@ -115,9 +118,16 @@ class Editor : public QFrame {
   // point sizes and image sizes, recording their logical bases in
   // ZoomMeta properties. factor 1.0 restores logical display sizes.
   void applyDocumentZoom(double factor);
-  std::pair<QStringList, QString> defaultScriptFonts() const;
-  void applyDefaultScriptFonts();
-  void applyListMarkerFonts(const QTextBlock &onlyBlock = QTextBlock());
+  std::pair<QStringList, QString> defaultScriptFonts(
+      bool preview = false) const;
+  bool hasMarkdownPreviewFontOverride() const;
+  QFont externalPreviewBaseFont(double logicalBase);
+  QFont mainDefaultFont(double pointSize) const;
+  void applyDefaultScriptFonts(bool preview = false);
+  void applyListMarkerFonts(const QTextBlock &onlyBlock = QTextBlock(),
+                            bool preview = false);
+  void resetAppliedScriptFontState();
+  void previewFontChanged();
   void applyGlobal();
 
 public:

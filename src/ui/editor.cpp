@@ -525,25 +525,86 @@ void Editor::zoom(int steps) {
     });
   }
 
-std::pair<QStringList, QString> Editor::defaultScriptFonts() const {
-    QStringList primary = preferences().value(PreferenceKey::kFontQueue).toStringList();
-    if (primary.isEmpty() && preferences().contains(PreferenceKey::kFont))
-      primary << preferences().value(PreferenceKey::kFont).toString();
-    if (primary.isEmpty()) {
-      auto *doc = page->document();
-      if (doc)
-        primary = doc->defaultFont().families();
-    }
-    const QString english =
-        preferences().value(PreferenceKey::kEnglishFontOverride).toString();
-    return {primary, english};
-  }
+bool Editor::hasMarkdownPreviewFontOverride() const {
+  if (!preferences()
+           .value(PreferenceKey::kMarkdownPreviewFontOverride, false)
+           .toBool())
+    return false;
+  const QStringList primary =
+      preferences()
+          .value(PreferenceKey::kMarkdownPreviewFontQueue)
+          .toStringList();
+  const QString english =
+      preferences()
+          .value(PreferenceKey::kMarkdownPreviewEnglishFontOverride)
+          .toString();
+  return !primary.isEmpty() || !english.isEmpty();
+}
 
-void Editor::applyListMarkerFonts(const QTextBlock &onlyBlock) {
+std::pair<QStringList, QString> Editor::defaultScriptFonts(
+    bool preview) const {
+  if (preview && hasMarkdownPreviewFontOverride()) {
+    return {preferences()
+                .value(PreferenceKey::kMarkdownPreviewFontQueue)
+                .toStringList(),
+            preferences()
+                .value(PreferenceKey::kMarkdownPreviewEnglishFontOverride)
+                .toString()};
+  }
+  QStringList primary = preferences().value(PreferenceKey::kFontQueue).toStringList();
+  if (primary.isEmpty() && preferences().contains(PreferenceKey::kFont))
+    primary << preferences().value(PreferenceKey::kFont).toString();
+  if (primary.isEmpty()) {
+    auto *doc = page->document();
+    if (doc)
+      primary = doc->defaultFont().families();
+  }
+  const QString english =
+      preferences().value(PreferenceKey::kEnglishFontOverride).toString();
+  return {primary, english};
+}
+
+QFont Editor::mainDefaultFont(double pointSize) const {
+  QFont font = QApplication::font();
+  QStringList queue =
+      preferences().value(PreferenceKey::kFontQueue).toStringList();
+  if (queue.isEmpty() && preferences().contains(PreferenceKey::kFont))
+    queue << preferences().value(PreferenceKey::kFont).toString();
+  if (!queue.isEmpty())
+    font.setFamilies(queue);
+  if (pointSize > 0)
+    font.setPointSizeF(pointSize);
+  return font;
+}
+
+QFont Editor::externalPreviewBaseFont(double logicalBase) {
+  // Always start from the normal document font so removing the Markdown-only
+  // override (or following the normal font) cannot retain a stale preview
+  // family from the previous render.
+  QFont baseFont = mainDefaultFont(logicalBase);
+  externalPreviewFontApplied = false;
+  if (hasMarkdownPreviewFontOverride()) {
+    const auto [primary, english] = defaultScriptFonts(true);
+    const QStringList families =
+        !primary.isEmpty() ? primary : QStringList{english};
+    if (!families.isEmpty()) {
+      baseFont.setFamilies(families);
+      externalPreviewFontApplied = true;
+    }
+  }
+  return baseFont;
+}
+
+void Editor::resetAppliedScriptFontState() {
+  appliedDefaultQueue.clear();
+  appliedEnglishOverride.clear();
+}
+
+void Editor::applyListMarkerFonts(const QTextBlock &onlyBlock, bool preview) {
     auto *doc = page->document();
     if (!doc)
       return;
-    const auto [globalPrimary, globalEnglish] = defaultScriptFonts();
+    const auto [globalPrimary, globalEnglish] = defaultScriptFonts(preview);
     if (globalPrimary.isEmpty() && globalEnglish.isEmpty())
       return;
     QList<QPair<int, QTextCharFormat>> changes;
@@ -610,11 +671,11 @@ void Editor::applyListMarkerFonts(const QTextBlock &onlyBlock) {
     page->applyListLayout();
   }
 
-void Editor::applyDefaultScriptFonts() {
+void Editor::applyDefaultScriptFonts(bool preview) {
     if (applyingScriptFonts)
       return;
     auto *doc = page->document();
-    const auto [primary, english] = defaultScriptFonts();
+    const auto [primary, english] = defaultScriptFonts(preview);
     if (primary.isEmpty() && english.isEmpty())
       return;
     auto matchesAuto = [&](const QTextCharFormat &f) {
@@ -677,7 +738,7 @@ void Editor::applyDefaultScriptFonts() {
     if (changes.isEmpty()) {
       appliedDefaultQueue = primary;
       appliedEnglishOverride = english;
-      applyListMarkerFonts();
+      applyListMarkerFonts(QTextBlock(), preview);
       return;
     }
     applyingScriptFonts = true;
@@ -697,28 +758,51 @@ void Editor::applyDefaultScriptFonts() {
     appliedDefaultQueue = primary;
     appliedEnglishOverride = english;
     applyingScriptFonts = false;
-    applyListMarkerFonts();
+    applyListMarkerFonts(QTextBlock(), preview);
+  }
+
+void Editor::previewFontChanged() {
+    if (!externalMode)
+      return;
+    resetAppliedScriptFontState();
+    richReady = false;
+    if (pages->currentWidget() == page)
+      renderExternalPreview();
   }
 
 void Editor::applyGlobal() {
     QScopedValueRollback<bool> guard(loading, true);
-    // Put the live document back at logical sizes before replacing the
-    // default font, so explicit fragment/block sizes and zoom metadata
-    // stay at their logical bases and the new zoom is applied once.
-    applyDocumentZoom(1.0);
     QFont font = QApplication::font();
     QStringList queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
     if (queue.isEmpty() && preferences().contains(PreferenceKey::kFont))
       queue << preferences().value(PreferenceKey::kFont).toString();
     if (!queue.isEmpty())
       font.setFamilies(queue);
-    baseSize =
+    const double configuredBase =
         qBound(5.0, preferences()
                         .value(PreferenceKey::kFontSize, QFontInfo(font).pointSizeF())
                         .toDouble(),
                200.0);
+    if (externalMode) {
+      // The read-only preview owns its document font. Updating the normal
+      // editor default must not leak into it; the preview is rebuilt so its
+      // inherited size and any follow-main family take effect.
+      baseSize = configuredBase;
+      resetAppliedScriptFontState();
+      richReady = false;
+      if (pages->currentWidget() == page)
+        renderExternalPreview();
+      return;
+    }
+    // Put the live document back at logical sizes before replacing the
+    // default font, so explicit fragment/block sizes and zoom metadata
+    // stay at their logical bases and the new zoom is applied once.
+    applyDocumentZoom(1.0);
+    baseSize = configuredBase;
     font.setPointSizeF(baseSize);
     page->document()->setDefaultFont(font);
+    externalPreviewFontApplied = false;
+    resetAppliedScriptFontState();
     applyDefaultScriptFonts();
     refreshDerivedHeadingSizes();
     zoom(preferences().value(PreferenceKey::kZoom, PreferenceDefault::kZoom).toInt());
@@ -943,12 +1027,16 @@ void Editor::render() {
     ++zoomRevision;
     wheelDelta = 0;
     QScopedValueRollback<bool> loadingGuard(loading, true);
+    resetAppliedScriptFontState();
     // Parse/import at the logical base size, then re-apply the current
     // document zoom once below. This keeps stored explicit sizes (and
     // Markdown-imported code sizes) logical on disk and prevents a
     // zoomed default font from being baked into them as a second zoom.
-    QFont baseFont = doc->defaultFont();
     const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+    QFont baseFont = externalPreviewFontApplied
+                         ? mainDefaultFont(logicalBase)
+                         : doc->defaultFont();
+    externalPreviewFontApplied = false;
     baseFont.setPointSizeF(logicalBase);
     doc->setDefaultFont(baseFont);
     // Parsing below replaces the document content (and any format
@@ -1008,7 +1096,7 @@ void Editor::layoutExternalPreview(double logicalBase) {
       normalizeHeadings();
       normalizeCodeBlocks();
       page->normalizeImageParagraphs();
-      applyDefaultScriptFonts();
+      applyDefaultScriptFonts(true);
       const double zoomFactor = (logicalBase + zoomSteps) / logicalBase;
       if (qAbs(zoomFactor - 1.0) > 1e-9)
         applyDocumentZoom(zoomFactor);
@@ -1040,8 +1128,8 @@ void Editor::renderExternalPreview() {
     wheelDelta = 0;
     QScopedValueRollback<bool> loadingGuard(loading, true);
     const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
-    QFont baseFont = doc->defaultFont();
-    baseFont.setPointSizeF(logicalBase);
+    QFont baseFont = externalPreviewBaseFont(logicalBase);
+    resetAppliedScriptFontState();
     doc->setDefaultFont(baseFont);
     doc->setProperty("guidanceZoomFactor", 1.0);
     page->setReadOnly(true);
@@ -1104,8 +1192,8 @@ void Editor::finishExternalPreviewFormulas(
     wheelDelta = 0;
     QScopedValueRollback<bool> loadingGuard(loading, true);
     const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
-    QFont baseFont = doc->defaultFont();
-    baseFont.setPointSizeF(logicalBase);
+    QFont baseFont = externalPreviewBaseFont(logicalBase);
+    resetAppliedScriptFontState();
     doc->setDefaultFont(baseFont);
     doc->setProperty("guidanceZoomFactor", 1.0);
     page->setReadOnly(true);
@@ -2510,6 +2598,12 @@ Editor::Editor() {
       formatting.fonts([this] { applyGlobal(); });
       page->applyMonoSpacing();
     };
+    office->openPreviewFontOptions = [this] {
+      formatting.previewFonts([this] { previewFontChanged(); });
+    };
+    office->activeScriptFonts = [this] {
+      return defaultScriptFonts(externalMode && !isSourceMode());
+    };
     office->setMarginPreset = [this](int index) {
       preferences().setValue(PreferenceKey::kEditorMarginPreset, index);
       preferences().sync();
@@ -2633,6 +2727,8 @@ bool Editor::flushPendingEdits() {
 void Editor::loadExternal(const QString &text, const QString &rootDir) {
     cancelExternalFormulaRender();
     flushPendingEdits();
+    resetAppliedScriptFontState();
+    externalPreviewFontApplied = false;
     ++zoomRevision;
     wheelDelta = 0;
     page->clearImageSelection();
@@ -2670,11 +2766,17 @@ void Editor::load(const QString &body, const QString &rich) {
     // consumer before its documents are overwritten.
     cancelExternalFormulaRender();
     flushPendingEdits();
+    const bool wasExternal = externalMode;
     externalMode = false;
     externalRootDir.clear();
     externalPreviewNotice.clear();
     page->setReadOnly(false);
     page->setExternalImageRoot(QString());
+    resetAppliedScriptFontState();
+    if (wasExternal && externalPreviewFontApplied) {
+      page->document()->setDefaultFont(mainDefaultFont(baseSize));
+      externalPreviewFontApplied = false;
+    }
     ++zoomRevision;
     wheelDelta = 0;
     page->clearImageSelection();

@@ -921,6 +921,84 @@ private slots:
     QVERIFY(!doc.toPlainText().contains(QStringLiteral("$E=mc^2$")));
   }
 
+  void markdownPreviewFontOverrideIsIndependent() {
+    Editor editor;
+    const QStringList mainQueue{QStringLiteral("MainTestFont")};
+    const QString previewQueue = QStringLiteral("PreviewCJKTestFont");
+    const QString previewEnglish = QStringLiteral("PreviewEnglishTestFont");
+    preferences().setValue(PreferenceKey::kFontQueue, mainQueue);
+    preferences().setValue(PreferenceKey::kEnglishFontOverride,
+                           QStringLiteral("MainEnglishTestFont"));
+    preferences().setValue(PreferenceKey::kFontSize, 11.0);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontOverride,
+                           true);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontQueue,
+                           QStringList{previewQueue});
+    preferences().setValue(
+        PreferenceKey::kMarkdownPreviewEnglishFontOverride, previewEnglish);
+
+    editor.loadExternal(QStringLiteral("中文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QTextDocument *preview = richDocumentOf(editor);
+    QCOMPARE(preview->defaultFont().families(),
+             QStringList{previewQueue});
+    QStringList cjkFamilies, westernFamilies;
+    for (QTextBlock block = preview->begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        if (fragment.charFormat().isImageFormat())
+          continue;
+        if (fragment.text().contains(QStringLiteral("中")))
+          cjkFamilies = fragment.charFormat().fontFamilies().toStringList();
+        if (fragment.text().contains(QStringLiteral("abc")))
+          westernFamilies =
+              fragment.charFormat().fontFamilies().toStringList();
+      }
+    }
+    QCOMPARE(cjkFamilies, QStringList{previewQueue});
+    QCOMPARE(westernFamilies, QStringList{previewEnglish});
+
+    // Removing the override makes the next preview follow the normal font
+    // again instead of retaining the previous preview family.
+    preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+    preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+    preferences().remove(
+        PreferenceKey::kMarkdownPreviewEnglishFontOverride);
+    editor.loadExternal(QStringLiteral("中文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(), mainQueue);
+
+    // Loading a normal entry must restore the normal document font after the
+    // preview used an override.
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontOverride,
+                           true);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontQueue,
+                           QStringList{previewQueue});
+    preferences().setValue(
+        PreferenceKey::kMarkdownPreviewEnglishFontOverride, previewEnglish);
+    editor.loadExternal(QStringLiteral("中文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(),
+             QStringList{previewQueue});
+    editor.load(QStringLiteral("internal"),
+                QStringLiteral("<p>中文 abc</p>"));
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(), mainQueue);
+
+    preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+    preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+    preferences().remove(
+        PreferenceKey::kMarkdownPreviewEnglishFontOverride);
+    preferences().remove(PreferenceKey::kFontQueue);
+    preferences().remove(PreferenceKey::kEnglishFontOverride);
+    preferences().remove(PreferenceKey::kFontSize);
+  }
+
   void externalPreviewKeepsUserImageNamedLikeFormula() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -931,7 +1009,7 @@ private slots:
     QVERIFY(image.save(QDir(root).filePath("guidance-formula-0.png"), "PNG"));
 
     const QString markdown = QStringLiteral(
-        "用户图片 ![](guidance-formula-0.png) 与公式 $x^2$\n");
+        "用户图片 ![用户图片](guidance-formula-0.png) 与公式 $x^2$\n");
     QTextDocument doc;
     doc.setBaseUrl(QUrl::fromLocalFile(root + "/"));
     QFont font(QStringLiteral("Arial"));
