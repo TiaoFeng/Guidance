@@ -1203,6 +1203,100 @@ private slots:
     QCOMPARE(formulas, 1);
   }
 
+  void externalMarkdownOutputAppliesExportStyleOverrides() {
+    QStringList families = QFontDatabase::families();
+    families.removeDuplicates();
+    if (families.size() < 2)
+      QSKIP("not enough installed fonts for export override test");
+    const QString bodyFamily = families.at(0);
+    const QString codeFamily = families.at(families.size() - 1);
+    const QString englishFamily =
+        families.size() > 2 ? families.at(families.size() / 2) : bodyFamily;
+
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "# Heading\n\n"
+        "正文 body English **粗体**\n\n"
+        "`inline_code`\n\n"
+        "```cpp\n"
+        "int code_value = 1;\n"
+        "```\n");
+    editor.loadExternal(markdown, QString());
+    ExternalMarkdownExportStyle style;
+    style.overrideFonts = true;
+    style.bodyFamilies = QStringList{bodyFamily};
+    style.englishFamily = englishFamily;
+    style.codeFamilies = QStringList{codeFamily};
+    style.overrideBaseSize = true;
+    style.baseSizePx = 14.0; // 14px at 96 dpi = 10.5pt
+    style.overrideLineHeight = true;
+    style.lineHeight = 1.5;
+
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice, &style));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+    QCOMPARE(output.defaultFont().families(), QStringList{bodyFamily});
+    QVERIFY(qAbs(output.defaultFont().pointSizeF() - 10.5) < 0.05);
+
+    bool sawHeading = false, sawBody = false, sawEnglish = false;
+    bool sawInlineCode = false, sawCodeBlock = false;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      if (block.blockFormat().headingLevel() > 0) {
+        QVERIFY(qAbs(block.blockFormat().lineHeight() - 130.0) < 0.1);
+        const auto it = block.begin();
+        if (!it.atEnd()) {
+          const auto format = it.fragment().charFormat();
+          if (!format.isImageFormat() && !it.fragment().text().trimmed().isEmpty()) {
+            QVERIFY(qAbs(format.fontPointSize() - 21.0) < 0.1);
+            sawHeading = true;
+          }
+        }
+        continue;
+      }
+      if (Markdown::code(block)) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextFragment fragment = it.fragment();
+          if (!fragment.text().contains(QStringLiteral("code_value")))
+            continue;
+          QCOMPARE(fragment.charFormat().fontFamilies().toStringList(),
+                   QStringList{codeFamily});
+          sawCodeBlock = true;
+        }
+        continue;
+      }
+      if (!block.text().trimmed().isEmpty())
+        QCOMPARE(block.blockFormat().lineHeight(), 150.0);
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        const auto format = fragment.charFormat();
+        if (format.isImageFormat())
+          continue;
+        if (fragment.text().contains(QStringLiteral("正文")) ||
+            fragment.text().contains(QStringLiteral("粗体"))) {
+          QCOMPARE(format.fontFamilies().toStringList(),
+                   QStringList{bodyFamily});
+          sawBody = true;
+        }
+        if (fragment.text().contains(QStringLiteral("English"))) {
+          QCOMPARE(format.fontFamilies().toStringList(),
+                   QStringList{englishFamily});
+          sawEnglish = true;
+        }
+        if (fragment.text().contains(QStringLiteral("inline_code"))) {
+          QCOMPARE(format.fontFamilies().toStringList(),
+                   QStringList{codeFamily});
+          sawInlineCode = true;
+        }
+      }
+    }
+    QVERIFY(sawHeading && sawBody && sawEnglish && sawInlineCode &&
+            sawCodeBlock);
+    // Building an export clone with overrides never edits the source text.
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
   void externalPreviewCodeBlocksUseConfiguredMonospaceFont() {
     Editor editor;
     const QString markdown = QStringLiteral(

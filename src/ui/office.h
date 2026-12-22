@@ -29,6 +29,7 @@ class WritingPage;
 class Formatting;
 class QVBoxLayout;
 class QTextDocument;
+struct ExternalMarkdownExportStyle;
 
 // Apply the persisted interface style (empty key = the system
 // style recorded in systemStyleName()). UI-layer behavior:
@@ -142,7 +143,9 @@ class Office : public QWidget {
   // Markdown through the dedicated preview-resource export path, and keeps
   // the existing asset-validated clone for internal documents.
   bool preparedOutputDocument(std::unique_ptr<QTextDocument> *out,
-                              const QString &verb);
+                              const QString &verb,
+                              const ExternalMarkdownExportStyle *exportStyle =
+                                  nullptr);
   // Search acts on the currently visible editor, supplied by Editor
   // through the activeDocument/activeCursor/setActiveCursor callbacks
   // below. Office never decides which page is showing; without those
@@ -193,7 +196,9 @@ public:
   std::function<void(bool)> navigation, cursorBlink, blockCursor;
   // Mounted Markdown export hooks supplied by Editor.
   std::function<bool()> externalMarkdown;
-  std::function<bool(QTextDocument *, QString *)> externalOutputDocument;
+  std::function<bool(QTextDocument *, QString *,
+                     const ExternalMarkdownExportStyle *)>
+      externalOutputDocument;
   // Currently visible editor, wired up by Editor. When unset the
   // search helpers above fall back to the rich-text page.
   std::function<QTextDocument *()> activeDocument;

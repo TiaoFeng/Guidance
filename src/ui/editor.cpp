@@ -2620,9 +2620,10 @@ Editor::Editor() {
       return defaultScriptFonts(externalMode && !isSourceMode());
     };
     office->externalMarkdown = [this] { return externalMode; };
-    office->externalOutputDocument = [this](QTextDocument *out,
-                                            QString *notice) {
-      return prepareExternalOutputDocument(out, notice);
+    office->externalOutputDocument = [this](
+        QTextDocument *out, QString *notice,
+        const ExternalMarkdownExportStyle *style) {
+      return prepareExternalOutputDocument(out, notice, style);
     };
     office->setMarginPreset = [this](int index) {
       preferences().setValue(PreferenceKey::kEditorMarginPreset, index);
@@ -2811,14 +2812,55 @@ void Editor::applyOutputScriptFonts(QTextDocument *doc,
 }
 
 bool Editor::prepareExternalOutputDocument(QTextDocument *out,
-                                           QString *notice) {
+                                           QString *notice,
+                                           const ExternalMarkdownExportStyle *style) {
   if (!out || !externalMode)
     return false;
   if (notice)
     notice->clear();
   const QString sourceText = source->toPlainText();
-  const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
-  const QFont baseFont = externalPreviewBaseFont(logicalBase);
+  double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+  const auto [previewPrimary, previewEnglish] = defaultScriptFonts(true);
+  QStringList primary = previewPrimary;
+  QString english = previewEnglish;
+  QStringList codeFamilies = sourceCodeFontFamilies();
+  int bodyLineHeightPercent = Markdown::kBodyLineHeightPercent;
+  if (style) {
+    if (style->overrideBaseSize && std::isfinite(style->baseSizePx) &&
+        style->baseSizePx > 0.0) {
+      // UI sizes are CSS pixels at 96 dpi; QFont/document units are points.
+      logicalBase =
+          qBound(6.0, style->baseSizePx, 96.0) * 72.0 / 96.0;
+    }
+    if (style->overrideFonts) {
+      QStringList body;
+      for (const QString &family : style->bodyFamilies)
+        if (!family.trimmed().isEmpty())
+          body << family.trimmed();
+      if (!body.isEmpty())
+        primary = body;
+      english = style->englishFamily.trimmed();
+      QStringList code;
+      for (const QString &family : style->codeFamilies)
+        if (!family.trimmed().isEmpty())
+          code << family.trimmed();
+      if (!code.isEmpty())
+        codeFamilies = code;
+    }
+    if (style->overrideLineHeight && std::isfinite(style->lineHeight) &&
+        style->lineHeight > 0.0) {
+      bodyLineHeightPercent =
+          qRound(qBound(0.8, style->lineHeight, 3.0) * 100.0);
+    }
+  }
+  QFont baseFont = externalPreviewBaseFont(logicalBase);
+  if (style && style->overrideFonts) {
+    if (!primary.isEmpty())
+      baseFont.setFamilies(primary);
+    else if (!english.isEmpty())
+      baseFont.setFamilies({english});
+  }
+  baseFont.setPointSizeF(logicalBase);
   ExternalPreviewStats stats;
   out->clear();
   out->setBaseUrl(QUrl());
@@ -2828,11 +2870,10 @@ bool Editor::prepareExternalOutputDocument(QTextDocument *out,
   // instead of the live editor palette (which may be light in a dark theme).
   const bool built = buildExternalMarkdownOutputDocument(
       out, sourceText, externalRootDir, baseFont, QColor(Qt::black),
-      QBrush(Qt::gray), &stats);
+      QBrush(Qt::gray), &stats, bodyLineHeightPercent);
   if (!built)
     return false;
-  applyExternalPreviewCodeFont(out, sourceCodeFontFamilies());
-  const auto [primary, english] = defaultScriptFonts(true);
+  applyExternalPreviewCodeFont(out, codeFamilies);
   applyOutputScriptFonts(out, primary, english);
   out->setIndentWidth(Markdown::listIndentWidth(out));
   stabilizeVariableFontWeights(out);

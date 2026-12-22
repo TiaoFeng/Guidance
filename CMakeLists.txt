@@ -75,6 +75,7 @@ add_library(guidance_ui STATIC
     src/ui/formula_renderer.cpp
     src/ui/guidance_highlighter.cpp
     src/ui/office.cpp
+    src/ui/pdf_export_dialog.cpp
     src/ui/tree.cpp
     src/ui/writing_page.cpp
     ${md}/qmarkdowntextedit.cpp

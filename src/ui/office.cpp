@@ -7,6 +7,7 @@
 #include "markdown.h"
 #include "monometrics.h"
 #include "path_utils.h"
+#include "pdf_export_dialog.h"
 #include "preferences.h"
 #include "writing_page.h"
 #include <QSvgRenderer>
@@ -546,7 +547,8 @@ bool Office::cleanedOutputDocument(std::unique_ptr<QTextDocument> *out,
   }
 
 bool Office::preparedOutputDocument(std::unique_ptr<QTextDocument> *out,
-                                    const QString &verb) {
+                                    const QString &verb,
+                                    const ExternalMarkdownExportStyle *exportStyle) {
   if (!out)
     return false;
   if (externalMarkdown && externalMarkdown()) {
@@ -554,7 +556,7 @@ bool Office::preparedOutputDocument(std::unique_ptr<QTextDocument> *out,
       return false;
     auto doc = std::make_unique<GuidanceDocument>();
     QString notice;
-    if (!externalOutputDocument(doc.get(), &notice)) {
+    if (!externalOutputDocument(doc.get(), &notice, exportStyle)) {
       QMessageBox::warning(
           this, verb + QStringLiteral("失败"),
           notice.isEmpty() ? QStringLiteral("无法准备 Markdown 输出文档。")
@@ -584,13 +586,34 @@ void Office::exportFile(QString type) {
       return;
     if (!name.endsWith("." + type, Qt::CaseInsensitive))
       name += "." + type;
+    PdfExportSettings pdfSettings;
+    bool hasPdfSettings = false;
+    if (type == "pdf") {
+      const bool markdownDocument = externalMarkdown && externalMarkdown();
+      const PdfExportSettings initial =
+          loadPdfExportSettings(printer.pageLayout());
+      PdfExportDialog dialog(this, markdownDocument, printer.pageLayout(),
+                             initial);
+      if (dialog.exec() != QDialog::Accepted)
+        return;
+      pdfSettings = dialog.settings();
+      savePdfExportSettings(pdfSettings);
+      hasPdfSettings = true;
+    }
     std::unique_ptr<QTextDocument> cleaned;
-    if (!preparedOutputDocument(&cleaned, QStringLiteral("导出")))
+    ExternalMarkdownExportStyle exportStyle;
+    if (hasPdfSettings)
+      exportStyle = pdfSettings.toExternalStyle();
+    if (!preparedOutputDocument(
+            &cleaned, QStringLiteral("导出"),
+            external && hasPdfSettings ? &exportStyle : nullptr))
       return;
     if (type == "pdf") {
       QPrinter pdf(QPrinter::HighResolution);
       pdf.setOutputFormat(QPrinter::PdfFormat);
-      pdf.setPageLayout(printer.pageLayout());
+      pdf.setPageLayout(hasPdfSettings
+                            ? pdfSettings.buildPageLayout(printer.pageLayout())
+                            : printer.pageLayout());
       pdf.setOutputFileName(name);
       // Internal rich-text clones bypass Editor::prepareExternalOutputDocument:
       // pin variable-font weights for the PDF face-id workaround here too.

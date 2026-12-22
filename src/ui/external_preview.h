@@ -1,4 +1,5 @@
 #pragma once
+#include "markdown.h"
 #include <QBrush>
 #include <QColor>
 #include <QFont>
@@ -16,6 +17,19 @@ struct ExternalPreviewStats {
   int renderedFormulaCount = 0;
   int removedImageCount = 0;
   bool formulaLimitReached = false;
+};
+
+// Export-only overrides for mounted Markdown PDF output. Empty/zero fields
+// mean "follow the live preview/source preferences".
+struct ExternalMarkdownExportStyle {
+  bool overrideFonts = false;
+  QStringList bodyFamilies;
+  QString englishFamily;
+  QStringList codeFamilies;
+  bool overrideBaseSize = false;
+  double baseSizePx = 0.0;
+  bool overrideLineHeight = false;
+  double lineHeight = 0.0;
 };
 
 // Per-preview state shared by incremental formula result chunks. The preview
@@ -60,7 +74,8 @@ void buildExternalMarkdownPreviewDeferred(
 bool buildExternalMarkdownOutputDocument(
     QTextDocument *doc, const QString &markdown, const QString &imageRoot,
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
-    ExternalPreviewStats *stats = nullptr);
+    ExternalPreviewStats *stats = nullptr,
+    int bodyLineHeightPercent = Markdown::kBodyLineHeightPercent);
 
 // Apply the configured code/monospace font queue to every fenced/indented
 // code block and inline code span in a preview or export document. Code blocks

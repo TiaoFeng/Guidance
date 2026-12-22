@@ -1,5 +1,7 @@
 #include "test_support.h"
+#include "pdf_export_dialog.h"
 #include <QAbstractTextDocumentLayout>
+#include <QPageSize>
 #include <QFontDatabase>
 #include <QPrinter>
 #include <QRawFont>
@@ -1069,6 +1071,69 @@ private slots:
     QVERIFY(sawRegular && sawBold && sawBlack);
     if (!staticFamily.isEmpty())
       QVERIFY(sawStatic);
+  }
+
+  void pdfExportSettingsBuildPageLayoutsAndRoundTrip() {
+    const QPageLayout fallback(
+        QPageSize(QPageSize::A4), QPageLayout::Portrait,
+        QMarginsF(18.0, 16.0, 18.0, 16.0), QPageLayout::Millimeter);
+    const PdfExportSettings defaults = defaultPdfExportSettings(fallback);
+    QCOMPARE(defaults.pageSizePreset, 1);
+    QVERIFY(!defaults.landscape);
+    QVERIFY(!defaults.overrideFonts);
+    QVERIFY(!defaults.overrideBaseSize);
+    QVERIFY(!defaults.overrideLineHeight);
+
+    PdfExportSettings settings = defaults;
+    settings.pageSizePreset = 0;
+    QCOMPARE(settings.buildPageLayout(fallback).pageSize().id(), QPageSize::A3);
+    settings.pageSizePreset = 2;
+    QCOMPARE(settings.buildPageLayout(fallback).pageSize().id(), QPageSize::A5);
+
+    settings.pageSizePreset = 3;
+    settings.customWidthMm = 120.0;
+    settings.customHeightMm = 200.0;
+    settings.landscape = true;
+    settings.overrideFonts = true;
+    settings.bodyFamilies = QStringList{QStringLiteral("Body Font")};
+    settings.englishFamily = QStringLiteral("Latin Font");
+    settings.codeFamilies = QStringList{QStringLiteral("Code Font")};
+    settings.overrideBaseSize = true;
+    settings.baseSizePx = 14.0;
+    settings.overrideLineHeight = true;
+    settings.lineHeight = 1.5;
+    const QPageLayout custom = settings.buildPageLayout(fallback);
+    QVERIFY(custom.isValid());
+    QCOMPARE(custom.orientation(), QPageLayout::Landscape);
+    const QSizeF sizeMm = custom.pageSize().size(QPageSize::Millimeter);
+    QCOMPARE(sizeMm, QSizeF(120.0, 200.0));
+    const QMarginsF marginsMm = custom.margins(QPageLayout::Millimeter);
+    QCOMPARE(marginsMm, fallback.margins(QPageLayout::Millimeter));
+
+    const ExternalMarkdownExportStyle style = settings.toExternalStyle();
+    QVERIFY(style.overrideFonts);
+    QCOMPARE(style.bodyFamilies, QStringList{QStringLiteral("Body Font")});
+    QCOMPARE(style.englishFamily, QStringLiteral("Latin Font"));
+    QCOMPARE(style.codeFamilies, QStringList{QStringLiteral("Code Font")});
+    QVERIFY(style.overrideBaseSize);
+    QCOMPARE(style.baseSizePx, 14.0);
+    QVERIFY(style.overrideLineHeight);
+    QCOMPARE(style.lineHeight, 1.5);
+
+    const PdfExportSettings restored =
+        PdfExportSettings::fromJson(settings.toJson(), defaults);
+    QCOMPARE(restored.pageSizePreset, 3);
+    QCOMPARE(restored.customWidthMm, 120.0);
+    QCOMPARE(restored.customHeightMm, 200.0);
+    QVERIFY(restored.landscape);
+    QVERIFY(restored.overrideFonts);
+    QCOMPARE(restored.bodyFamilies, settings.bodyFamilies);
+    QCOMPARE(restored.englishFamily, settings.englishFamily);
+    QCOMPARE(restored.codeFamilies, settings.codeFamilies);
+    QVERIFY(restored.overrideBaseSize);
+    QCOMPARE(restored.baseSizePx, 14.0);
+    QVERIFY(restored.overrideLineHeight);
+    QCOMPARE(restored.lineHeight, 1.5);
   }
 
   void pagedOutputHelperFitsPdfAndGeometry() {

@@ -236,7 +236,8 @@ public:
   // the current source text and Markdown preview font. All images/formulas
   // are embedded resources validated by the preview pipeline. Returns false
   // on invalid arguments; *notice receives non-fatal formula/image warnings.
-  bool prepareExternalOutputDocument(QTextDocument *out,
-                                     QString *notice = nullptr);
+  bool prepareExternalOutputDocument(
+      QTextDocument *out, QString *notice = nullptr,
+      const ExternalMarkdownExportStyle *style = nullptr);
   bool isExternalMode() const { return externalMode; }
 };

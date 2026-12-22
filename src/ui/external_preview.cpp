@@ -1134,7 +1134,7 @@ void buildExternalMarkdownPreviewDeferred(
 bool buildExternalMarkdownOutputDocument(
     QTextDocument *doc, const QString &markdown, const QString &imageRoot,
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
-    ExternalPreviewStats *stats) {
+    ExternalPreviewStats *stats, int bodyLineHeightPercent) {
   if (!doc)
     return false;
   doc->setDefaultFont(baseFont);
@@ -1147,7 +1147,8 @@ bool buildExternalMarkdownOutputDocument(
     const QColor codeBackground(QStringLiteral("#edf1f6"));
     const double baseSize =
         baseFont.pointSizeF() > 0 ? baseFont.pointSizeF() : 11.0;
-    Markdown::normalizeParagraphFormatting(doc, codeBackground);
+    Markdown::normalizeParagraphFormatting(doc, codeBackground,
+                                           bodyLineHeightPercent);
     Markdown::normalizeHeadingSizes(doc, baseSize);
     Markdown::normalizeCodeBlockFormatting(doc, codeBackground);
     Markdown::normalizeImageParagraphFormatting(doc);

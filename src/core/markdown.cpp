@@ -130,9 +130,11 @@ QTextBlockFormat codeBlockAppearance(QTextBlockFormat format,
 }
 
 void normalizeParagraphFormatting(QTextDocument *doc,
-                                  const QColor &codeBackground) {
+                                  const QColor &codeBackground,
+                                  int bodyLineHeightPercent) {
   if (!doc)
     return;
+  const int bodyLineHeight = qBound(80, bodyLineHeightPercent, 300);
   struct Change {
     int position = 0;
     QTextBlockFormat format;
@@ -151,7 +153,7 @@ void normalizeParagraphFormatting(QTextDocument *doc,
       } else {
         format.setLineHeight(
             format.headingLevel() ? kHeadingLineHeightPercent
-                                  : kBodyLineHeightPercent,
+                                  : bodyLineHeight,
             QTextBlockFormat::ProportionalHeight);
         format.clearProperty(BlockMeta::ImageLineHeight);
       }

@@ -114,11 +114,22 @@ QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &block);
 // chooses a palette-aware background; print/export passes a light paper color.
 QTextBlockFormat codeBlockAppearance(QTextBlockFormat format,
                                      const QColor &background);
+// Shared paragraph line-height percentages and body spacing. These are
+// stored document formatting (not derived state), so every producer and
+// cleanup pass must agree on them.
+inline constexpr int kBodyLineHeightPercent = 155;
+inline constexpr int kHeadingLineHeightPercent = 130;
+inline constexpr int kImageLineHeightPercent = 100;
+inline constexpr int kBodyBottomMargin = 10;
 // Shared derived layout passes applied after loading Markdown (and mirrored
 // for print/export documents): paragraph line heights/margins, heading sizes,
 // code-block appearance/group spacing, and image-paragraph normalization.
+// bodyLineHeightPercent only overrides ordinary body/list paragraphs; headings,
+// code blocks and image/formula paragraphs keep their own line heights.
 void normalizeParagraphFormatting(QTextDocument *doc,
-                                  const QColor &codeBackground);
+                                  const QColor &codeBackground,
+                                  int bodyLineHeightPercent =
+                                      kBodyLineHeightPercent);
 double headingPointSize(const QTextDocument *doc, int level,
                         double fallbackBaseSize);
 void normalizeHeadingSizes(QTextDocument *doc, double fallbackBaseSize);
@@ -133,13 +144,6 @@ QList<QPair<int, QTextCharFormat>> listMarkerFontChanges(
     const QTextDocument *doc, const QStringList &globalPrimary,
     const QString &globalEnglish,
     const QTextBlock &onlyBlock = QTextBlock());
-// Shared paragraph line-height percentages and body spacing. These are
-// stored document formatting (not derived state), so every producer and
-// cleanup pass must agree on them.
-inline constexpr int kBodyLineHeightPercent = 155;
-inline constexpr int kHeadingLineHeightPercent = 130;
-inline constexpr int kImageLineHeightPercent = 100;
-inline constexpr int kBodyBottomMargin = 10;
 // Paragraph format used for ordinary body paragraphs and when leaving a
 // special block style (code) restores the standard paragraph spacing.
 inline QTextBlockFormat standardParagraphFormat() {
