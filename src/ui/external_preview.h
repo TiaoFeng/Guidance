@@ -12,6 +12,7 @@ class QTextDocument;
 struct ExternalPreviewStats {
   int formulaCount = 0;
   int renderedFormulaCount = 0;
+  int removedImageCount = 0;
   bool formulaLimitReached = false;
 };
 
@@ -46,3 +47,14 @@ void buildExternalMarkdownPreviewWithResults(
     ExternalPreviewStats *stats,
     const QList<QPair<QString, bool>> &requests,
     const QVector<QString> &results);
+
+// Build a print/export document for a mounted Markdown source. Formula results
+// are rendered synchronously (reusing the normal renderer cache), relative
+// images and formulas stay embedded as validated QImage resources, and only
+// display-derived state (fitted tables/images, zoom, CJK spacing) is stripped.
+// Unlike the internal asset-only export path this intentionally keeps the
+// preview's font and its already-validated external/formula images.
+bool buildExternalMarkdownOutputDocument(
+    QTextDocument *doc, const QString &markdown, const QString &imageRoot,
+    const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
+    ExternalPreviewStats *stats = nullptr);

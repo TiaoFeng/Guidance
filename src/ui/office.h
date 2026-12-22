@@ -28,6 +28,7 @@ class QPushButton;
 class WritingPage;
 class Formatting;
 class QVBoxLayout;
+class QTextDocument;
 
 // Apply the persisted interface style (empty key = the system
 // style recorded in systemStyleName()). UI-layer behavior:
@@ -92,6 +93,10 @@ class Office : public QWidget {
   // source-mode switch drives (see updateSourceModeActions).
   QMenu *fileMenu = nullptr, *editMenu = nullptr, *insertMenu = nullptr,
         *formatMenu = nullptr, *toolsMenu = nullptr, *tableMenu = nullptr;
+  QMenu *exportMenu = nullptr;
+  QAction *exportPdfAction = nullptr;
+  QAction *printAction = nullptr, *printPreviewAction = nullptr,
+          *pageSetupAction = nullptr;
   QAction *findAction = nullptr, *replaceAction = nullptr,
           *undoLimitAction = nullptr;
   QAction *saveAction = nullptr, *copyAction = nullptr;
@@ -133,6 +138,11 @@ class Office : public QWidget {
   // document), and the caller must not produce output.
   bool cleanedOutputDocument(std::unique_ptr<QTextDocument> *out,
                              const QString &verb);
+  // Shared output preparation for export/print/print-preview: routes mounted
+  // Markdown through the dedicated preview-resource export path, and keeps
+  // the existing asset-validated clone for internal documents.
+  bool preparedOutputDocument(std::unique_ptr<QTextDocument> *out,
+                              const QString &verb);
   // Search acts on the currently visible editor, supplied by Editor
   // through the activeDocument/activeCursor/setActiveCursor callbacks
   // below. Office never decides which page is showing; without those
@@ -180,6 +190,9 @@ public:
   std::function<void()> copyRich, copyPlain, pasteRich, pastePlain;
   std::function<bool(const QString &)> chooseDataLocation;
   std::function<void(bool)> navigation, cursorBlink, blockCursor;
+  // Mounted Markdown export hooks supplied by Editor.
+  std::function<bool()> externalMarkdown;
+  std::function<bool(QTextDocument *, QString *)> externalOutputDocument;
   // Currently visible editor, wired up by Editor. When unset the
   // search helpers above fall back to the rich-text page.
   std::function<QTextDocument *()> activeDocument;

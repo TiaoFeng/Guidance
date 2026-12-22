@@ -216,5 +216,11 @@ public:
   // the document directory used by the read-only rich preview for bounded
   // relative image resolution.
   void loadExternal(const QString &text, const QString &rootDir);
+  // Build a clean PDF/print document for the mounted Markdown source using
+  // the current source text and Markdown preview font. All images/formulas
+  // are embedded resources validated by the preview pipeline. Returns false
+  // on invalid arguments; *notice receives non-fatal formula/image warnings.
+  bool prepareExternalOutputDocument(QTextDocument *out,
+                                     QString *notice = nullptr);
   bool isExternalMode() const { return externalMode; }
 };

@@ -948,7 +948,8 @@ void markFormulaTables(QTextDocument *doc) {
   }
 }
 
-void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
+void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot,
+                          ExternalPreviewStats *stats = nullptr) {
   struct Fix {
     int position = 0;
     QTextImageFormat format;
@@ -1057,6 +1058,12 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot) {
       fixes.append(fix);
     }
   }
+  if (stats) {
+    stats->removedImageCount = 0;
+    for (const Fix &fix : fixes)
+      if (fix.remove)
+        ++stats->removedImageCount;
+  }
   if (fixes.isEmpty())
     return;
   QTextCursor cursor(doc);
@@ -1101,7 +1108,7 @@ void renderPreviewImpl(
   replaceFormulaTokens(doc, spans, baseFont, textColor, stats, mode,
                        providedRequests, providedResults, pendingRequests);
   markFormulaTables(doc);
-  resolvePreviewImages(doc, imageRoot);
+  resolvePreviewImages(doc, imageRoot, stats);
 }
 
 } // namespace
@@ -1134,4 +1141,24 @@ void buildExternalMarkdownPreviewWithResults(
   renderPreviewImpl(doc, markdown, imageRoot, baseFont, textColor, borderBrush,
                     stats, FormulaMode::PreRendered, requests, results,
                     nullptr);
+}
+
+bool buildExternalMarkdownOutputDocument(
+    QTextDocument *doc, const QString &markdown, const QString &imageRoot,
+    const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
+    ExternalPreviewStats *stats) {
+  if (!doc)
+    return false;
+  doc->setDefaultFont(baseFont);
+  buildExternalMarkdownPreview(doc, markdown, imageRoot, baseFont, textColor,
+                               borderBrush, stats);
+  // Keep preview fonts (including AutoFamily script splits), formulas and
+  // validated external images; remove only runtime display state that would
+  // otherwise bake the current viewport fit into the printed page.
+  Markdown::stripMonoSpacing(doc);
+  Markdown::restoreTableWidths(doc);
+  Markdown::restoreImageSizes(doc);
+  Markdown::stripZoomState(doc);
+  doc->setIndentWidth(Markdown::listIndentWidth(doc));
+  return true;
 }

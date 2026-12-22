@@ -10,6 +10,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMenu>
+#include <QPrinter>
+#include <QScopeGuard>
 #include <QSet>
 #include <QtTest>
 #include <functional>
@@ -999,6 +1001,80 @@ private slots:
     preferences().remove(PreferenceKey::kFontSize);
   }
 
+  void externalMarkdownOutputDocumentKeepsImagesFormulasAndPreviewFont() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QImage image(12, 12, QImage::Format_ARGB32);
+    image.fill(Qt::blue);
+    QVERIFY(image.save(QDir(root).filePath("pic.png"), "PNG"));
+
+    const QString previewFont = QStringLiteral("PreviewOutputFont");
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontOverride, true);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontQueue,
+                           QStringList{previewFont});
+    preferences().setValue(
+        PreferenceKey::kMarkdownPreviewEnglishFontOverride,
+        QStringLiteral("PreviewOutputEnglish"));
+    auto cleanup = qScopeGuard([] {
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+      preferences().remove(
+          PreferenceKey::kMarkdownPreviewEnglishFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewUseFontQueue);
+    });
+
+    Editor editor;
+    editor.loadExternal(
+        QStringLiteral("# 标题\n\n![图](pic.png) 公式 $x^2$\n"), root);
+    // Export uses the current source text, including unsaved source edits.
+    QTextCursor edit(sourceDocumentOf(editor));
+    edit.movePosition(QTextCursor::End);
+    edit.insertText(QStringLiteral("\n新增 alpha\n"));
+
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+    QCOMPARE(output.defaultFont().families(), QStringList{previewFont});
+    QVERIFY(output.toPlainText().contains(QStringLiteral("alpha")));
+
+    int relativeImages = 0, formulaImages = 0;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QTextImageFormat img = cf.toImageFormat();
+        const QVariant resource =
+            output.resource(QTextDocument::ImageResource, QUrl(img.name()));
+        QVERIFY(resource.isValid());
+        QVERIFY(!resource.value<QImage>().isNull());
+        if (PreviewMeta::hasFormulaBase(img)) {
+          ++formulaImages;
+        } else if (img.name() == QLatin1String("pic.png")) {
+          ++relativeImages;
+        }
+      }
+    }
+    QCOMPARE(relativeImages, 1);
+    QCOMPARE(formulaImages, 1);
+
+    QPrinter pdf(QPrinter::HighResolution);
+    pdf.setOutputFormat(QPrinter::PdfFormat);
+    const QString pdfPath = QDir(dir.path()).filePath("out.pdf");
+    pdf.setOutputFileName(pdfPath);
+    fitOutputDocumentToPage(&output, printableContentWidthDocUnits(pdf));
+    output.print(&pdf);
+    QVERIFY(pdf.printerState() != QPrinter::Error);
+    QFile pdfFile(pdfPath);
+    QVERIFY(pdfFile.open(QIODevice::ReadOnly));
+    QVERIFY(pdfFile.read(5) == QByteArray("%PDF-"));
+    QVERIFY(pdfFile.size() > 1000);
+  }
+
   void externalPreviewKeepsUserImageNamedLikeFormula() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -1307,9 +1383,12 @@ private slots:
     QAction *heading1 = findAction(QStringLiteral("标题 1"));
     QAction *doubleSpacing = findAction(QStringLiteral("两倍行距"));
     QAction *pasteFormat = findAction(QStringLiteral("粘贴格式"));
+    QAction *exportPdf = findAction(QStringLiteral("PDF…"));
+    QAction *exportHtml = findAction(QStringLiteral("HTML…"));
+    QAction *print = findAction(QStringLiteral("打印…"));
     QVERIFY(underline && codeBlock && font && replace && find);
     QVERIFY(save && copy && copyRich && copyPlain && heading1 &&
-            doubleSpacing && pasteFormat);
+            doubleSpacing && pasteFormat && exportPdf && exportHtml && print);
     QPushButton *replaceButton = nullptr;
     QPushButton *replaceAllButton = nullptr;
     for (QObject *root : {static_cast<QObject *>(&editor),
@@ -1346,9 +1425,13 @@ private slots:
     QVERIFY(replaceButton->isEnabled());
     QVERIFY(replaceAllButton->isEnabled());
     QVERIFY(find->isEnabled());
-    // The File menu exposes Save for externally mounted source documents.
+    // The File menu exposes Save and the dedicated PDF/print output for
+    // externally mounted source documents; other export formats stay disabled.
     QVERIFY(fileMenu->isEnabled());
     QVERIFY(save->isEnabled());
+    QVERIFY(exportPdf->isEnabled());
+    QVERIFY(print->isEnabled());
+    QVERIFY(!exportHtml->isEnabled());
     // Menu-only formatting shortcuts stay disabled with the format menu.
     QVERIFY(!heading1->isEnabled());
     QVERIFY(!doubleSpacing->isEnabled());
@@ -1369,8 +1452,13 @@ private slots:
     QVERIFY(!replaceButton->isEnabled());
     QVERIFY(!replaceAllButton->isEnabled());
     QVERIFY(find->isEnabled());
-    QVERIFY(!fileMenu->isEnabled());
+    // Preview keeps the File menu available only for PDF/print output;
+    // Save and the other export formats remain disabled.
+    QVERIFY(fileMenu->isEnabled());
     QVERIFY(!save->isEnabled());
+    QVERIFY(exportPdf->isEnabled());
+    QVERIFY(print->isEnabled());
+    QVERIFY(!exportHtml->isEnabled());
     // Copy stays available in the read-only preview.
     QVERIFY(copy->isEnabled());
     QVERIFY(copyRich->isEnabled());

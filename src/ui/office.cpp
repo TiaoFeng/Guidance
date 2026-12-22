@@ -545,7 +545,39 @@ bool Office::cleanedOutputDocument(std::unique_ptr<QTextDocument> *out,
     return true;
   }
 
+bool Office::preparedOutputDocument(std::unique_ptr<QTextDocument> *out,
+                                    const QString &verb) {
+  if (!out)
+    return false;
+  if (externalMarkdown && externalMarkdown()) {
+    if (!externalOutputDocument)
+      return false;
+    auto doc = std::make_unique<GuidanceDocument>();
+    QString notice;
+    if (!externalOutputDocument(doc.get(), &notice)) {
+      QMessageBox::warning(
+          this, verb + QStringLiteral("失败"),
+          notice.isEmpty() ? QStringLiteral("无法准备 Markdown 输出文档。")
+                           : notice);
+      return false;
+    }
+    if (!notice.isEmpty() &&
+        QMessageBox::question(
+            this, verb + QStringLiteral("提示"),
+            notice + QStringLiteral("\n继续？"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+            QMessageBox::Yes)
+      return false;
+    *out = std::move(doc);
+    return true;
+  }
+  return cleanedOutputDocument(out, verb);
+}
+
 void Office::exportFile(QString type) {
+    const bool external = externalMarkdown && externalMarkdown();
+    if (external && type != QLatin1String("pdf"))
+      return;
     auto name = QFileDialog::getSaveFileName(this, "导出当前文档",
                                              "日记." + type, "*." + type);
     if (name.isEmpty())
@@ -553,7 +585,7 @@ void Office::exportFile(QString type) {
     if (!name.endsWith("." + type, Qt::CaseInsensitive))
       name += "." + type;
     std::unique_ptr<QTextDocument> cleaned;
-    if (!cleanedOutputDocument(&cleaned, QStringLiteral("导出")))
+    if (!preparedOutputDocument(&cleaned, QStringLiteral("导出")))
       return;
     if (type == "pdf") {
       QPrinter pdf(QPrinter::HighResolution);
@@ -643,9 +675,10 @@ void Office::updateSourceModeActions(bool on, bool readOnlyPreview,
       if (menu)
         menu->setEnabled(!on);
     if (fileMenu)
-      fileMenu->setEnabled(!on || externalSource);
+      fileMenu->setEnabled(!on || externalSource || readOnlyPreview);
     if (editMenu)
       editMenu->setEnabled(true);
+    const bool externalOutput = readOnlyPreview || externalSource;
     QList<QAction *> kept{findAction, undoLimitAction};
     if (!readOnlyPreview)
       kept << replaceAction;
@@ -659,6 +692,18 @@ void Office::updateSourceModeActions(bool on, bool readOnlyPreview,
     }
     if (externalSource && saveAction)
       kept << saveAction;
+    if (externalOutput) {
+      if (exportMenu)
+        kept << exportMenu->menuAction();
+      if (exportPdfAction)
+        kept << exportPdfAction;
+      if (printAction)
+        kept << printAction;
+      if (printPreviewAction)
+        kept << printPreviewAction;
+      if (pageSetupAction)
+        kept << pageSetupAction;
+    }
     if (replaceButton)
       replaceButton->setEnabled(!readOnlyPreview);
     if (replaceAllButton)
@@ -673,6 +718,8 @@ void Office::updateSourceModeActions(bool on, bool readOnlyPreview,
                        tableMenu})
       if (menu)
         collect(menu->actions());
+    if (exportMenu)
+      collect(exportMenu->actions());
     collect(standard->actions());
     if (on) {
       // Remember each action's own enabled state (undo/redo are
@@ -1084,28 +1131,32 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       if (save)
         save();
     });
-    auto *exportMenu = file->addMenu(image("document-save-as"), "导出为");
-    for (QString type : {"html", "odt", "pdf", "md", "txt"})
-      exportMenu->addAction(type.toUpper() + "…", this,
-                            [this, type] { exportFile(type); });
-    file->addAction("页面设置…", this,
+    exportMenu = file->addMenu(image("document-save-as"), "导出为");
+    for (QString type : {"html", "odt", "pdf", "md", "txt"}) {
+      auto *action = exportMenu->addAction(
+          type.toUpper() + "…", this, [this, type] { exportFile(type); });
+      if (type == QLatin1String("pdf"))
+        exportPdfAction = action;
+    }
+    pageSetupAction = file->addAction("页面设置…", this,
                     [this] { QPageSetupDialog(&printer, this).exec(); });
     standard->addSeparator();
-    standardAction(file, "打印…", "document-print", [this] {
+    printAction = standardAction(file, "打印…", "document-print", [this] {
       if (QPrintDialog(&printer, this).exec() != QDialog::Accepted)
         return;
       // Print the cleaned clone, never the live page: no runtime
       // spacing, no fitted display sizes, no unvalidated assets.
       std::unique_ptr<QTextDocument> cleaned;
-      if (!cleanedOutputDocument(&cleaned, QStringLiteral("打印")))
+      if (!preparedOutputDocument(&cleaned, QStringLiteral("打印")))
         return;
       fitOutputDocumentToPage(cleaned.get(),
                               printableContentWidthDocUnits(printer));
       cleaned->print(&printer);
-    })->setShortcut(QKeySequence::Print);
-    standardAction(file, "打印预览", "document-print-preview", [this] {
+    });
+    printAction->setShortcut(QKeySequence::Print);
+    printPreviewAction = standardAction(file, "打印预览", "document-print-preview", [this] {
       std::unique_ptr<QTextDocument> cleaned;
-      if (!cleanedOutputDocument(&cleaned, QStringLiteral("打印")))
+      if (!preparedOutputDocument(&cleaned, QStringLiteral("打印")))
         return;
       QPrintPreviewDialog preview(&printer, this);
       connect(&preview, &QPrintPreviewDialog::paintRequested, this,

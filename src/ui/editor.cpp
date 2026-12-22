@@ -2604,6 +2604,11 @@ Editor::Editor() {
     office->activeScriptFonts = [this] {
       return defaultScriptFonts(externalMode && !isSourceMode());
     };
+    office->externalMarkdown = [this] { return externalMode; };
+    office->externalOutputDocument = [this](QTextDocument *out,
+                                            QString *notice) {
+      return prepareExternalOutputDocument(out, notice);
+    };
     office->setMarginPreset = [this](int index) {
       preferences().setValue(PreferenceKey::kEditorMarginPreset, index);
       preferences().sync();
@@ -2723,6 +2728,39 @@ bool Editor::flushPendingEdits() {
       edited(markdown, html);
     return true;
   }
+
+bool Editor::prepareExternalOutputDocument(QTextDocument *out,
+                                           QString *notice) {
+  if (!out || !externalMode)
+    return false;
+  if (notice)
+    notice->clear();
+  const QString sourceText = source->toPlainText();
+  const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+  const QFont baseFont = externalPreviewBaseFont(logicalBase);
+  ExternalPreviewStats stats;
+  out->clear();
+  out->setBaseUrl(QUrl());
+  const bool built = buildExternalMarkdownOutputDocument(
+      out, sourceText, externalRootDir, baseFont,
+      page->palette().color(QPalette::Text), page->palette().mid(), &stats);
+  if (!built)
+    return false;
+  QStringList warnings;
+  if (stats.formulaLimitReached) {
+    warnings << QStringLiteral("公式解析超过上限，其余公式已保留源码。");
+  } else if (stats.formulaCount > stats.renderedFormulaCount) {
+    warnings << QStringLiteral("有 %1 个公式未能渲染，已保留源码。")
+                    .arg(stats.formulaCount - stats.renderedFormulaCount);
+  }
+  if (stats.removedImageCount > 0) {
+    warnings << QStringLiteral("有 %1 张图片无法导出，已省略。")
+                    .arg(stats.removedImageCount);
+  }
+  if (notice)
+    *notice = warnings.join(QLatin1Char('\n'));
+  return true;
+}
 
 void Editor::loadExternal(const QString &text, const QString &rootDir) {
     cancelExternalFormulaRender();
