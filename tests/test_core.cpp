@@ -708,6 +708,23 @@ private slots:
     auto fencedAtStart = wrapCodeFence(QStringLiteral("\nabc"), 0, 0);
     QCOMPARE(fencedAtStart.text, QStringLiteral("```\n\n```\nabc"));
     QCOMPARE(fencedAtStart.selectionStart, 4);
+    QVERIFY(inlineStyleActive(QStringLiteral("**bold**"), 2, 6,
+                              QStringLiteral("**"), QStringLiteral("**")));
+    QVERIFY(!inlineStyleActive(QStringLiteral("bold"), 0, 4,
+                               QStringLiteral("**"), QStringLiteral("**")));
+    QVERIFY(inlineStyleActive(QStringLiteral("***both***"), 3, 7,
+                              QStringLiteral("**"), QStringLiteral("**")));
+    QVERIFY(inlineStyleActive(QStringLiteral("***both***"), 3, 7,
+                              QStringLiteral("*"), QStringLiteral("*")));
+    QVERIFY(inlineStyleActive(QStringLiteral("*it*"), 1, 3,
+                              QStringLiteral("*"), QStringLiteral("*")));
+    QVERIFY(inlineStyleActive(QStringLiteral("~~gone~~"), 2, 6,
+                              QStringLiteral("~~"), QStringLiteral("~~")));
+    QVERIFY(inlineStyleActive(QStringLiteral("****"), 2, 2,
+                              QStringLiteral("**"), QStringLiteral("**")));
+    QVERIFY(!inlineStyleActive(QStringLiteral("**bold**"), 0, 0,
+                               QStringLiteral("**"), QStringLiteral("**")));
+
     const QString table = markdownTable(3, 2);
     QCOMPARE(table, QStringLiteral("|  |  |\n| --- | --- |\n|  |  |\n|  |  |"));
   }

@@ -17,6 +17,12 @@ EditResult toggleInline(const QString &text, int selectionStart,
                         int selectionEnd, const QString &open,
                         const QString &close);
 
+// Whether the current selection/caret would be toggled off by
+// toggleInline(open, close). Used to sync source-mode style buttons.
+bool inlineStyleActive(const QString &text, int selectionStart,
+                       int selectionEnd, const QString &open,
+                       const QString &close);
+
 enum class LineStyle {
   Body,
   UnorderedList,

@@ -783,11 +783,28 @@ void Office::updateSourceModeActions(bool on, bool readOnlyPreview,
     }
   }
 
+void Office::updateModeControls(bool sourceEditable, bool richEditable) {
+    const bool formatControlsEnabled = sourceEditable || richEditable;
+    if (styles)
+      styles->setEnabled(formatControlsEnabled);
+    if (family)
+      family->setEnabled(richEditable);
+    if (size)
+      size->setEnabled(richEditable);
+    if (painter)
+      painter->setEnabled(richEditable);
+    if (standardPainter)
+      standardPainter->setEnabled(richEditable);
+    if (formatPainter)
+      formatPainter->setEnabled(richEditable);
+}
+
 void Office::sync() {
     // In source mode the visible document is not the rich page:
     // only the status line (paragraph, column, character count,
-    // selection) follows the source cursor; the font/size/style
-    // controls belong to the rich page and stay untouched.
+    // selection) and the heading style selector follow the source
+    // cursor; the other font/size/style controls belong to the rich
+    // page and stay untouched.
     if (activeDocument) {
       if (auto *doc = activeDocument()) {
         if (doc != page->document()) {
@@ -802,6 +819,23 @@ void Office::sync() {
                                              .arg(c.selectionEnd() -
                                                   c.selectionStart())
                                        : ""));
+          if (styles && styles->count() > 0) {
+            const QString line = c.block().text();
+            int pos = 0;
+            while (pos < line.size() &&
+                   (line.at(pos) == QLatin1Char(' ') ||
+                    line.at(pos) == QLatin1Char('\t')))
+              ++pos;
+            int level = 0;
+            while (pos + level < line.size() &&
+                   line.at(pos + level) == QLatin1Char('#'))
+              ++level;
+            if (level > 6 ||
+                (pos + level < line.size() && !line.at(pos + level).isSpace()))
+              level = 0;
+            QSignalBlocker block(styles);
+            styles->setCurrentIndex(qBound(0, level, styles->count() - 1));
+          }
           return;
         }
       }

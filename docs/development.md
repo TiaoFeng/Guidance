@@ -49,7 +49,6 @@ src/
     formula_editor_dialog.{h,cpp} # 公式源码编辑与实时离线预览
     formula_renderer.{h,cpp}  # MathJax TeX→SVG（QJSEngine 工作线程与缓存）
     pdf_export_dialog.{h,cpp} # PDF 页面/字体/字号/行高选项及持久化
-    source_markdown_bar.{h,cpp} # 源码模式 Markdown 工具栏
     table_editor_dialog.{h,cpp} # 表格网格编辑、对齐与实时预览
     tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、全拼排序键
                               #   （单字默认读音，多音字不区分语境；
@@ -144,7 +143,7 @@ packaging/
   代码等宽字体同时用于源码以及外部 Markdown 预览和 PDF/打印输出中的围栏/
   缩进代码块与行内代码（`applyExternalPreviewCodeFont()`）；内部富文本
   PDF/打印仍使用富文本自身格式；预览标准字体仍由 `markdownPreview*` 偏好独立控制。
-- 可编辑源码模式显示独立的 Markdown 源码工具栏（内部与外部源码模式可见，只读预览与富文本隐藏）。命令通过 `markdown_edit` 纯变换生成标记，一步撤销；不触碰隐藏的富文本页。公式/表格光标上下文可打开 `formula_editor_dialog`/`table_editor_dialog`，两者使用共享语法扫描与实时预览并替换原范围。源码插入图片在内部文档写入 `assets/`，在外部文档只能引用文档目录规范子树内已有图片。
+- 可编辑源码模式不再显示独立的 Markdown 工具栏，而是复用现有格式/插入工具栏：样式下拉、加粗/斜体/删除线、链接、无序/有序列表、引用、任务列表、行内代码、代码块、分隔线、表格、图片以及「编辑公式…」「编辑表格…」均绑定现有动作或放入现有插入工具栏，仅在可编辑源码模式启用；源码命令通过 `markdown_edit` 纯变换生成标记，一步撤销且只修改 `source`，不触碰隐藏的富文本页。富文本专用的字体/字号/颜色/对齐/缩进/行距/下划线与格式刷在源码模式禁用；只读预览禁用全部编辑动作与整条工具栏。公式/表格光标上下文可打开 `formula_editor_dialog`/`table_editor_dialog`，两者使用共享语法扫描与实时预览并替换原范围；表格编辑器预览支持双击公式打开编辑框写回单元格，并在网格输入时以临时覆盖实时刷新预览（公式异步渲染并按代次取消过期批次）。源码插入图片在内部文档写入 `assets/`，在外部文档只能引用文档目录规范子树内已有图片。
 - 外部 Markdown 的源码↔只读预览联动：预览渲染时记录公式 `SourceStart/SourceEnd` 运行时范围，并用保守文本锚点建立块级源码映射；切到预览按源码光标/公式定位滚动；预览中单击和拖动保留选择/定位，双击文本回源码对应段落或双击公式选中完整公式（`Ctrl+点击` 仍跟随链接）。映射只存在于内存，异步公式回填后重建。
 - PDF 导出使用独立选项（页面大小 A3/A4/A5/自定义、方向；挂载 Markdown 还支持正文/英文/等宽字体、px 字号与正文行高覆盖），只作用于导出副本，不修改预览/源码字体偏好。Qt 6.10 PDF 引擎按 `FaceId` 缓存可变字体子集且 `QTextCharFormat` 不带可变轴，因此 `stabilizeVariableFontWeights()` 在 PDF/打印输出副本上把可变字体统一为 Normal 字重、用矢量描边模拟粗体，避免整篇被首个 run 的字重覆盖；静态字体保持真实字重。该折中会让可变字体的粗体以矢量路径输出（不可选中/搜索），Light/Medium 等字重归一到 Normal；需要可选文本时可改用静态导出字体。
 
@@ -172,11 +171,17 @@ packaging/
   最近一次读取的内容。离开干净的外部文档后会释放其内存状态，再次选中时
   重新读取。
 - 外部文档的源码文本是唯一权威内容；富文本页面为只读预览
-  （`Editor::renderExternalPreview()`），不可回写或序列化。预览期间
-  `Editor::syncModeAvailability()` 统一关闭格式工具栏、额外格式动作、
-  所有菜单动作快捷键与替换动作/按钮，只保留查找、复制、缩放、Markdown 预览
-  字体设置与 PDF/打印输出；`heading()`、
-  `list()`、`task()`、`blockStyle()`、`setInlineCode()`、`insertLink()`、
+  （`Editor::renderExternalPreview()`），不可回写或序列化。可编辑源码模式
+  （内部或外部）复用格式/插入工具栏，按模式把源码可复用动作分派到
+  `source`，并通过 `Office::updateModeControls()` 启用样式下拉、关闭
+  字体/字号下拉与格式刷；字体、字号、颜色、对齐、缩进、行距、下划线等
+  富文本专用动作与只读预览模式下的全部编辑动作保持禁用。只读预览期间
+  `Editor::syncModeAvailability()` 关闭整条格式/插入工具栏、所有菜单动作
+  快捷键与替换动作/按钮，只保留查找、复制、缩放、Markdown 预览字体设置与
+  PDF/打印输出；`heading()`、`list()`、`task()`、`blockStyle()`、
+  `setInlineCode()`、`insertLink()`、`applyCharStyle()` 等富文本入口带
+  模式/只读守卫，源码动作以 `isSourceMode()`/`raw` 显式守卫（源码控件本身
+  不设为只读），避免在预览中修改隐藏源码或源码模式下污染隐藏富文本页。
   `Formatting::changeSelection()`/`picture()`/`table()`/`fonts()`、
   `Office::changeFont()`/`paragraph()` 以及段落对齐/缩进/行距动作均有
   只读守卫，格式刷在只读页面禁用并复位。外部源码模式下「文件 → 保存」
@@ -305,7 +310,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 256 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 259 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -317,7 +322,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 256 个槽中 245 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 259 个槽中 248 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux

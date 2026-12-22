@@ -2,6 +2,7 @@
 #include "external_preview.h"
 #include "formatting.h"
 #include "guidance_highlighter.h"
+#include "markdown_edit.h"
 #include "writing_page.h"
 #include <QFontInfo>
 #include <QFrame>
@@ -28,7 +29,7 @@ class QTextDocument;
 class QAction;
 class Office;
 class QProgressDialog;
-class SourceMarkdownBar;
+class QShortcut;
 
 class Editor : public QFrame {
   WritingPage *page = new WritingPage;
@@ -41,7 +42,6 @@ class Editor : public QFrame {
   QToolBar *codeTools = new QToolBar;
   QToolBar *inlineTools = new QToolBar;
   QToolBar *sourceExtraTools = nullptr;
-  SourceMarkdownBar *sourceBar = nullptr;
   QToolButton *modeButton = nullptr;
   QAction *language = nullptr;
   // Debounce intervals for the outline rebuild and for
@@ -61,11 +61,12 @@ class Editor : public QFrame {
   bool serializePending = false;
   QAction *bold, *italic, *strike, *underline = nullptr;
   QAction *undoAction = nullptr, *redoAction = nullptr;
-  // Rich-only toolbar actions are suspended outside the editable rich view
-  // so disabled toolbars and their shortcuts cannot mutate a hidden page or
-  // the read-only external preview.
-  QHash<QAction *, bool> savedModeActionEnabled;
-  bool modeActionsSuppressed = false;
+  QAction *linkAction = nullptr;
+  QAction *editFormulaAction = nullptr, *editTableAction = nullptr;
+  // Existing toolbar actions whose handlers branch into the source editor
+  // when source mode is active, plus source-only actions shown there.
+  QList<QAction *> sourceModeActions;
+  QList<QAction *> sourceOnlyActions;
   bool loading = false;
   // External mounted documents are source-authoritative: the rich page is a
   // read-only preview rendered from the source text and never serialized back.
@@ -205,7 +206,17 @@ private:
   void applyCharStyle(StyleChange change, StyleActive active, bool on);
   bool selectionStyleActive(StyleActive active) const;
   QAction *toggle(const QString &name, QKeySequence key,
-                  StyleChange change, StyleActive active);
+                  StyleChange change, StyleActive active,
+                  const QString &open, const QString &close);
+  void applySourceInline(const QString &open, const QString &close);
+  void applySourceLine(MarkdownEdit::LineStyle style);
+  void applySourceHeading(int level);
+  void wrapSourceCodeFence();
+  void toggleSourceInlineCode();
+  void insertSourceLink();
+  void insertSourceBlock(const QString &block, int cursorOffsetInBlock);
+  void insertSourceTable();
+  void insertSourceImage();
   void insertLink();
   void openFormulaEditorAtCursor();
   bool openTableEditorAtCursor();

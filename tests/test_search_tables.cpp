@@ -319,7 +319,8 @@ private slots:
       if (action->isSeparator())
         continue;
       const bool kept = action->text() == QStringLiteral("查找") ||
-                        action->text() == QStringLiteral("替换");
+                        action->text() == QStringLiteral("替换") ||
+                        action->text() == QStringLiteral("链接");
       QVERIFY2(action->isEnabled() == kept,
                qPrintable(action->text()));
     }
@@ -341,7 +342,8 @@ private slots:
         continue;
       const bool kept = action->text() == QStringLiteral("查找") ||
                         action->text() == QStringLiteral("替换") ||
-                        action->text() == QStringLiteral("撤销历史次数…");
+                        action->text() == QStringLiteral("撤销历史次数…") ||
+                        action->text() == QStringLiteral("链接");
       QVERIFY2(action->isEnabled() == kept,
                qPrintable(action->text()));
     }

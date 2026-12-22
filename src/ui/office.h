@@ -179,6 +179,9 @@ public:
   // for mounted documents edited in source mode.
   void updateSourceModeActions(bool on, bool readOnlyPreview = false,
                                bool externalSource = false);
+  // Enable/disable the non-action controls (font/style combos and format
+  // painters) for the current rich/source/preview mode.
+  void updateModeControls(bool sourceEditable, bool richEditable);
   void sync();
 
 public:

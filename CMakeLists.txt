@@ -80,7 +80,6 @@ add_library(guidance_ui STATIC
     src/ui/guidance_highlighter.cpp
     src/ui/office.cpp
     src/ui/pdf_export_dialog.cpp
-    src/ui/source_markdown_bar.cpp
     src/ui/table_editor_dialog.cpp
     src/ui/tree.cpp
     src/ui/writing_page.cpp

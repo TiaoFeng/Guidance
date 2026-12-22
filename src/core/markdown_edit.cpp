@@ -295,6 +295,72 @@ EditResult toggleInline(const QString &text, int selectionStart,
   return result;
 }
 
+bool inlineStyleActive(const QString &text, int selectionStart,
+                       int selectionEnd, const QString &open,
+                       const QString &close) {
+  if (open.isEmpty() && close.isEmpty())
+    return false;
+  const int start = clampedStart(text, qMin(selectionStart, selectionEnd));
+  const int end = clampedStart(text, qMax(selectionStart, selectionEnd));
+  const int openLen = int(open.size());
+  const int closeLen = int(close.size());
+  if (start == end)
+    return start >= openLen && start + closeLen <= text.size() &&
+           text.mid(start - openLen, openLen) == open &&
+           text.mid(start, closeLen) == close;
+  int coreStart = start;
+  int coreEnd = end;
+  while (coreStart < coreEnd && text.at(coreStart).isSpace())
+    ++coreStart;
+  while (coreEnd > coreStart && text.at(coreEnd - 1).isSpace())
+    --coreEnd;
+  if (coreStart == coreEnd)
+    return false;
+  const QString core = text.mid(coreStart, coreEnd - coreStart);
+  if (open == close && (open == QStringLiteral("*") ||
+                        open == QStringLiteral("**") ||
+                        open == QStringLiteral("~~"))) {
+    const QChar mark = open.at(0);
+    const int unit = openLen;
+    auto countLeading = [mark](const QString &value) {
+      int n = 0;
+      while (n < value.size() && value.at(n) == mark)
+        ++n;
+      return n;
+    };
+    auto countTrailing = [mark](const QString &value) {
+      int n = 0;
+      while (n < value.size() &&
+             value.at(int(value.size()) - 1 - n) == mark)
+        ++n;
+      return n;
+    };
+    auto hasLayer = [mark, unit](int run) {
+      if (mark == QLatin1Char('*'))
+        return unit == 1 ? (run % 2 == 1) : run >= 2;
+      return run >= unit;
+    };
+    const int leadCore = countLeading(core);
+    const int trailCore = countTrailing(core);
+    if (leadCore == trailCore && hasLayer(leadCore) &&
+        int(core.size()) >= 2 * unit)
+      return true;
+    int beforeRun = 0;
+    for (int i = coreStart - 1; i >= 0 && text.at(i) == mark; --i)
+      ++beforeRun;
+    int afterRun = 0;
+    for (int i = coreEnd; i < text.size() && text.at(i) == mark; ++i)
+      ++afterRun;
+    return beforeRun == afterRun && hasLayer(beforeRun);
+  }
+  if (int(core.size()) >= openLen + closeLen && core.startsWith(open) &&
+      core.endsWith(close))
+    return true;
+  return coreStart >= openLen && coreEnd + closeLen <= text.size() &&
+         text.mid(coreStart - openLen, openLen) == open &&
+         text.mid(coreEnd, closeLen) == close;
+}
+
 EditResult toggleLineStyle(const QString &text, int selectionStart,
                            int selectionEnd, LineStyle style) {
   EditResult result;

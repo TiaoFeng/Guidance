@@ -6,17 +6,18 @@
 #include "formula_renderer.h"
 #include "image_utils.h"
 #include "markdown.h"
+#include "markdown_edit.h"
 #include "markdown_math.h"
 #include "markdown_table.h"
 #include "monometrics.h"
 #include "office.h"
 #include "path_utils.h"
 #include "preferences.h"
-#include "source_markdown_bar.h"
 #include "table_editor_dialog.h"
 #include "undohistory.h"
 #include "writing_page.h"
 #include <QSvgRenderer>
+#include <QShortcut>
 #include <QtWidgets>
 #include <qmarkdowntextedit.h>
 #include <climits>
@@ -1527,42 +1528,35 @@ void Editor::renderExternalPreview() {
 void Editor::syncModeAvailability(bool raw) {
     const bool richEditable = !raw && !externalMode;
     const bool readOnlyPreview = externalMode && !raw;
+    const bool sourceEditable = raw;
     const bool externalSource = externalMode && raw;
-    // Capture the toolbar action states before Office disables its shared
-    // menu/standard actions, otherwise this map would record already-disabled
-    // states and the tools would stay disabled after returning to rich mode.
-    if (!richEditable && !modeActionsSuppressed) {
-      savedModeActionEnabled.clear();
-      QList<QToolBar *> bars{tools};
-      if (sourceExtraTools)
-        bars.append(sourceExtraTools);
-      for (QToolBar *bar : bars)
-        for (QAction *action : bar->actions())
-          if (action && !action->isSeparator())
-            savedModeActionEnabled.insert(action, action->isEnabled());
-      modeActionsSuppressed = true;
-    }
     office->updateSourceModeActions(raw || externalMode, readOnlyPreview,
                                     externalSource);
-    tools->setEnabled(richEditable);
+    office->updateModeControls(sourceEditable, richEditable);
+    tools->setEnabled(richEditable || sourceEditable);
     if (sourceExtraTools)
-      sourceExtraTools->setDisabled(!richEditable);
-    if (sourceBar)
-      sourceBar->setActive(raw && !source->isReadOnly());
-    if (!richEditable) {
-      for (auto it = savedModeActionEnabled.constBegin();
-           it != savedModeActionEnabled.constEnd(); ++it)
-        it.key()->setEnabled(false);
-    } else if (modeActionsSuppressed) {
-      for (auto it = savedModeActionEnabled.constBegin();
-           it != savedModeActionEnabled.constEnd(); ++it)
-        it.key()->setEnabled(it.value());
+      sourceExtraTools->setEnabled(richEditable || sourceEditable);
+    if (sourceEditable) {
+      for (QAction *action : sourceModeActions)
+        if (action)
+          action->setEnabled(true);
+      for (QAction *action : sourceOnlyActions)
+        if (action) {
+          action->setVisible(true);
+          action->setEnabled(true);
+        }
+    } else {
+      for (QAction *action : sourceOnlyActions)
+        if (action) {
+          action->setVisible(false);
+          action->setEnabled(false);
+        }
+    }
+    if (richEditable) {
       if (undoAction)
         undoAction->setEnabled(page->document()->isUndoAvailable());
       if (redoAction)
         redoAction->setEnabled(page->document()->isRedoAvailable());
-      savedModeActionEnabled.clear();
-      modeActionsSuppressed = false;
     }
     if (externalMode) {
       for (QToolBar *bar : office->contextToolbars()) {
@@ -1617,6 +1611,7 @@ void Editor::showSource(bool raw) {
     }
     syncModeAvailability(raw);
     pages->setCurrentWidget(raw ? static_cast<QWidget *>(source) : page);
+    syncTools();
     updateContext();
     setFocusProxy(pages->currentWidget());
     pages->currentWidget()->setFocus();
@@ -1743,7 +1738,7 @@ void Editor::exitCode() {
   }
 
 void Editor::blockStyle(bool code, QString lang) {
-    if (page->isReadOnly())
+    if (isSourceMode() || page->isReadOnly())
       return;
     auto c = page->textCursor();
     if (code && c.currentTable())
@@ -1894,7 +1889,7 @@ void Editor::codeActions() {
   }
 
 void Editor::task() {
-    if (page->isReadOnly())
+    if (isSourceMode() || page->isReadOnly())
       return;
     auto c = page->textCursor();
     if (Markdown::code(c.block()))
@@ -1944,7 +1939,7 @@ bool Editor::restoreInlineBase(QTextCharFormat &f, double zoomFactor) {
   }
 
 void Editor::setInlineCode(bool enable) {
-    if (page->isReadOnly())
+    if (isSourceMode() || page->isReadOnly())
       return;
     auto original = page->textCursor();
     if (Markdown::code(original.block()))
@@ -2124,7 +2119,8 @@ void Editor::setInlineCode(bool enable) {
   }
 
 void Editor::toggleInlineCode() {
-    if (Markdown::code(page->textCursor().block()))
+    if (isSourceMode() || page->isReadOnly() ||
+        Markdown::code(page->textCursor().block()))
       return;
     setInlineCode(!hasInlineCode());
     page->applyMonoSpacing();
@@ -2133,6 +2129,8 @@ void Editor::toggleInlineCode() {
 void Editor::extraTools(QToolBar *bar) {
     bar->addAction(icon("M3 20L10 4h2l7 16M6 14h10M16 5h6M19 5v5"),
                    "字体和字号", this, [this] {
+                     if (isSourceMode())
+                       return;
                      formatting.fonts([this] { applyGlobal(); });
                      page->applyMonoSpacing();
                    });
@@ -2149,44 +2147,107 @@ void Editor::extraTools(QToolBar *bar) {
           icon(highlight ? "M5 15L17 3l4 4L9 19zM3 21h10"
                          : "M4 19l6-15h2l6 15M6 14h10M3 22h18"),
           highlight ? "高亮" : "文字颜色", this, [this, highlight] {
+            if (isSourceMode())
+              return;
             formatting.applyColor(highlight, Formatting::textColor(highlight),
                                   true);
           });
     bar->addAction(icon("M3 4h14M10 4v14M4 19L20 3M16 17l5 5M21 17l-5 5"),
                    "清除选中格式", this, [this] {
+                     if (isSourceMode())
+                       return;
                      formatting.changeSelection(
                          [](auto &f) { f = QTextCharFormat(); });
                    });
     bar->addSeparator();
-    bar->addAction(icon("M4 6h6v8l-5 5m-1-7h6M14 6h6v8l-5 5m-1-7h6"), "引用",
-                   this, [this] { blockStyle(false); });
-    bar->addAction(icon("M4 4h16v16H4zM7 12l3 3 7-7"),
-                   "任务列表：待办 / 完成 / 普通列表", this,
-                   [this] { task(); });
+    auto *quoteAction =
+        bar->addAction(icon("M4 6h6v8l-5 5m-1-7h6M14 6h6v8l-5 5m-1-7h6"), "引用",
+                       this, [this] {
+                         if (isSourceMode())
+                           applySourceLine(MarkdownEdit::LineStyle::Quote);
+                         else
+                           blockStyle(false);
+                       });
+    auto *taskAction = bar->addAction(
+        icon("M4 4h16v16H4zM7 12l3 3 7-7"),
+        "任务列表：待办 / 完成 / 普通列表", this, [this] {
+          if (isSourceMode())
+            applySourceLine(MarkdownEdit::LineStyle::TaskList);
+          else
+            task();
+        });
     auto *inlineCode = bar->addAction(
-        icon("M8 7l-5 5 5 5M16 7l5 5-5 5"), "行内代码", this,
-        [this] { toggleInlineCode(); });
+        icon("M8 7l-5 5 5 5M16 7l5 5-5 5"), "行内代码", this, [this] {
+          if (isSourceMode())
+            toggleSourceInlineCode();
+          else
+            toggleInlineCode();
+        });
     inlineCode->setToolTip("行内代码（再次点击或使用“退出行内代码”取消）");
     auto *code = bar->addAction(icon("M2 4h20v16H2zM6 8l4 4-4 4M13 16h5"),
                                 "代码块", QKeySequence("Ctrl+Alt+C"), this,
-                                [this] { blockStyle(true); });
-    bar->addAction(icon("M3 12h18"), "分隔线", this, [this] {
-      auto c = page->textCursor();
-      c.insertHtml("<hr>");
-      c.insertBlock(QTextBlockFormat(), QTextCharFormat());
-      page->setTextCursor(c);
-    });
+                                [this] {
+                                  if (isSourceMode())
+                                    wrapSourceCodeFence();
+                                  else
+                                    blockStyle(true);
+                                });
+    auto *horizontalRule =
+        bar->addAction(icon("M3 12h18"), "分隔线", this, [this] {
+          if (isSourceMode()) {
+            insertSourceBlock(QStringLiteral("---"), 3);
+            return;
+          }
+          auto c = page->textCursor();
+          c.insertHtml("<hr>");
+          c.insertBlock(QTextBlockFormat(), QTextCharFormat());
+          page->setTextCursor(c);
+        });
     bar->addSeparator();
     auto *image =
         bar->addAction(icon("M3 4h18v16H3zM3 17l5-5 4 4 4-6 5 6M8 8h1"), "图片",
-                       this, [this] { formatting.picture(); page->fitLargeImages(); });
+                       this, [this] {
+                         if (isSourceMode()) {
+                           insertSourceImage();
+                           return;
+                         }
+                         formatting.picture();
+                         page->fitLargeImages();
+                       });
     image->setToolTip("插入图片（双击图片编辑尺寸）");
     auto *table =
         bar->addAction(icon("M3 4h18v16H3zM3 10h18M3 15h18M9 4v16M15 4v16"),
-                       "表格", this, [this] { formatting.table(); });
-    for (auto *action : {code, image, table})
-      qobject_cast<QToolButton *>(bar->widgetForAction(action))
-          ->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+                       "表格", this, [this] {
+                         if (isSourceMode()) {
+                           insertSourceTable();
+                           return;
+                         }
+                         formatting.table();
+                       });
+    editFormulaAction = bar->addAction(
+        icon("M5 6h14M5 12h8M5 18h11M16 15l4 4M20 15l-4 4"), "编辑公式…", this,
+        [this] { openFormulaEditorAtCursor(); });
+    editFormulaAction->setToolTip("编辑光标所在公式 (Ctrl+Shift+E)");
+    editFormulaAction->setShortcut(QKeySequence("Ctrl+Shift+E"));
+    editTableAction = bar->addAction(
+        icon("M3 4h18v16H3zM3 10h18M3 15h18M9 4v16M15 4v16M17 17l3 3"),
+        "编辑表格…", this, [this] { openTableEditorAtCursor(); });
+    editTableAction->setToolTip("编辑光标所在表格 (Ctrl+Shift+T)");
+    editTableAction->setShortcut(QKeySequence("Ctrl+Shift+T"));
+    sourceOnlyActions << editFormulaAction << editTableAction;
+    for (auto *action :
+         {quoteAction, taskAction, inlineCode, code, horizontalRule, image,
+          table})
+      sourceModeActions << action;
+    for (auto *action :
+         {code, image, table, editFormulaAction, editTableAction})
+      if (auto *button =
+              qobject_cast<QToolButton *>(bar->widgetForAction(action)))
+        button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    for (QAction *action : sourceOnlyActions) {
+      action->setVisible(false);
+      action->setEnabled(false);
+    }
     QStringList actions = {"上方插行", "下方插行", "左侧插列", "右侧插列",
                            "删行",     "删列",     "删除表格"};
     for (int i = 0; i < actions.size(); ++i)
@@ -2246,6 +2307,22 @@ void Editor::extraTools(QToolBar *bar) {
   }
 
 void Editor::syncTools() {
+    if (isSourceMode()) {
+      const QString text = source->toPlainText();
+      const QTextCursor cursor = source->textCursor();
+      bold->setChecked(MarkdownEdit::inlineStyleActive(
+          text, cursor.selectionStart(), cursor.selectionEnd(),
+          QStringLiteral("**"), QStringLiteral("**")));
+      italic->setChecked(MarkdownEdit::inlineStyleActive(
+          text, cursor.selectionStart(), cursor.selectionEnd(),
+          QStringLiteral("*"), QStringLiteral("*")));
+      strike->setChecked(MarkdownEdit::inlineStyleActive(
+          text, cursor.selectionStart(), cursor.selectionEnd(),
+          QStringLiteral("~~"), QStringLiteral("~~")));
+      if (underline)
+        underline->setChecked(false);
+      return;
+    }
     bold->setChecked(selectionStyleActive(isBoldStyle));
     italic->setChecked(selectionStyleActive(isItalicStyle));
     strike->setChecked(selectionStyleActive(isStrikeStyle));
@@ -2254,7 +2331,7 @@ void Editor::syncTools() {
   }
 
 void Editor::heading(int level) {
-    if (page->isReadOnly())
+    if (isSourceMode() || page->isReadOnly())
       return;
     auto original = page->textCursor();
     auto c = original;
@@ -2324,7 +2401,7 @@ void Editor::heading(int level) {
   }
 
 void Editor::list(QTextListFormat::Style type) {
-    if (page->isReadOnly())
+    if (isSourceMode() || page->isReadOnly())
       return;
     auto c = page->textCursor();
     c.beginEditBlock();
@@ -2347,13 +2424,20 @@ void Editor::list(QTextListFormat::Style type) {
   }
 
 QAction *Editor::toggle(const QString &name, QKeySequence key,
-                  StyleChange change, StyleActive active) {
+                  StyleChange change, StyleActive active,
+                  const QString &open, const QString &close) {
     auto *action = tools->addAction(name);
     action->setShortcut(key);
     action->setCheckable(true);
-    connect(action, &QAction::triggered, this, [this, change, active](bool on) {
-      applyCharStyle(change, active, on);
-    });
+    connect(action, &QAction::triggered, this,
+            [this, change, active, open, close](bool on) {
+              if (isSourceMode()) {
+                applySourceInline(open, close);
+                syncTools();
+                return;
+              }
+              applyCharStyle(change, active, on);
+            });
     return action;
   }
 
@@ -2405,7 +2489,7 @@ bool Editor::selectionStyleActive(StyleActive active) const {
 
 void Editor::applyCharStyle(StyleChange change, StyleActive active, bool on) {
     QTextCursor cursor = page->textCursor();
-    if (page->isReadOnly())
+    if (isSourceMode() || page->isReadOnly())
       return;
     if (!cursor.hasSelection()) {
       QTextCharFormat format;
@@ -2560,7 +2644,7 @@ bool Editor::openTableEditorAtCursor() {
 }
 
 void Editor::sourceTableInserted() {
-  if (!source || source->isReadOnly())
+  if (!isSourceMode() || !source)
     return;
   const QString text = source->toPlainText();
   const int cursorPosition = source->textCursor().position();
@@ -2597,7 +2681,7 @@ void Editor::sourceTableInserted() {
 }
 
 QString Editor::sourceImageMarkdown() {
-  if (!source || source->isReadOnly())
+  if (!isSourceMode() || !source)
     return {};
   const QString startDir = externalMode ? externalRootDir : dataDirectory();
   const QString file = QFileDialog::getOpenFileName(
@@ -2645,7 +2729,7 @@ QString Editor::sourceImageMarkdown() {
 }
 
 void Editor::insertLink() {
-    if (page->isReadOnly())
+    if (isSourceMode() || page->isReadOnly())
       return;
     auto c = page->textCursor();
     auto url = QInputDialog::getText(this, "插入链接", "网址").trimmed();
@@ -2661,6 +2745,201 @@ void Editor::insertLink() {
     page->setTextCursor(c);
     page->setCurrentCharFormat(old);
     page->setFocus();
+  }
+
+void Editor::applySourceInline(const QString &open, const QString &close) {
+    if (!isSourceMode() || !source)
+      return;
+    const QString oldText = source->toPlainText();
+    const QTextCursor cursor = source->textCursor();
+    const auto result =
+        MarkdownEdit::toggleInline(oldText, cursor.selectionStart(),
+                                   cursor.selectionEnd(), open, close);
+    replaceSourceText(source, oldText, result.text, result.selectionStart,
+                      result.selectionEnd);
+}
+
+void Editor::applySourceLine(MarkdownEdit::LineStyle style) {
+    if (!isSourceMode() || !source)
+      return;
+    const QString oldText = source->toPlainText();
+    const QTextCursor cursor = source->textCursor();
+    const auto result =
+        MarkdownEdit::toggleLineStyle(oldText, cursor.selectionStart(),
+                                      cursor.selectionEnd(), style);
+    replaceSourceText(source, oldText, result.text, result.selectionStart,
+                      result.selectionEnd);
+}
+
+void Editor::applySourceHeading(int level) {
+    if (!isSourceMode()) {
+      heading(level);
+      return;
+    }
+    MarkdownEdit::LineStyle style = MarkdownEdit::LineStyle::Body;
+    switch (level) {
+    case 1:
+      style = MarkdownEdit::LineStyle::Heading1;
+      break;
+    case 2:
+      style = MarkdownEdit::LineStyle::Heading2;
+      break;
+    case 3:
+      style = MarkdownEdit::LineStyle::Heading3;
+      break;
+    case 4:
+      style = MarkdownEdit::LineStyle::Heading4;
+      break;
+    case 5:
+      style = MarkdownEdit::LineStyle::Heading5;
+      break;
+    case 6:
+      style = MarkdownEdit::LineStyle::Heading6;
+      break;
+    default:
+      break;
+    }
+    applySourceLine(style);
+}
+
+void Editor::wrapSourceCodeFence() {
+    if (!isSourceMode() || !source)
+      return;
+    const QString oldText = source->toPlainText();
+    const QTextCursor cursor = source->textCursor();
+    const auto result =
+        MarkdownEdit::wrapCodeFence(oldText, cursor.selectionStart(),
+                                    cursor.selectionEnd());
+    replaceSourceText(source, oldText, result.text, result.selectionStart,
+                      result.selectionEnd);
+}
+
+void Editor::toggleSourceInlineCode() {
+    if (!isSourceMode() || !source)
+      return;
+    const QTextCursor cursor = source->textCursor();
+    const QString selected =
+        source->toPlainText().mid(cursor.selectionStart(),
+                                  cursor.selectionEnd() -
+                                      cursor.selectionStart());
+    int longest = 0;
+    int run = 0;
+    for (const QChar ch : selected) {
+      if (ch == QLatin1Char('`')) {
+        ++run;
+        longest = qMax(longest, run);
+      } else {
+        run = 0;
+      }
+    }
+    const QString marker(qMax(1, longest + 1), QLatin1Char('`'));
+    applySourceInline(marker, marker);
+}
+
+void Editor::insertSourceLink() {
+    if (!isSourceMode() || !source)
+      return;
+    const QTextCursor cursor = source->textCursor();
+    const bool hadSelection = cursor.hasSelection();
+    QString url = QInputDialog::getText(source, QStringLiteral("插入链接"),
+                                        QStringLiteral("网址"))
+                      .trimmed();
+    if (url.isEmpty())
+      return;
+    url.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    url.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    url.replace(QLatin1Char(' '), QStringLiteral("%20"));
+    url.replace(QLatin1Char('('), QStringLiteral("%28"));
+    url.replace(QLatin1Char(')'), QStringLiteral("%29"));
+    url.replace(QLatin1Char('<'), QStringLiteral("%3C"));
+    url.replace(QLatin1Char('>'), QStringLiteral("%3E"));
+    url.replace(QLatin1Char('\\'), QStringLiteral("%5C"));
+    const QString oldText = source->toPlainText();
+    const int start = cursor.selectionStart();
+    const int end = cursor.selectionEnd();
+    if (hadSelection) {
+      const QString selected = oldText.mid(start, end - start);
+      const QString newText = oldText.left(start) + QLatin1Char('[') +
+                              selected + QStringLiteral("](") + url +
+                              QLatin1Char(')') + oldText.mid(end);
+      const int linkStart = start + 1;
+      replaceSourceText(source, oldText, newText, linkStart,
+                        linkStart + int(selected.size()));
+      return;
+    }
+    const QString placeholder = QStringLiteral("链接文本");
+    const QString insertion = QLatin1Char('[') + placeholder +
+                              QStringLiteral("](") + url + QLatin1Char(')');
+    const QString newText = oldText.left(start) + insertion + oldText.mid(start);
+    replaceSourceText(source, oldText, newText, start + 1,
+                      start + 1 + int(placeholder.size()));
+}
+
+void Editor::insertSourceBlock(const QString &block, int cursorOffsetInBlock) {
+    if (!isSourceMode() || !source)
+      return;
+    const QString oldText = source->toPlainText();
+    QTextCursor cursor = source->textCursor();
+    const int position = cursor.selectionStart();
+    const QString before = oldText.left(position);
+    const QString after = oldText.mid(position);
+    const QString prefix =
+        before.isEmpty() ? QString()
+        : before.endsWith(QStringLiteral("\n\n"))
+            ? QString()
+        : before.endsWith(QLatin1Char('\n')) ? QStringLiteral("\n")
+                                             : QStringLiteral("\n\n");
+    const QString suffix =
+        after.isEmpty() ? QString()
+        : after.startsWith(QStringLiteral("\n\n"))
+            ? QString()
+        : after.startsWith(QLatin1Char('\n')) ? QStringLiteral("\n")
+                                              : QStringLiteral("\n\n");
+    const QString newText = before + prefix + block + suffix + after;
+    const int cursorPosition =
+        int(before.size() + prefix.size()) +
+        qBound(0, cursorOffsetInBlock, int(block.size()));
+    replaceSourceText(source, oldText, newText, cursorPosition, cursorPosition);
+}
+
+void Editor::insertSourceTable() {
+    if (!isSourceMode() || !source)
+      return;
+    if (openTableEditorAtCursor())
+      return;
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("插入表格"));
+    auto *form = new QFormLayout(&dialog);
+    auto *rows = new QSpinBox(&dialog);
+    rows->setRange(1, 500);
+    rows->setValue(3);
+    auto *columns = new QSpinBox(&dialog);
+    columns->setRange(1, 50);
+    columns->setValue(3);
+    form->addRow(QStringLiteral("行数（含表头）"), rows);
+    form->addRow(QStringLiteral("列数"), columns);
+    auto *buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog,
+                     &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog,
+                     &QDialog::reject);
+    form->addRow(buttons);
+    if (dialog.exec() != QDialog::Accepted)
+      return;
+    const QString table =
+        MarkdownEdit::markdownTable(rows->value(), columns->value());
+    const int firstCellOffset = 2; // after "| "
+    insertSourceBlock(table, firstCellOffset);
+    sourceTableInserted();
+  }
+
+void Editor::insertSourceImage() {
+    if (!isSourceMode() || !source)
+      return;
+    const QString imageMarkdown = sourceImageMarkdown();
+    if (!imageMarkdown.isEmpty())
+      insertSourceBlock(imageMarkdown, int(imageMarkdown.size()));
   }
 
 void Editor::followLink(const QString &href) {
@@ -2937,24 +3216,23 @@ Editor::Editor() {
     line->setFrameShape(QFrame::HLine);
     line->setFrameShadow(QFrame::Sunken);
     layout->addWidget(line);
-    sourceBar = new SourceMarkdownBar(source, this);
-    sourceBar->setImageInserter([this] { return sourceImageMarkdown(); });
-    sourceBar->setTableEditor([this] { return openTableEditorAtCursor(); });
-    sourceBar->setTableInserted([this] { sourceTableInserted(); });
-    if (QAction *editFormula = sourceBar->addAction(QStringLiteral("编辑公式…"))) {
-      editFormula->setToolTip(QStringLiteral("编辑光标所在公式 (Ctrl+Shift+E)"));
-      editFormula->setShortcut(QKeySequence("Ctrl+Shift+E"));
-      connect(editFormula, &QAction::triggered, this,
-              [this] { openFormulaEditorAtCursor(); });
-    }
-    if (QAction *editTable = sourceBar->addAction(QStringLiteral("编辑表格…"))) {
-      editTable->setToolTip(QStringLiteral("编辑光标所在表格 (Ctrl+Shift+T)"));
-      editTable->setShortcut(QKeySequence("Ctrl+Shift+T"));
-      connect(editTable, &QAction::triggered, this,
-              [this] { openTableEditorAtCursor(); });
-    }
-    sourceBar->setActive(false);
-    layout->addWidget(sourceBar);
+    auto addSourceShortcut = [this](const QKeySequence &key,
+                                    std::function<void()> fn) {
+      auto *shortcut = new QShortcut(key, source);
+      shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+      connect(shortcut, &QShortcut::activated, this, std::move(fn));
+    };
+    addSourceShortcut(QKeySequence("Ctrl+Shift+8"), [this] {
+      applySourceLine(MarkdownEdit::LineStyle::UnorderedList);
+    });
+    addSourceShortcut(QKeySequence("Ctrl+Shift+7"), [this] {
+      applySourceLine(MarkdownEdit::LineStyle::OrderedList);
+    });
+    addSourceShortcut(QKeySequence("Ctrl+Shift+Q"), [this] {
+      applySourceLine(MarkdownEdit::LineStyle::Quote);
+    });
+    addSourceShortcut(QKeySequence("Ctrl+`"),
+                      [this] { toggleSourceInlineCode(); });
     auto *navLayout = new QVBoxLayout(navPane);
     navLayout->setContentsMargins(4, 4, 4, 4);
     auto *navTitle = new QLabel("导航");
@@ -2978,25 +3256,44 @@ Editor::Editor() {
     page->viewport()->installEventFilter(this);
     source->viewport()->installEventFilter(this);
     tools->addSeparator();
-    bold = toggle("加粗", QKeySequence::Bold, setBoldStyle, isBoldStyle);
-    italic = toggle("斜体", QKeySequence::Italic, setItalicStyle,
-                    isItalicStyle);
+    bold = toggle("加粗", QKeySequence::Bold, setBoldStyle, isBoldStyle,
+                  QStringLiteral("**"), QStringLiteral("**"));
+    italic = toggle("斜体", QKeySequence::Italic, setItalicStyle, isItalicStyle,
+                    QStringLiteral("*"), QStringLiteral("*"));
     strike = toggle("删除线", QKeySequence("Ctrl+Shift+X"), setStrikeStyle,
-                    isStrikeStyle);
+                    isStrikeStyle, QStringLiteral("~~"), QStringLiteral("~~"));
+    sourceModeActions << bold << italic << strike;
     bold->setIcon(icon("M6 4h7a4 4 0 010 8H6zM6 12h8a4 4 0 010 8H6zM7 4v16"));
     italic->setIcon(icon("M11 4h9M4 20h9M15 4L9 20"));
     strike->setIcon(
         icon("M18 7c0-5-12-5-12 0 0 2 2 3 5 4M17 15c3 6-10 8-12 2M3 12h18"));
-    tools->addAction(
+    linkAction = tools->addAction(
         icon("M9 5H7a5 5 0 000 10h3M15 5h2a5 5 0 010 10h-3M7 10h10"), "链接",
-        QKeySequence("Ctrl+K"), this, &Editor::insertLink);
+        QKeySequence("Ctrl+K"), this, [this] {
+          if (isSourceMode())
+            insertSourceLink();
+          else
+            insertLink();
+        });
+    sourceModeActions << linkAction;
     tools->addSeparator();
-    tools->addAction(icon("M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"),
-                     "无序列表", this,
-                     [this] { list(QTextListFormat::ListDisc); });
-    tools->addAction(
+    auto *unordered = tools->addAction(
+        icon("M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"), "无序列表", this,
+        [this] {
+          if (isSourceMode())
+            applySourceLine(MarkdownEdit::LineStyle::UnorderedList);
+          else
+            list(QTextListFormat::ListDisc);
+        });
+    auto *ordered = tools->addAction(
         icon("M10 6h11M10 17h11M3 4l2-1v6M3 15c1-3 6-1 3 2l-3 3h4"), "有序列表",
-        this, [this] { list(QTextListFormat::ListDecimal); });
+        this, [this] {
+          if (isSourceMode())
+            applySourceLine(MarkdownEdit::LineStyle::OrderedList);
+          else
+            list(QTextListFormat::ListDecimal);
+        });
+    sourceModeActions << unordered << ordered;
     tools->addSeparator();
     auto *undo = tools->addAction(icon("M4 11l5-5M4 11l5 5M4 11h11q6 0 6 7"),
                                   "撤销", page, &QTextEdit::undo);
@@ -3008,16 +3305,20 @@ Editor::Editor() {
     undo->setEnabled(false);
     redo->setEnabled(false);
     connect(page, &QTextEdit::undoAvailable, this, [this](bool available) {
-      if (!modeActionsSuppressed && undoAction)
+      if (undoAction && pages->currentWidget() == page && !externalMode)
         undoAction->setEnabled(available);
     });
     connect(page, &QTextEdit::redoAvailable, this, [this](bool available) {
-      if (!modeActionsSuppressed && redoAction)
+      if (redoAction && pages->currentWidget() == page && !externalMode)
         redoAction->setEnabled(available);
     });
     connect(page, &QTextEdit::currentCharFormatChanged, this,
             &Editor::syncTools);
     connect(page, &QTextEdit::cursorPositionChanged, this, &Editor::syncTools);
+    connect(source, &QPlainTextEdit::cursorPositionChanged, this,
+            &Editor::syncTools);
+    connect(source, &QPlainTextEdit::selectionChanged, this, &Editor::syncTools);
+    connect(source, &QPlainTextEdit::textChanged, this, &Editor::syncTools);
     serializeTimer.setSingleShot(true);
     serializeTimer.setInterval(kSerializeDebounceMs);
     connect(&serializeTimer, &QTimer::timeout, this,
@@ -3099,7 +3400,7 @@ Editor::Editor() {
       applyCursorOptions();
     };
     office->build(layout, tools, extra, tableTools, codeTools, inlineTools,
-                  mode, bar, [this](int level) { heading(level); });
+                  mode, bar, [this](int level) { applySourceHeading(level); });
     // The source editor drives the same status-line sync as the
     // rich page (Office::sync follows the visible document).
     connect(source, &QPlainTextEdit::cursorPositionChanged, office,

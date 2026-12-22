@@ -139,6 +139,10 @@ void answerMessageBoxAndOpenFileLater(const QString &buttonText,
 }
 
 QAction *findEditorAction(Editor &editor, const QString &text) {
+  for (QToolBar *bar : editor.toolbars())
+    for (QAction *action : bar->actions())
+      if (action && action->text() == text)
+        return action;
   Office *office = editor.officeWidget();
   if (!office)
     return nullptr;
@@ -1213,56 +1217,133 @@ private slots:
     QCOMPARE(formulas, 1);
   }
 
-  void sourceMarkdownToolbarEditsSourceAndHidesInPreview() {
+  void sourceModeToolbarActionsEditSourceAndDisableInPreview() {
     Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
     const QString markdown = QStringLiteral(
         "# Title\n\nparagraph text\n\n```\ncode\n```\n");
     editor.loadExternal(markdown, QString());
-    auto *bar = editor.findChild<QToolBar *>(
-        QStringLiteral("sourceMarkdownToolbar"));
-    QVERIFY(bar);
-    QVERIFY(!bar->isHidden());
-    QVERIFY(bar->isEnabled());
-    auto action = [bar](const QString &text) -> QAction * {
-      for (QAction *candidate : bar->actions())
-        if (candidate && candidate->text() == text)
-          return candidate;
-      return nullptr;
-    };
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(editor.isSourceMode());
+    QVERIFY(!editor.findChild<QToolBar *>(
+        QStringLiteral("sourceMarkdownToolbar")));
+    QAction *bold = findEditorAction(editor, QStringLiteral("加粗"));
+    QAction *codeBlock = findEditorAction(editor, QStringLiteral("代码块"));
+    QAction *editFormula =
+        findEditorAction(editor, QStringLiteral("编辑公式…"));
+    QAction *editTable = findEditorAction(editor, QStringLiteral("编辑表格…"));
+    QVERIFY(bold && codeBlock && editFormula && editTable);
+    QVERIFY(bold->isEnabled());
+    QVERIFY(codeBlock->isEnabled());
+    QVERIFY(editFormula->isEnabled() && editFormula->isVisible());
+    QVERIFY(editTable->isEnabled() && editTable->isVisible());
+    for (const QString &text :
+         {QStringLiteral("加粗"), QStringLiteral("斜体"),
+          QStringLiteral("删除线"), QStringLiteral("链接"),
+          QStringLiteral("无序列表"), QStringLiteral("有序列表"),
+          QStringLiteral("引用"), QStringLiteral("任务列表：待办 / 完成 / 普通列表"),
+          QStringLiteral("行内代码"), QStringLiteral("代码块"),
+          QStringLiteral("分隔线"), QStringLiteral("图片"),
+          QStringLiteral("表格")}) {
+      QAction *action = findEditorAction(editor, text);
+      QVERIFY2(action && action->isEnabled(), qPrintable(text));
+    }
     auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
     QVERIFY(sourceEdit);
     QTextCursor cursor(sourceDocumentOf(editor));
     cursor.setPosition(2);
     cursor.setPosition(5, QTextCursor::KeepAnchor); // "Tit"
     sourceEdit->setTextCursor(cursor);
-    QAction *bold = action(QStringLiteral("粗体"));
-    QVERIFY(bold);
     bold->trigger();
     QVERIFY(sourceDocumentOf(editor)->toPlainText().startsWith(
         QStringLiteral("# **Tit**le")));
+    QVERIFY(bold->isChecked());
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+    QVERIFY(!bold->isChecked());
+
+    cursor = QTextCursor(sourceDocumentOf(editor));
+    cursor.setPosition(2);
+    cursor.setPosition(5, QTextCursor::KeepAnchor);
+    sourceEdit->setTextCursor(cursor);
+    QAction *inlineCode = findEditorAction(editor, QStringLiteral("行内代码"));
+    QVERIFY(inlineCode);
+    inlineCode->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().startsWith(
+        QStringLiteral("# `Tit`le")));
     sourceEdit->undo();
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
     sourceEdit->setTextCursor(
         QTextCursor(sourceDocumentOf(editor)->findBlockByNumber(2)));
-    action(QStringLiteral("代码围栏"))->trigger();
+    codeBlock->trigger();
     QVERIFY(sourceDocumentOf(editor)->toPlainText().contains(
         QStringLiteral("```\nparagraph text\n```")));
     sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
-    auto *heading = bar->findChild<QComboBox *>(
-        QStringLiteral("sourceHeadingCombo"));
-    QVERIFY(heading);
-    heading->setCurrentIndex(2);
-    QMetaObject::invokeMethod(heading, "activated", Q_ARG(int, 2));
+    sourceEdit->setTextCursor(
+        QTextCursor(sourceDocumentOf(editor)->findBlockByNumber(2)));
+    QAction *quote = findEditorAction(editor, QStringLiteral("引用"));
+    QVERIFY(quote);
+    quote->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("> paragraph text")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    sourceEdit->setTextCursor(
+        QTextCursor(sourceDocumentOf(editor)->findBlockByNumber(2)));
+    QAction *task = findEditorAction(
+        editor, QStringLiteral("任务列表：待办 / 完成 / 普通列表"));
+    QVERIFY(task);
+    task->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("- [ ] paragraph text")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    sourceEdit->setTextCursor(
+        QTextCursor(sourceDocumentOf(editor)->findBlockByNumber(2)));
+    QAction *unordered = findEditorAction(editor, QStringLiteral("无序列表"));
+    QVERIFY(unordered);
+    unordered->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("- paragraph text")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    QComboBox *styles = nullptr;
+    auto findStyles = [&]() -> QComboBox * {
+      for (QToolBar *bar : editor.toolbars())
+        for (QComboBox *combo : bar->findChildren<QComboBox *>())
+          if (combo->count() == 7 &&
+              combo->itemText(0) == QStringLiteral("正文") &&
+              combo->itemText(1) == QStringLiteral("标题 1"))
+            return combo;
+      return nullptr;
+    };
+    styles = findStyles();
+    QVERIFY(styles);
+    QVERIFY(styles->isEnabled());
+    styles->setCurrentIndex(2);
+    QMetaObject::invokeMethod(styles, "activated", Q_ARG(int, 2));
     QVERIFY(sourceDocumentOf(editor)->toPlainText().startsWith(
         QStringLiteral("## Title")));
     sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
     editor.setSourceMode(false);
     QApplication::processEvents();
-    QVERIFY(bar->isHidden());
-    QVERIFY(!bar->isEnabled());
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(!bold->isEnabled());
+    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(!editFormula->isEnabled());
+    QVERIFY(!editFormula->isVisible());
+    QVERIFY(!editTable->isVisible());
     bold->trigger();
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
   }
@@ -1272,13 +1353,8 @@ private slots:
     const QString markdown = QStringLiteral(
         "before $x + 1$ after\n\n$$\na+b\n$$\n");
     editor.loadExternal(markdown, QString());
-    auto *bar = editor.findChild<QToolBar *>(
-        QStringLiteral("sourceMarkdownToolbar"));
-    QVERIFY(bar);
-    QAction *editFormula = nullptr;
-    for (QAction *candidate : bar->actions())
-      if (candidate && candidate->text() == QStringLiteral("编辑公式…"))
-        editFormula = candidate;
+    QAction *editFormula =
+        findEditorAction(editor, QStringLiteral("编辑公式…"));
     QVERIFY(editFormula);
     QVERIFY(editFormula->isEnabled());
     auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
@@ -1337,13 +1413,8 @@ private slots:
         "| three | four |\n\n"
         "<!--guidance-tables:[[5,120,180]]-->\n");
     editor.loadExternal(markdown, QString());
-    auto *bar = editor.findChild<QToolBar *>(
-        QStringLiteral("sourceMarkdownToolbar"));
-    QVERIFY(bar);
-    QAction *editTable = nullptr;
-    for (QAction *candidate : bar->actions())
-      if (candidate && candidate->text() == QStringLiteral("编辑表格…"))
-        editTable = candidate;
+    QAction *editTable =
+        findEditorAction(editor, QStringLiteral("编辑表格…"));
     QVERIFY(editTable);
     QVERIFY(editTable->isEnabled());
     auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
@@ -1516,14 +1587,9 @@ private slots:
         "| 1 | 2 |\n\n"
         "<!--guidance-tables:[[4,50,60]]-->\n");
     editor.loadExternal(markdown, QString());
-    auto *bar = editor.findChild<QToolBar *>(
-        QStringLiteral("sourceMarkdownToolbar"));
-    QVERIFY(bar);
-    QAction *insertTable = nullptr;
-    for (QAction *candidate : bar->actions())
-      if (candidate && candidate->text() == QStringLiteral("插入表格"))
-        insertTable = candidate;
+    QAction *insertTable = findEditorAction(editor, QStringLiteral("表格"));
     QVERIFY(insertTable);
+    QVERIFY(insertTable->isEnabled());
     auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
     QVERIFY(sourceEdit);
     QTextCursor cursor(sourceDocumentOf(editor));
@@ -2552,16 +2618,33 @@ private slots:
     QToolBar *extraToolbar = toolbarContaining(codeBlock);
     QVERIFY(formatToolbar && extraToolbar);
     QVERIFY(toolbarContaining(font) == formatToolbar);
+    QAction *editFormula =
+        findAction(QStringLiteral("编辑公式…"));
+    QAction *editTable = findAction(QStringLiteral("编辑表格…"));
+    QVERIFY(editFormula && editTable);
+    QComboBox *styles = nullptr;
+    for (QToolBar *bar : editor.toolbars())
+      for (QComboBox *combo : bar->findChildren<QComboBox *>())
+        if (combo->count() == 7 &&
+            combo->itemText(0) == QStringLiteral("正文") &&
+            combo->itemText(1) == QStringLiteral("标题 1"))
+          styles = combo;
+    QVERIFY(styles);
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
 
-    // External source mode: formatting toolbars/actions stay disabled,
-    // replace is allowed.
+    // External source mode reuses the existing toolbars: source-capable
+    // actions work on the source while rich-only controls stay disabled.
     QVERIFY(editor.isExternalMode());
     QVERIFY(editor.isSourceMode());
-    QVERIFY(!formatToolbar->isEnabled());
-    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(formatToolbar->isEnabled());
+    QVERIFY(extraToolbar->isEnabled());
+    QVERIFY(styles->isEnabled());
     QVERIFY(!underline->isEnabled());
     QVERIFY(!font->isEnabled());
-    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(codeBlock->isEnabled());
+    QVERIFY(editFormula->isEnabled() && editFormula->isVisible());
+    QVERIFY(editTable->isEnabled() && editTable->isVisible());
     QVERIFY(replace->isEnabled());
     QVERIFY(replaceButton->isEnabled());
     QVERIFY(replaceAllButton->isEnabled());
@@ -2576,6 +2659,16 @@ private slots:
     // Menu-only formatting shortcuts stay disabled with the format menu.
     QVERIFY(!heading1->isEnabled());
     QVERIFY(!doubleSpacing->isEnabled());
+    // A source-capable toolbar action edits the source, not the hidden rich
+    // preview, and undoes in one step.
+    QTextCursor sourceCursor(sourceDocumentOf(editor)->find(QStringLiteral("alpha")));
+    QVERIFY(!sourceCursor.isNull());
+    sourceEdit->setTextCursor(sourceCursor);
+    codeBlock->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText() != markdown);
+    QVERIFY(richDocumentOf(editor)->toPlainText().isEmpty());
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
     editor.setSourceMode(false);
     QApplication::processEvents();
@@ -2586,6 +2679,10 @@ private slots:
         countFormulaImages(richDocumentOf(editor)) == 1, 5000);
     QVERIFY(!formatToolbar->isEnabled());
     QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!styles->isEnabled());
+    QVERIFY(!editFormula->isEnabled());
+    QVERIFY(!editFormula->isVisible());
+    QVERIFY(!editTable->isVisible());
     QVERIFY(!underline->isEnabled());
     QVERIFY(!font->isEnabled());
     QVERIFY(!codeBlock->isEnabled());
@@ -2647,22 +2744,24 @@ private slots:
     QCOMPARE(richDocumentOf(editor)->toPlainText(), previewText);
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
-    // External source mode restores replace only; internal rich mode restores
-    // formatting actions and replace.
+    // External source mode restores source-capable actions only; internal
+    // rich mode restores formatting actions and replace.
     editor.setSourceMode(true);
     QApplication::processEvents();
     QVERIFY(replace->isEnabled());
-    QVERIFY(!formatToolbar->isEnabled());
-    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(formatToolbar->isEnabled());
+    QVERIFY(extraToolbar->isEnabled());
+    QVERIFY(styles->isEnabled());
     QVERIFY(!underline->isEnabled());
     QVERIFY(!font->isEnabled());
-    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(codeBlock->isEnabled());
     editor.load(QStringLiteral("internal"), QStringLiteral("<p>alpha beta</p>"));
     editor.setSourceMode(false);
     QApplication::processEvents();
     QVERIFY(!writingPageOf(editor)->isReadOnly());
     QVERIFY(formatToolbar->isEnabled());
     QVERIFY(extraToolbar->isEnabled());
+    QVERIFY(styles->isEnabled());
     QVERIFY(underline->isEnabled());
     QVERIFY(font->isEnabled());
     QVERIFY(codeBlock->isEnabled());
