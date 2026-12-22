@@ -127,9 +127,9 @@ class Editor : public QFrame {
   std::pair<QStringList, QString> defaultScriptFonts(
       bool preview = false) const;
   bool hasMarkdownPreviewFontOverride() const;
-  QFont externalPreviewBaseFont(double logicalBase);
+  QFont externalPreviewBaseFont(double logicalBase,
+                                bool *applied = nullptr) const;
   QFont mainDefaultFont(double pointSize) const;
-  QStringList sourceStandardFontFamilies() const;
   QStringList sourceCodeFontFamilies() const;
   QFont sourceStandardFont(double pointSize) const;
   QFont sourceCodeFont(double pointSize) const;

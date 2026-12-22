@@ -4,6 +4,7 @@
 #include "formula_renderer.h"
 #include "linked_document.h"
 #include <QDir>
+#include <QDialog>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileDialog>
@@ -125,6 +126,46 @@ void answerMessageBoxAndOpenFileLater(const QString &buttonText,
                      }
                    });
   timer->start();
+}
+
+QAction *findEditorAction(Editor &editor, const QString &text) {
+  Office *office = editor.officeWidget();
+  if (!office)
+    return nullptr;
+  for (QObject *root : {static_cast<QObject *>(&editor),
+                        static_cast<QObject *>(office),
+                        static_cast<QObject *>(office->menuWidget())}) {
+    if (!root)
+      continue;
+    for (QAction *action : root->findChildren<QAction *>())
+      if (action->text() == text)
+        return action;
+  }
+  return nullptr;
+}
+
+bool triggerActionAcceptingDialog(QAction *action,
+                                  const std::function<void(QDialog *)> &visit =
+                                      {}) {
+  if (!action)
+    return false;
+  QTimer timer;
+  timer.setInterval(5);
+  bool accepted = false;
+  QObject::connect(&timer, &QTimer::timeout, &timer, [&] {
+    auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+    if (!dialog)
+      return;
+    if (visit)
+      visit(dialog);
+    timer.stop();
+    accepted = true;
+    dialog->accept();
+  });
+  timer.start();
+  action->trigger();
+  timer.stop();
+  return accepted;
 }
 
 bool triggerContextMenuAction(QWidget *target, const QPoint &pos,
@@ -925,6 +966,15 @@ private slots:
   }
 
   void markdownPreviewFontOverrideIsIndependent() {
+    QScopeGuard cleanup([] {
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+      preferences().remove(
+          PreferenceKey::kMarkdownPreviewEnglishFontOverride);
+      preferences().remove(PreferenceKey::kFontQueue);
+      preferences().remove(PreferenceKey::kEnglishFontOverride);
+      preferences().remove(PreferenceKey::kFontSize);
+    });
     Editor editor;
     const QStringList mainQueue{QStringLiteral("MainTestFont")};
     const QString previewQueue = QStringLiteral("PreviewCJKTestFont");
@@ -993,13 +1043,115 @@ private slots:
     QApplication::processEvents();
     QCOMPARE(richDocumentOf(editor)->defaultFont().families(), mainQueue);
 
-    preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
-    preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
-    preferences().remove(
-        PreferenceKey::kMarkdownPreviewEnglishFontOverride);
+    // Loading another external document resets the "preview font applied"
+    // flag; leaving for an internal entry must still restore the main font.
+    editor.loadExternal(QStringLiteral("中文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(),
+             QStringList{previewQueue});
+    editor.loadExternal(QStringLiteral("second external\n"), QString());
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
+             QStringLiteral("second external\n"));
+    editor.load(QStringLiteral("internal again"),
+                QStringLiteral("<p>中文 abc</p>"));
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(), mainQueue);
+  }
+
+  void sourceCodeFontChangeRefreshesHiddenPreview() {
+    QScopeGuard cleanup([] {
+      preferences().remove(PreferenceKey::kSourceCodeFontOverride);
+      preferences().remove(PreferenceKey::kSourceCodeFontQueue);
+    });
+    const QStringList fonts = QFontDatabase::families();
+    QVERIFY(fonts.size() >= 2);
+    const QString oldFamily = fonts.at(0);
+    const QString newFamily = fonts.at(1);
+    QVERIFY(oldFamily != newFamily);
+    preferences().setValue(PreferenceKey::kSourceCodeFontOverride, true);
+    preferences().setValue(PreferenceKey::kSourceCodeFontQueue,
+                           QStringList{oldFamily});
+
+    Editor editor;
+    const QString markdown =
+        QStringLiteral("正文\n\n```cpp\nint value = 1;\n```\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    auto codeFamilies = [&] {
+      QTextDocument *doc = richDocumentOf(editor);
+      for (QTextBlock block = doc->begin(); block.isValid();
+           block = block.next()) {
+        if (!Markdown::code(block))
+          continue;
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextFragment fragment = it.fragment();
+          if (fragment.text().trimmed().isEmpty())
+            continue;
+          return fragment.charFormat().fontFamilies().toStringList();
+        }
+      }
+      return QStringList();
+    };
+    QCOMPARE(codeFamilies(), QStringList{oldFamily});
+
+    // The preview has been rendered once. Editing the code font while the
+    // source view is visible must invalidate the hidden preview so switching
+    // back rebuilds it with the new monospace queue.
+    editor.setSourceMode(true);
+    QApplication::processEvents();
+    preferences().setValue(PreferenceKey::kSourceCodeFontQueue,
+                           QStringList{newFamily});
+    QAction *sourceFonts =
+        findEditorAction(editor, QStringLiteral("源码模式字体…"));
+    QVERIFY(sourceFonts);
+    QVERIFY(triggerActionAcceptingDialog(sourceFonts));
+    QApplication::processEvents();
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(codeFamilies(), QStringList{newFamily});
+  }
+
+  void sourceFontDialogDefaultsToMainFontInPreview() {
+    const QString previewOnly = QStringLiteral("PreviewOnlyDialogFont");
+    QScopeGuard cleanup([&] {
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+      preferences().remove(PreferenceKey::kFontQueue);
+      preferences().remove(PreferenceKey::kFont);
+    });
     preferences().remove(PreferenceKey::kFontQueue);
-    preferences().remove(PreferenceKey::kEnglishFontOverride);
-    preferences().remove(PreferenceKey::kFontSize);
+    preferences().remove(PreferenceKey::kFont);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontOverride,
+                           true);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontQueue,
+                           QStringList{previewOnly});
+    Editor editor;
+    editor.loadExternal(QStringLiteral("正文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(),
+             QStringList{previewOnly});
+
+    QAction *sourceFonts =
+        findEditorAction(editor, QStringLiteral("源码模式字体…"));
+    QVERIFY(sourceFonts);
+    bool visited = false;
+    const bool accepted = triggerActionAcceptingDialog(
+        sourceFonts, [&](QDialog *dialog) {
+          const QList<QListWidget *> lists =
+              dialog->findChildren<QListWidget *>();
+          QVERIFY(!lists.isEmpty());
+          for (QListWidget *list : lists)
+            for (int i = 0; i < list->count(); ++i) {
+              QVERIFY(list->item(i)->text() != previewOnly);
+              visited = true;
+            }
+        });
+    QVERIFY(accepted);
+    QVERIFY(visited);
   }
 
   void externalPreviewCodeBlocksUseConfiguredMonospaceFont() {

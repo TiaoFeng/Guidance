@@ -13,6 +13,20 @@ QVariant formatProperty(const QTextCharFormat &f, int key) {
   return f.hasProperty(key) ? f.property(key) : QVariant();
 }
 
+// The main document font fallback used by the body-font preferences when no
+// explicit queue/custom name is configured: QApplication::font() as applied
+// by Editor::mainDefaultFont(). Never derive dialog defaults from the live
+// page document, which may be showing an external Markdown preview font.
+QStringList mainDefaultFontFamilies() {
+  const QFont appFont = QApplication::font();
+  QStringList families = appFont.families();
+  if (families.isEmpty() && !appFont.family().isEmpty())
+    families << appFont.family();
+  if (families.isEmpty())
+    families << QApplication::font().family();
+  return families;
+}
+
 // Mirror font family / point size changes applied to list item text onto the
 // block char format, because Qt draws the list marker from it. Explicit user
 // families are recorded with FontMeta::Queue so a later default-font refresh
@@ -743,13 +757,8 @@ void Formatting::previewFonts(std::function<void()> applyPreviewFont) {
                     .value(PreferenceKey::kEnglishFontOverride)
                     .toString();
     }
-    if (queue.isEmpty()) {
-      const auto defaults = page->document()->defaultFont().families();
-      if (!defaults.isEmpty())
-        queue = defaults;
-      else
-        queue << QApplication::font().family();
-    }
+    if (queue.isEmpty())
+      queue = mainDefaultFontFamilies();
     queue.removeIf([&](const QString &s) { return !all.contains(s); });
     if (queue.isEmpty())
       queue << QApplication::font().family();
@@ -1044,13 +1053,8 @@ void Formatting::sourceFonts(std::function<void()> applySourceFont) {
           preferences().contains(PreferenceKey::kFont))
         standardQueue << preferences().value(PreferenceKey::kFont).toString();
     }
-    if (standardQueue.isEmpty()) {
-      const auto defaults = page->document()->defaultFont().families();
-      if (!defaults.isEmpty())
-        standardQueue = defaults;
-      else
-        standardQueue << QApplication::font().family();
-    }
+    if (standardQueue.isEmpty())
+      standardQueue = mainDefaultFontFamilies();
     standardQueue.removeIf([&](const QString &s) { return !all.contains(s); });
     if (standardQueue.isEmpty())
       standardQueue << QApplication::font().family();

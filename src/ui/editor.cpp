@@ -592,23 +592,6 @@ QFont Editor::mainDefaultFont(double pointSize) const {
   return font;
 }
 
-QStringList Editor::sourceStandardFontFamilies() const {
-  if (preferences().value(PreferenceKey::kSourceFontOverride, false).toBool()) {
-    QStringList families =
-        preferences().value(PreferenceKey::kSourceFontQueue).toStringList();
-    families.removeAll(QString());
-    if (!families.isEmpty())
-      return families;
-  }
-  const QFont font = mainDefaultFont(0);
-  QStringList families = font.families();
-  if (families.isEmpty() && !font.family().isEmpty())
-    families << font.family();
-  if (families.isEmpty())
-    families << QApplication::font().family();
-  return families;
-}
-
 QStringList Editor::sourceCodeFontFamilies() const {
   if (preferences()
           .value(PreferenceKey::kSourceCodeFontOverride, false)
@@ -677,34 +660,44 @@ void Editor::sourceFontChanged() {
     restoreViewAnchor(source, anchor);
     source->viewport()->update();
   }
-  if (externalMode && pages->currentWidget() == page) {
-    // The configured code font is shared by the source editor and the
-    // read-only Markdown preview, so refresh the preview's code blocks too.
-    const int previewVertical = page->verticalScrollBar()->value();
-    const int previewHorizontal = page->horizontalScrollBar()->value();
-    applyExternalPreviewCodeFont(page->document(), sourceCodeFontFamilies());
-    layoutExternalPreview(baseSize > 0.1 ? baseSize : 11.0);
-    page->verticalScrollBar()->setValue(previewVertical);
-    page->horizontalScrollBar()->setValue(previewHorizontal);
-    page->viewport()->update();
+  if (externalMode) {
+    if (pages->currentWidget() == page) {
+      // The configured code font is shared by the source editor and the
+      // read-only Markdown preview, so refresh the preview's code blocks too.
+      const int previewVertical = page->verticalScrollBar()->value();
+      const int previewHorizontal = page->horizontalScrollBar()->value();
+      applyExternalPreviewCodeFont(page->document(), sourceCodeFontFamilies());
+      layoutExternalPreview(baseSize > 0.1 ? baseSize : 11.0);
+      page->verticalScrollBar()->setValue(previewVertical);
+      page->horizontalScrollBar()->setValue(previewHorizontal);
+      page->viewport()->update();
+    } else {
+      // The hidden preview still carries the previous code font; force a
+      // rebuild from source the next time the preview is shown.
+      richReady = false;
+    }
   }
 }
 
-QFont Editor::externalPreviewBaseFont(double logicalBase) {
+QFont Editor::externalPreviewBaseFont(double logicalBase,
+                                      bool *applied) const {
   // Always start from the normal document font so removing the Markdown-only
   // override (or following the normal font) cannot retain a stale preview
-  // family from the previous render.
+  // family from the previous render. This helper has no side effects: callers
+  // decide whether the returned font was applied to the live preview.
   QFont baseFont = mainDefaultFont(logicalBase);
-  externalPreviewFontApplied = false;
+  bool overrideApplied = false;
   if (hasMarkdownPreviewFontOverride()) {
     const auto [primary, english] = defaultScriptFonts(true);
     const QStringList families =
         !primary.isEmpty() ? primary : QStringList{english};
     if (!families.isEmpty()) {
       baseFont.setFamilies(families);
-      externalPreviewFontApplied = true;
+      overrideApplied = true;
     }
   }
+  if (applied)
+    *applied = overrideApplied;
   return baseFont;
 }
 
@@ -1364,7 +1357,10 @@ void Editor::renderExternalPreview() {
     wheelDelta = 0;
     QScopedValueRollback<bool> loadingGuard(loading, true);
     const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
-    QFont baseFont = externalPreviewBaseFont(logicalBase);
+    bool previewFontApplied = false;
+    QFont baseFont =
+        externalPreviewBaseFont(logicalBase, &previewFontApplied);
+    externalPreviewFontApplied = previewFontApplied;
     resetAppliedScriptFontState();
     doc->setDefaultFont(baseFont);
     doc->setProperty("guidanceZoomFactor", 1.0);
@@ -3031,8 +3027,11 @@ bool Editor::prepareExternalOutputDocument(QTextDocument *out,
 void Editor::loadExternal(const QString &text, const QString &rootDir) {
     cancelExternalFormulaRender();
     flushPendingEdits();
+    if (externalPreviewFontApplied) {
+      page->document()->setDefaultFont(mainDefaultFont(baseSize));
+      externalPreviewFontApplied = false;
+    }
     resetAppliedScriptFontState();
-    externalPreviewFontApplied = false;
     ++zoomRevision;
     wheelDelta = 0;
     page->clearImageSelection();
@@ -3077,7 +3076,7 @@ void Editor::load(const QString &body, const QString &rich) {
     page->setReadOnly(false);
     page->setExternalImageRoot(QString());
     resetAppliedScriptFontState();
-    if (wasExternal && externalPreviewFontApplied) {
+    if (wasExternal) {
       page->document()->setDefaultFont(mainDefaultFont(baseSize));
       externalPreviewFontApplied = false;
     }
