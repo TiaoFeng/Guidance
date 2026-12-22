@@ -43,29 +43,20 @@ void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
 // Same preview without waiting for formula rendering: every formula is shown
 // as its literal $...$ / $$...$$ source and the unique (TeX, display) requests
 // that still need rendering are written to pendingRequests in first-seen
-// order. Call buildExternalMarkdownPreviewWithResults() once they are ready.
+// order. Apply rendered results incrementally with
+// applyExternalPreviewFormulaResults().
 void buildExternalMarkdownPreviewDeferred(
     QTextDocument *doc, const QString &markdown, const QString &imageRoot,
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
     ExternalPreviewStats *stats,
     QList<QPair<QString, bool>> *pendingRequests);
 
-// Rebuild the preview using results aligned with the pendingRequests order
-// returned by buildExternalMarkdownPreviewDeferred(). Missing or empty
-// results fall back to the literal formula source.
-void buildExternalMarkdownPreviewWithResults(
-    QTextDocument *doc, const QString &markdown, const QString &imageRoot,
-    const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
-    ExternalPreviewStats *stats,
-    const QList<QPair<QString, bool>> &requests,
-    const QVector<QString> &results);
-
 // Build a print/export document for a mounted Markdown source. Formula results
 // are rendered synchronously (reusing the normal renderer cache), relative
-// images and formulas stay embedded as validated QImage resources, and only
-// display-derived state (fitted tables/images, zoom, CJK spacing) is stripped.
-// Unlike the internal asset-only export path this intentionally keeps the
-// preview's font and its already-validated external/formula images.
+// images and formulas stay embedded as validated QImage resources, and the
+// preview layout normalization is applied with print-safe colors. Unlike the
+// internal asset-only export path this rebuilds from the external source while
+// keeping the preview font.
 bool buildExternalMarkdownOutputDocument(
     QTextDocument *doc, const QString &markdown, const QString &imageRoot,
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,

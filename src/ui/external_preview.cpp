@@ -96,7 +96,7 @@ QString formulaKey(const QString &source, bool display) {
   return (display ? QStringLiteral("D\n") : QStringLiteral("I\n")) + source;
 }
 
-enum class FormulaMode { Sync, Deferred, PreRendered };
+enum class FormulaMode { Sync, Deferred };
 
 QString placeholderToken(int index) {
   return QString(QChar(0xE100)) + QStringLiteral("G") + QString::number(index) +
@@ -732,8 +732,6 @@ bool rasterizeFormulaImage(const MathSpan &span, double basePx,
 void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
                           const QFont &baseFont, const QColor &textColor,
                           ExternalPreviewStats *stats, FormulaMode mode,
-                          const QList<QPair<QString, bool>> &providedRequests,
-                          const QVector<QString> &providedResults,
                           QList<QPair<QString, bool>> *pendingRequests) {
   if (spans.isEmpty())
     return;
@@ -757,19 +755,8 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
   QVector<QString> renderedSvgs(requests.size());
   if (mode == FormulaMode::Sync) {
     renderedSvgs = FormulaRenderer::renderBatch(requests);
-  } else if (mode == FormulaMode::Deferred) {
-    if (pendingRequests)
-      *pendingRequests = requests;
-  } else {
-    QHash<QString, QString> provided;
-    const int count = qMin(providedRequests.size(), providedResults.size());
-    for (int i = 0; i < count; ++i)
-      provided.insert(formulaKey(providedRequests.at(i).first,
-                                 providedRequests.at(i).second),
-                      providedResults.at(i));
-    for (int i = 0; i < requests.size(); ++i)
-      renderedSvgs[i] = provided.value(
-          formulaKey(requests.at(i).first, requests.at(i).second));
+  } else if (mode == FormulaMode::Deferred && pendingRequests) {
+    *pendingRequests = requests;
   }
 
   struct TokenOccurrence {
@@ -1099,8 +1086,6 @@ void renderPreviewImpl(
     QTextDocument *doc, const QString &markdown, const QString &imageRoot,
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
     ExternalPreviewStats *stats, FormulaMode mode,
-    const QList<QPair<QString, bool>> &providedRequests,
-    const QVector<QString> &providedResults,
     QList<QPair<QString, bool>> *pendingRequests) {
   if (stats)
     *stats = ExternalPreviewStats{};
@@ -1120,7 +1105,7 @@ void renderPreviewImpl(
   Markdown::readPreview(doc, placeholderText, imageRoot, borderBrush,
                         stats ? &stats->removedImageCount : nullptr);
   replaceFormulaTokens(doc, spans, baseFont, textColor, stats, mode,
-                       providedRequests, providedResults, pendingRequests);
+                       pendingRequests);
   markFormulaTables(doc);
   resolvePreviewImages(doc, imageRoot, stats);
 }
@@ -1134,7 +1119,7 @@ void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
                                   const QBrush &borderBrush,
                                   ExternalPreviewStats *stats) {
   renderPreviewImpl(doc, markdown, imageRoot, baseFont, textColor, borderBrush,
-                    stats, FormulaMode::Sync, {}, {}, nullptr);
+                    stats, FormulaMode::Sync, nullptr);
 }
 
 void buildExternalMarkdownPreviewDeferred(
@@ -1143,18 +1128,7 @@ void buildExternalMarkdownPreviewDeferred(
     ExternalPreviewStats *stats,
     QList<QPair<QString, bool>> *pendingRequests) {
   renderPreviewImpl(doc, markdown, imageRoot, baseFont, textColor, borderBrush,
-                    stats, FormulaMode::Deferred, {}, {}, pendingRequests);
-}
-
-void buildExternalMarkdownPreviewWithResults(
-    QTextDocument *doc, const QString &markdown, const QString &imageRoot,
-    const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
-    ExternalPreviewStats *stats,
-    const QList<QPair<QString, bool>> &requests,
-    const QVector<QString> &results) {
-  renderPreviewImpl(doc, markdown, imageRoot, baseFont, textColor, borderBrush,
-                    stats, FormulaMode::PreRendered, requests, results,
-                    nullptr);
+                    stats, FormulaMode::Deferred, pendingRequests);
 }
 
 bool buildExternalMarkdownOutputDocument(

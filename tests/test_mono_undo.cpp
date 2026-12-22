@@ -1245,6 +1245,8 @@ private slots:
       QVERIFY(qAbs(source->tabStopDistance() - expectedTab) < 0.01);
 
       // Zoom keeps the configured families while updating the point size.
+      const qreal beforeZoom =
+          richDocumentOf(editor)->defaultFont().pointSizeF();
       bool zoomed = false;
       for (auto *action : editor.findChildren<QAction *>())
         if (action->text() == QStringLiteral("放大")) {
@@ -1256,6 +1258,8 @@ private slots:
       QCoreApplication::processEvents();
       source->highlighter()->rehighlight();
       QCoreApplication::processEvents();
+      QVERIFY(richDocumentOf(editor)->defaultFont().pointSizeF() >
+              beforeZoom + 0.01);
       QCOMPARE(source->font().families(), standardQueue);
       QCOMPARE(formatAt(codePos).fontFamilies().toStringList(), codeQueue);
       QVERIFY(qFuzzyCompare(source->font().pointSizeF(),

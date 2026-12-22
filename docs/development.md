@@ -134,9 +134,9 @@ packaging/
   表格不再使用代码格式，显式清除 vendored `Table` 的固定字体后继承标准
   源码字体；`MonoMetrics::codeFontFor()` 按代码格式中的字体队列计算 CJK
   等宽间距。源码标准字体只影响源码视图，不改变富文本或 Markdown 预览；
-  代码等宽字体同时用于源码、Markdown 预览和 PDF/打印输出中的围栏/缩进
-  代码块与行内代码（`applyExternalPreviewCodeFont()`），预览标准字体仍由
-  `markdownPreview*` 偏好独立控制。
+  代码等宽字体同时用于源码以及外部 Markdown 预览和 PDF/打印输出中的围栏/
+  缩进代码块与行内代码（`applyExternalPreviewCodeFont()`）；内部富文本
+  PDF/打印仍使用富文本自身格式；预览标准字体仍由 `markdownPreview*` 偏好独立控制。
 
 ## 外部 Markdown 挂载与预览边界
 
@@ -222,10 +222,12 @@ packaging/
   存储元数据。
 - 外部 Markdown 的 PDF/打印/打印预览由 `Editor::prepareExternalOutputDocument()`
   从当前源码重新构建输出文档（`buildExternalMarkdownOutputDocument()`），
-  使用当前预览字体并同步复用公式渲染缓存，保留已校验并嵌入为 `QImage` 资源的
-  相对图片与公式图片，只剥离缩放、表格/图片显示适配和 CJK 间距等运行时状态，
-  不经过只接受 `assets/` 的内部导出校验；公式失败/超限或图片被省略时在导出前
-  提示确认。
+  使用当前预览字体、黑色打印文字色/中性边框色并同步复用公式渲染缓存，
+  相对图片与公式图片仍按规范子树与预算校验并嵌入为 `QImage` 资源；随后
+  套用与预览相同的段落/标题/代码块/图片段归一化、代码字体、脚本字体和
+  列表标记字体（代码块与公式使用浅色打印配色），页面适配时对公式表格
+  调用内容感知拟合，不经过只接受 `assets/` 的内部导出校验；公式失败/超限
+  或读取/解析阶段被省略的图片会在导出前提示确认。
 - 左侧 `Tree` 只显示一级活页本并强制保持折叠（不显示展开箭头），
   当前活页本的文档只在右侧 `Branch` 中显示与操作；结构固定为
   活页本 → 文档两级，文档下不能再挂文档，`Branch` 拖放只允许同级重排，
@@ -293,7 +295,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 238 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 244 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -305,7 +307,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 238 个槽中 227 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 244 个槽中 233 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux

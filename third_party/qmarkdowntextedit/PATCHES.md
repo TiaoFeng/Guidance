@@ -68,8 +68,8 @@ remaining touch point (the hooks above).
 
 1. Replace this directory with the new upstream snapshot (keep
    `LICENSE`).
-2. Re-apply the four vendored hooks above — they are small and each is
-   marked with a `Guidance hook` comment, so
+2. Re-apply the vendored hooks in items 1, 2, 3 and 5 above — they are
+   small and each is marked with a `Guidance hook` comment, so
    `grep -rn "Guidance" third_party/qmarkdowntextedit` finds every
    touch point. Item 4 needs no vendored change; just keep calling
    `GuidanceMarkdownHighlighter::refreshTextFormats()` from the

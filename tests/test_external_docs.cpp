@@ -3456,6 +3456,28 @@ private slots:
                  QStringLiteral("$ 与快 $p^2 + 1$\n"));
   }
 
+  void externalPreviewRendersIncrementalFormulaChunks() {
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QApplication::processEvents();
+
+    constexpr int kFormulaCount = 13; // More than one render chunk (12).
+    QString markdown;
+    for (int i = 0; i < kFormulaCount; ++i)
+      markdown += QStringLiteral("第 %1 项：$x_{%2} + %3$\n\n")
+                      .arg(i + 1)
+                      .arg(i + 1)
+                      .arg(i + 1);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == kFormulaCount, 8000);
+    QVERIFY(!doc->toPlainText().contains(QLatin1Char('$')));
+  }
+
   void externalPreviewRendersManyFormulasWithoutTruncation() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
