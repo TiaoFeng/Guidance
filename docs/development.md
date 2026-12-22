@@ -21,6 +21,9 @@ src/
                               #   （Qt 私有头隔离在 undohistory.cpp）
     markdown.{h,cpp}          # Markdown 读写、表格约束、图片名编解码、
                               #   列表缩进与缩放元数据清理
+    markdown_edit.{h,cpp}     # 源码模式纯文本 Markdown 编辑变换
+    markdown_math.{h,cpp}     # 源码/预览共享公式扫描与源码范围
+    markdown_table.{h,cpp}    # 顶层 GFM 表格解析、写回与宽度元数据更新
     document.{h,cpp}          # RichDocument 元数据与 HTML 往返（清理派生状态）
     image_utils.{h,cpp}       # 图片解码上限、GuidanceDocument、导出校验
                               #   与嵌入、剪贴板 data: 图片、MIME、分页适配、
@@ -43,7 +46,11 @@ src/
     office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步、分页输出适配
     formatting.{h,cpp}        # Formatting 对话框、格式/颜色操作
     external_preview.{h,cpp}  # 外部文档只读预览：相对图片解析、公式占位替换
+    formula_editor_dialog.{h,cpp} # 公式源码编辑与实时离线预览
     formula_renderer.{h,cpp}  # MathJax TeX→SVG（QJSEngine 工作线程与缓存）
+    pdf_export_dialog.{h,cpp} # PDF 页面/字体/字号/行高选项及持久化
+    source_markdown_bar.{h,cpp} # 源码模式 Markdown 工具栏
+    table_editor_dialog.{h,cpp} # 表格网格编辑、对齐与实时预览
     tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、全拼排序键
                               #   （单字默认读音，多音字不区分语境；
                               #   数字段按数值自然排序）、
@@ -137,6 +144,9 @@ packaging/
   代码等宽字体同时用于源码以及外部 Markdown 预览和 PDF/打印输出中的围栏/
   缩进代码块与行内代码（`applyExternalPreviewCodeFont()`）；内部富文本
   PDF/打印仍使用富文本自身格式；预览标准字体仍由 `markdownPreview*` 偏好独立控制。
+- 可编辑源码模式显示独立的 Markdown 源码工具栏（内部与外部源码模式可见，只读预览与富文本隐藏）。命令通过 `markdown_edit` 纯变换生成标记，一步撤销；不触碰隐藏的富文本页。公式/表格光标上下文可打开 `formula_editor_dialog`/`table_editor_dialog`，两者使用共享语法扫描与实时预览并替换原范围。源码插入图片在内部文档写入 `assets/`，在外部文档只能引用文档目录规范子树内已有图片。
+- 外部 Markdown 的源码↔只读预览联动：预览渲染时记录公式 `SourceStart/SourceEnd` 运行时范围，并用保守文本锚点建立块级源码映射；切到预览按源码光标/公式定位滚动，预览单击（未拖动，`Ctrl+点击` 仍跟随链接）回源码对应段落或选中完整公式。映射只存在于内存，异步公式回填后重建。
+- PDF 导出使用独立选项（页面大小 A3/A4/A5/自定义、方向；挂载 Markdown 还支持正文/英文/等宽字体、px 字号与正文行高覆盖），只作用于导出副本，不修改预览/源码字体偏好。Qt 6.10 PDF 引擎按 `FaceId` 缓存可变字体子集且 `QTextCharFormat` 不带可变轴，因此 `stabilizeVariableFontWeights()` 在 PDF/打印输出副本上把可变字体统一为 Normal 字重、用矢量描边模拟粗体，避免整篇被首个 run 的字重覆盖；静态字体保持真实字重。
 
 ## 外部 Markdown 挂载与预览边界
 
