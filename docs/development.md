@@ -145,8 +145,8 @@ packaging/
   缩进代码块与行内代码（`applyExternalPreviewCodeFont()`）；内部富文本
   PDF/打印仍使用富文本自身格式；预览标准字体仍由 `markdownPreview*` 偏好独立控制。
 - 可编辑源码模式显示独立的 Markdown 源码工具栏（内部与外部源码模式可见，只读预览与富文本隐藏）。命令通过 `markdown_edit` 纯变换生成标记，一步撤销；不触碰隐藏的富文本页。公式/表格光标上下文可打开 `formula_editor_dialog`/`table_editor_dialog`，两者使用共享语法扫描与实时预览并替换原范围。源码插入图片在内部文档写入 `assets/`，在外部文档只能引用文档目录规范子树内已有图片。
-- 外部 Markdown 的源码↔只读预览联动：预览渲染时记录公式 `SourceStart/SourceEnd` 运行时范围，并用保守文本锚点建立块级源码映射；切到预览按源码光标/公式定位滚动，预览单击（未拖动，`Ctrl+点击` 仍跟随链接）回源码对应段落或选中完整公式。映射只存在于内存，异步公式回填后重建。
-- PDF 导出使用独立选项（页面大小 A3/A4/A5/自定义、方向；挂载 Markdown 还支持正文/英文/等宽字体、px 字号与正文行高覆盖），只作用于导出副本，不修改预览/源码字体偏好。Qt 6.10 PDF 引擎按 `FaceId` 缓存可变字体子集且 `QTextCharFormat` 不带可变轴，因此 `stabilizeVariableFontWeights()` 在 PDF/打印输出副本上把可变字体统一为 Normal 字重、用矢量描边模拟粗体，避免整篇被首个 run 的字重覆盖；静态字体保持真实字重。
+- 外部 Markdown 的源码↔只读预览联动：预览渲染时记录公式 `SourceStart/SourceEnd` 运行时范围，并用保守文本锚点建立块级源码映射；切到预览按源码光标/公式定位滚动；预览中单击和拖动保留选择/定位，双击文本回源码对应段落或双击公式选中完整公式（`Ctrl+点击` 仍跟随链接）。映射只存在于内存，异步公式回填后重建。
+- PDF 导出使用独立选项（页面大小 A3/A4/A5/自定义、方向；挂载 Markdown 还支持正文/英文/等宽字体、px 字号与正文行高覆盖），只作用于导出副本，不修改预览/源码字体偏好。Qt 6.10 PDF 引擎按 `FaceId` 缓存可变字体子集且 `QTextCharFormat` 不带可变轴，因此 `stabilizeVariableFontWeights()` 在 PDF/打印输出副本上把可变字体统一为 Normal 字重、用矢量描边模拟粗体，避免整篇被首个 run 的字重覆盖；静态字体保持真实字重。该折中会让可变字体的粗体以矢量路径输出（不可选中/搜索），Light/Medium 等字重归一到 Normal；需要可选文本时可改用静态导出字体。
 
 ## 外部 Markdown 挂载与预览边界
 
@@ -305,7 +305,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 244 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 255 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -317,7 +317,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 244 个槽中 233 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 255 个槽中 244 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
