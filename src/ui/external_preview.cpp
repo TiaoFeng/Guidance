@@ -313,6 +313,8 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     edit.setPosition(pos + span.placeholder.size(), QTextCursor::KeepAnchor);
     if (image.isNull()) {
       QTextCharFormat literalFormat = tokenFormat;
+      literalFormat.setProperty(PreviewMeta::SourceStart, span.start);
+      literalFormat.setProperty(PreviewMeta::SourceEnd, span.end);
       if (mode == FormulaMode::Deferred) {
         // Keep the literal source visible now, but mark it so later formula
         // result chunks can replace exactly this run without rebuilding the
@@ -336,6 +338,8 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     addPreviewImageResource(doc, QUrl(name), image);
     QTextImageFormat format;
     format.merge(tokenFormat);
+    format.setProperty(PreviewMeta::SourceStart, span.start);
+    format.setProperty(PreviewMeta::SourceEnd, span.end);
     format.setName(name);
     format.setWidth(width);
     format.setHeight(height);

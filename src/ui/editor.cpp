@@ -1199,6 +1199,7 @@ void Editor::applyExternalPreviewFormulaChunk(
     if (touchedTable)
       page->fitTablesToWidth();
     page->updateScrollPastEnd();
+    rebuildExternalSourceMap();
     page->verticalScrollBar()->setValue(savedVertical);
     page->horizontalScrollBar()->setValue(savedHorizontal);
     page->viewport()->update();
@@ -1238,13 +1239,225 @@ void Editor::finishExternalPreviewFormulaRendering() {
     }
     richReady = true;
     renderedMarkdown = markdown;
+    rebuildExternalSourceMap();
     office->sync();
     if (!externalPreviewNotice.isEmpty())
       office->flashStatus(externalPreviewNotice);
   }
 
+void Editor::rebuildExternalSourceMap() {
+  previewSourceAnchors.clear();
+  if (!externalMode)
+    return;
+  auto *doc = page->document();
+  if (!doc)
+    return;
+  const QString sourceText = source->toPlainText();
+  int searchFrom = 0;
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    QString text;
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      if (it.fragment().charFormat().isImageFormat())
+        continue;
+      for (const QChar ch : it.fragment().text()) {
+        if (ch == QChar::ObjectReplacementCharacter)
+          continue;
+        text += ch;
+      }
+    }
+    text = text.trimmed();
+    if (text.size() < 2)
+      continue;
+    int found = -1;
+    int matchedLength = 0;
+    for (int take : {8, 5, 3, 2}) {
+      const int length = qMin(int(text.size()), take);
+      const QString needle = text.left(length).trimmed();
+      if (needle.size() < 1)
+        continue;
+      const int position = sourceText.indexOf(needle, searchFrom);
+      if (position >= 0) {
+        found = position;
+        matchedLength = int(needle.size());
+        break;
+      }
+    }
+    if (found < 0)
+      continue;
+    int lineStart = sourceText.lastIndexOf(QLatin1Char('\n'), found - 1);
+    lineStart = lineStart < 0 ? 0 : lineStart + 1;
+    int lineEnd = sourceText.indexOf(QLatin1Char('\n'), found);
+    if (lineEnd < 0)
+      lineEnd = int(sourceText.size());
+    previewSourceAnchors.append(
+        {lineStart, lineEnd, block.blockNumber()});
+    searchFrom = found + qMax(1, matchedLength);
+  }
+}
+
+int Editor::previewFormulaPosition(int sourceStart, int sourceEnd) const {
+  auto *doc = page->document();
+  if (!doc)
+    return -1;
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      const QTextCharFormat format = fragment.charFormat();
+      if (format.hasProperty(PreviewMeta::SourceStart) &&
+          format.hasProperty(PreviewMeta::SourceEnd) &&
+          format.property(PreviewMeta::SourceStart).toInt() == sourceStart &&
+          format.property(PreviewMeta::SourceEnd).toInt() == sourceEnd)
+        return fragment.position();
+    }
+  }
+  return -1;
+}
+
+bool Editor::previewFormulaRangeAt(int position, int *sourceStart,
+                                   int *sourceEnd) const {
+  auto *doc = page->document();
+  if (!doc)
+    return false;
+  for (int delta : {0, -1, 1}) {
+    const int pos = position + delta;
+    if (pos < 0 || pos >= doc->characterCount())
+      continue;
+    const QTextBlock block = doc->findBlock(pos);
+    if (!block.isValid())
+      continue;
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      if (pos < fragment.position() ||
+          pos >= fragment.position() + fragment.length())
+        continue;
+      const QTextCharFormat format = fragment.charFormat();
+      if (!format.hasProperty(PreviewMeta::SourceStart) ||
+          !format.hasProperty(PreviewMeta::SourceEnd))
+        continue;
+      *sourceStart = format.property(PreviewMeta::SourceStart).toInt();
+      *sourceEnd = format.property(PreviewMeta::SourceEnd).toInt();
+      return *sourceStart <= *sourceEnd;
+    }
+  }
+  return false;
+}
+
+void Editor::scrollPreviewToPosition(int position) {
+  auto *doc = page->document();
+  if (!doc || !page)
+    return;
+  const int bounded = qBound(0, position, qMax(0, doc->characterCount() - 1));
+  QTextCursor cursor(doc);
+  cursor.setPosition(bounded);
+  page->setTextCursor(cursor);
+  page->ensureCursorVisible();
+  page->horizontalScrollBar()->setValue(0);
+  const QRect rect = page->cursorRect(cursor);
+  const int delta = rect.top() - page->viewport()->height() / 3;
+  page->verticalScrollBar()->setValue(
+      qMax(0, page->verticalScrollBar()->value() + delta));
+  QTimer::singleShot(0, this, [this, bounded] {
+    if (!externalMode || isSourceMode())
+      return;
+    auto *current = page->document();
+    if (!current)
+      return;
+    const int safe = qBound(0, bounded, qMax(0, current->characterCount() - 1));
+    QTextCursor c(current);
+    c.setPosition(safe);
+    page->setTextCursor(c);
+    page->ensureCursorVisible();
+    const QRect r = page->cursorRect(c);
+    const int adjust = r.top() - page->viewport()->height() / 3;
+    page->verticalScrollBar()->setValue(
+        qMax(0, page->verticalScrollBar()->value() + adjust));
+  });
+}
+
+void Editor::syncPreviewToSourceCursor(int sourcePosition) {
+  if (!externalMode || isSourceMode())
+    return;
+  auto *doc = page->document();
+  if (!doc)
+    return;
+  const QString sourceText = source->toPlainText();
+  MathSpan span;
+  int target = -1;
+  if (MarkdownMath::spanAt(sourceText, sourcePosition, sourcePosition, &span))
+    target = previewFormulaPosition(span.start, span.end);
+  if (target < 0) {
+    const PreviewSourceAnchor *best = nullptr;
+    for (const PreviewSourceAnchor &anchor : previewSourceAnchors)
+      if (anchor.sourceStart <= sourcePosition &&
+          sourcePosition <= anchor.sourceEnd)
+        best = &anchor;
+    if (!best)
+      for (const PreviewSourceAnchor &anchor : previewSourceAnchors)
+        if (anchor.sourceStart <= sourcePosition)
+          best = &anchor;
+    if (!best && !previewSourceAnchors.isEmpty())
+      best = &previewSourceAnchors.first();
+    if (best) {
+      const QTextBlock block = doc->findBlockByNumber(best->blockNumber);
+      if (block.isValid())
+        target = block.position();
+    }
+  }
+  if (target >= 0)
+    scrollPreviewToPosition(target);
+}
+
+bool Editor::previewSourceRangeAt(const QPoint &viewportPos, int *sourceStart,
+                                  int *sourceEnd, bool *exact) const {
+  auto *doc = page->document();
+  if (!doc)
+    return false;
+  const QTextCursor cursor = page->cursorForPosition(viewportPos);
+  if (previewFormulaRangeAt(cursor.position(), sourceStart, sourceEnd)) {
+    *exact = true;
+    return true;
+  }
+  const int blockNumber = cursor.block().blockNumber();
+  const PreviewSourceAnchor *best = nullptr;
+  for (const PreviewSourceAnchor &anchor : previewSourceAnchors) {
+    if (anchor.blockNumber == blockNumber) {
+      best = &anchor;
+      break;
+    }
+    if (anchor.blockNumber <= blockNumber)
+      best = &anchor;
+  }
+  if (!best && !previewSourceAnchors.isEmpty())
+    best = &previewSourceAnchors.first();
+  if (!best)
+    return false;
+  *sourceStart = best->sourceStart;
+  *sourceEnd = best->sourceEnd;
+  *exact = false;
+  return true;
+}
+
+void Editor::navigatePreviewToSource(const QPoint &viewportPos) {
+  int start = 0, end = 0;
+  bool exact = false;
+  if (!previewSourceRangeAt(viewportPos, &start, &end, &exact))
+    return;
+  setSourceMode(true);
+  if (!source || !source->document())
+    return;
+  const int length = source->document()->characterCount() - 1;
+  QTextCursor cursor(source->document());
+  cursor.setPosition(qBound(0, start, length));
+  if (exact)
+    cursor.setPosition(qBound(start, end, length), QTextCursor::KeepAnchor);
+  source->setTextCursor(cursor);
+  source->ensureCursorVisible();
+  source->setFocus();
+}
+
 void Editor::renderExternalPreview() {
     cancelExternalFormulaRender();
+    previewSourceAnchors.clear();
     auto *doc = page->document();
     ++zoomRevision;
     wheelDelta = 0;
@@ -1283,6 +1496,7 @@ void Editor::renderExternalPreview() {
               .arg(stats.formulaCount - stats.renderedFormulaCount);
     }
     layoutExternalPreview(logicalBase);
+    rebuildExternalSourceMap();
     richReady = true;
     renderedMarkdown = markdown;
     if (formulaRenderPending) {
@@ -1406,6 +1620,13 @@ void Editor::showSource(bool raw) {
     updateContext();
     setFocusProxy(pages->currentWidget());
     pages->currentWidget()->setFocus();
+    if (!raw && externalMode) {
+      const int sourcePosition = source->textCursor().position();
+      QTimer::singleShot(0, this, [this, sourcePosition] {
+        if (externalMode && !isSourceMode())
+          syncPreviewToSourceCursor(sourcePosition);
+      });
+    }
     // The text swap above ran against the old page, so refresh the
     // status line for the newly visible document immediately
     // instead of waiting for its next cursor movement.
@@ -2464,6 +2685,25 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
     }
     const bool pageViewport = object == page->viewport();
     const bool sourceViewport = object == source->viewport();
+    if (pageViewport && externalMode && !isSourceMode()) {
+      auto *mouse = static_cast<QMouseEvent *>(event);
+      if (event->type() == QEvent::MouseButtonPress &&
+          mouse->button() == Qt::LeftButton) {
+        previewPressValid = !mouse->modifiers().testFlag(Qt::ControlModifier);
+        previewPressPos = mouse->position().toPoint();
+      } else if (event->type() == QEvent::MouseButtonRelease &&
+                 mouse->button() == Qt::LeftButton) {
+        const bool valid = previewPressValid;
+        previewPressValid = false;
+        if (valid && !mouse->modifiers().testFlag(Qt::ControlModifier)) {
+          const QPoint releasePos = mouse->position().toPoint();
+          if ((releasePos - previewPressPos).manhattanLength() < 3) {
+            navigatePreviewToSource(releasePos);
+            return true;
+          }
+        }
+      }
+    }
     if ((pageViewport || sourceViewport) &&
         (event->type() == QEvent::MouseButtonPress ||
          event->type() == QEvent::MouseButtonRelease)) {
@@ -3081,6 +3321,8 @@ bool Editor::prepareExternalOutputDocument(QTextDocument *out,
 
 void Editor::loadExternal(const QString &text, const QString &rootDir) {
     cancelExternalFormulaRender();
+    previewSourceAnchors.clear();
+    previewPressValid = false;
     flushPendingEdits();
     if (externalPreviewFontApplied) {
       page->document()->setDefaultFont(mainDefaultFont(baseSize));

@@ -86,6 +86,10 @@ constexpr int FormulaTable = QTextFormat::UserProperty + 108;
 constexpr int FormulaSpan = QTextFormat::UserProperty + 109;
 constexpr int FormulaRequest = QTextFormat::UserProperty + 110;
 constexpr int FormulaStandalone = QTextFormat::UserProperty + 111;
+// Runtime-only source anchors carried by formula literal/source-image formats
+// for source/preview navigation. Never serialized.
+constexpr int SourceStart = QTextFormat::UserProperty + 112;
+constexpr int SourceEnd = QTextFormat::UserProperty + 113;
 // True for a valid table-formula image format whose recorded base dimensions
 // satisfy the same stored-image bounds as every other image path.
 bool hasFormulaBase(const QTextCharFormat &format);

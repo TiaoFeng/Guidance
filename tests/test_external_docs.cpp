@@ -1398,6 +1398,100 @@ private slots:
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
   }
 
+  void sourcePreviewNavigationFromCursorClickFormulaAndParagraph() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "# Title\n\n"
+        "Intro paragraph before the formula.\n\n"
+        "$$x^2$$\n\n"
+        "Paragraph B is a target after the formula with enough text.\n");
+    editor.loadExternal(markdown, QString());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    const int formulaStart = int(markdown.indexOf(QStringLiteral("$$x^2$$")));
+    QTextCursor sourceCursor(sourceDocumentOf(editor));
+    sourceCursor.setPosition(formulaStart + 3);
+    sourceEdit->setTextCursor(sourceCursor);
+
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    QVERIFY(!editor.isSourceMode());
+    // The preview cursor lands on the formula fragment that carries the
+    // exact source range of the formula being edited in source mode.
+    bool cursorOnFormula = false;
+    const QTextCursor previewCursor = page->textCursor();
+    for (QTextBlock block = previewCursor.block();
+         block.isValid() && block.blockNumber() <= previewCursor.blockNumber() + 1;
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        const auto format = fragment.charFormat();
+        if (format.hasProperty(PreviewMeta::SourceStart) &&
+            format.property(PreviewMeta::SourceStart).toInt() == formulaStart) {
+          cursorOnFormula = true;
+          break;
+        }
+      }
+      if (cursorOnFormula)
+        break;
+    }
+    QVERIFY(cursorOnFormula);
+
+    // Clicking a plain paragraph in the preview returns to the corresponding
+    // source line with a collapsed cursor.
+    QTextBlock targetBlock;
+    for (QTextBlock block = richDocumentOf(editor)->begin(); block.isValid();
+         block = block.next()) {
+      if (block.text().startsWith(QStringLiteral("Paragraph B"))) {
+        targetBlock = block;
+        break;
+      }
+    }
+    QVERIFY(targetBlock.isValid());
+    page->setTextCursor(QTextCursor(targetBlock));
+    page->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect targetRect = page->cursorRect(QTextCursor(targetBlock));
+    QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(targetRect.left() + 2, targetRect.center().y()));
+    QVERIFY(editor.isSourceMode());
+    const int paragraphCursor = editor.activeCursor().position();
+    QVERIFY2(sourceDocumentOf(editor)->toPlainText().mid(paragraphCursor)
+                 .startsWith(QStringLiteral("Paragraph B")),
+             qPrintable(QString::number(paragraphCursor)));
+
+    // Clicking the preview formula selects the whole source formula so the
+    // formula editor shortcut can be used immediately.
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QTextBlock formulaBlock;
+    for (QTextBlock block = richDocumentOf(editor)->begin(); block.isValid();
+         block = block.next()) {
+      bool hasFormula = false;
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (format.hasProperty(PreviewMeta::SourceStart) &&
+            format.property(PreviewMeta::SourceStart).toInt() == formulaStart)
+          hasFormula = true;
+      }
+      if (hasFormula) {
+        formulaBlock = block;
+        break;
+      }
+    }
+    QVERIFY(formulaBlock.isValid());
+    page->setTextCursor(QTextCursor(formulaBlock));
+    page->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect formulaRect = page->cursorRect(QTextCursor(formulaBlock));
+    QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(formulaRect.left() + 8, formulaRect.center().y()));
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(editor.activeCursor().selectedText(), QStringLiteral("$$x^2$$"));
+  }
+
   void externalMarkdownOutputAppliesExportStyleOverrides() {
     QStringList families = QFontDatabase::families();
     families.removeDuplicates();

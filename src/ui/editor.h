@@ -81,6 +81,14 @@ class Editor : public QFrame {
   QList<QPair<QString, bool>> pendingFormulaRequests;
   ExternalPreviewStats externalPreviewStats;
   ExternalPreviewFormulaState externalFormulaState;
+  struct PreviewSourceAnchor {
+    int sourceStart = 0;
+    int sourceEnd = 0;
+    int blockNumber = 0;
+  };
+  QVector<PreviewSourceAnchor> previewSourceAnchors;
+  QPoint previewPressPos;
+  bool previewPressValid = false;
   QProgressDialog *formulaProgress = nullptr;
   QString markdown, html;
   // View-switch caches: keep each view's own undo stack when the
@@ -158,6 +166,15 @@ private:
   void render();
   void renderExternalPreview();
   void layoutExternalPreview(double logicalBase);
+  void rebuildExternalSourceMap();
+  int previewFormulaPosition(int sourceStart, int sourceEnd) const;
+  bool previewFormulaRangeAt(int position, int *sourceStart,
+                             int *sourceEnd) const;
+  void scrollPreviewToPosition(int position);
+  void syncPreviewToSourceCursor(int sourcePosition);
+  bool previewSourceRangeAt(const QPoint &viewportPos, int *sourceStart,
+                            int *sourceEnd, bool *exact) const;
+  void navigatePreviewToSource(const QPoint &viewportPos);
   void cancelExternalFormulaRender();
   void startNextExternalPreviewFormulaChunk(quint64 generation);
   void applyExternalPreviewFormulaChunk(
