@@ -882,11 +882,24 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     edit.setPosition(pos);
     edit.setPosition(pos + span.token.size(), QTextCursor::KeepAnchor);
     if (image.isNull()) {
+      QTextCharFormat literalFormat = tokenFormat;
+      if (mode == FormulaMode::Deferred) {
+        // Keep the literal source visible now, but mark it so later formula
+        // result chunks can replace exactly this run without rebuilding the
+        // whole document.
+        literalFormat.setProperty(PreviewMeta::FormulaSpan,
+                                  occurrence.spanIndex);
+        literalFormat.setProperty(
+            PreviewMeta::FormulaRequest,
+            spanRequest.at(occurrence.spanIndex));
+        literalFormat.setProperty(PreviewMeta::FormulaStandalone,
+                                  occurrence.standalone);
+      }
       edit.insertText(span.display ? QStringLiteral("$$") + span.source +
                                           QStringLiteral("$$")
                                     : QStringLiteral("$") + span.source +
                                           QStringLiteral("$"),
-                      tokenFormat);
+                      literalFormat);
       continue;
     }
     const QString name = formulaNamePrefix + QString::number(serial++);
@@ -1161,4 +1174,193 @@ bool buildExternalMarkdownOutputDocument(
   Markdown::stripZoomState(doc);
   doc->setIndentWidth(Markdown::listIndentWidth(doc));
   return true;
+}
+
+bool applyExternalPreviewFormulaResults(
+    QTextDocument *doc, const QFont &baseFont, const QColor &textColor,
+    double zoomFactor, const QList<QPair<QString, bool>> &requests,
+    const QHash<int, QString> &renderedSvgs,
+    ExternalPreviewFormulaState *state, ExternalPreviewStats *stats,
+    bool *touchedTable) {
+  if (!doc || !state)
+    return false;
+  if (!std::isfinite(zoomFactor) || zoomFactor <= 0.01)
+    zoomFactor = 1.0;
+  if (state->namePrefix.isEmpty()) {
+    state->namePrefix = QStringLiteral("guidance-formula-") +
+                        QUuid::createUuid().toString(QUuid::WithoutBraces) +
+                        QLatin1Char('-');
+  }
+  if (touchedTable)
+    *touchedTable = false;
+
+  struct Occurrence {
+    int position = 0;
+    int length = 0;
+    int request = -1;
+    bool standalone = false;
+    QTextCharFormat format;
+  };
+  QList<Occurrence> occurrences;
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      const QTextCharFormat format = fragment.charFormat();
+      if (!format.hasProperty(PreviewMeta::FormulaSpan))
+        continue;
+      const int request = format.property(PreviewMeta::FormulaRequest).toInt();
+      if (!renderedSvgs.contains(request))
+        continue;
+      Occurrence occurrence;
+      occurrence.position = fragment.position();
+      occurrence.length = fragment.length();
+      occurrence.request = request;
+      occurrence.standalone =
+          format.property(PreviewMeta::FormulaStandalone).toBool();
+      occurrence.format = format;
+      occurrences.append(occurrence);
+    }
+  }
+  if (occurrences.isEmpty())
+    return false;
+
+  bool insertedAny = false;
+  bool tableTouched = false;
+  LayoutSuspension layout(doc);
+  QTextCursor edit(doc);
+  edit.beginEditBlock();
+  auto &imageCache = formulaImageCache();
+  for (int oi = occurrences.size() - 1; oi >= 0; --oi) {
+    const Occurrence &occurrence = occurrences.at(oi);
+    const QString svg = renderedSvgs.value(occurrence.request);
+    const auto request = requests.value(occurrence.request);
+    const QString source = request.first;
+    const bool display = request.second;
+    QTextCharFormat literalFormat = occurrence.format;
+    literalFormat.clearProperty(PreviewMeta::FormulaSpan);
+    literalFormat.clearProperty(PreviewMeta::FormulaRequest);
+    literalFormat.clearProperty(PreviewMeta::FormulaStandalone);
+    if (svg.isEmpty() || source.isEmpty()) {
+      // Failed/timed-out requests keep their literal source and lose the
+      // pending marker so later chunks do not scan them again.
+      edit.setPosition(occurrence.position);
+      edit.setPosition(occurrence.position + occurrence.length,
+                       QTextCursor::KeepAnchor);
+      edit.setCharFormat(literalFormat);
+      continue;
+    }
+
+    QTextCursor owner(doc);
+    owner.setPosition(occurrence.position);
+    const QTextBlock block = owner.block();
+    if (!block.isValid())
+      continue;
+    if (owner.currentTable())
+      tableTouched = true;
+    QFont formulaFont = baseFont;
+    const int headingLevel = block.blockFormat().headingLevel();
+    if (headingLevel > 0 && baseFont.pointSizeF() > 0) {
+      const int level = qBound(1, headingLevel, 6) - 1;
+      formulaFont.setPointSizeF(baseFont.pointSizeF() * kHeadingScale[level]);
+    } else {
+      const double logicalSize = ZoomMeta::basePointSize(occurrence.format);
+      if (logicalSize > 0)
+        formulaFont.setPointSizeF(logicalSize);
+    }
+    const double basePx = formulaBasePx(formulaFont);
+    const QString cacheKey =
+        QStringLiteral("%1|%2|%3|%4|%5")
+            .arg(display ? 1 : 0)
+            .arg(source)
+            .arg(basePx, 0, 'g', 17)
+            .arg(occurrence.standalone ? 1 : 0)
+            .arg(static_cast<qulonglong>(textColor.rgba()));
+    QImage image;
+    double width = 0, height = 0;
+    const auto cached = imageCache.entries.constFind(cacheKey);
+    if (cached != imageCache.entries.constEnd()) {
+      image = cached.value().image;
+      width = cached.value().width;
+      height = cached.value().height;
+    } else {
+      CachedFormulaImage computed;
+      MathSpan rasterSpan;
+      rasterSpan.source = source;
+      rasterSpan.display = display;
+      if (rasterizeFormulaImage(rasterSpan, basePx, textColor, svg,
+                                occurrence.standalone, &computed.image,
+                                &computed.width, &computed.height)) {
+        const qsizetype bytes = computed.image.sizeInBytes();
+        if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
+            imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
+          imageCache.entries.clear();
+          imageCache.bytes = 0;
+        }
+        imageCache.entries.insert(cacheKey, computed);
+        imageCache.bytes += bytes;
+        image = computed.image;
+        width = computed.width;
+        height = computed.height;
+      }
+    }
+    if (!image.isNull() && !state->billedImages.contains(cacheKey)) {
+      const qsizetype bytes = image.sizeInBytes();
+      if (state->rasterBytes + bytes > kMaxPreviewFormulaRasterBytes) {
+        image = QImage();
+      } else {
+        state->rasterBytes += bytes;
+        state->billedImages.insert(cacheKey);
+      }
+    }
+    if (image.isNull()) {
+      edit.setPosition(occurrence.position);
+      edit.setPosition(occurrence.position + occurrence.length,
+                       QTextCursor::KeepAnchor);
+      edit.setCharFormat(literalFormat);
+      continue;
+    }
+
+    const QString name =
+        state->namePrefix + QString::number(state->nextSerial++);
+    addPreviewImageResource(doc, QUrl(name), image);
+    QTextImageFormat format;
+    format.merge(occurrence.format);
+    format.clearProperty(PreviewMeta::FormulaSpan);
+    format.clearProperty(PreviewMeta::FormulaRequest);
+    format.clearProperty(PreviewMeta::FormulaStandalone);
+    format.setName(name);
+    format.setWidth(width * zoomFactor);
+    format.setHeight(height * zoomFactor);
+    format.setProperty(PreviewMeta::FormulaBaseWidth, width);
+    format.setProperty(PreviewMeta::FormulaBaseHeight, height);
+    if (!occurrence.standalone) {
+      format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
+      format.setProperty(PreviewMeta::FormulaImage, true);
+    }
+    edit.setPosition(occurrence.position);
+    edit.setPosition(occurrence.position + occurrence.length,
+                     QTextCursor::KeepAnchor);
+    edit.insertImage(format);
+    if (stats)
+      ++stats->renderedFormulaCount;
+    insertedAny = true;
+    if (occurrence.standalone) {
+      const QTextBlock updated = doc->findBlock(occurrence.position);
+      if (updated.isValid()) {
+        QTextBlockFormat blockFormat = updated.blockFormat();
+        blockFormat.setAlignment(Qt::AlignHCenter);
+        blockFormat.setLineHeight(Markdown::kImageLineHeightPercent,
+                                  QTextBlockFormat::ProportionalHeight);
+        blockFormat.setProperty(BlockMeta::ImageLineHeight, true);
+        edit.setPosition(updated.position());
+        edit.setBlockFormat(blockFormat);
+      }
+    }
+  }
+  edit.endEditBlock();
+  if (tableTouched)
+    markFormulaTables(doc);
+  if (touchedTable)
+    *touchedTable = tableTouched;
+  return insertedAny;
 }

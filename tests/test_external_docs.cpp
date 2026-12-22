@@ -1041,12 +1041,18 @@ private slots:
     QVERIFY(output.toPlainText().contains(QStringLiteral("alpha")));
 
     int relativeImages = 0, formulaImages = 0;
+    bool sawEnglishFont = false;
     for (QTextBlock block = output.begin(); block.isValid();
          block = block.next()) {
       for (auto it = block.begin(); !it.atEnd(); ++it) {
         const QTextCharFormat cf = it.fragment().charFormat();
-        if (!cf.isImageFormat())
+        if (!cf.isImageFormat()) {
+          if (it.fragment().text().contains(QStringLiteral("alpha")) &&
+              cf.fontFamilies().toStringList() ==
+                  QStringList{QStringLiteral("PreviewOutputEnglish")})
+            sawEnglishFont = true;
           continue;
+        }
         const QTextImageFormat img = cf.toImageFormat();
         const QVariant resource =
             output.resource(QTextDocument::ImageResource, QUrl(img.name()));
@@ -1061,6 +1067,7 @@ private slots:
     }
     QCOMPARE(relativeImages, 1);
     QCOMPARE(formulaImages, 1);
+    QVERIFY(sawEnglishFont);
 
     QPrinter pdf(QPrinter::HighResolution);
     pdf.setOutputFormat(QPrinter::PdfFormat);

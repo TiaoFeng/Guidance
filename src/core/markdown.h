@@ -78,6 +78,12 @@ constexpr int FormulaImage = QTextFormat::UserProperty + 105;
 constexpr int FormulaBaseWidth = QTextFormat::UserProperty + 106;
 constexpr int FormulaBaseHeight = QTextFormat::UserProperty + 107;
 constexpr int FormulaTable = QTextFormat::UserProperty + 108;
+// Runtime marker for a literal formula source run waiting for an incremental
+// render result. FormulaSpan/FormulaRequest identify the occurrence/request;
+// FormulaStandalone records whether a display formula occupies its own block.
+constexpr int FormulaSpan = QTextFormat::UserProperty + 109;
+constexpr int FormulaRequest = QTextFormat::UserProperty + 110;
+constexpr int FormulaStandalone = QTextFormat::UserProperty + 111;
 // True for a valid table-formula image format whose recorded base dimensions
 // satisfy the same stored-image bounds as every other image path.
 bool hasFormulaBase(const QTextCharFormat &format);

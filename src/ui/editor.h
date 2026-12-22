@@ -1,4 +1,5 @@
 #pragma once
+#include "external_preview.h"
 #include "formatting.h"
 #include "guidance_highlighter.h"
 #include "writing_page.h"
@@ -26,6 +27,7 @@ class QListWidgetItem;
 class QTextDocument;
 class QAction;
 class Office;
+class QProgressDialog;
 
 class Editor : public QFrame {
   WritingPage *page = new WritingPage;
@@ -73,7 +75,11 @@ class Editor : public QFrame {
   quint64 formulaRenderGeneration = 0;
   quint64 formulaRenderBatchId = 0;
   bool formulaRenderPending = false;
+  int formulaCompletedRequests = 0;
   QList<QPair<QString, bool>> pendingFormulaRequests;
+  ExternalPreviewStats externalPreviewStats;
+  ExternalPreviewFormulaState externalFormulaState;
+  QProgressDialog *formulaProgress = nullptr;
   QString markdown, html;
   // View-switch caches: keep each view's own undo stack when the
   // underlying text did not change. renderedMarkdown is the rich
@@ -123,6 +129,8 @@ class Editor : public QFrame {
   bool hasMarkdownPreviewFontOverride() const;
   QFont externalPreviewBaseFont(double logicalBase);
   QFont mainDefaultFont(double pointSize) const;
+  void applyOutputScriptFonts(QTextDocument *doc, const QStringList &primary,
+                              const QString &english);
   void applyDefaultScriptFonts(bool preview = false);
   void applyListMarkerFonts(const QTextBlock &onlyBlock = QTextBlock(),
                             bool preview = false);
@@ -144,9 +152,12 @@ private:
   void renderExternalPreview();
   void layoutExternalPreview(double logicalBase);
   void cancelExternalFormulaRender();
-  void finishExternalPreviewFormulas(
-      quint64 generation, const QList<QPair<QString, bool>> &requests,
-      const QVector<QString> &results);
+  void startNextExternalPreviewFormulaChunk(quint64 generation);
+  void applyExternalPreviewFormulaChunk(
+      quint64 generation, int firstRequest,
+      const QVector<int> &requestIndices, const QVector<QString> &results);
+  void finishExternalPreviewFormulaRendering();
+  void closeExternalPreviewProgress();
   void syncModeAvailability(bool raw);
   void showSource(bool raw);
   void codeAppearance(QTextBlockFormat &format) const;

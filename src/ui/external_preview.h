@@ -2,8 +2,10 @@
 #include <QBrush>
 #include <QColor>
 #include <QFont>
+#include <QHash>
 #include <QList>
 #include <QPair>
+#include <QSet>
 #include <QString>
 #include <QVector>
 
@@ -14,6 +16,16 @@ struct ExternalPreviewStats {
   int renderedFormulaCount = 0;
   int removedImageCount = 0;
   bool formulaLimitReached = false;
+};
+
+// Per-preview state shared by incremental formula result chunks. The preview
+// raster budget and generated formula resource names must span all chunks of
+// one document rather than resetting for every batch.
+struct ExternalPreviewFormulaState {
+  qsizetype rasterBytes = 0;
+  QSet<QString> billedImages;
+  QString namePrefix;
+  int nextSerial = 0;
 };
 
 // Build a read-only rich preview of an external Markdown document into doc.
@@ -58,3 +70,17 @@ bool buildExternalMarkdownOutputDocument(
     QTextDocument *doc, const QString &markdown, const QString &imageRoot,
     const QFont &baseFont, const QColor &textColor, const QBrush &borderBrush,
     ExternalPreviewStats *stats = nullptr);
+
+// Replace the marked literal formula source runs of a deferred preview with
+// rendered images for the given request results. `requests` is the full unique
+// request list used to build the deferred preview; `renderedSvgs` maps request
+// indices to SVG results. Unmarked/non-matching fragments are left untouched,
+// and failed requests keep their literal source. Returns true when at least
+// one formula image was inserted and a table was touched.
+bool applyExternalPreviewFormulaResults(
+    QTextDocument *doc, const QFont &baseFont, const QColor &textColor,
+    double zoomFactor,
+    const QList<QPair<QString, bool>> &requests,
+    const QHash<int, QString> &renderedSvgs,
+    ExternalPreviewFormulaState *state, ExternalPreviewStats *stats = nullptr,
+    bool *touchedTable = nullptr);
