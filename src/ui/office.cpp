@@ -592,6 +592,9 @@ void Office::exportFile(QString type) {
       pdf.setOutputFormat(QPrinter::PdfFormat);
       pdf.setPageLayout(printer.pageLayout());
       pdf.setOutputFileName(name);
+      // Internal rich-text clones bypass Editor::prepareExternalOutputDocument:
+      // pin variable-font weights for the PDF face-id workaround here too.
+      stabilizeVariableFontWeights(cleaned.get());
       fitOutputDocumentToPage(cleaned.get(),
                               printableContentWidthDocUnits(pdf));
       cleaned->print(&pdf);
@@ -1149,6 +1152,7 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       std::unique_ptr<QTextDocument> cleaned;
       if (!preparedOutputDocument(&cleaned, QStringLiteral("打印")))
         return;
+      stabilizeVariableFontWeights(cleaned.get());
       fitOutputDocumentToPage(cleaned.get(),
                               printableContentWidthDocUnits(printer));
       cleaned->print(&printer);
@@ -1158,6 +1162,7 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       std::unique_ptr<QTextDocument> cleaned;
       if (!preparedOutputDocument(&cleaned, QStringLiteral("打印")))
         return;
+      stabilizeVariableFontWeights(cleaned.get());
       QPrintPreviewDialog preview(&printer, this);
       connect(&preview, &QPrintPreviewDialog::paintRequested, this,
               [&cleaned](QPrinter *previewPrinter) {

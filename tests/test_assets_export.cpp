@@ -1,6 +1,8 @@
 #include "test_support.h"
 #include <QAbstractTextDocumentLayout>
+#include <QFontDatabase>
 #include <QPrinter>
+#include <QRawFont>
 #include <QtTest>
 
 class AssetsExportTests : public QObject {
@@ -979,6 +981,94 @@ private slots:
       QCOMPARE(format.toImageFormat().width(), 0.0);
       QCOMPARE(format.toImageFormat().height(), 0.0);
     }
+  }
+
+  void variableFontWeightsPinnedForPdfOutput() {
+    // Qt 6.10's PDF engine keys font subsets by FaceId, which all weights of
+    // a variable font share because QTextCharFormat has no variable-axis
+    // property. Output clones therefore use one real weight for the variable
+    // family and emulate heavier weights with a vector outline; static
+    // families keep their real bold weight.
+    QString variableFamily;
+    const QStringList families = QFontDatabase::families();
+    for (const QString &family : families) {
+      QFont probe;
+      probe.setFamilies({family});
+      if (!QRawFont::fromFont(probe).fontTable("fvar").isEmpty()) {
+        variableFamily = family;
+        break;
+      }
+    }
+    if (variableFamily.isEmpty())
+      QSKIP("no variable font installed");
+    QString staticFamily;
+    for (const QString &family : families) {
+      QFont probe;
+      probe.setFamilies({family});
+      if (QRawFont::fromFont(probe).fontTable("fvar").isEmpty()) {
+        staticFamily = family;
+        break;
+      }
+    }
+
+    QTextDocument doc;
+    QFont base(variableFamily);
+    base.setPointSizeF(11);
+    doc.setDefaultFont(base);
+    QTextCursor cursor(&doc);
+    QTextCharFormat regular;
+    regular.setFontFamilies({variableFamily});
+    regular.setFontWeight(QFont::Normal);
+    regular.setFontPointSize(11);
+    cursor.insertText(QStringLiteral("regular "), regular);
+    QTextCharFormat bold = regular;
+    bold.setFontWeight(QFont::Bold);
+    bold.setFontUnderline(true);
+    cursor.insertText(QStringLiteral("bold"), bold);
+    QTextCharFormat black = regular;
+    black.setFontWeight(QFont::Black);
+    cursor.insertText(QStringLiteral(" black"), black);
+    if (!staticFamily.isEmpty()) {
+      QTextCharFormat fixedBold;
+      fixedBold.setFontFamilies({staticFamily});
+      fixedBold.setFontWeight(QFont::Bold);
+      fixedBold.setFontPointSize(11);
+      cursor.insertText(QStringLiteral(" static"), fixedBold);
+    }
+
+    stabilizeVariableFontWeights(&doc);
+
+    bool sawRegular = false, sawBold = false, sawBlack = false;
+    bool sawStatic = false;
+    const auto fragments = doc.begin().begin();
+    for (auto it = fragments; !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      const QTextCharFormat format = fragment.charFormat();
+      if (fragment.text().startsWith(QStringLiteral("regular"))) {
+        QCOMPARE(format.fontWeight(), int(QFont::Normal));
+        QVERIFY(!format.hasProperty(QTextFormat::TextOutline));
+        sawRegular = true;
+      } else if (fragment.text() == QStringLiteral("bold")) {
+        QCOMPARE(format.fontWeight(), int(QFont::Normal));
+        QVERIFY(format.hasProperty(QTextFormat::TextOutline));
+        QVERIFY(format.textOutline().widthF() > 0.0);
+        QVERIFY(format.fontUnderline());
+        sawBold = true;
+      } else if (fragment.text().contains(QStringLiteral("black"))) {
+        QCOMPARE(format.fontWeight(), int(QFont::Normal));
+        QVERIFY(format.hasProperty(QTextFormat::TextOutline));
+        sawBlack = true;
+      } else if (fragment.text().contains(QStringLiteral("static"))) {
+        if (!staticFamily.isEmpty()) {
+          QCOMPARE(format.fontWeight(), int(QFont::Bold));
+          QVERIFY(!format.hasProperty(QTextFormat::TextOutline));
+        }
+        sawStatic = true;
+      }
+    }
+    QVERIFY(sawRegular && sawBold && sawBlack);
+    if (!staticFamily.isEmpty())
+      QVERIFY(sawStatic);
   }
 
   void pagedOutputHelperFitsPdfAndGeometry() {

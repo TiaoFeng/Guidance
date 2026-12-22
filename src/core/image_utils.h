@@ -120,6 +120,17 @@ std::unique_ptr<QTextDocument> prepareOutputDocument(QTextDocument *doc,
 //     that fit, and unresolved width-0 images are left untouched.
 void fitOutputDocumentToPage(QTextDocument *doc, double pageContentWidth);
 
+// Qt 6.10's PDF engine keys embedded font subsets by QFontEngine::FaceId.
+// All instances of a variable font share one face id because QTextCharFormat
+// cannot carry QFont variable axes, so when the document mixes weights (for
+// example a bold heading followed by regular body text) the first weight in
+// the document is reused for every run: the whole PDF looks bold, or real
+// bold text loses its weight. For variable-font text this normalizes the
+// output clone to Normal weight and emulates heavier weights with a vector
+// outline; static fonts keep their real weights. Only call this on output
+// clones used for PDF/printing; screen documents keep their original fonts.
+void stabilizeVariableFontWeights(QTextDocument *doc);
+
 // MIME type of a validated asset file, from the image plugin's
 // format name with a magic-byte fallback. Never assumed PNG:
 // assets written by older versions may be JPEG/GIF/etc.

@@ -2835,6 +2835,7 @@ bool Editor::prepareExternalOutputDocument(QTextDocument *out,
   const auto [primary, english] = defaultScriptFonts(true);
   applyOutputScriptFonts(out, primary, english);
   out->setIndentWidth(Markdown::listIndentWidth(out));
+  stabilizeVariableFontWeights(out);
   QStringList warnings;
   if (stats.formulaLimitReached) {
     warnings << QStringLiteral("公式解析超过上限，其余公式已保留源码。");
