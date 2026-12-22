@@ -133,7 +133,10 @@ packaging/
   把代码字体队列写入所有代码状态（围栏/缩进代码块、行内代码及代码 token）。
   表格不再使用代码格式，显式清除 vendored `Table` 的固定字体后继承标准
   源码字体；`MonoMetrics::codeFontFor()` 按代码格式中的字体队列计算 CJK
-  等宽间距。源码字体只影响源码视图，不改变富文本、Markdown 预览或导出。
+  等宽间距。源码标准字体只影响源码视图，不改变富文本或 Markdown 预览；
+  代码等宽字体同时用于源码、Markdown 预览和 PDF/打印输出中的围栏/缩进
+  代码块与行内代码（`applyExternalPreviewCodeFont()`），预览标准字体仍由
+  `markdownPreview*` 偏好独立控制。
 
 ## 外部 Markdown 挂载与预览边界
 
@@ -290,7 +293,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 237 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 238 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -302,7 +305,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 237 个槽中 226 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 238 个槽中 227 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
