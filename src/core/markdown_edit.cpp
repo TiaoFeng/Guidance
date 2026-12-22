@@ -67,7 +67,10 @@ bool hasStyle(const QString &line, LineStyle style) {
     return rest.startsWith(QLatin1Char('>'));
   case LineStyle::Heading1:
   case LineStyle::Heading2:
-  case LineStyle::Heading3: {
+  case LineStyle::Heading3:
+  case LineStyle::Heading4:
+  case LineStyle::Heading5:
+  case LineStyle::Heading6: {
     int level = 0;
     stripHeadingPrefix(rest, &level);
     return level == int(style) - int(LineStyle::Heading1) + 1;
@@ -106,7 +109,10 @@ QString stripStyle(const QString &line, LineStyle style) {
     break;
   case LineStyle::Heading1:
   case LineStyle::Heading2:
-  case LineStyle::Heading3: {
+  case LineStyle::Heading3:
+  case LineStyle::Heading4:
+  case LineStyle::Heading5:
+  case LineStyle::Heading6: {
     int level = 0;
     rest = stripHeadingPrefix(rest, &level);
     break;
@@ -152,6 +158,15 @@ QString addStyle(const QString &line, LineStyle style, int orderedIndex) {
     break;
   case LineStyle::Heading3:
     prefix = QStringLiteral("### ");
+    break;
+  case LineStyle::Heading4:
+    prefix = QStringLiteral("#### ");
+    break;
+  case LineStyle::Heading5:
+    prefix = QStringLiteral("##### ");
+    break;
+  case LineStyle::Heading6:
+    prefix = QStringLiteral("###### ");
     break;
   }
   return indent + prefix + rest;
@@ -287,8 +302,11 @@ EditResult toggleLineStyle(const QString &text, int selectionStart,
   int start = clampedStart(text, qMin(selectionStart, selectionEnd));
   int end = clampedStart(text, qMax(selectionStart, selectionEnd));
   const bool hadSelection = start != end;
-  int rangeStart = text.lastIndexOf(QLatin1Char('\n'), qMax(0, start - 1));
-  rangeStart = rangeStart < 0 ? 0 : rangeStart + 1;
+  int rangeStart = 0;
+  if (start > 0) {
+    const int previous = text.lastIndexOf(QLatin1Char('\n'), start - 1);
+    rangeStart = previous < 0 ? 0 : previous + 1;
+  }
   const int endProbe = hadSelection ? qMax(start, end - 1) : start;
   int rangeEnd = text.indexOf(QLatin1Char('\n'), endProbe);
   if (rangeEnd < 0)
@@ -304,7 +322,7 @@ EditResult toggleLineStyle(const QString &text, int selectionStart,
     if (!hasStyle(line, style))
       allStyled = false;
   }
-  const bool remove = allStyled && (sawNonBlank || lines.size() == 1);
+  const bool remove = allStyled && sawNonBlank;
 
   QStringList outLines;
   outLines.reserve(lines.size());
@@ -343,7 +361,7 @@ EditResult toggleLineStyle(const QString &text, int selectionStart,
   const int oldPrefix = int(oldLine.size()) - int(stripStyle(oldLine, style).size());
   const int newPrefix = int(newLine.size()) - int(stripStyle(newLine, style).size());
   int newLocalColumn = localColumn;
-  if (localColumn <= oldPrefix)
+  if (oldPrefix > 0 && localColumn < oldPrefix)
     newLocalColumn = qMin(localColumn, newPrefix);
   else
     newLocalColumn = localColumn - oldPrefix + newPrefix;
@@ -374,8 +392,11 @@ EditResult wrapCodeFence(const QString &text, int selectionStart,
   const int start = clampedStart(text, qMin(selectionStart, selectionEnd));
   const int end = clampedStart(text, qMax(selectionStart, selectionEnd));
   const bool hadSelection = start != end;
-  int rangeStart = text.lastIndexOf(QLatin1Char('\n'), qMax(0, start - 1));
-  rangeStart = rangeStart < 0 ? 0 : rangeStart + 1;
+  int rangeStart = 0;
+  if (start > 0) {
+    const int previous = text.lastIndexOf(QLatin1Char('\n'), start - 1);
+    rangeStart = previous < 0 ? 0 : previous + 1;
+  }
   const int endProbe = hadSelection ? qMax(start, end - 1) : start;
   int rangeEnd = text.indexOf(QLatin1Char('\n'), endProbe);
   if (rangeEnd < 0)

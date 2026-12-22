@@ -55,6 +55,14 @@ bool hasUnescapedSequence(const QString &text, const QString &sequence) {
   return false;
 }
 
+int trailingBackslashes(const QString &text) {
+  int count = 0;
+  for (int i = int(text.size()) - 1; i >= 0 && text.at(i) == QLatin1Char('\\');
+       --i)
+    ++count;
+  return count;
+}
+
 } // namespace
 
 FormulaEditorDialog::FormulaEditorDialog(QWidget *parent, const QString &source,
@@ -111,15 +119,34 @@ FormulaEditorDialog::FormulaEditorDialog(QWidget *parent, const QString &source,
                            QStringLiteral("公式不能为空。"));
       return;
     }
+    if (trailingBackslashes(text) % 2 == 1) {
+      QMessageBox::warning(
+          this, QStringLiteral("公式"),
+          QStringLiteral("公式末尾不能是未转义的反斜杠，否则会转义闭合分隔符。"));
+      return;
+    }
     if (!display && (text.contains(QLatin1Char('\n')) ||
                      text.contains(QLatin1Char('\r')))) {
       QMessageBox::warning(this, QStringLiteral("公式"),
                            QStringLiteral("行内公式不能包含换行。"));
       return;
     }
+    if (!display && text != text.trimmed()) {
+      QMessageBox::warning(
+          this, QStringLiteral("公式"),
+          QStringLiteral("行内公式首尾不能有空白字符。"));
+      return;
+    }
     if (display && hasUnescapedSequence(text, QStringLiteral("$$"))) {
       QMessageBox::warning(this, QStringLiteral("公式"),
                            QStringLiteral("块级公式内容不能包含未转义的 $$。"));
+      return;
+    }
+    if (display && text.endsWith(QLatin1Char('$')) &&
+        trailingBackslashes(text.left(text.size() - 1)) % 2 == 0) {
+      QMessageBox::warning(
+          this, QStringLiteral("公式"),
+          QStringLiteral("块级公式末尾不能是未转义的 $，否则会提前闭合公式。"));
       return;
     }
     if (!display && hasUnescapedSequence(text, QStringLiteral("$"))) {
@@ -144,6 +171,13 @@ QString FormulaEditorDialog::formulaSource() const {
 }
 
 void FormulaEditorDialog::schedulePreview() {
+  // Invalidate and cancel an in-flight render immediately: waiting for the
+  // debounce timer would let a stale result repaint the preview for ~200ms.
+  ++generation;
+  if (batchId != 0) {
+    FormulaRenderer::cancelBatch(batchId);
+    batchId = 0;
+  }
   if (!debounce)
     return;
   debounce->start();

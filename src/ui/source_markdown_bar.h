@@ -31,4 +31,5 @@ private:
   void insertBlock(const QString &block, int cursorOffsetInBlock = 0);
   void insertLink();
   void insertTable();
+  void syncHeadingFromCursor();
 };

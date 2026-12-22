@@ -102,6 +102,48 @@ QString fenceMarker(const QString &trimmed, QChar *marker = nullptr,
 
 QList<MarkdownTable> parseTables(const QString &markdown) {
   QList<MarkdownTable> tables;
+  auto isListMarker = [](const QString &trimmed) {
+    static const QRegularExpression list(
+        QStringLiteral("^(?:[-+*]|\\d+[.)])[ \\t]+"));
+    return list.match(trimmed).hasMatch();
+  };
+  auto stripQuote = [](QString line) {
+    int pos = 0;
+    while (pos < line.size()) {
+      int spaces = 0;
+      while (pos + spaces < line.size() && spaces < 3 &&
+             line.at(pos + spaces) == QLatin1Char(' '))
+        ++spaces;
+      if (pos + spaces >= line.size() ||
+          line.at(pos + spaces) != QLatin1Char('>'))
+        break;
+      pos += spaces + 1;
+      if (pos < line.size() && line.at(pos) == QLatin1Char(' '))
+        ++pos;
+    }
+    return line.mid(pos);
+  };
+  auto delimiterAlignments = [](const QStringList &delimiter,
+                                QList<int> *alignments) {
+    alignments->clear();
+    if (delimiter.isEmpty())
+      return false;
+    for (const QString &cell : delimiter) {
+      const int alignment = alignmentFor(cell);
+      if (alignment < 0)
+        return false;
+      *alignments << alignment;
+    }
+    return true;
+  };
+  auto padRow = [](QStringList cells, int columns) {
+    while (cells.size() < columns)
+      cells << QString();
+    if (cells.size() > columns)
+      cells = cells.mid(0, columns);
+    return cells;
+  };
+
   int pos = 0;
   bool inFence = false;
   QChar fenceChar;
@@ -132,35 +174,73 @@ QList<MarkdownTable> parseTables(const QString &markdown) {
       continue;
     }
     if (pos + (lineEnd - pos) < markdown.size()) {
-      // Indented code and blockquotes are not top-level GFM tables.
-      const bool indented = line.startsWith(QStringLiteral("    ")) ||
-                            line.startsWith(QLatin1Char('\t'));
-      const bool quote = trimmed.startsWith(QLatin1Char('>'));
-      if (indented || quote || trimmed.isEmpty() ||
-          !hasUnescapedPipe(trimmed)) {
-        pos = next;
-        continue;
-      }
       int delimEnd = markdown.indexOf(QLatin1Char('\n'), next);
       if (delimEnd < 0)
         delimEnd = int(markdown.size());
-      bool headerOk = false, delimOk = false;
-      const QStringList header = splitRow(line, &headerOk);
-      const QStringList delimiter =
-          splitRow(markdown.mid(next, delimEnd - next), &delimOk);
-      if (headerOk && delimOk && header.size() == delimiter.size() &&
-          !header.isEmpty()) {
+      const QString nextLine = markdown.mid(next, delimEnd - next);
+      const QString nextTrimmed = nextLine.trimmed();
+
+      // Blockquote tables are not editable through the grid, but Qt imports
+      // them as tables, so they still consume a guidance-tables ordinal.
+      if (trimmed.startsWith(QLatin1Char('>')) &&
+          nextTrimmed.startsWith(QLatin1Char('>'))) {
+        bool headerOk = false, delimOk = false;
+        const QStringList header = splitRow(stripQuote(line), &headerOk);
+        const QStringList delimiter =
+            splitRow(stripQuote(nextLine), &delimOk);
         QList<int> alignments;
-        bool validDelimiter = true;
-        for (const QString &cell : delimiter) {
-          const int alignment = alignmentFor(cell);
-          if (alignment < 0) {
-            validDelimiter = false;
-            break;
+        if (headerOk && delimOk && header.size() == delimiter.size() &&
+            delimiterAlignments(delimiter, &alignments)) {
+          MarkdownTable table;
+          table.start = pos;
+          table.end = delimEnd;
+          table.ordinal = int(tables.size());
+          table.topLevel = false;
+          table.rows << header;
+          table.alignments = alignments;
+          int rowPos = delimEnd < markdown.size() ? delimEnd + 1
+                                                  : markdown.size() + 1;
+          while (rowPos < markdown.size()) {
+            int rowEnd = markdown.indexOf(QLatin1Char('\n'), rowPos);
+            if (rowEnd < 0)
+              rowEnd = int(markdown.size());
+            const QString rowLine = markdown.mid(rowPos, rowEnd - rowPos);
+            const QString rowTrimmed = rowLine.trimmed();
+            if (!rowTrimmed.startsWith(QLatin1Char('>')))
+              break;
+            const QString normalized = stripQuote(rowLine).trimmed();
+            bool rowOk = false;
+            const QStringList cells =
+                normalized.isEmpty() ? QStringList()
+                                     : splitRow(normalized, &rowOk);
+            if (normalized.isEmpty() || !rowOk)
+              break;
+            table.rows << padRow(cells, header.size());
+            table.end = rowEnd;
+            rowPos = rowEnd < markdown.size() ? rowEnd + 1 : markdown.size() + 1;
           }
-          alignments << alignment;
+          tables << table;
+          pos = table.end < markdown.size() ? table.end + 1
+                                            : markdown.size() + 1;
+          continue;
         }
-        if (validDelimiter) {
+        pos = next;
+        continue;
+      }
+
+      // Indented code, blockquotes and list items are not top-level tables.
+      // Only column-zero headers are editable; two-space list continuations
+      // must not be mistaken for a top-level table.
+      const bool indented = line.startsWith(QLatin1Char(' ')) ||
+                            line.startsWith(QLatin1Char('\t'));
+      if (!indented && !trimmed.isEmpty() && !isListMarker(trimmed) &&
+          hasUnescapedPipe(trimmed)) {
+        bool headerOk = false, delimOk = false;
+        const QStringList header = splitRow(line, &headerOk);
+        const QStringList delimiter = splitRow(nextLine, &delimOk);
+        QList<int> alignments;
+        if (headerOk && delimOk && header.size() == delimiter.size() &&
+            delimiterAlignments(delimiter, &alignments)) {
           MarkdownTable table;
           table.start = pos;
           table.end = delimEnd;
@@ -175,15 +255,19 @@ QList<MarkdownTable> parseTables(const QString &markdown) {
               rowEnd = int(markdown.size());
             const QString rowLine = markdown.mid(rowPos, rowEnd - rowPos);
             const QString rowTrimmed = rowLine.trimmed();
+            // Qt's Markdown importer ends the table at blank lines, quote
+            // prefixes and list markers; headings/fences with a pipe stay
+            // rows. Rows with fewer/more cells are padded/truncated.
             if (rowTrimmed.isEmpty() ||
                 rowTrimmed.startsWith(QLatin1Char('>')) ||
+                isListMarker(rowTrimmed) ||
                 !hasUnescapedPipe(rowTrimmed))
               break;
             bool rowOk = false;
             const QStringList cells = splitRow(rowLine, &rowOk);
-            if (!rowOk || cells.size() != header.size())
+            if (!rowOk)
               break;
-            table.rows << cells;
+            table.rows << padRow(cells, header.size());
             table.end = rowEnd;
             rowPos = rowEnd < markdown.size() ? rowEnd + 1 : markdown.size() + 1;
           }
@@ -205,6 +289,8 @@ bool findTableAt(const QString &markdown, int selectionStart,
   const int end = qMax(selectionStart, selectionEnd);
   const auto tables = parseTables(markdown);
   for (const MarkdownTable &candidate : tables) {
+    if (!candidate.topLevel)
+      continue;
     const bool overlaps = end > start
                               ? start < candidate.end && end > candidate.start
                               : start >= candidate.start && start <= candidate.end;
@@ -261,7 +347,8 @@ QString writeTable(const MarkdownTable &table) {
   return lines.join(QLatin1Char('\n'));
 }
 
-QString updateMetadata(const QString &markdown, int ordinal, int columns) {
+QString updateMetadata(const QString &markdown, int ordinal, int columns,
+                       const QList<int> &columnOrigins) {
   static const QRegularExpression metadata(
       QStringLiteral("(\\n*<!--guidance-tables:)(\\[[^\\n]*\\])(-->\\s*)$"));
   const auto match = metadata.match(markdown);
@@ -282,14 +369,23 @@ QString updateMetadata(const QString &markdown, int ordinal, int columns) {
     oldWidths << oldRow.at(i).toInt(0);
   QJsonArray newRow;
   newRow.append(padding);
+  QList<int> resolvedWidths;
+  const bool hasOrigins = columnOrigins.size() == columns;
   for (int c = 0; c < columns; ++c) {
-    if (c < oldWidths.size())
-      newRow.append(oldWidths.at(c));
-    else if (!oldWidths.isEmpty())
-      newRow.append(oldWidths.at(int(oldWidths.size()) - 1));
-    else
-      newRow.append(0);
+    const int origin = hasOrigins ? columnOrigins.at(c) : c;
+    if (origin >= 0 && origin < oldWidths.size()) {
+      resolvedWidths << oldWidths.at(origin);
+    } else if (!resolvedWidths.isEmpty()) {
+      // A newly inserted column copies the surviving column on its left.
+      resolvedWidths << resolvedWidths.last();
+    } else if (!oldWidths.isEmpty()) {
+      resolvedWidths << oldWidths.first();
+    } else {
+      resolvedWidths << 0;
+    }
   }
+  for (const int width : resolvedWidths)
+    newRow.append(width);
   tables.replace(ordinal, newRow);
   const QByteArray compact =
       QJsonDocument(tables).toJson(QJsonDocument::Compact);

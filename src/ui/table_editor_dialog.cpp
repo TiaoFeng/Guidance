@@ -53,12 +53,15 @@ TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table
   });
   addButton(QStringLiteral("删除行"), [this] {
     int row = grid->currentRow();
-    if (row < 1) {
-      // Without a selected body row, remove the last body row if one exists.
+    if (row == 0)
+      return; // The header row cannot be deleted.
+    if (row < 0) {
       if (grid->rowCount() <= 1)
         return;
       row = grid->rowCount() - 1;
     }
+    if (row < 1 || grid->rowCount() <= 1)
+      return;
     populating = true;
     grid->removeRow(row);
     populating = false;
@@ -75,6 +78,7 @@ TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table
     for (int r = 0; r < grid->rowCount(); ++r)
       grid->setItem(r, column, new QTableWidgetItem);
     alignments << 0;
+    originColumns << -1;
     populating = false;
     refreshPreview();
   });
@@ -88,6 +92,8 @@ TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table
     grid->removeColumn(column);
     if (column < alignments.size())
       alignments.removeAt(column);
+    if (column < originColumns.size())
+      originColumns.removeAt(column);
     populating = false;
     refreshPreview();
   });
@@ -147,6 +153,9 @@ TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table
     alignments << 0;
   while (alignments.size() > columns)
     alignments.removeLast();
+  originColumns.clear();
+  for (int c = 0; c < columns; ++c)
+    originColumns << c;
   grid->setRowCount(rows);
   grid->setColumnCount(columns);
   for (int c = 0; c < columns; ++c)
@@ -158,8 +167,10 @@ TableEditorDialog::TableEditorDialog(QWidget *parent, const MarkdownTable &table
       grid->setItem(r, c, new QTableWidgetItem(row.value(c)));
   }
   populating = false;
-  grid->setCurrentCell(0, 0);
-  syncAlignmentFromCell(0, 0);
+  // Start on the first body row when one exists so "delete row" does not
+  // target the protected header row.
+  grid->setCurrentCell(rows > 1 ? 1 : 0, 0);
+  syncAlignmentFromCell(rows > 1 ? 1 : 0, 0);
   refreshPreview();
 }
 

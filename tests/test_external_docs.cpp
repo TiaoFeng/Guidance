@@ -3,6 +3,7 @@
 #include "external_preview.h"
 #include "formula_renderer.h"
 #include "linked_document.h"
+#include "table_editor_dialog.h"
 #include <QComboBox>
 #include <QDir>
 #include <QDialog>
@@ -1490,6 +1491,49 @@ private slots:
                       QPoint(formulaRect.left() + 8, formulaRect.center().y()));
     QVERIFY(editor.isSourceMode());
     QCOMPARE(editor.activeCursor().selectedText(), QStringLiteral("$$x^2$$"));
+  }
+
+  void tableEditorProtectsHeaderAndTracksColumnOrigins() {
+    MarkdownTable model;
+    model.rows = {{QStringLiteral("H1"), QStringLiteral("H2"),
+                   QStringLiteral("H3")},
+                  {QStringLiteral("a"), QStringLiteral("b"),
+                   QStringLiteral("c")},
+                  {QStringLiteral("d"), QStringLiteral("e"),
+                   QStringLiteral("f")}};
+    model.alignments = {0, 0, 0};
+    TableEditorDialog dialog(nullptr, model, QFont(), QString());
+    auto *grid = dialog.findChild<QTableWidget *>(
+        QStringLiteral("tableEditorGrid"));
+    QVERIFY(grid);
+    QCOMPARE(grid->rowCount(), 3);
+    QCOMPARE(grid->currentRow(), 1);
+    auto button = [&dialog](const QString &text) -> QPushButton * {
+      for (QPushButton *candidate : dialog.findChildren<QPushButton *>())
+        if (candidate->text() == text)
+          return candidate;
+      return nullptr;
+    };
+    QPushButton *deleteRow = button(QStringLiteral("删除行"));
+    QPushButton *addColumn = button(QStringLiteral("添加列"));
+    QPushButton *deleteColumn = button(QStringLiteral("删除列"));
+    QVERIFY(deleteRow && addColumn && deleteColumn);
+
+    grid->setCurrentCell(0, 0); // header selected
+    deleteRow->click();
+    QCOMPARE(grid->rowCount(), 3);
+    grid->setCurrentCell(1, 0);
+    deleteRow->click();
+    QCOMPARE(grid->rowCount(), 2);
+    QCOMPARE(grid->item(1, 0)->text(), QStringLiteral("d"));
+
+    addColumn->click();
+    QCOMPARE(dialog.columnOrigins(),
+             QList<int>({0, 1, 2, -1}));
+    grid->setCurrentCell(0, 1);
+    deleteColumn->click();
+    QCOMPARE(dialog.columnOrigins(),
+             QList<int>({0, 2, -1}));
   }
 
   void externalMarkdownOutputAppliesExportStyleOverrides() {

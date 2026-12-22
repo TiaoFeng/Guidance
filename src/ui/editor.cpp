@@ -2552,7 +2552,8 @@ bool Editor::openTableEditorAtCursor() {
                           ? 0
                           : int(parsed.first().rows.first().size());
   if (columns > 0)
-    updated = MarkdownTableEdit::updateMetadata(updated, table.ordinal, columns);
+    updated = MarkdownTableEdit::updateMetadata(updated, table.ordinal, columns,
+                                                dialog.columnOrigins());
   replaceSourceText(source, oldText, updated, table.start,
                     table.start + int(newTable.size()));
   return true;

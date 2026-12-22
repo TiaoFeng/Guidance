@@ -690,6 +690,14 @@ private slots:
                                              LineStyle::UnorderedList);
     QCOMPARE(cursorAfterPrefix.text, QStringLiteral("- abc"));
     QCOMPARE(cursorAfterPrefix.selectionStart, 4);
+    auto emptyLine = toggleLineStyle(QString(), 0, 0,
+                                     LineStyle::UnorderedList);
+    QCOMPARE(emptyLine.text, QStringLiteral("- "));
+    QCOMPARE(emptyLine.selectionStart, 2);
+    auto startBeforeNewline = toggleLineStyle(QStringLiteral("\nabc"), 0, 0,
+                                              LineStyle::UnorderedList);
+    QCOMPARE(startBeforeNewline.text, QStringLiteral("- \nabc"));
+    QCOMPARE(startBeforeNewline.selectionStart, 2);
 
     auto fenced = wrapCodeFence(QStringLiteral("before\n```\ncode\nafter"),
                                 7, 15, QStringLiteral("cpp"));
@@ -697,6 +705,9 @@ private slots:
              QStringLiteral("before\n````cpp\n```\ncode\n````\nafter"));
     QCOMPARE(fenced.selectionStart, 15);
     QCOMPARE(fenced.selectionEnd, 23);
+    auto fencedAtStart = wrapCodeFence(QStringLiteral("\nabc"), 0, 0);
+    QCOMPARE(fencedAtStart.text, QStringLiteral("```\n\n```\nabc"));
+    QCOMPARE(fencedAtStart.selectionStart, 4);
     const QString table = markdownTable(3, 2);
     QCOMPARE(table, QStringLiteral("|  |  |\n| --- | --- |\n|  |  |\n|  |  |"));
   }
@@ -713,6 +724,8 @@ private slots:
     QCOMPARE(text.mid(span.start, span.end - span.start), QStringLiteral("$x+1$"));
     QCOMPARE(span.sourceStart, inlinePos);
     QCOMPARE(span.sourceEnd, inlinePos + 3);
+    const int inlineEnd = span.end;
+    QVERIFY(!MarkdownMath::spanAt(text, inlineEnd, inlineEnd, &span));
 
     const int displayPos = int(text.indexOf(QStringLiteral("y = 2")));
     QVERIFY(MarkdownMath::spanAt(text, displayPos, displayPos, &span));
@@ -748,9 +761,12 @@ private slots:
         "> |---|---|\n"
         "> | x | y |\n");
     const auto tables = MarkdownTableEdit::parseTables(markdown);
-    QCOMPARE(tables.size(), 1);
+    QCOMPARE(tables.size(), 2); // top-level table + counted blockquote table
     const MarkdownTable &table = tables.first();
     QCOMPARE(table.ordinal, 0);
+    QVERIFY(table.topLevel);
+    QVERIFY(!tables.at(1).topLevel);
+    QCOMPARE(tables.at(1).ordinal, 1);
     QCOMPARE(table.rows.size(), 3);
     QCOMPARE(table.rows.at(0), QStringList({QStringLiteral("H1"), QStringLiteral("H2")}));
     QCOMPARE(table.rows.at(1).at(0), QStringLiteral("a \\| b"));
@@ -787,6 +803,38 @@ private slots:
     QCOMPARE(MarkdownTableEdit::updateMetadata(updated, 0, 1),
              QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
                             "<!--guidance-tables:[[5,100],[4,50]]-->"));
+
+    // Qt ends a table at a list item; rows with fewer/more cells are padded
+    // or truncated instead of ending the table. Two-space list-indented
+    // "tables" are not top-level tables and must stay untouched.
+    const auto listAfter = MarkdownTableEdit::parseTables(QStringLiteral(
+        "| A | B |\n|---|---|\n| 1 | 2 |\n- item | value"));
+    QCOMPARE(listAfter.size(), 1);
+    QCOMPARE(listAfter.first().rows.size(), 2);
+    const auto ragged = MarkdownTableEdit::parseTables(QStringLiteral(
+        "| A | B |\n|---|---|\n| 1 |\n| 2 | 3 | extra |"));
+    QCOMPARE(ragged.size(), 1);
+    QCOMPARE(ragged.first().rows.size(), 3);
+    QCOMPARE(ragged.first().rows.at(1), QStringList({QStringLiteral("1"), QString()}));
+    QCOMPARE(ragged.first().rows.at(2), QStringList({QStringLiteral("2"), QStringLiteral("3")}));
+    QVERIFY(MarkdownTableEdit::parseTables(QStringLiteral(
+                "- item\n  | A | B |\n  |---|---|\n  | 1 | 2 |"))
+                .isEmpty());
+
+    const auto quotedThenTop = MarkdownTableEdit::parseTables(QStringLiteral(
+        "> | A | B |\n> |---|---|\n> | 1 | 2 |\n\n| C | D |\n|---|---|\n| 3 | 4 |"));
+    QCOMPARE(quotedThenTop.size(), 2);
+    QVERIFY(!quotedThenTop.at(0).topLevel);
+    QVERIFY(quotedThenTop.at(1).topLevel);
+    QCOMPARE(quotedThenTop.at(1).ordinal, 1);
+
+    const QString widthsDoc = QStringLiteral(
+        "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n"
+        "<!--guidance-tables:[[5,100,200,300]]-->");
+    const QString widthsUpdated = MarkdownTableEdit::updateMetadata(
+        widthsDoc, 0, 2, QList<int>({0, 2}));
+    QVERIFY(widthsUpdated.contains(
+        QStringLiteral("<!--guidance-tables:[[5,100,300]]-->")));
   }
 
   void storeImageAssetRejectsEncodedImageOverLimit() {

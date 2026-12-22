@@ -584,7 +584,7 @@ bool spanAt(const QString &markdown, int selectionStart, int selectionEnd,
   for (const MathSpan &candidate : spans) {
     const bool overlaps = end > start
                               ? start < candidate.end && end > candidate.start
-                              : start >= candidate.start && start <= candidate.end;
+                              : start >= candidate.start && start < candidate.end;
     if (!overlaps)
       continue;
     if (span)

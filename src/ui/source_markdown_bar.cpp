@@ -7,6 +7,7 @@
 #include <QFormLayout>
 #include <QInputDialog>
 #include <QPlainTextEdit>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -115,7 +116,9 @@ SourceMarkdownBar::SourceMarkdownBar(QPlainTextEdit *sourceEditor,
   headingCombo = new QComboBox(this);
   headingCombo->setObjectName(QStringLiteral("sourceHeadingCombo"));
   headingCombo->addItems({QStringLiteral("正文"), QStringLiteral("标题 1"),
-                          QStringLiteral("标题 2"), QStringLiteral("标题 3")});
+                          QStringLiteral("标题 2"), QStringLiteral("标题 3"),
+                          QStringLiteral("标题 4"), QStringLiteral("标题 5"),
+                          QStringLiteral("标题 6")});
   headingCombo->setToolTip(QStringLiteral("段落样式"));
   headingCombo->setFocusPolicy(Qt::NoFocus);
   addWidget(headingCombo);
@@ -130,11 +133,23 @@ SourceMarkdownBar::SourceMarkdownBar(QPlainTextEdit *sourceEditor,
     case 3:
       applyLine(MarkdownEdit::LineStyle::Heading3);
       break;
+    case 4:
+      applyLine(MarkdownEdit::LineStyle::Heading4);
+      break;
+    case 5:
+      applyLine(MarkdownEdit::LineStyle::Heading5);
+      break;
+    case 6:
+      applyLine(MarkdownEdit::LineStyle::Heading6);
+      break;
     default:
       applyLine(MarkdownEdit::LineStyle::Body);
       break;
     }
   });
+  connect(editor, &QPlainTextEdit::cursorPositionChanged, this,
+          [this] { syncHeadingFromCursor(); });
+  syncHeadingFromCursor();
 
   addSeparator();
   addActionText(QStringLiteral("项目列表"), QStringLiteral("无序列表"),
@@ -195,6 +210,25 @@ void SourceMarkdownBar::setActive(bool active) {
   setVisible(active);
 }
 
+void SourceMarkdownBar::syncHeadingFromCursor() {
+  if (!editor || !headingCombo)
+    return;
+  QString line = editor->textCursor().block().text();
+  int pos = 0;
+  while (pos < line.size() &&
+         (line.at(pos) == QLatin1Char(' ') || line.at(pos) == QLatin1Char('\t')))
+    ++pos;
+  int level = 0;
+  while (pos + level < line.size() &&
+         line.at(pos + level) == QLatin1Char('#'))
+    ++level;
+  if (level > 6 ||
+      (pos + level < line.size() && !line.at(pos + level).isSpace()))
+    level = 0;
+  QSignalBlocker block(headingCombo);
+  headingCombo->setCurrentIndex(qBound(0, level, 6));
+}
+
 void SourceMarkdownBar::insertBlock(const QString &block, int cursorOffsetInBlock) {
   if (!editor || editor->isReadOnly())
     return;
@@ -232,8 +266,14 @@ void SourceMarkdownBar::insertLink() {
                     .trimmed();
   if (url.isEmpty())
     return;
+  url.replace(QLatin1Char('\r'), QLatin1Char(' '));
+  url.replace(QLatin1Char('\n'), QLatin1Char(' '));
   url.replace(QLatin1Char(' '), QStringLiteral("%20"));
+  url.replace(QLatin1Char('('), QStringLiteral("%28"));
   url.replace(QLatin1Char(')'), QStringLiteral("%29"));
+  url.replace(QLatin1Char('<'), QStringLiteral("%3C"));
+  url.replace(QLatin1Char('>'), QStringLiteral("%3E"));
+  url.replace(QLatin1Char('\\'), QStringLiteral("%5C"));
   const QString oldText = editor->toPlainText();
   const int start = cursor.selectionStart();
   const int end = cursor.selectionEnd();

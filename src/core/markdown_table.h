@@ -11,6 +11,9 @@ struct MarkdownTable {
   int start = 0;
   int end = 0;
   int ordinal = -1;
+  // False for tables nested in blockquotes: they still occupy a slot in
+  // guidance-tables metadata but are not rewritten by the source editor.
+  bool topLevel = true;
   QList<QStringList> rows;
   QList<int> alignments;
 };
@@ -27,6 +30,9 @@ bool findTableAt(const QString &markdown, int selectionStart, int selectionEnd,
 QString writeTable(const MarkdownTable &table);
 
 // Update the hidden guidance-tables metadata entry for one table after its
-// column count changed. Other tables, padding and unaffected widths stay.
-QString updateMetadata(const QString &markdown, int ordinal, int columns);
+// column count changed. columnOrigins, when provided, maps each resulting
+// column back to its original index so deleting a middle column preserves
+// the surviving columns' widths (new columns copy the preceding width).
+QString updateMetadata(const QString &markdown, int ordinal, int columns,
+                       const QList<int> &columnOrigins = QList<int>());
 } // namespace MarkdownTableEdit

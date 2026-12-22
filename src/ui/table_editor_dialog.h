@@ -17,6 +17,8 @@ public:
                     const QFont &previewFont, const QString &imageRoot);
   ~TableEditorDialog() override;
   QString markdownTable() const;
+  // Maps each current column to its original index, -1 for a newly added one.
+  QList<int> columnOrigins() const { return originColumns; }
 
 private:
   QTableWidget *grid = nullptr;
@@ -26,6 +28,7 @@ private:
   QFont previewFont;
   QString imageRoot;
   QList<int> alignments;
+  QList<int> originColumns;
   bool populating = false;
   MarkdownTable currentTable() const;
   void setGridDimensions(int rows, int columns);
