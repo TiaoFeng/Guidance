@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include "markdown_edit.h"
 #include "markdown_math.h"
+#include "markdown_table.h"
 #include <QtTest>
 
 class CoreTests : public QObject {
@@ -730,6 +731,62 @@ private slots:
       QVERIFY2(!MarkdownMath::spanAt(text, pos, pos, &span),
                qPrintable(needle));
     }
+  }
+
+  void markdownTableParseWriteAndMetadata() {
+    const QString markdown = QStringLiteral(
+        "before\n\n"
+        "| H1 | H2 |\n"
+        "|:---|---:|\n"
+        "| a \\| b | $x$ |\n"
+        "| c | d |\n\n"
+        "```\n"
+        "| no | table |\n"
+        "|---|---|\n"
+        "```\n\n"
+        "> | quoted | table |\n"
+        "> |---|---|\n"
+        "> | x | y |\n");
+    const auto tables = MarkdownTableEdit::parseTables(markdown);
+    QCOMPARE(tables.size(), 1);
+    const MarkdownTable &table = tables.first();
+    QCOMPARE(table.ordinal, 0);
+    QCOMPARE(table.rows.size(), 3);
+    QCOMPARE(table.rows.at(0), QStringList({QStringLiteral("H1"), QStringLiteral("H2")}));
+    QCOMPARE(table.rows.at(1).at(0), QStringLiteral("a \\| b"));
+    QCOMPARE(table.rows.at(1).at(1), QStringLiteral("$x$"));
+    QCOMPARE(table.alignments, QList<int>({1, 3}));
+    QCOMPARE(markdown.mid(table.start, 6), QStringLiteral("| H1 |"));
+
+    MarkdownTable found;
+    const int cellPos = int(markdown.indexOf(QStringLiteral("$x$")));
+    QVERIFY(MarkdownTableEdit::findTableAt(markdown, cellPos, cellPos, &found));
+    QCOMPARE(found.start, table.start);
+    const int codePos = int(markdown.indexOf(QStringLiteral("| no |")));
+    QVERIFY(!MarkdownTableEdit::findTableAt(markdown, codePos, codePos, &found));
+    const int quotePos = int(markdown.indexOf(QStringLiteral("| quoted |")));
+    QVERIFY(!MarkdownTableEdit::findTableAt(markdown, quotePos, quotePos, &found));
+
+    MarkdownTable edited = table;
+    edited.rows[0][0] = QStringLiteral("Name");
+    edited.rows[1][1] = QStringLiteral("x | y");
+    edited.alignments = QList<int>({2, 0});
+    const QString written = MarkdownTableEdit::writeTable(edited);
+    QCOMPARE(written,
+             QStringLiteral("| Name | H2 |\n"
+                            "| :---: | --- |\n"
+                            "| a \\| b | x \\| y |\n"
+                            "| c | d |"));
+
+    const QString doc = QStringLiteral(
+        "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+        "<!--guidance-tables:[[5,100,200],[4,50]]-->");
+    const QString updated = MarkdownTableEdit::updateMetadata(doc, 0, 3);
+    QVERIFY(updated.contains(
+        QStringLiteral("<!--guidance-tables:[[5,100,200,200],[4,50]]-->")));
+    QCOMPARE(MarkdownTableEdit::updateMetadata(updated, 0, 1),
+             QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                            "<!--guidance-tables:[[5,100],[4,50]]-->"));
   }
 
   void storeImageAssetRejectsEncodedImageOverLimit() {

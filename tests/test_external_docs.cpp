@@ -16,6 +16,8 @@
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QPrinter>
+#include <QPushButton>
+#include <QTableWidget>
 #include <QScopeGuard>
 #include <QSet>
 #include <QtTest>
@@ -1317,6 +1319,81 @@ private slots:
     editFormula->trigger();
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
              QStringLiteral("before $y^2$ after\n\n$$\na+b\n$$\n"));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void sourceTableEditorEditsCellsColumnsAndMetadata() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "| A | B |\n"
+        "|:---|---:|\n"
+        "| one | two |\n"
+        "| three | four |\n\n"
+        "<!--guidance-tables:[[5,120,180]]-->\n");
+    editor.loadExternal(markdown, QString());
+    auto *bar = editor.findChild<QToolBar *>(
+        QStringLiteral("sourceMarkdownToolbar"));
+    QVERIFY(bar);
+    QAction *editTable = nullptr;
+    for (QAction *candidate : bar->actions())
+      if (candidate && candidate->text() == QStringLiteral("编辑表格…"))
+        editTable = candidate;
+    QVERIFY(editTable);
+    QVERIFY(editTable->isEnabled());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    const int inside = int(sourceDocumentOf(editor)->toPlainText().indexOf(
+        QStringLiteral("two")));
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(inside);
+    sourceEdit->setTextCursor(cursor);
+
+    QTimer::singleShot(0, this, [] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (!dialog || !dialog->isVisible() ||
+            dialog->windowTitle() != QStringLiteral("编辑表格"))
+          continue;
+        auto *grid = dialog->findChild<QTableWidget *>(
+            QStringLiteral("tableEditorGrid"));
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        if (!grid || !buttons)
+          continue;
+        grid->item(1, 1)->setText(QStringLiteral("changed"));
+        for (QPushButton *button : dialog->findChildren<QPushButton *>())
+          if (button->text() == QStringLiteral("添加列"))
+            button->click();
+        buttons->button(QDialogButtonBox::Ok)->click();
+        return;
+      }
+      QTimer::singleShot(20, qApp, [] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          auto *dialog = qobject_cast<QDialog *>(widget);
+          if (!dialog || !dialog->isVisible() ||
+              dialog->windowTitle() != QStringLiteral("编辑表格"))
+            continue;
+          auto *grid = dialog->findChild<QTableWidget *>(
+              QStringLiteral("tableEditorGrid"));
+          auto *buttons = dialog->findChild<QDialogButtonBox *>();
+          if (!grid || !buttons)
+            continue;
+          grid->item(1, 1)->setText(QStringLiteral("changed"));
+          for (QPushButton *button : dialog->findChildren<QPushButton *>())
+            if (button->text() == QStringLiteral("添加列"))
+              button->click();
+          buttons->button(QDialogButtonBox::Ok)->click();
+          return;
+        }
+      });
+    });
+    editTable->trigger();
+    const QString edited = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY(edited.contains(QStringLiteral("| one | changed |  |")));
+    QVERIFY(edited.contains(QStringLiteral("| :--- | ---: | --- |")));
+    QVERIFY(edited.contains(
+        QStringLiteral("<!--guidance-tables:[[5,120,180,180]]-->")));
+    QVERIFY(edited.contains(QStringLiteral("| three | four |  |")));
     sourceEdit->undo();
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
   }

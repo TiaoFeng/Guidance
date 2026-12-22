@@ -193,6 +193,7 @@ private:
                   StyleChange change, StyleActive active);
   void insertLink();
   void openFormulaEditorAtCursor();
+  bool openTableEditorAtCursor();
   QString sourceImageMarkdown();
   bool eventFilter(QObject *object, QEvent *event) override;
 

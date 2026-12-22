@@ -7,11 +7,13 @@
 #include "image_utils.h"
 #include "markdown.h"
 #include "markdown_math.h"
+#include "markdown_table.h"
 #include "monometrics.h"
 #include "office.h"
 #include "path_utils.h"
 #include "preferences.h"
 #include "source_markdown_bar.h"
+#include "table_editor_dialog.h"
 #include "undohistory.h"
 #include "writing_page.h"
 #include <QSvgRenderer>
@@ -21,6 +23,35 @@
 #include <cmath>
 
 namespace {
+void replaceSourceText(QPlainTextEdit *editor, const QString &oldText,
+                       const QString &newText, int selectionStart,
+                       int selectionEnd) {
+  if (!editor || oldText == newText)
+    return;
+  int prefix = 0;
+  const int common = qMin(int(oldText.size()), int(newText.size()));
+  while (prefix < common && oldText.at(prefix) == newText.at(prefix))
+    ++prefix;
+  int suffix = 0;
+  while (suffix < common - prefix &&
+         oldText.at(int(oldText.size()) - 1 - suffix) ==
+             newText.at(int(newText.size()) - 1 - suffix))
+    ++suffix;
+  QTextCursor edit(editor->document());
+  edit.beginEditBlock();
+  edit.setPosition(prefix);
+  edit.setPosition(int(oldText.size()) - suffix, QTextCursor::KeepAnchor);
+  edit.insertText(newText.mid(prefix, int(newText.size()) - prefix - suffix));
+  edit.endEditBlock();
+  QTextCursor result(editor->document());
+  result.setPosition(qBound(0, selectionStart, int(newText.size())));
+  result.setPosition(qBound(0, selectionEnd, int(newText.size())),
+                     QTextCursor::KeepAnchor);
+  editor->setTextCursor(result);
+  editor->ensureCursorVisible();
+  editor->setFocus();
+}
+
 // Keep each incremental formula-result application bounded so the UI can
 // process input and paint between batches even for formula-heavy documents.
 constexpr int kFormulaRenderChunkSize = 12;
@@ -2275,6 +2306,37 @@ void Editor::openFormulaEditorAtCursor() {
   source->setFocus();
 }
 
+bool Editor::openTableEditorAtCursor() {
+  if (!source || source->isReadOnly() || !isSourceMode())
+    return false;
+  const QString oldText = source->toPlainText();
+  const QTextCursor cursor = source->textCursor();
+  MarkdownTable table;
+  if (!MarkdownTableEdit::findTableAt(oldText, cursor.selectionStart(),
+                                      cursor.selectionEnd(), &table))
+    return false;
+  const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
+  TableEditorDialog dialog(this, table,
+                           externalPreviewBaseFont(logicalBase),
+                           externalMode ? externalRootDir : QString());
+  if (dialog.exec() != QDialog::Accepted)
+    return true;
+  const QString newTable = dialog.markdownTable();
+  const QString oldTable = oldText.mid(table.start, table.end - table.start);
+  if (newTable == oldTable)
+    return true;
+  QString updated = oldText.left(table.start) + newTable + oldText.mid(table.end);
+  const auto parsed = MarkdownTableEdit::parseTables(newTable);
+  const int columns = parsed.isEmpty() || parsed.first().rows.isEmpty()
+                          ? 0
+                          : int(parsed.first().rows.first().size());
+  if (columns > 0)
+    updated = MarkdownTableEdit::updateMetadata(updated, table.ordinal, columns);
+  replaceSourceText(source, oldText, updated, table.start,
+                    table.start + int(newTable.size()));
+  return true;
+}
+
 QString Editor::sourceImageMarkdown() {
   if (!source || source->isReadOnly())
     return {};
@@ -2608,11 +2670,18 @@ Editor::Editor() {
     layout->addWidget(line);
     sourceBar = new SourceMarkdownBar(source, this);
     sourceBar->setImageInserter([this] { return sourceImageMarkdown(); });
+    sourceBar->setTableEditor([this] { return openTableEditorAtCursor(); });
     if (QAction *editFormula = sourceBar->addAction(QStringLiteral("编辑公式…"))) {
       editFormula->setToolTip(QStringLiteral("编辑光标所在公式 (Ctrl+Shift+E)"));
       editFormula->setShortcut(QKeySequence("Ctrl+Shift+E"));
       connect(editFormula, &QAction::triggered, this,
               [this] { openFormulaEditorAtCursor(); });
+    }
+    if (QAction *editTable = sourceBar->addAction(QStringLiteral("编辑表格…"))) {
+      editTable->setToolTip(QStringLiteral("编辑光标所在表格 (Ctrl+Shift+T)"));
+      editTable->setShortcut(QKeySequence("Ctrl+Shift+T"));
+      connect(editTable, &QAction::triggered, this,
+              [this] { openTableEditorAtCursor(); });
     }
     sourceBar->setActive(false);
     layout->addWidget(sourceBar);

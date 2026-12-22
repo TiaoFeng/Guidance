@@ -44,6 +44,7 @@ add_library(guidance_core STATIC
     src/core/markdown.cpp
     src/core/markdown_edit.cpp
     src/core/markdown_math.cpp
+    src/core/markdown_table.cpp
     src/core/monometrics.cpp
     src/core/path_utils.cpp
     src/core/preference_keys.h
@@ -80,6 +81,7 @@ add_library(guidance_ui STATIC
     src/ui/office.cpp
     src/ui/pdf_export_dialog.cpp
     src/ui/source_markdown_bar.cpp
+    src/ui/table_editor_dialog.cpp
     src/ui/tree.cpp
     src/ui/writing_page.cpp
     ${md}/qmarkdowntextedit.cpp

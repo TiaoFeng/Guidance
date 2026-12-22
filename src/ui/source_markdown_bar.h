@@ -18,12 +18,16 @@ public:
   void setImageInserter(std::function<QString()> inserter) {
     imageInserter = std::move(inserter);
   }
+  void setTableEditor(std::function<bool()> handler) {
+    tableEditor = std::move(handler);
+  }
   QAction *action(const QString &text) const;
 
 private:
   QPlainTextEdit *editor = nullptr;
   QComboBox *headingCombo = nullptr;
   std::function<QString()> imageInserter;
+  std::function<bool()> tableEditor;
   void insertBlock(const QString &block, int cursorOffsetInBlock = 0);
   void insertLink();
   void insertTable();

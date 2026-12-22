@@ -258,6 +258,8 @@ void SourceMarkdownBar::insertLink() {
 void SourceMarkdownBar::insertTable() {
   if (!editor || editor->isReadOnly())
     return;
+  if (tableEditor && tableEditor())
+    return;
   QDialog dialog(editor);
   dialog.setWindowTitle(QStringLiteral("插入表格"));
   auto *form = new QFormLayout(&dialog);
