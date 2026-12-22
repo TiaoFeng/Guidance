@@ -1,6 +1,8 @@
 #pragma once
 #include <QBrush>
+#include <QColor>
 #include <QList>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 #include <cmath>
@@ -107,6 +109,30 @@ bool hasImage(const QTextBlock &block);
 // or heading (130%) height. Alignment, indents and margins are
 // preserved; code blocks are left alone.
 QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &block);
+// Shared code-block appearance (shading, margins, 100% line height and
+// non-breaking lines) for a caller-selected background color. The editor
+// chooses a palette-aware background; print/export passes a light paper color.
+QTextBlockFormat codeBlockAppearance(QTextBlockFormat format,
+                                     const QColor &background);
+// Shared derived layout passes applied after loading Markdown (and mirrored
+// for print/export documents): paragraph line heights/margins, heading sizes,
+// code-block appearance/group spacing, and image-paragraph normalization.
+void normalizeParagraphFormatting(QTextDocument *doc,
+                                  const QColor &codeBackground);
+double headingPointSize(const QTextDocument *doc, int level,
+                        double fallbackBaseSize);
+void normalizeHeadingSizes(QTextDocument *doc, double fallbackBaseSize);
+QList<QPair<int, QTextBlockFormat>> normalizedCodeBlockChanges(
+    const QTextDocument *doc, const QColor &codeBackground);
+void normalizeCodeBlockFormatting(QTextDocument *doc,
+                                  const QColor &codeBackground);
+void normalizeImageParagraphFormatting(QTextDocument *doc);
+// List marker block-char-format changes derived from the primary/English
+// script-font configuration. Shared by the editor and output documents.
+QList<QPair<int, QTextCharFormat>> listMarkerFontChanges(
+    const QTextDocument *doc, const QStringList &globalPrimary,
+    const QString &globalEnglish,
+    const QTextBlock &onlyBlock = QTextBlock());
 // Shared paragraph line-height percentages and body spacing. These are
 // stored document formatting (not derived state), so every producer and
 // cleanup pass must agree on them.
@@ -302,7 +328,8 @@ inline constexpr int kMaxPreviewImages = 256;
 // resolve inside imageRoot's canonical subtree (bounded count). The default
 // assets-only behavior of read() is unchanged.
 void readPreview(QTextDocument *doc, QString source, const QString &imageRoot,
-                 const QBrush &borderBrush = QBrush(Qt::gray));
+                 const QBrush &borderBrush = QBrush(Qt::gray),
+                 int *removedImages = nullptr);
 
 QString span(const QTextFragment &frag);
 

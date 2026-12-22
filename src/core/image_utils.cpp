@@ -370,6 +370,13 @@ void fitOutputDocumentToPage(QTextDocument *doc, double pageContentWidth) {
     const double budget = pageContentWidth - overhead;
     if (!(budget > 0.0))
       continue;
+    if (format.property(PreviewMeta::FormulaTable).toBool()) {
+      // Preview formula tables use content-aware column widths and
+      // proportional formula scaling instead of the generic page fit.
+      Markdown::fitPreviewFormulaTable(
+          table, qMax(1, int(std::floor(budget))), 1.0);
+      continue;
+    }
 
     bool anyFixed = false, anyPercentage = false;
     for (const auto &length : constraints) {

@@ -1073,7 +1073,6 @@ void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot,
     }
   }
   if (stats) {
-    stats->removedImageCount = 0;
     for (const Fix &fix : fixes)
       if (fix.remove)
         ++stats->removedImageCount;
@@ -1118,7 +1117,8 @@ void renderPreviewImpl(
     stats->formulaCount = spans.size();
     stats->formulaLimitReached = limitReached;
   }
-  Markdown::readPreview(doc, placeholderText, imageRoot, borderBrush);
+  Markdown::readPreview(doc, placeholderText, imageRoot, borderBrush,
+                        stats ? &stats->removedImageCount : nullptr);
   replaceFormulaTokens(doc, spans, baseFont, textColor, stats, mode,
                        providedRequests, providedResults, pendingRequests);
   markFormulaTables(doc);
@@ -1166,14 +1166,26 @@ bool buildExternalMarkdownOutputDocument(
   doc->setDefaultFont(baseFont);
   buildExternalMarkdownPreview(doc, markdown, imageRoot, baseFont, textColor,
                                borderBrush, stats);
-  // Keep preview fonts (including AutoFamily script splits), formulas and
-  // validated external images; remove only runtime display state that would
-  // otherwise bake the current viewport fit into the printed page.
-  Markdown::stripMonoSpacing(doc);
-  Markdown::restoreTableWidths(doc);
-  Markdown::restoreImageSizes(doc);
-  Markdown::stripZoomState(doc);
-  doc->setIndentWidth(Markdown::listIndentWidth(doc));
+  {
+    LayoutSuspension layout(doc);
+    // Match the live preview's derived layout (print/export always uses a
+    // light code-block background rather than the editor theme palette).
+    const QColor codeBackground(QStringLiteral("#edf1f6"));
+    const double baseSize =
+        baseFont.pointSizeF() > 0 ? baseFont.pointSizeF() : 11.0;
+    Markdown::normalizeParagraphFormatting(doc, codeBackground);
+    Markdown::normalizeHeadingSizes(doc, baseSize);
+    Markdown::normalizeCodeBlockFormatting(doc, codeBackground);
+    Markdown::normalizeImageParagraphFormatting(doc);
+    // Keep preview fonts (including AutoFamily script splits), formulas and
+    // validated external images; remove only runtime display state that would
+    // otherwise bake the current viewport fit into the printed page.
+    Markdown::stripMonoSpacing(doc);
+    Markdown::restoreTableWidths(doc);
+    Markdown::restoreImageSizes(doc);
+    Markdown::stripZoomState(doc);
+    doc->setIndentWidth(Markdown::listIndentWidth(doc));
+  }
   return true;
 }
 

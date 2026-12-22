@@ -1154,6 +1154,55 @@ private slots:
     QVERIFY(visited);
   }
 
+  void externalMarkdownOutputUsesPrintColors() {
+    Editor editor;
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    QPalette dark = page->palette();
+    dark.setColor(QPalette::Text, QColor(235, 235, 235));
+    dark.setColor(QPalette::Base, QColor(25, 25, 25));
+    dark.setColor(QPalette::Mid, QColor(150, 150, 150));
+    page->setPalette(dark);
+
+    editor.loadExternal(QStringLiteral("公式 $x^2$\n"), QString());
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+
+    int formulas = 0;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat() || !PreviewMeta::hasFormulaBase(cf))
+          continue;
+        ++formulas;
+        const QTextImageFormat imageFormat = cf.toImageFormat();
+        const QVariant resource = output.resource(
+            QTextDocument::ImageResource, QUrl(imageFormat.name()));
+        QVERIFY(resource.isValid());
+        const QImage image = resource.value<QImage>();
+        QVERIFY(!image.isNull());
+        int opaquePixels = 0;
+        int darkPixels = 0;
+        for (int y = 0; y < image.height(); ++y) {
+          for (int x = 0; x < image.width(); ++x) {
+            const QColor pixel = image.pixelColor(x, y);
+            if (pixel.alpha() < 128)
+              continue;
+            ++opaquePixels;
+            if (pixel.red() < 64 && pixel.green() < 64 && pixel.blue() < 64)
+              ++darkPixels;
+          }
+        }
+        QVERIFY(opaquePixels > 0);
+        QCOMPARE(darkPixels, opaquePixels);
+      }
+    }
+    QCOMPARE(formulas, 1);
+  }
+
   void externalPreviewCodeBlocksUseConfiguredMonospaceFont() {
     Editor editor;
     const QString markdown = QStringLiteral(
@@ -1356,6 +1405,156 @@ private slots:
     QVERIFY(pdfFile.open(QIODevice::ReadOnly));
     QVERIFY(pdfFile.read(5) == QByteArray("%PDF-"));
     QVERIFY(pdfFile.size() > 1000);
+  }
+
+  void externalMarkdownOutputMatchesPreviewLayout() {
+    const QVariant oldZoom =
+        preferences().value(PreferenceKey::kZoom);
+    const QVariant oldFontSize =
+        preferences().value(PreferenceKey::kFontSize);
+    const QVariant oldQueue =
+        preferences().value(PreferenceKey::kFontQueue);
+    const QVariant oldEnglish =
+        preferences().value(PreferenceKey::kEnglishFontOverride);
+    QScopeGuard restore([&] {
+      auto restoreValue = [](const char *key, const QVariant &value) {
+        if (value.isValid())
+          preferences().setValue(key, value);
+        else
+          preferences().remove(key);
+      };
+      restoreValue(PreferenceKey::kZoom, oldZoom);
+      restoreValue(PreferenceKey::kFontSize, oldFontSize);
+      restoreValue(PreferenceKey::kFontQueue, oldQueue);
+      restoreValue(PreferenceKey::kEnglishFontOverride, oldEnglish);
+    });
+    const QStringList mainQueue{QStringLiteral("MainLayoutFont")};
+    const QStringList englishQueue{QStringLiteral("EnglishLayoutFont")};
+    preferences().setValue(PreferenceKey::kZoom, 0);
+    preferences().setValue(PreferenceKey::kFontSize, 11.0);
+    preferences().setValue(PreferenceKey::kFontQueue, mainQueue);
+    preferences().setValue(PreferenceKey::kEnglishFontOverride,
+                           englishQueue.value(0));
+
+    Editor editor;
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    QPalette dark = QApplication::palette();
+    dark.setColor(QPalette::Text, QColor(235, 235, 235));
+    dark.setColor(QPalette::Base, QColor(25, 25, 25));
+    dark.setColor(QPalette::Mid, QColor(150, 150, 150));
+    editor.setPalette(dark);
+    page->setPalette(dark);
+
+    const QString markdown = QStringLiteral(
+        "# 标题\n\n"
+        "正文段落 $a+b$\n\n"
+        "```cpp\n"
+        "int value = 1;\n"
+        "```\n\n"
+        "1. 第一项\n"
+        "2. 第二项\n\n"
+        "| 公式 | 文本 |\n"
+        "| --- | --- |\n"
+        "| $R_1 = 10\\,\\mathrm{k}\\Omega$ | 说明 |\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+
+    QColor previewCodeBackground;
+    QTextDocument *preview = richDocumentOf(editor);
+    for (QTextBlock block = preview->begin(); block.isValid();
+         block = block.next()) {
+      if (Markdown::code(block)) {
+        previewCodeBackground = block.blockFormat().background().color();
+        break;
+      }
+    }
+    QCOMPARE(previewCodeBackground, QColor("#353943"));
+
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+
+    bool sawHeading = false, sawParagraph = false, sawCode = false;
+    bool sawOrderedMarker = false;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      const QTextBlockFormat bf = block.blockFormat();
+      if (bf.headingLevel() == 1) {
+        sawHeading = true;
+        const QTextCharFormat heading =
+            charFormatAt(&output, block.position());
+        QVERIFY(qAbs(heading.fontPointSize() - 22.0) < 0.1);
+      }
+      if (block.text().startsWith(QStringLiteral("正文段落"))) {
+        sawParagraph = true;
+        QCOMPARE(bf.lineHeight(), 155.0);
+        QCOMPARE(bf.lineHeightType(),
+                 QTextBlockFormat::ProportionalHeight);
+        QCOMPARE(bf.bottomMargin(), 10.0);
+      }
+      if (Markdown::code(block)) {
+        sawCode = true;
+        QCOMPARE(bf.background().color(), QColor("#edf1f6"));
+        QCOMPARE(bf.leftMargin(), 12.0);
+        QCOMPARE(bf.lineHeight(), 100.0);
+        QVERIFY(bf.nonBreakableLines());
+      }
+      if (block.textList() && !sawOrderedMarker &&
+          !Markdown::code(block)) {
+        sawOrderedMarker = true;
+        QCOMPARE(QTextCursor(block).blockCharFormat().fontFamilies()
+                     .toStringList(),
+                 englishQueue);
+      }
+    }
+    QVERIFY(sawHeading && sawParagraph && sawCode && sawOrderedMarker);
+
+    const auto tables = Markdown::tables(&output);
+    QCOMPARE(tables.size(), 1);
+    QVERIFY(tables.first()
+                ->format()
+                .property(PreviewMeta::FormulaTable)
+                .toBool());
+    fitOutputDocumentToPage(&output, 180.0);
+    int fittedWidth = 0;
+    for (int width : Markdown::widths(tables.first()))
+      fittedWidth += width;
+    QVERIFY(fittedWidth <= 181);
+  }
+
+  void externalMarkdownOutputWarnsAboutReadStageOmittedImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QImage image(10, 10, QImage::Format_ARGB32);
+    image.fill(Qt::red);
+    QVERIFY(image.save(QDir(root).filePath("ok.png"), "PNG"));
+
+    Editor editor;
+    editor.loadExternal(
+        QStringLiteral("![好的](ok.png)\n\n![越界](../outside.png)\n"), root);
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.contains(QStringLiteral("1 张图片无法导出")),
+             qPrintable(notice));
+
+    int keptImages = 0;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        ++keptImages;
+        QCOMPARE(cf.toImageFormat().name(), QStringLiteral("ok.png"));
+      }
+    }
+    QCOMPARE(keptImages, 1);
   }
 
   void externalPreviewKeepsUserImageNamedLikeFormula() {
