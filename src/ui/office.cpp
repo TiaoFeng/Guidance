@@ -300,16 +300,33 @@ void Office::applyMenuBarStyle(const QColor &sampled) {
     const QPalette appPalette = QApplication::palette();
     const QColor barColor =
         sampled.isValid() ? sampled : appPalette.color(QPalette::Button);
+    const QColor normalText = appPalette.color(QPalette::WindowText);
+    // Keep disabled menu titles visibly muted on both light and dark
+    // sampled toolbar backgrounds. Defining only an active palette group or
+    // an unconditional stylesheet color makes disabled top-level menus look
+    // identical to enabled ones.
+    const QColor disabledText = QColor::fromRgbF(
+        (normalText.redF() + barColor.redF()) * 0.5,
+        (normalText.greenF() + barColor.greenF()) * 0.5,
+        (normalText.blueF() + barColor.blueF()) * 0.5);
     QPalette menuPalette = menus->palette();
     menuPalette.setColor(QPalette::Window, barColor);
     menuPalette.setColor(QPalette::Button, barColor);
-    menuPalette.setColor(QPalette::WindowText,
-                         appPalette.color(QPalette::WindowText));
+    menuPalette.setColor(QPalette::Active, QPalette::WindowText, normalText);
+    menuPalette.setColor(QPalette::Inactive, QPalette::WindowText, normalText);
+    menuPalette.setColor(QPalette::Disabled, QPalette::WindowText, disabledText);
+    menuPalette.setColor(QPalette::Active, QPalette::ButtonText, normalText);
+    menuPalette.setColor(QPalette::Inactive, QPalette::ButtonText, normalText);
+    menuPalette.setColor(QPalette::Disabled, QPalette::ButtonText, disabledText);
     menus->setPalette(menuPalette);
     menus->setAutoFillBackground(true);
     menus->setStyleSheet(
-        QString("QMenuBar { background-color: %1; color: palette(window-text); }")
-            .arg(barColor.name()));
+        QString("QMenuBar { background-color: %1; color: %2; }"
+                "QMenuBar::item:disabled { color: %3; }"
+                "QMenuBar::item:disabled:selected { background: transparent; }")
+            .arg(barColor.name())
+            .arg(normalText.name())
+            .arg(disabledText.name()));
   }
 
 void Office::matchMenuBarToToolbar() {

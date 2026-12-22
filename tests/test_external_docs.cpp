@@ -14,9 +14,11 @@
 #include <QFontDatabase>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMenuBar>
 #include <QPlainTextEdit>
 #include <QPrinter>
 #include <QPushButton>
@@ -2577,7 +2579,25 @@ private slots:
       return nullptr;
     };
     QMenu *fileMenu = menuByTitle(QStringLiteral("文件(&F)"));
-    QVERIFY(fileMenu);
+    QMenu *editMenu = menuByTitle(QStringLiteral("编辑(&E)"));
+    QMenu *viewMenu = menuByTitle(QStringLiteral("视图(&V)"));
+    QMenu *insertMenu = menuByTitle(QStringLiteral("插入(&I)"));
+    QMenu *formatMenu = menuByTitle(QStringLiteral("格式(&O)"));
+    QMenu *toolsMenu = menuByTitle(QStringLiteral("工具(&T)"));
+    QMenu *tableMenu = menuByTitle(QStringLiteral("表格(&A)"));
+    QMenu *helpMenu = menuByTitle(QStringLiteral("帮助(&H)"));
+    QVERIFY(fileMenu && editMenu && viewMenu && insertMenu && formatMenu &&
+            toolsMenu && tableMenu && helpMenu);
+    auto verifyMarkdownMenuAvailability = [&] {
+      QVERIFY(fileMenu->isEnabled());
+      QVERIFY(editMenu->isEnabled());
+      QVERIFY(viewMenu->isEnabled());
+      QVERIFY(helpMenu->isEnabled());
+      QVERIFY(!insertMenu->isEnabled());
+      QVERIFY(!formatMenu->isEnabled());
+      QVERIFY(!toolsMenu->isEnabled());
+      QVERIFY(!tableMenu->isEnabled());
+    };
     QAction *underline = findAction(QStringLiteral("下划线"));
     QAction *codeBlock = findAction(QStringLiteral("代码块"));
     QAction *font = findAction(QStringLiteral("字体和字号"));
@@ -2651,7 +2671,7 @@ private slots:
     QVERIFY(find->isEnabled());
     // The File menu exposes Save and the dedicated PDF/print output for
     // externally mounted source documents; other export formats stay disabled.
-    QVERIFY(fileMenu->isEnabled());
+    verifyMarkdownMenuAvailability();
     QVERIFY(save->isEnabled());
     QVERIFY(exportPdf->isEnabled());
     QVERIFY(print->isEnabled());
@@ -2692,7 +2712,7 @@ private slots:
     QVERIFY(find->isEnabled());
     // Preview keeps the File menu available only for PDF/print output;
     // Save and the other export formats remain disabled.
-    QVERIFY(fileMenu->isEnabled());
+    verifyMarkdownMenuAvailability();
     QVERIFY(!save->isEnabled());
     QVERIFY(exportPdf->isEnabled());
     QVERIFY(print->isEnabled());
@@ -2768,6 +2788,84 @@ private slots:
     QVERIFY(replace->isEnabled());
     QVERIFY(replaceButton->isEnabled());
     QVERIFY(replaceAllButton->isEnabled());
+  }
+
+  void disabledMarkdownMenusRenderDistinctMutedColor() {
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(QStringLiteral("# 标题\n\n正文\n"), QString());
+    Office *office = editor.officeWidget();
+    QVERIFY(office);
+    QMenuBar *bar = office->menuWidget();
+    QVERIFY(bar);
+    auto menuByTitle = [bar](const QString &title) -> QMenu * {
+      for (QMenu *menu : bar->findChildren<QMenu *>())
+        if (menu->title() == title)
+          return menu;
+      return nullptr;
+    };
+    QMenu *fileMenu = menuByTitle(QStringLiteral("文件(&F)"));
+    QMenu *insertMenu = menuByTitle(QStringLiteral("插入(&I)"));
+    QVERIFY(fileMenu && insertMenu);
+    QVERIFY(fileMenu->isEnabled());
+    QVERIFY(!insertMenu->isEnabled());
+
+    QApplication::processEvents();
+    const QImage shot =
+        bar->grab().toImage().convertToFormat(QImage::Format_RGB32);
+    QVERIFY(!shot.isNull());
+    QHash<QRgb, int> counts;
+    for (int y = 0; y < shot.height(); ++y)
+      for (int x = 0; x < shot.width(); ++x)
+        ++counts[shot.pixel(x, y)];
+    QVERIFY(!counts.isEmpty());
+    QRgb background = shot.pixel(0, 0);
+    int bestCount = -1;
+    for (auto it = counts.constBegin(); it != counts.constEnd(); ++it)
+      if (it.value() > bestCount) {
+        bestCount = it.value();
+        background = it.key();
+      }
+    auto strongestTextColor = [&](QAction *action) -> QColor {
+      const QRect rect = bar->actionGeometry(action);
+      if (!rect.isValid() || !shot.rect().contains(rect))
+        return {};
+      int bestDistance = -1;
+      QColor result;
+      for (int y = rect.top(); y <= rect.bottom(); ++y)
+        for (int x = rect.left(); x <= rect.right(); ++x) {
+          const QRgb pixel = shot.pixel(x, y);
+          const int distance = qAbs(qRed(pixel) - qRed(background)) +
+                               qAbs(qGreen(pixel) - qGreen(background)) +
+                               qAbs(qBlue(pixel) - qBlue(background));
+          if (distance > bestDistance) {
+            bestDistance = distance;
+            result = QColor::fromRgb(pixel);
+          }
+        }
+      return result;
+    };
+    const QColor enabledText = strongestTextColor(fileMenu->menuAction());
+    const QColor disabledText = strongestTextColor(insertMenu->menuAction());
+    QVERIFY(enabledText.isValid() && disabledText.isValid());
+    const int difference =
+        qAbs(enabledText.red() - disabledText.red()) +
+        qAbs(enabledText.green() - disabledText.green()) +
+        qAbs(enabledText.blue() - disabledText.blue());
+    QVERIFY2(difference >= 60,
+             qPrintable(QStringLiteral("enabled=%1 disabled=%2")
+                            .arg(enabledText.name(), disabledText.name())));
+    const QColor backgroundCol = QColor::fromRgb(background);
+    const int disabledContrast =
+        qAbs(disabledText.red() - backgroundCol.red()) +
+        qAbs(disabledText.green() - backgroundCol.green()) +
+        qAbs(disabledText.blue() - backgroundCol.blue());
+    QVERIFY2(disabledContrast >= 20,
+             qPrintable(QStringLiteral("background=%1 disabled=%2")
+                            .arg(backgroundCol.name(), disabledText.name())));
   }
 
   void diaryLoadsAndSavesLinkedDocumentInPlace() {
