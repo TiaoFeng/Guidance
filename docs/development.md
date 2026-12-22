@@ -117,6 +117,24 @@ packaging/
 `applyMonoSpacing()`，至少也要调用 `applyListLayout()`；导出/打印克隆
 在 `prepareOutputDocument()` 中重算缩进并剥离缩放状态。
 
+### 源码模式字体与布局
+
+- 源码模式使用 `QMarkdownTextEdit`（`GuidanceSourceEdit`）。上游的临时
+  悬挂缩进会在 `paintEvent`/鼠标键盘事件中直接改写可见列表块的
+  `QTextLayout`，但不更新 `QPlainTextDocumentLayout` 的块几何，换行列表项
+  会与后续块重叠，点击/滚动后又因布局重算而跳动；Guidance 在
+  `GuidanceSourceEdit` 构造时调用 `setHangingIndentEnabled(false)` 关闭该
+  行为（应用侧设置，无需 vendored 补丁）。
+- 源码字体偏好为 `sourceFontOverride`/`sourceFontQueue`（标准字体，默认
+  跟随正文默认字体）和 `sourceCodeFontOverride`/`sourceCodeFontQueue`
+  （代码等宽字体，默认跟随系统等宽字体）。`Editor::refreshSourceHighlightFormats()`
+  统一设置源码 widget/document 默认字体、行号区字体、按代码字体计算的
+  tab stop、块光标宽度，并通过 `GuidanceMarkdownHighlighter::refreshTextFormats()`
+  把代码字体队列写入所有代码状态（围栏/缩进代码块、行内代码及代码 token）。
+  表格不再使用代码格式，显式清除 vendored `Table` 的固定字体后继承标准
+  源码字体；`MonoMetrics::codeFontFor()` 按代码格式中的字体队列计算 CJK
+  等宽间距。源码字体只影响源码视图，不改变富文本、Markdown 预览或导出。
+
 ## 外部 Markdown 挂载与预览边界
 
 - 索引格式为 3；新加载器仍可读取格式 2 并在下一次保存时升级，旧版本会
@@ -272,7 +290,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 235 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 237 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -284,7 +302,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 235 个槽中 224 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 237 个槽中 226 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
