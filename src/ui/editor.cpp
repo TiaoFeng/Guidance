@@ -2651,6 +2651,16 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
       }
     }
     if (object == page->viewport() &&
+        event->type() == QEvent::MouseButtonDblClick && externalMode &&
+        !isSourceMode()) {
+      auto *mouse = static_cast<QMouseEvent *>(event);
+      if (mouse->button() == Qt::LeftButton &&
+          !mouse->modifiers().testFlag(Qt::ControlModifier)) {
+        navigatePreviewToSource(mouse->position().toPoint());
+        return true;
+      }
+    }
+    if (object == page->viewport() &&
         event->type() == QEvent::MouseButtonDblClick &&
         !externalMode && !page->isReadOnly()) {
       auto c = page->cursorForPosition(
@@ -2686,25 +2696,6 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
     }
     const bool pageViewport = object == page->viewport();
     const bool sourceViewport = object == source->viewport();
-    if (pageViewport && externalMode && !isSourceMode()) {
-      auto *mouse = static_cast<QMouseEvent *>(event);
-      if (event->type() == QEvent::MouseButtonPress &&
-          mouse->button() == Qt::LeftButton) {
-        previewPressValid = !mouse->modifiers().testFlag(Qt::ControlModifier);
-        previewPressPos = mouse->position().toPoint();
-      } else if (event->type() == QEvent::MouseButtonRelease &&
-                 mouse->button() == Qt::LeftButton) {
-        const bool valid = previewPressValid;
-        previewPressValid = false;
-        if (valid && !mouse->modifiers().testFlag(Qt::ControlModifier)) {
-          const QPoint releasePos = mouse->position().toPoint();
-          if ((releasePos - previewPressPos).manhattanLength() < 3) {
-            navigatePreviewToSource(releasePos);
-            return true;
-          }
-        }
-      }
-    }
     if ((pageViewport || sourceViewport) &&
         (event->type() == QEvent::MouseButtonPress ||
          event->type() == QEvent::MouseButtonRelease)) {
@@ -3323,7 +3314,6 @@ bool Editor::prepareExternalOutputDocument(QTextDocument *out,
 void Editor::loadExternal(const QString &text, const QString &rootDir) {
     cancelExternalFormulaRender();
     previewSourceAnchors.clear();
-    previewPressValid = false;
     flushPendingEdits();
     if (externalPreviewFontApplied) {
       page->document()->setDefaultFont(mainDefaultFont(baseSize));

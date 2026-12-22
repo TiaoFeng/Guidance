@@ -1399,7 +1399,7 @@ private slots:
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
   }
 
-  void sourcePreviewNavigationFromCursorClickFormulaAndParagraph() {
+  void sourcePreviewNavigationUsesDoubleClickForFormulaAndParagraph() {
     Editor editor;
     const QString markdown = QStringLiteral(
         "# Title\n\n"
@@ -1440,8 +1440,9 @@ private slots:
     }
     QVERIFY(cursorOnFormula);
 
-    // Clicking a plain paragraph in the preview returns to the corresponding
-    // source line with a collapsed cursor.
+    // A single click remains a normal preview click (selection/caret) and
+    // double-clicking a plain paragraph returns to the corresponding source
+    // line with a collapsed cursor.
     QTextBlock targetBlock;
     for (QTextBlock block = richDocumentOf(editor)->begin(); block.isValid();
          block = block.next()) {
@@ -1455,16 +1456,20 @@ private slots:
     page->ensureCursorVisible();
     QApplication::processEvents();
     const QRect targetRect = page->cursorRect(QTextCursor(targetBlock));
+    const QPoint targetPoint(targetRect.left() + 2, targetRect.center().y());
     QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
-                      QPoint(targetRect.left() + 2, targetRect.center().y()));
+                      targetPoint);
+    QVERIFY(!editor.isSourceMode());
+    QTest::mouseDClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                       targetPoint);
     QVERIFY(editor.isSourceMode());
     const int paragraphCursor = editor.activeCursor().position();
     QVERIFY2(sourceDocumentOf(editor)->toPlainText().mid(paragraphCursor)
                  .startsWith(QStringLiteral("Paragraph B")),
              qPrintable(QString::number(paragraphCursor)));
 
-    // Clicking the preview formula selects the whole source formula so the
-    // formula editor shortcut can be used immediately.
+    // Double-clicking the preview formula selects the whole source formula so
+    // the formula editor shortcut can be used immediately.
     editor.setSourceMode(false);
     QApplication::processEvents();
     QTextBlock formulaBlock;
@@ -1487,8 +1492,13 @@ private slots:
     page->ensureCursorVisible();
     QApplication::processEvents();
     const QRect formulaRect = page->cursorRect(QTextCursor(formulaBlock));
+    const QPoint formulaPoint(formulaRect.left() + 8,
+                              formulaRect.center().y());
     QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
-                      QPoint(formulaRect.left() + 8, formulaRect.center().y()));
+                      formulaPoint);
+    QVERIFY(!editor.isSourceMode());
+    QTest::mouseDClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                       formulaPoint);
     QVERIFY(editor.isSourceMode());
     QCOMPARE(editor.activeCursor().selectedText(), QStringLiteral("$$x^2$$"));
   }

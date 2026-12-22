@@ -87,8 +87,6 @@ class Editor : public QFrame {
     int blockNumber = 0;
   };
   QVector<PreviewSourceAnchor> previewSourceAnchors;
-  QPoint previewPressPos;
-  bool previewPressValid = false;
   QProgressDialog *formulaProgress = nullptr;
   QString markdown, html;
   // View-switch caches: keep each view's own undo stack when the
