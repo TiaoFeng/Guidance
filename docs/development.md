@@ -143,13 +143,15 @@ packaging/
 - 外部文档的源码文本是唯一权威内容；富文本页面为只读预览
   （`Editor::renderExternalPreview()`），不可回写或序列化。预览期间
   `Editor::syncModeAvailability()` 统一关闭格式工具栏、额外格式动作、
-  所有菜单动作快捷键与替换动作/按钮，只保留查找、复制与缩放；`heading()`、
+  所有菜单动作快捷键与替换动作/按钮，只保留查找、复制、缩放、Markdown 预览
+  字体设置与 PDF/打印输出；`heading()`、
   `list()`、`task()`、`blockStyle()`、`setInlineCode()`、`insertLink()`、
   `Formatting::changeSelection()`/`picture()`/`table()`/`fonts()`、
   `Office::changeFont()`/`paragraph()` 以及段落对齐/缩进/行距动作均有
   只读守卫，格式刷在只读页面禁用并复位。外部源码模式下「文件 → 保存」
-  与标准工具栏保存动作可用；`Office::runReplace()` / `runReplaceAll()`
-  另有只读守卫。预览中的相对图片先对 Markdown 目的地做百分号解码
+  与标准工具栏保存动作可用，外部源码/预览模式还保留「导出为 → PDF…」、
+  打印、打印预览与页面设置，其余导出格式和文件动作仍禁用；
+  `Office::runReplace()` / `runReplaceAll()` 另有只读守卫。预览中的相对图片先对 Markdown 目的地做百分号解码
   （任意 `%XX` 均解码；字面 `%` 写入时编码为 `%25`，因此手写历史文件中的
   字面 `%XX` 会被解码为对应字节），再通过
   `resolveExternalDocumentImage()` 限制在文档所在目录的规范子树内，并
@@ -160,34 +162,49 @@ packaging/
   预算，超出预算的图片不再分配像素，解码后的实际字节数仍做二次校验。
   预览期间文档 `baseUrl()` 指向外部文档目录、资源同时按相对名与解析后的
   URL 缓存（离开预览恢复数据目录），并沿用内部排版的段落/标题/代码块
-  归一化与字体队列；外部图片记录 `ZoomMeta::ImageWidth/Height`，所有公式
-  图片都记录 `PreviewMeta::FormulaBaseWidth/Height`，因此缩放会同时作用于
-  正文公式、表格公式和外部图片。公式解析的安全预算为
+  归一化与字体队列；预览字体由独立偏好（`kMarkdownPreviewFontOverride`、
+  `kMarkdownPreviewFontQueue`、`kMarkdownPreviewEnglishFontOverride`）控制，
+  未启用时跟随正文默认字体，启用后仍沿用正文字号，代码块保持等宽；
+  离开外部模式时恢复正文默认字体并清空脚本字体派生缓存。外部图片记录
+  `ZoomMeta::ImageWidth/Height`，所有公式图片都记录
+  `PreviewMeta::FormulaBaseWidth/Height`，因此缩放会同时作用于正文公式、
+  表格公式和外部图片。公式解析的安全预算为
   5000 个公式 / 512 KiB 总源码，另有解析扫描预算
   （`max(512 KiB, 4 × 源码长度)`）防止异常分隔符导致平方级扫描，超出时
   状态栏提示并保留剩余源码显示；行内公式扫描缓存当前行尾避免重复查找
   行尾，闭合分隔符搜索跳过围栏代码块、行内代码、HTML 标签/注释、链接
   目的地与链接引用定义（含块引用内围栏），块引用中的围栏代码保持原文；
   公式替换保留占位符原有字符格式（链接锚点、加粗等）。
-- 公式按唯一 `(TeX, display)` 批量在最多 4 个 QJSEngine 工作线程异步渲染，
+- 公式按唯一 `(TeX, display)` 分块在最多 4 个 QJSEngine 工作线程异步渲染，
   每次转换创建新的 MathJax 输入 jax 与文档实例以隔离 `\def`/`\newcommand`
   等状态；单公式默认 2 秒超时，由 watchdog 线程调用
   `QJSEngine::setInterrupted()` 中断后按渲染失败处理。预览先同步生成可读
-  文本（公式暂以源码显示）并立即显示，结果到达后按文档代次校验再重建
-  回填；离开预览、切换或加载文档、销毁编辑器都会取消未完成批次，旧结果
-  不会再应用。替换占位符时单次遍历文档并从后往前替换；SVG 缓存只保存
-  非空结果，上限 4096 项 / 32 MiB（按 UTF-16 实际字节计），单个批次累计
-  SVG 上限 32 MiB，整批默认 30 秒截止（到期后队列中剩余公式按失败处理），
-  QImage 缓存按字号/颜色/显示模式缓存上限 2048 项 / 64 MiB，单张公式栅格
-  不超过 4M 像素和 8192 边长，单次预览公式栅格总量上限 128 MiB；再调用
-  内置 MathJax 3.2.2 bundle 生成 SVG 后栅格化，超时或失败公式保留 `$...$`
-  源码并给出状态栏提示，不联网也不保存公式编辑状态；行内公式图片带
-  运行时标记，避免被图片段落行高逻辑误判。单公式超时依赖
-  `QJSEngine::setInterrupted()` 的协作式中断，若脚本卡在不可中断的原生
-  调用中，worker 只能尽力中断，退出时 `shutdown()` 的线程 join 也可能
-  等待该调用返回。表格内公式以未缩放渲染尺寸为不可变基准，按单元格内容
-  和页面宽度派生列宽；文本可换行，空间不足时整表公式统一等比缩放，窗口
-  与缩放变化后从基准重算，不写回源 Markdown 或表格存储元数据。
+  文本（公式暂以源码显示并带 `PreviewMeta::FormulaSpan/FormulaRequest/
+  FormulaStandalone` 运行时标记）并立即显示，再按块（`kFormulaRenderChunkSize`）
+  把结果增量回填到已有文档：只替换带标记的公式 fragment，不重新解析整篇
+  Markdown；每个分块独立截止，公式较多时显示非模态进度窗口并可取消，离开
+  预览、切换或加载文档、销毁编辑器都会取消未完成分块，旧结果按代次校验
+  丢弃。替换占位符与结果块时使用统一 edit block 并暂停文档布局，避免每次
+  编辑触发全量重排；SVG 缓存只保存非空结果，上限 4096 项 / 32 MiB（按
+  UTF-16 实际字节计），单个批次累计 SVG 上限 32 MiB，默认分块 30 秒截止
+  （到期后队列中剩余公式按失败处理），QImage 缓存按字号/颜色/显示模式缓存
+  上限 2048 项 / 64 MiB，单张公式栅格不超过 4M 像素和 8192 边长，单次预览
+  公式栅格总量上限 128 MiB；再调用内置 MathJax 3.2.2 bundle 生成 SVG 后
+  栅格化，超时或失败公式保留 `$...$` 源码并给出状态栏提示，不联网也不保存
+  公式编辑状态；行内公式图片带运行时标记，避免被图片段落行高逻辑误判。
+  公式资源名带每次预览唯一的 UUID 前缀，图片解析按 `PreviewMeta` 标记而非
+  名称前缀区分公式与用户图片。单公式超时依赖 `QJSEngine::setInterrupted()`
+  的协作式中断，若脚本卡在不可中断的原生调用中，worker 只能尽力中断，退出时
+  `shutdown()` 的线程 join 也可能等待该调用返回。表格内公式以未缩放渲染尺寸
+  为不可变基准，按单元格内容和页面宽度派生列宽；文本可换行，空间不足时整表
+  公式统一等比缩放，窗口与缩放变化后从基准重算，不写回源 Markdown 或表格
+  存储元数据。
+- 外部 Markdown 的 PDF/打印/打印预览由 `Editor::prepareExternalOutputDocument()`
+  从当前源码重新构建输出文档（`buildExternalMarkdownOutputDocument()`），
+  使用当前预览字体并同步复用公式渲染缓存，保留已校验并嵌入为 `QImage` 资源的
+  相对图片与公式图片，只剥离缩放、表格/图片显示适配和 CJK 间距等运行时状态，
+  不经过只接受 `assets/` 的内部导出校验；公式失败/超限或图片被省略时在导出前
+  提示确认。
 - 左侧 `Tree` 只显示一级活页本并强制保持折叠（不显示展开箭头），
   当前活页本的文档只在右侧 `Branch` 中显示与操作；结构固定为
   活页本 → 文档两级，文档下不能再挂文档，`Branch` 拖放只允许同级重排，
@@ -255,7 +272,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 232 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 235 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -267,7 +284,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 232 个槽中 221 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 235 个槽中 224 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
