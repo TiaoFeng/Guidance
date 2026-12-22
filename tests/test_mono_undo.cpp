@@ -1124,6 +1124,59 @@ private slots:
 
 
 
+  void sourceViewDisablesTemporaryHangingIndentLayout() {
+    Editor editor;
+    editor.resize(360, 420);
+    editor.show();
+    QCoreApplication::processEvents();
+    const QString longItem = QStringLiteral(
+        "1. 这是一个很长的列表项，用来触发源码视图的自动换行，包含中文、"
+        "English words 和 `inline code`，继续重复以避免只有一行。").repeated(4);
+    const QString body = longItem + QStringLiteral("\n2. 第二项同样很长，") +
+                         QStringLiteral("继续重复文本以触发多行换行。").repeated(4) +
+                         QStringLiteral("\n\n普通段落结束。\n");
+    editor.load(body, QString());
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    auto *source = editor.findChild<QMarkdownTextEdit *>();
+    QVERIFY(source);
+    QVERIFY(!source->hangingIndentEnabled());
+
+    QTextDocument *doc = sourceDocumentOf(editor);
+    const QTextBlock block = doc->firstBlock();
+    QVERIFY(block.isValid());
+    QVERIFY(block.layout());
+    QVERIFY(block.layout()->lineCount() > 1);
+
+    auto lineGeometry = [](const QTextBlock &b) {
+      QVector<QPair<qreal, qreal>> result;
+      for (int i = 0; i < b.layout()->lineCount(); ++i) {
+        const QTextLine line = b.layout()->lineAt(i);
+        result.append({line.position().x(), line.position().y()});
+      }
+      return result;
+    };
+    const int initialLineCount = block.layout()->lineCount();
+    const auto initialGeometry = lineGeometry(block);
+    const QRectF initialBounds = block.layout()->boundingRect();
+
+    // Painting and clicking must not temporarily mutate the block layout
+    // used by QPlainTextDocumentLayout.
+    QVERIFY(!source->viewport()->grab().isNull());
+    QCoreApplication::processEvents();
+    QCOMPARE(block.layout()->lineCount(), initialLineCount);
+    QCOMPARE(lineGeometry(block), initialGeometry);
+    QCOMPARE(block.layout()->boundingRect(), initialBounds);
+
+    const QRect firstLineRect = source->cursorRect(QTextCursor(block));
+    QTest::mouseClick(source->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      firstLineRect.center());
+    QCoreApplication::processEvents();
+    QCOMPARE(block.layout()->lineCount(), initialLineCount);
+    QCOMPARE(lineGeometry(block), initialGeometry);
+    QCOMPARE(block.layout()->boundingRect(), initialBounds);
+  }
+
   void monoRangeInvalidationKeepsSpacingCorrect() {
     WritingPage page;
     page.resize(900, 400);

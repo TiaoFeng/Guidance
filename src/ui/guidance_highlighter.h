@@ -38,6 +38,13 @@ public:
       : QMarkdownTextEdit(parent, false) {
     _highlighter = createHighlighter(document());
     _highlightingEnabled = true;
+    // Upstream's temporary hanging-indent relayout mutates visible list
+    // blocks' QTextLayout during paint/input events without updating
+    // QPlainTextDocumentLayout's block geometry. Wrapped list items then
+    // overlap other blocks until a full relayout/scroll jumps. Guidance does
+    // not expose that feature; disable it so document and painted geometry
+    // always agree.
+    setHangingIndentEnabled(false);
   }
 
 protected:
