@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include <QScopeGuard>
 #include <QtTest>
 
 // Undo-stack tests inspect QTextDocument internals directly.
@@ -983,8 +984,12 @@ private slots:
     QVERIFY(richPoint > 0);
     QVERIFY(qFuzzyCompare(sourceEdit->font().pointSizeF(), richPoint));
     QVERIFY(qFuzzyCompare(srcDoc->defaultFont().pointSizeF(), richPoint));
-    QVERIFY(sourceEdit->font().families().value(0) ==
-            QFontDatabase::systemFont(QFontDatabase::FixedFont).family());
+    // Normal source text follows the document default standard font; code
+    // ranges use the monospace format configured by the highlighter.
+    QCOMPARE(sourceEdit->font().families(),
+             richDocumentOf(editor)->defaultFont().families());
+    QCOMPARE(srcDoc->defaultFont().families(),
+             richDocumentOf(editor)->defaultFont().families());
 
     auto forceSourceLayout = [&](int pos) {
       // The syntax highlighter formats a block when it is laid out;
@@ -1123,6 +1128,197 @@ private slots:
   }
 
 
+
+  void sourceModeFontsAreConfigurableByRole() {
+    const QStringList standardQueue{
+        QStringLiteral("SourceStandardTestFont"),
+        QStringLiteral("SourceStandardFallbackFont")};
+    const QStringList codeQueue{
+        QStringLiteral("SourceCodeTestFont"),
+        QStringLiteral("SourceCodeCJKFallbackFont")};
+    auto clearPrefs = [] {
+      preferences().remove(PreferenceKey::kSourceFontOverride);
+      preferences().remove(PreferenceKey::kSourceFontQueue);
+      preferences().remove(PreferenceKey::kSourceCodeFontOverride);
+      preferences().remove(PreferenceKey::kSourceCodeFontQueue);
+    };
+    clearPrefs();
+    auto cleanup = qScopeGuard([&] {
+      clearPrefs();
+      preferences().setValue(PreferenceKey::kZoom, 0);
+      preferences().sync();
+      // Restore the static highlighter formats used by other tests.
+      Editor resetEditor;
+      Q_UNUSED(resetEditor);
+    });
+    preferences().setValue(PreferenceKey::kSourceFontOverride, true);
+    preferences().setValue(PreferenceKey::kSourceFontQueue, standardQueue);
+    preferences().setValue(PreferenceKey::kSourceCodeFontOverride, true);
+    preferences().setValue(PreferenceKey::kSourceCodeFontQueue, codeQueue);
+
+    {
+      Editor editor;
+      editor.resize(900, 600);
+      editor.show();
+      QCoreApplication::processEvents();
+      const QString body = QStringLiteral(
+          "# 标题\n\n"
+          "正文 `inline 中` 与 **强调**\n\n"
+          "| 列A | 列B |\n"
+          "|---|---|\n"
+          "| 表格中 | 文 |\n\n"
+          "```cpp\n"
+          "int 中 = 1;\n"
+          "```\n");
+      editor.load(body, QString());
+      editor.setSourceMode(true);
+      QCoreApplication::processEvents();
+      auto *source = editor.findChild<QMarkdownTextEdit *>();
+      QVERIFY(source);
+      QVERIFY(source->highlighter());
+      source->highlighter()->rehighlight();
+      QCoreApplication::processEvents();
+      QTextDocument *doc = sourceDocumentOf(editor);
+      QVERIFY(doc);
+      QCOMPARE(source->font().families(), standardQueue);
+      QCOMPARE(doc->defaultFont().families(), standardQueue);
+      QVERIFY(!source->hangingIndentEnabled());
+
+      auto formatAt = [&](int pos) {
+        QTextCursor cursor(doc);
+        cursor.setPosition(pos);
+        source->setTextCursor(cursor);
+        source->centerCursor();
+        source->cursorRect(cursor);
+        const QTextBlock block = doc->findBlock(pos);
+        if (block.isValid() && block.layout()) {
+          (void)block.layout()->boundingRect();
+          for (const auto &extra : block.layout()->formats()) {
+            if (pos >= block.position() + extra.start &&
+                pos < block.position() + extra.start + extra.length)
+              return extra.format;
+          }
+        }
+        return QTextCharFormat();
+      };
+
+      int normalPos = -1, inlinePos = -1, tablePos = -1, codePos = -1;
+      for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        if (b.text().startsWith(QStringLiteral("正文")))
+          normalPos = b.position() + b.text().indexOf(QStringLiteral("正文"));
+        if (b.text().contains(QStringLiteral("`inline 中`")))
+          inlinePos =
+              b.position() + b.text().indexOf(QStringLiteral("中"));
+        if (b.text().contains(QStringLiteral("表格中")))
+          tablePos =
+              b.position() + b.text().indexOf(QStringLiteral("表格中"));
+        if (b.text().startsWith(QStringLiteral("int 中")))
+          codePos = b.position() + b.text().indexOf(QStringLiteral("中"));
+      }
+      QVERIFY(normalPos >= 0 && inlinePos >= 0 && tablePos >= 0 &&
+              codePos >= 0);
+
+      const QTextCharFormat normalFormat = formatAt(normalPos);
+      const QTextCharFormat inlineFormat = formatAt(inlinePos);
+      const QTextCharFormat tableFormat = formatAt(tablePos);
+      const QTextCharFormat codeFormat = formatAt(codePos);
+      QVERIFY(!normalFormat.fontFixedPitch());
+      QVERIFY(!normalFormat.hasProperty(MonoMeta::CjkSpacing));
+      QVERIFY(inlineFormat.fontFixedPitch());
+      QCOMPARE(inlineFormat.fontFamilies().toStringList(), codeQueue);
+      QVERIFY(inlineFormat.hasProperty(MonoMeta::CjkSpacing));
+      QVERIFY(codeFormat.fontFixedPitch());
+      QCOMPARE(codeFormat.fontFamilies().toStringList(), codeQueue);
+      QVERIFY(codeFormat.hasProperty(MonoMeta::CjkSpacing));
+      QVERIFY(!tableFormat.fontFixedPitch());
+      QVERIFY(tableFormat.fontFamilies().toStringList() != codeQueue);
+      QVERIFY(!tableFormat.hasProperty(MonoMeta::CjkSpacing));
+
+      // Tab stops are computed from the configured monospace font.
+      QFont expectedCode;
+      expectedCode.setFamilies(codeQueue);
+      expectedCode.setFixedPitch(true);
+      expectedCode.setStyleHint(QFont::Monospace);
+      expectedCode.setPointSizeF(doc->defaultFont().pointSizeF());
+      const qreal expectedTab =
+          4.0 * QFontMetricsF(expectedCode).horizontalAdvance(QLatin1Char(' '));
+      QVERIFY(qAbs(source->tabStopDistance() - expectedTab) < 0.01);
+
+      // Zoom keeps the configured families while updating the point size.
+      const qreal beforeZoom =
+          richDocumentOf(editor)->defaultFont().pointSizeF();
+      bool zoomed = false;
+      for (auto *action : editor.findChildren<QAction *>())
+        if (action->text() == QStringLiteral("放大")) {
+          action->trigger();
+          zoomed = true;
+          break;
+        }
+      QVERIFY(zoomed);
+      QCoreApplication::processEvents();
+      source->highlighter()->rehighlight();
+      QCoreApplication::processEvents();
+      QVERIFY(richDocumentOf(editor)->defaultFont().pointSizeF() >
+              beforeZoom + 0.01);
+      QCOMPARE(source->font().families(), standardQueue);
+      QCOMPARE(formatAt(codePos).fontFamilies().toStringList(), codeQueue);
+      QVERIFY(qFuzzyCompare(source->font().pointSizeF(),
+                            richDocumentOf(editor)->defaultFont().pointSizeF()));
+    }
+  }
+
+  void sourceViewDisablesTemporaryHangingIndentLayout() {
+    Editor editor;
+    editor.resize(360, 420);
+    editor.show();
+    QCoreApplication::processEvents();
+    const QString longItem = QStringLiteral(
+        "1. 这是一个很长的列表项，用来触发源码视图的自动换行，包含中文、"
+        "English words 和 `inline code`，继续重复以避免只有一行。").repeated(4);
+    const QString body = longItem + QStringLiteral("\n2. 第二项同样很长，") +
+                         QStringLiteral("继续重复文本以触发多行换行。").repeated(4) +
+                         QStringLiteral("\n\n普通段落结束。\n");
+    editor.load(body, QString());
+    editor.setSourceMode(true);
+    QCoreApplication::processEvents();
+    auto *source = editor.findChild<QMarkdownTextEdit *>();
+    QVERIFY(source);
+    QVERIFY(!source->hangingIndentEnabled());
+
+    QTextDocument *doc = sourceDocumentOf(editor);
+    const QTextBlock block = doc->firstBlock();
+    QVERIFY(block.isValid());
+    QVERIFY(block.layout());
+    QVERIFY(block.layout()->lineCount() > 1);
+
+    auto lineGeometry = [](const QTextBlock &b) {
+      QVector<QPair<qreal, qreal>> result;
+      for (int i = 0; i < b.layout()->lineCount(); ++i) {
+        const QTextLine line = b.layout()->lineAt(i);
+        result.append({line.position().x(), line.position().y()});
+      }
+      return result;
+    };
+    const int initialLineCount = block.layout()->lineCount();
+    const auto initialGeometry = lineGeometry(block);
+    const QRectF initialBounds = block.layout()->boundingRect();
+
+    // Painting and clicking must not temporarily mutate the block layout
+    // used by QPlainTextDocumentLayout.
+    QVERIFY(!source->viewport()->grab().isNull());
+    QCoreApplication::processEvents();
+    QCOMPARE(block.layout()->lineCount(), initialLineCount);
+    QCOMPARE(lineGeometry(block), initialGeometry);
+    QCOMPARE(block.layout()->boundingRect(), initialBounds);
+
+    const QRect firstLineRect = source->cursorRect(QTextCursor(block));
+    QTest::mouseClick(source->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      firstLineRect.center());
+    QCoreApplication::processEvents();
+    QCOMPARE(block.layout()->lineCount(), initialLineCount);
+    QCOMPARE(lineGeometry(block), initialGeometry);
+    QCOMPARE(block.layout()->boundingRect(), initialBounds);
+  }
 
   void monoRangeInvalidationKeepsSpacingCorrect() {
     WritingPage page;

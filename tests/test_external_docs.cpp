@@ -1,17 +1,36 @@
 #include "test_support.h"
 #include "diary_window.h"
 #include "external_preview.h"
+#include "formula_editor_dialog.h"
 #include "formula_renderer.h"
 #include "linked_document.h"
+#include "table_editor_dialog.h"
+#include <QComboBox>
 #include <QDir>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileDialog>
+#include <QFontDatabase>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QImage>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
+#include <QMenuBar>
+#include <QPlainTextEdit>
+#include <QPrinter>
+#include <QPushButton>
+#include <QTableWidget>
+#include <QTextBrowser>
+#include <QTextDocument>
+#include <QScopeGuard>
 #include <QSet>
 #include <QtTest>
+#include <cmath>
 #include <functional>
 
 namespace {
@@ -124,6 +143,50 @@ void answerMessageBoxAndOpenFileLater(const QString &buttonText,
   timer->start();
 }
 
+QAction *findEditorAction(Editor &editor, const QString &text) {
+  for (QToolBar *bar : editor.toolbars())
+    for (QAction *action : bar->actions())
+      if (action && action->text() == text)
+        return action;
+  Office *office = editor.officeWidget();
+  if (!office)
+    return nullptr;
+  for (QObject *root : {static_cast<QObject *>(&editor),
+                        static_cast<QObject *>(office),
+                        static_cast<QObject *>(office->menuWidget())}) {
+    if (!root)
+      continue;
+    for (QAction *action : root->findChildren<QAction *>())
+      if (action->text() == text)
+        return action;
+  }
+  return nullptr;
+}
+
+bool triggerActionAcceptingDialog(QAction *action,
+                                  const std::function<void(QDialog *)> &visit =
+                                      {}) {
+  if (!action)
+    return false;
+  QTimer timer;
+  timer.setInterval(5);
+  bool accepted = false;
+  QObject::connect(&timer, &QTimer::timeout, &timer, [&] {
+    auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+    if (!dialog)
+      return;
+    if (visit)
+      visit(dialog);
+    timer.stop();
+    accepted = true;
+    dialog->accept();
+  });
+  timer.start();
+  action->trigger();
+  timer.stop();
+  return accepted;
+}
+
 bool triggerContextMenuAction(QWidget *target, const QPoint &pos,
                               const QString &text) {
   auto fired = std::make_shared<bool>(false);
@@ -216,6 +279,49 @@ int countFormulaImages(QTextDocument *doc) {
     }
   }
   return count;
+}
+
+struct FormulaImageSnapshot {
+  QString name;
+  QImage image;
+  double width = 0;
+  double height = 0;
+  double baseWidth = 0;
+  double baseHeight = 0;
+  QString source;
+  bool display = false;
+};
+
+QList<FormulaImageSnapshot> formulaImageSnapshots(QTextDocument *doc) {
+  QList<FormulaImageSnapshot> result;
+  if (!doc)
+    return result;
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextCharFormat cf = it.fragment().charFormat();
+      if (!cf.isImageFormat() ||
+          !PreviewMeta::hasFormulaBase(cf))
+        continue;
+      const QTextImageFormat img = cf.toImageFormat();
+      FormulaImageSnapshot snapshot;
+      snapshot.name = img.name();
+      snapshot.image = doc->resource(QTextDocument::ImageResource,
+                                     QUrl(img.name()))
+                           .value<QImage>();
+      snapshot.width = img.width();
+      snapshot.height = img.height();
+      snapshot.baseWidth =
+          cf.property(PreviewMeta::FormulaBaseWidth).toDouble();
+      snapshot.baseHeight =
+          cf.property(PreviewMeta::FormulaBaseHeight).toDouble();
+      snapshot.source =
+          cf.property(PreviewMeta::FormulaSource).toString();
+      snapshot.display =
+          cf.property(PreviewMeta::FormulaDisplay).toBool();
+      result.append(snapshot);
+    }
+  }
+  return result;
 }
 
 struct FormulaTimeLimitScope {
@@ -921,6 +1027,1942 @@ private slots:
     QVERIFY(!doc.toPlainText().contains(QStringLiteral("$E=mc^2$")));
   }
 
+  void markdownPreviewFontOverrideIsIndependent() {
+    QScopeGuard cleanup([] {
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+      preferences().remove(
+          PreferenceKey::kMarkdownPreviewEnglishFontOverride);
+      preferences().remove(PreferenceKey::kFontQueue);
+      preferences().remove(PreferenceKey::kEnglishFontOverride);
+      preferences().remove(PreferenceKey::kFontSize);
+    });
+    Editor editor;
+    const QStringList mainQueue{QStringLiteral("MainTestFont")};
+    const QString previewQueue = QStringLiteral("PreviewCJKTestFont");
+    const QString previewEnglish = QStringLiteral("PreviewEnglishTestFont");
+    preferences().setValue(PreferenceKey::kFontQueue, mainQueue);
+    preferences().setValue(PreferenceKey::kEnglishFontOverride,
+                           QStringLiteral("MainEnglishTestFont"));
+    preferences().setValue(PreferenceKey::kFontSize, 11.0);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontOverride,
+                           true);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontQueue,
+                           QStringList{previewQueue});
+    preferences().setValue(
+        PreferenceKey::kMarkdownPreviewEnglishFontOverride, previewEnglish);
+
+    editor.loadExternal(QStringLiteral("中文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QTextDocument *preview = richDocumentOf(editor);
+    QCOMPARE(preview->defaultFont().families(),
+             QStringList{previewQueue});
+    QStringList cjkFamilies, westernFamilies;
+    for (QTextBlock block = preview->begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        if (fragment.charFormat().isImageFormat())
+          continue;
+        if (fragment.text().contains(QStringLiteral("中")))
+          cjkFamilies = fragment.charFormat().fontFamilies().toStringList();
+        if (fragment.text().contains(QStringLiteral("abc")))
+          westernFamilies =
+              fragment.charFormat().fontFamilies().toStringList();
+      }
+    }
+    QCOMPARE(cjkFamilies, QStringList{previewQueue});
+    QCOMPARE(westernFamilies, QStringList{previewEnglish});
+
+    // Removing the override makes the next preview follow the normal font
+    // again instead of retaining the previous preview family.
+    preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+    preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+    preferences().remove(
+        PreferenceKey::kMarkdownPreviewEnglishFontOverride);
+    editor.loadExternal(QStringLiteral("中文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(), mainQueue);
+
+    // Loading a normal entry must restore the normal document font after the
+    // preview used an override.
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontOverride,
+                           true);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontQueue,
+                           QStringList{previewQueue});
+    preferences().setValue(
+        PreferenceKey::kMarkdownPreviewEnglishFontOverride, previewEnglish);
+    editor.loadExternal(QStringLiteral("中文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(),
+             QStringList{previewQueue});
+    editor.load(QStringLiteral("internal"),
+                QStringLiteral("<p>中文 abc</p>"));
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(), mainQueue);
+
+    // Loading another external document resets the "preview font applied"
+    // flag; leaving for an internal entry must still restore the main font.
+    editor.loadExternal(QStringLiteral("中文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(),
+             QStringList{previewQueue});
+    editor.loadExternal(QStringLiteral("second external\n"), QString());
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
+             QStringLiteral("second external\n"));
+    editor.load(QStringLiteral("internal again"),
+                QStringLiteral("<p>中文 abc</p>"));
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(), mainQueue);
+  }
+
+  void sourceCodeFontChangeRefreshesHiddenPreview() {
+    QScopeGuard cleanup([] {
+      preferences().remove(PreferenceKey::kSourceCodeFontOverride);
+      preferences().remove(PreferenceKey::kSourceCodeFontQueue);
+    });
+    const QStringList fonts = QFontDatabase::families();
+    QVERIFY(fonts.size() >= 2);
+    const QString oldFamily = fonts.at(0);
+    const QString newFamily = fonts.at(1);
+    QVERIFY(oldFamily != newFamily);
+    preferences().setValue(PreferenceKey::kSourceCodeFontOverride, true);
+    preferences().setValue(PreferenceKey::kSourceCodeFontQueue,
+                           QStringList{oldFamily});
+
+    Editor editor;
+    const QString markdown =
+        QStringLiteral("正文\n\n```cpp\nint value = 1;\n```\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    auto codeFamilies = [&] {
+      QTextDocument *doc = richDocumentOf(editor);
+      for (QTextBlock block = doc->begin(); block.isValid();
+           block = block.next()) {
+        if (!Markdown::code(block))
+          continue;
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextFragment fragment = it.fragment();
+          if (fragment.text().trimmed().isEmpty())
+            continue;
+          return fragment.charFormat().fontFamilies().toStringList();
+        }
+      }
+      return QStringList();
+    };
+    QCOMPARE(codeFamilies(), QStringList{oldFamily});
+
+    // The preview has been rendered once. Editing the code font while the
+    // source view is visible must invalidate the hidden preview so switching
+    // back rebuilds it with the new monospace queue.
+    editor.setSourceMode(true);
+    QApplication::processEvents();
+    preferences().setValue(PreferenceKey::kSourceCodeFontQueue,
+                           QStringList{newFamily});
+    QAction *sourceFonts =
+        findEditorAction(editor, QStringLiteral("源码模式字体…"));
+    QVERIFY(sourceFonts);
+    QVERIFY(triggerActionAcceptingDialog(sourceFonts));
+    QApplication::processEvents();
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(codeFamilies(), QStringList{newFamily});
+  }
+
+  void sourceFontDialogDefaultsToMainFontInPreview() {
+    const QString previewOnly = QStringLiteral("PreviewOnlyDialogFont");
+    QScopeGuard cleanup([&] {
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+      preferences().remove(PreferenceKey::kFontQueue);
+      preferences().remove(PreferenceKey::kFont);
+    });
+    preferences().remove(PreferenceKey::kFontQueue);
+    preferences().remove(PreferenceKey::kFont);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontOverride,
+                           true);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontQueue,
+                           QStringList{previewOnly});
+    Editor editor;
+    editor.loadExternal(QStringLiteral("正文 abc\n"), QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QCOMPARE(richDocumentOf(editor)->defaultFont().families(),
+             QStringList{previewOnly});
+
+    QAction *sourceFonts =
+        findEditorAction(editor, QStringLiteral("源码模式字体…"));
+    QVERIFY(sourceFonts);
+    bool visited = false;
+    const bool accepted = triggerActionAcceptingDialog(
+        sourceFonts, [&](QDialog *dialog) {
+          const QList<QListWidget *> lists =
+              dialog->findChildren<QListWidget *>();
+          QVERIFY(!lists.isEmpty());
+          for (QListWidget *list : lists)
+            for (int i = 0; i < list->count(); ++i) {
+              QVERIFY(list->item(i)->text() != previewOnly);
+              visited = true;
+            }
+        });
+    QVERIFY(accepted);
+    QVERIFY(visited);
+  }
+
+  void externalMarkdownOutputUsesPrintColors() {
+    Editor editor;
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    QPalette dark = page->palette();
+    dark.setColor(QPalette::Text, QColor(235, 235, 235));
+    dark.setColor(QPalette::Base, QColor(25, 25, 25));
+    dark.setColor(QPalette::Mid, QColor(150, 150, 150));
+    page->setPalette(dark);
+
+    editor.loadExternal(QStringLiteral("公式 $x^2$\n"), QString());
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+
+    int formulas = 0;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat() || !PreviewMeta::hasFormulaBase(cf))
+          continue;
+        ++formulas;
+        const QTextImageFormat imageFormat = cf.toImageFormat();
+        const QVariant resource = output.resource(
+            QTextDocument::ImageResource, QUrl(imageFormat.name()));
+        QVERIFY(resource.isValid());
+        const QImage image = resource.value<QImage>();
+        QVERIFY(!image.isNull());
+        int opaquePixels = 0;
+        int darkPixels = 0;
+        for (int y = 0; y < image.height(); ++y) {
+          for (int x = 0; x < image.width(); ++x) {
+            const QColor pixel = image.pixelColor(x, y);
+            if (pixel.alpha() < 128)
+              continue;
+            ++opaquePixels;
+            if (pixel.red() < 64 && pixel.green() < 64 && pixel.blue() < 64)
+              ++darkPixels;
+          }
+        }
+        QVERIFY(opaquePixels > 0);
+        QCOMPARE(darkPixels, opaquePixels);
+      }
+    }
+    QCOMPARE(formulas, 1);
+  }
+
+  void sourceModeToolbarActionsEditSourceAndDisableInPreview() {
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
+    const QString markdown = QStringLiteral(
+        "# Title\n\nparagraph text\n\n```\ncode\n```\n");
+    editor.loadExternal(markdown, QString());
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(editor.isSourceMode());
+    QVERIFY(!editor.findChild<QToolBar *>(
+        QStringLiteral("sourceMarkdownToolbar")));
+    QAction *bold = findEditorAction(editor, QStringLiteral("加粗"));
+    QAction *codeBlock = findEditorAction(editor, QStringLiteral("代码块"));
+    QAction *editFormula =
+        findEditorAction(editor, QStringLiteral("编辑公式…"));
+    QAction *editTable = findEditorAction(editor, QStringLiteral("编辑表格…"));
+    QVERIFY(bold && codeBlock && editFormula && editTable);
+    QVERIFY(bold->isEnabled());
+    QVERIFY(codeBlock->isEnabled());
+    QVERIFY(editFormula->isEnabled() && editFormula->isVisible());
+    QVERIFY(editTable->isEnabled() && editTable->isVisible());
+    for (const QString &text :
+         {QStringLiteral("加粗"), QStringLiteral("斜体"),
+          QStringLiteral("删除线"), QStringLiteral("链接"),
+          QStringLiteral("无序列表"), QStringLiteral("有序列表"),
+          QStringLiteral("引用"), QStringLiteral("任务列表：待办 / 完成 / 普通列表"),
+          QStringLiteral("行内代码"), QStringLiteral("代码块"),
+          QStringLiteral("分隔线"), QStringLiteral("图片"),
+          QStringLiteral("表格")}) {
+      QAction *action = findEditorAction(editor, text);
+      QVERIFY2(action && action->isEnabled(), qPrintable(text));
+    }
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(2);
+    cursor.setPosition(5, QTextCursor::KeepAnchor); // "Tit"
+    sourceEdit->setTextCursor(cursor);
+    bold->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().startsWith(
+        QStringLiteral("# **Tit**le")));
+    QVERIFY(bold->isChecked());
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+    QVERIFY(!bold->isChecked());
+
+    cursor = QTextCursor(sourceDocumentOf(editor));
+    cursor.setPosition(2);
+    cursor.setPosition(5, QTextCursor::KeepAnchor);
+    sourceEdit->setTextCursor(cursor);
+    QAction *inlineCode = findEditorAction(editor, QStringLiteral("行内代码"));
+    QVERIFY(inlineCode);
+    inlineCode->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().startsWith(
+        QStringLiteral("# `Tit`le")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    sourceEdit->setTextCursor(
+        QTextCursor(sourceDocumentOf(editor)->findBlockByNumber(2)));
+    codeBlock->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("```\nparagraph text\n```")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    sourceEdit->setTextCursor(
+        QTextCursor(sourceDocumentOf(editor)->findBlockByNumber(2)));
+    QAction *quote = findEditorAction(editor, QStringLiteral("引用"));
+    QVERIFY(quote);
+    quote->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("> paragraph text")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    sourceEdit->setTextCursor(
+        QTextCursor(sourceDocumentOf(editor)->findBlockByNumber(2)));
+    QAction *task = findEditorAction(
+        editor, QStringLiteral("任务列表：待办 / 完成 / 普通列表"));
+    QVERIFY(task);
+    task->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("- [ ] paragraph text")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    sourceEdit->setTextCursor(
+        QTextCursor(sourceDocumentOf(editor)->findBlockByNumber(2)));
+    QAction *unordered = findEditorAction(editor, QStringLiteral("无序列表"));
+    QVERIFY(unordered);
+    unordered->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().contains(
+        QStringLiteral("- paragraph text")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    QComboBox *styles = nullptr;
+    auto findStyles = [&]() -> QComboBox * {
+      for (QToolBar *bar : editor.toolbars())
+        for (QComboBox *combo : bar->findChildren<QComboBox *>())
+          if (combo->count() == 7 &&
+              combo->itemText(0) == QStringLiteral("正文") &&
+              combo->itemText(1) == QStringLiteral("标题 1"))
+            return combo;
+      return nullptr;
+    };
+    styles = findStyles();
+    QVERIFY(styles);
+    QVERIFY(styles->isEnabled());
+    styles->setCurrentIndex(2);
+    QMetaObject::invokeMethod(styles, "activated", Q_ARG(int, 2));
+    QVERIFY(sourceDocumentOf(editor)->toPlainText().startsWith(
+        QStringLiteral("## Title")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QVERIFY(editor.isExternalMode());
+    QVERIFY(!editor.isSourceMode());
+    QVERIFY(!bold->isEnabled());
+    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(!editFormula->isEnabled());
+    QVERIFY(!editFormula->isVisible());
+    QVERIFY(!editTable->isVisible());
+    bold->trigger();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void sourceHeadingStyleSyncIgnoresCodeLines() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "# Title\n\n"
+        "```\n"
+        "# not a heading\n"
+        "```\n\n"
+        "    # indented code\n\n"
+        "## Sub\n");
+    editor.loadExternal(markdown, QString());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QComboBox *styles = nullptr;
+    for (QToolBar *bar : editor.toolbars())
+      for (QComboBox *combo : bar->findChildren<QComboBox *>())
+        if (combo->count() == 7 &&
+            combo->itemText(0) == QStringLiteral("正文") &&
+            combo->itemText(1) == QStringLiteral("标题 1"))
+          styles = combo;
+    QVERIFY(styles);
+    auto moveTo = [&](const QString &needle) {
+      const int pos = int(sourceDocumentOf(editor)->toPlainText().indexOf(needle));
+      QVERIFY(pos >= 0);
+      QTextCursor cursor(sourceDocumentOf(editor));
+      cursor.setPosition(pos + 1);
+      sourceEdit->setTextCursor(cursor);
+      QApplication::processEvents();
+    };
+    moveTo(QStringLiteral("Title"));
+    QCOMPARE(styles->currentIndex(), 1);
+    moveTo(QStringLiteral("not a heading"));
+    QCOMPARE(styles->currentIndex(), 0);
+    moveTo(QStringLiteral("indented code"));
+    QCOMPARE(styles->currentIndex(), 0);
+    moveTo(QStringLiteral("Sub"));
+    QCOMPARE(styles->currentIndex(), 2);
+  }
+
+  void internalSourceModeDisablesFormulaEditor() {
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
+    editor.load(QStringLiteral("$x^2$ text"),
+                QStringLiteral("<p>$x^2$ text</p>"));
+    editor.setSourceMode(true);
+    QApplication::processEvents();
+    QAction *editFormula =
+        findEditorAction(editor, QStringLiteral("编辑公式…"));
+    QVERIFY(editFormula);
+    QVERIFY(!editFormula->isEnabled());
+    QVERIFY(!editFormula->isVisible());
+    QAction *editTable =
+        findEditorAction(editor, QStringLiteral("编辑表格…"));
+    QVERIFY(editTable);
+    QVERIFY(editTable->isEnabled());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    const QString source = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY2(source.contains(QStringLiteral("$x^2$")), qPrintable(source));
+    const int pos = int(source.indexOf(QStringLiteral("$x^2$"))) + 1;
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(pos);
+    sourceEdit->setTextCursor(cursor);
+    sourceEdit->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect rect = sourceEdit->cursorRect(cursor);
+    QTest::mouseDClick(sourceEdit->viewport(), Qt::LeftButton,
+                       Qt::NoModifier, QPoint(rect.left() + 4, rect.center().y()));
+    QApplication::processEvents();
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+      auto *dialog = qobject_cast<QDialog *>(widget);
+      if (dialog && dialog->isVisible())
+        QVERIFY2(dialog->windowTitle() != QStringLiteral("编辑公式"),
+                 "internal source mode must not open the formula editor");
+    }
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), source);
+  }
+
+  void sourceLinkInsertEscapesSelectedText() {
+    Editor editor;
+    const QString markdown = QStringLiteral("a]b\n");
+    editor.loadExternal(markdown, QString());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QTextCursor selection(sourceDocumentOf(editor));
+    selection.setPosition(0);
+    selection.setPosition(3, QTextCursor::KeepAnchor);
+    sourceEdit->setTextCursor(selection);
+    QAction *link = findEditorAction(editor, QStringLiteral("链接"));
+    QVERIFY(link);
+    QVERIFY(link->isEnabled());
+
+    QTimer timer;
+    timer.setInterval(10);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      if (elapsed.elapsed() > 5000) {
+        timer.stop();
+        return;
+      }
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QInputDialog *>(widget);
+        if (!dialog || !dialog->isVisible())
+          continue;
+        dialog->setTextValue(QStringLiteral("https://x"));
+        dialog->accept();
+        timer.stop();
+        return;
+      }
+    });
+    timer.start();
+    link->trigger();
+    timer.stop();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
+             QStringLiteral("[a\\]b](https://x)\n"));
+  }
+
+  void previewDoubleClickOnAdjacentFormulasSelectsClickedSpan() {
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
+    const QString markdown = QStringLiteral("$a$$b$\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 2, 5000);
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    int firstPos = -1;
+    for (QTextBlock block = doc->begin(); block.isValid() && firstPos < 0;
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        if (fragment.charFormat().isImageFormat()) {
+          firstPos = fragment.position();
+          break;
+        }
+      }
+    }
+    QVERIFY(firstPos >= 0);
+    QTextCursor firstCursor(doc);
+    firstCursor.setPosition(firstPos);
+    page->setTextCursor(firstCursor);
+    page->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect firstRect = page->cursorRect(firstCursor);
+    QTextCursor endCursor(doc);
+    endCursor.setPosition(firstPos + 1);
+    const QRect endRect = page->cursorRect(endCursor);
+    const int left = qMin(firstRect.x(), endRect.x());
+    const int right = qMax(firstRect.x(), endRect.x());
+    QVERIFY(right > left);
+    const QPoint click(left + (right - left) * 3 / 4,
+                       firstRect.center().y());
+    QTest::mouseDClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                       click);
+    QApplication::processEvents();
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(editor.activeCursor().selectedText(), QStringLiteral("$a$"));
+  }
+
+  void sourceFormulaEditorReplacesSpanInOneUndoStep() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "before $x + 1$ after\n\n$$\na+b\n$$\n");
+    editor.loadExternal(markdown, QString());
+    QAction *editFormula =
+        findEditorAction(editor, QStringLiteral("编辑公式…"));
+    QVERIFY(editFormula);
+    QVERIFY(editFormula->isEnabled());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    const int inside = int(sourceDocumentOf(editor)->toPlainText().indexOf(
+        QStringLiteral("x + 1"))) + 1;
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(inside);
+    sourceEdit->setTextCursor(cursor);
+
+    QTimer::singleShot(0, this, [] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (!dialog || !dialog->isVisible() ||
+            dialog->windowTitle() != QStringLiteral("编辑公式"))
+          continue;
+        auto *code = dialog->findChild<QPlainTextEdit *>(
+            QStringLiteral("formulaSourceEditor"));
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        if (!code || !buttons)
+          continue;
+        code->setPlainText(QStringLiteral("y^2"));
+        buttons->button(QDialogButtonBox::Ok)->click();
+        return;
+      }
+      QTimer::singleShot(20, qApp, [] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          auto *dialog = qobject_cast<QDialog *>(widget);
+          if (!dialog || !dialog->isVisible() ||
+              dialog->windowTitle() != QStringLiteral("编辑公式"))
+            continue;
+          auto *code = dialog->findChild<QPlainTextEdit *>(
+              QStringLiteral("formulaSourceEditor"));
+          auto *buttons = dialog->findChild<QDialogButtonBox *>();
+          if (!code || !buttons)
+            continue;
+          code->setPlainText(QStringLiteral("y^2"));
+          buttons->button(QDialogButtonBox::Ok)->click();
+          return;
+        }
+      });
+    });
+    editFormula->trigger();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
+             QStringLiteral("before $y^2$ after\n\n$$\na+b\n$$\n"));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void formulaPreviewRasterUsesTargetPixelRatio() {
+    const QString markdown = QStringLiteral(
+        "正文 $x^2 + y^2$\n\n$$\n\\frac{a}{b}\n$$\n");
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    const QList<double> ratios = {1.0, 1.25, 1.5, 2.0};
+    QList<int> inlineWidths;
+    QList<int> displayWidths;
+    for (double ratio : ratios) {
+      QTextDocument doc;
+      ExternalPreviewStats stats;
+      buildExternalMarkdownPreview(&doc, markdown, QString(), font,
+                                   QColor(Qt::black), QBrush(Qt::gray), &stats,
+                                   ratio);
+      QCOMPARE(stats.formulaCount, 2);
+      QCOMPARE(stats.renderedFormulaCount, 2);
+      const QList<FormulaImageSnapshot> images = formulaImageSnapshots(&doc);
+      QCOMPARE(images.size(), 2);
+      const FormulaImageSnapshot *inlineImage = nullptr;
+      const FormulaImageSnapshot *displayImage = nullptr;
+      for (const FormulaImageSnapshot &image : images) {
+        QVERIFY(!image.image.isNull());
+        QVERIFY(!image.source.isEmpty());
+        const int logicalWidth = qMax(1, qRound(image.baseWidth));
+        const int logicalHeight = qMax(1, qRound(image.baseHeight));
+        QCOMPARE(image.image.width(),
+                 int(std::lround(logicalWidth * ratio)));
+        QCOMPARE(image.image.height(),
+                 int(std::lround(logicalHeight * ratio)));
+        if (image.display)
+          displayImage = &image;
+        else
+          inlineImage = &image;
+      }
+      QVERIFY(inlineImage && displayImage);
+      QCOMPARE(inlineImage->source, QStringLiteral("x^2 + y^2"));
+      QCOMPARE(displayImage->source, QStringLiteral("\\frac{a}{b}"));
+      inlineWidths << inlineImage->image.width();
+      displayWidths << displayImage->image.width();
+    }
+    for (int i = 1; i < ratios.size(); ++i) {
+      QVERIFY(inlineWidths.at(i) > inlineWidths.at(i - 1));
+      QVERIFY(displayWidths.at(i) > displayWidths.at(i - 1));
+    }
+
+    // The refresh path re-rasterizes existing images from the cached SVG at
+    // the new pixel ratio without rebuilding the document.
+    QTextDocument refreshedDoc;
+    ExternalPreviewStats refreshedStats;
+    buildExternalMarkdownPreview(&refreshedDoc, markdown, QString(), font,
+                                 QColor(Qt::black), QBrush(Qt::gray),
+                                 &refreshedStats, 1.0);
+    const QList<FormulaImageSnapshot> beforeRefresh =
+        formulaImageSnapshots(&refreshedDoc);
+    QCOMPARE(beforeRefresh.size(), 2);
+    const FormulaImageSnapshot beforeInline =
+        beforeRefresh.first().display ? beforeRefresh.at(1)
+                                      : beforeRefresh.first();
+    QVERIFY(refreshExternalPreviewFormulaImages(
+        &refreshedDoc, QColor(Qt::black), 2.0));
+    const QList<FormulaImageSnapshot> afterRefresh =
+        formulaImageSnapshots(&refreshedDoc);
+    QCOMPARE(afterRefresh.size(), 2);
+    const FormulaImageSnapshot afterInline =
+        afterRefresh.first().display ? afterRefresh.at(1)
+                                     : afterRefresh.first();
+    QCOMPARE(afterInline.image.width(),
+             int(std::lround(qRound(beforeInline.baseWidth) * 2.0)));
+    QCOMPARE(afterInline.image.height(),
+             int(std::lround(qRound(beforeInline.baseHeight) * 2.0)));
+    QVERIFY(afterInline.image.width() > beforeInline.image.width());
+  }
+
+  void externalPreviewFormulaRasterRefreshesOnZoom() {
+    const QVariant oldZoom = preferences().value(PreferenceKey::kZoom);
+    QScopeGuard restoreZoom([&] {
+      if (oldZoom.isValid())
+        preferences().setValue(PreferenceKey::kZoom, oldZoom);
+      else
+        preferences().remove(PreferenceKey::kZoom);
+    });
+    preferences().setValue(PreferenceKey::kZoom, 0);
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+    const QString markdown = QStringLiteral("正文 $\\frac{a+b}{c}$\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 1, 5000);
+
+    auto dpr = [&editor] {
+      const double value = writingPageOf(editor)->devicePixelRatioF();
+      return value > 0.0 ? value : 1.0;
+    };
+    auto expectedWidth = [&](const FormulaImageSnapshot &snap) {
+      return int(std::lround(qRound(snap.width) * dpr()));
+    };
+    auto expectedHeight = [&](const FormulaImageSnapshot &snap) {
+      return int(std::lround(qRound(snap.height) * dpr()));
+    };
+    const QList<FormulaImageSnapshot> initialImages =
+        formulaImageSnapshots(doc);
+    QCOMPARE(initialImages.size(), 1);
+    const FormulaImageSnapshot initial = initialImages.first();
+    QVERIFY(!initial.image.isNull());
+    QCOMPARE(initial.image.width(), expectedWidth(initial));
+    QCOMPARE(initial.image.height(), expectedHeight(initial));
+
+    QAction *grow = nullptr;
+    QAction *resetZoom = nullptr;
+    for (QAction *action : editor.findChildren<QAction *>()) {
+      if (action->text() == QStringLiteral("放大"))
+        grow = action;
+      else if (action->text() == QStringLiteral("恢复默认大小"))
+        resetZoom = action;
+    }
+    QVERIFY(grow && resetZoom);
+
+    grow->trigger();
+    QApplication::processEvents();
+    const FormulaImageSnapshot zoomed =
+        formulaImageSnapshots(doc).first();
+    QVERIFY(zoomed.width > initial.width);
+    QVERIFY(zoomed.image.width() > initial.image.width());
+    QCOMPARE(zoomed.image.width(), expectedWidth(zoomed));
+    QCOMPARE(zoomed.image.height(), expectedHeight(zoomed));
+    QCOMPARE(zoomed.baseWidth, initial.baseWidth);
+    QCOMPARE(zoomed.baseHeight, initial.baseHeight);
+
+    // Zooming while the source editor is visible must refresh the hidden
+    // preview document too, so returning to preview stays sharp.
+    resetZoom->trigger();
+    QApplication::processEvents();
+    const FormulaImageSnapshot restored =
+        formulaImageSnapshots(doc).first();
+    QCOMPARE(restored.image.width(), initial.image.width());
+    QCOMPARE(restored.image.height(), initial.image.height());
+    editor.setSourceMode(true);
+    grow->trigger();
+    QApplication::processEvents();
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    const FormulaImageSnapshot sourceZoomed =
+        formulaImageSnapshots(doc).first();
+    QVERIFY(sourceZoomed.width > initial.width);
+    QCOMPARE(sourceZoomed.image.width(), expectedWidth(sourceZoomed));
+    QCOMPARE(sourceZoomed.image.height(), expectedHeight(sourceZoomed));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void formulaEditorPreviewUsesWidgetPixelRatio() {
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    FormulaEditorDialog dialog(nullptr, QStringLiteral("x^2 + 1"), false,
+                               font);
+    dialog.show();
+    QApplication::processEvents();
+    auto *preview =
+        dialog.findChild<QLabel *>(QStringLiteral("formulaPreview"));
+    QVERIFY(preview);
+    QTRY_VERIFY_WITH_TIMEOUT(!preview->pixmap().isNull(), 5000);
+    const double expectedRatio = preview->devicePixelRatioF() > 0.0
+                                     ? preview->devicePixelRatioF()
+                                     : 1.0;
+    QVERIFY(qAbs(preview->pixmap().devicePixelRatio() - expectedRatio) <
+            0.01);
+    QVERIFY(preview->pixmap().width() > 0);
+    QVERIFY(preview->pixmap().height() > 0);
+  }
+
+  void sourceTableEditorEditsCellsColumnsAndMetadata() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "| A | B |\n"
+        "|:---|---:|\n"
+        "| one | two |\n"
+        "| three | four |\n\n"
+        "<!--guidance-tables:[[5,120,180]]-->\n");
+    editor.loadExternal(markdown, QString());
+    QAction *editTable =
+        findEditorAction(editor, QStringLiteral("编辑表格…"));
+    QVERIFY(editTable);
+    QVERIFY(editTable->isEnabled());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    const int inside = int(sourceDocumentOf(editor)->toPlainText().indexOf(
+        QStringLiteral("two")));
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(inside);
+    sourceEdit->setTextCursor(cursor);
+
+    QTimer::singleShot(0, this, [] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (!dialog || !dialog->isVisible() ||
+            dialog->windowTitle() != QStringLiteral("编辑表格"))
+          continue;
+        auto *grid = dialog->findChild<QTableWidget *>(
+            QStringLiteral("tableEditorGrid"));
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        if (!grid || !buttons)
+          continue;
+        grid->item(1, 1)->setText(QStringLiteral("changed"));
+        for (QPushButton *button : dialog->findChildren<QPushButton *>())
+          if (button->text() == QStringLiteral("添加列"))
+            button->click();
+        buttons->button(QDialogButtonBox::Ok)->click();
+        return;
+      }
+      QTimer::singleShot(20, qApp, [] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          auto *dialog = qobject_cast<QDialog *>(widget);
+          if (!dialog || !dialog->isVisible() ||
+              dialog->windowTitle() != QStringLiteral("编辑表格"))
+            continue;
+          auto *grid = dialog->findChild<QTableWidget *>(
+              QStringLiteral("tableEditorGrid"));
+          auto *buttons = dialog->findChild<QDialogButtonBox *>();
+          if (!grid || !buttons)
+            continue;
+          grid->item(1, 1)->setText(QStringLiteral("changed"));
+          for (QPushButton *button : dialog->findChildren<QPushButton *>())
+            if (button->text() == QStringLiteral("添加列"))
+              button->click();
+          buttons->button(QDialogButtonBox::Ok)->click();
+          return;
+        }
+      });
+    });
+    editTable->trigger();
+    const QString edited = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY(edited.contains(QStringLiteral("| one | changed |  |")));
+    QVERIFY(edited.contains(QStringLiteral("| :--- | ---: | --- |")));
+    QVERIFY(edited.contains(
+        QStringLiteral("<!--guidance-tables:[[5,120,180,180]]-->")));
+    QVERIFY(edited.contains(QStringLiteral("| three | four |  |")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void sourcePreviewNavigationUsesDoubleClickForFormulaAndParagraph() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "# Title\n\n"
+        "Intro paragraph before the formula.\n\n"
+        "$$x^2$$\n\n"
+        "Paragraph B is a target after the formula with enough text.\n");
+    editor.loadExternal(markdown, QString());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    const int formulaStart = int(markdown.indexOf(QStringLiteral("$$x^2$$")));
+    QTextCursor sourceCursor(sourceDocumentOf(editor));
+    sourceCursor.setPosition(formulaStart + 3);
+    sourceEdit->setTextCursor(sourceCursor);
+
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    QVERIFY(!editor.isSourceMode());
+    // The preview cursor lands on the formula fragment that carries the
+    // exact source range of the formula being edited in source mode.
+    bool cursorOnFormula = false;
+    const QTextCursor previewCursor = page->textCursor();
+    for (QTextBlock block = previewCursor.block();
+         block.isValid() && block.blockNumber() <= previewCursor.blockNumber() + 1;
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        const auto format = fragment.charFormat();
+        if (format.hasProperty(PreviewMeta::SourceStart) &&
+            format.property(PreviewMeta::SourceStart).toInt() == formulaStart) {
+          cursorOnFormula = true;
+          break;
+        }
+      }
+      if (cursorOnFormula)
+        break;
+    }
+    QVERIFY(cursorOnFormula);
+
+    // A single click remains a normal preview click (selection/caret) and
+    // double-clicking a plain paragraph returns to the corresponding source
+    // line with a collapsed cursor.
+    QTextBlock targetBlock;
+    for (QTextBlock block = richDocumentOf(editor)->begin(); block.isValid();
+         block = block.next()) {
+      if (block.text().startsWith(QStringLiteral("Paragraph B"))) {
+        targetBlock = block;
+        break;
+      }
+    }
+    QVERIFY(targetBlock.isValid());
+    page->setTextCursor(QTextCursor(targetBlock));
+    page->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect targetRect = page->cursorRect(QTextCursor(targetBlock));
+    const QPoint targetPoint(targetRect.left() + 2, targetRect.center().y());
+    QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      targetPoint);
+    QVERIFY(!editor.isSourceMode());
+    QTest::mouseDClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                       targetPoint);
+    QVERIFY(editor.isSourceMode());
+    const int paragraphCursor = editor.activeCursor().position();
+    QVERIFY2(sourceDocumentOf(editor)->toPlainText().mid(paragraphCursor)
+                 .startsWith(QStringLiteral("Paragraph B")),
+             qPrintable(QString::number(paragraphCursor)));
+
+    // Double-clicking the preview formula selects the whole source formula so
+    // the formula editor shortcut can be used immediately.
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QTextBlock formulaBlock;
+    for (QTextBlock block = richDocumentOf(editor)->begin(); block.isValid();
+         block = block.next()) {
+      bool hasFormula = false;
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const auto format = it.fragment().charFormat();
+        if (format.hasProperty(PreviewMeta::SourceStart) &&
+            format.property(PreviewMeta::SourceStart).toInt() == formulaStart)
+          hasFormula = true;
+      }
+      if (hasFormula) {
+        formulaBlock = block;
+        break;
+      }
+    }
+    QVERIFY(formulaBlock.isValid());
+    page->setTextCursor(QTextCursor(formulaBlock));
+    page->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect formulaRect = page->cursorRect(QTextCursor(formulaBlock));
+    const QPoint formulaPoint(formulaRect.left() + 8,
+                              formulaRect.center().y());
+    QTest::mouseClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      formulaPoint);
+    QVERIFY(!editor.isSourceMode());
+    QTest::mouseDClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                       formulaPoint);
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(editor.activeCursor().selectedText(), QStringLiteral("$$x^2$$"));
+  }
+
+  void sourceTableInsertUpdatesMetadataInOneUndo() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "intro\n\n"
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n\n"
+        "<!--guidance-tables:[[4,50,60]]-->\n");
+    editor.loadExternal(markdown, QString());
+    QAction *insertTable = findEditorAction(editor, QStringLiteral("表格"));
+    QVERIFY(insertTable);
+    QVERIFY(insertTable->isEnabled());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(0);
+    sourceEdit->setTextCursor(cursor);
+
+    QTimer::singleShot(0, this, [] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (!dialog || !dialog->isVisible() ||
+            dialog->windowTitle() != QStringLiteral("插入表格"))
+          continue;
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        if (!buttons)
+          continue;
+        buttons->button(QDialogButtonBox::Ok)->click();
+        return;
+      }
+      QTimer::singleShot(20, qApp, [] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          auto *dialog = qobject_cast<QDialog *>(widget);
+          if (!dialog || !dialog->isVisible() ||
+              dialog->windowTitle() != QStringLiteral("插入表格"))
+            continue;
+          auto *buttons = dialog->findChild<QDialogButtonBox *>();
+          if (!buttons)
+            continue;
+          buttons->button(QDialogButtonBox::Ok)->click();
+          return;
+        }
+      });
+    });
+    insertTable->trigger();
+    const QString edited = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY(edited.contains(
+        QStringLiteral("<!--guidance-tables:[[5],[4,50,60]]-->")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void tableEditorProtectsHeaderAndTracksColumnOrigins() {
+    MarkdownTable model;
+    model.rows = {{QStringLiteral("H1"), QStringLiteral("H2"),
+                   QStringLiteral("H3")},
+                  {QStringLiteral("a"), QStringLiteral("b"),
+                   QStringLiteral("c")},
+                  {QStringLiteral("d"), QStringLiteral("e"),
+                   QStringLiteral("f")}};
+    model.alignments = {0, 0, 0};
+    TableEditorDialog dialog(nullptr, model, QFont(), QString());
+    auto *grid = dialog.findChild<QTableWidget *>(
+        QStringLiteral("tableEditorGrid"));
+    QVERIFY(grid);
+    QCOMPARE(grid->rowCount(), 3);
+    QCOMPARE(grid->currentRow(), 1);
+    auto button = [&dialog](const QString &text) -> QPushButton * {
+      for (QPushButton *candidate : dialog.findChildren<QPushButton *>())
+        if (candidate->text() == text)
+          return candidate;
+      return nullptr;
+    };
+    QPushButton *deleteRow = button(QStringLiteral("删除行"));
+    QPushButton *addColumn = button(QStringLiteral("添加列"));
+    QPushButton *deleteColumn = button(QStringLiteral("删除列"));
+    QVERIFY(deleteRow && addColumn && deleteColumn);
+
+    grid->setCurrentCell(0, 0); // header selected
+    deleteRow->click();
+    QCOMPARE(grid->rowCount(), 3);
+    grid->setCurrentCell(1, 0);
+    deleteRow->click();
+    QCOMPARE(grid->rowCount(), 2);
+    QCOMPARE(grid->item(1, 0)->text(), QStringLiteral("d"));
+
+    addColumn->click();
+    QCOMPARE(dialog.columnOrigins(),
+             QList<int>({0, 1, 2, -1}));
+    grid->setCurrentCell(0, 1);
+    deleteColumn->click();
+    QCOMPARE(dialog.columnOrigins(),
+             QList<int>({0, 2, -1}));
+  }
+
+  void tableEditorLivePreviewUpdatesWhileTyping() {
+    MarkdownTable model;
+    model.rows = {{QStringLiteral("H1"), QStringLiteral("H2")},
+                  {QStringLiteral("alpha"), QStringLiteral("beta")}};
+    model.alignments = {0, 0};
+    TableEditorDialog dialog(nullptr, model, QFont(), QString());
+    dialog.show();
+    QApplication::processEvents();
+    auto *grid = dialog.findChild<QTableWidget *>(
+        QStringLiteral("tableEditorGrid"));
+    auto *preview = dialog.findChild<QTextBrowser *>(
+        QStringLiteral("tableEditorPreview"));
+    QVERIFY(grid && preview);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("alpha")),
+        3000);
+    auto activeEditor = [&]() -> QLineEdit * {
+      if (auto *line = qobject_cast<QLineEdit *>(QApplication::focusWidget()))
+        return line;
+      for (QLineEdit *line : grid->viewport()->findChildren<QLineEdit *>())
+        if (line->isVisible())
+          return line;
+      return nullptr;
+    };
+    QTableWidgetItem *item = grid->item(1, 0);
+    QVERIFY(item);
+    grid->setCurrentCell(1, 0);
+    grid->editItem(item);
+    QApplication::processEvents();
+    QLineEdit *line = activeEditor();
+    QVERIFY(line);
+    line->selectAll();
+    QTest::keyClicks(line, QStringLiteral("gamma"));
+    // No Enter/commit needed: the live delegate text reaches the preview.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("gamma")),
+        3000);
+    QVERIFY(!preview->document()->toPlainText().contains(
+        QStringLiteral("alpha")));
+    QTest::keyClicks(line, QStringLiteral("2"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("gamma2")),
+        3000);
+    // Esc cancels the edit and reverts the live preview overlay.
+    QTest::keyClick(line, Qt::Key_Escape);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("alpha")),
+        3000);
+    QCOMPARE(item->text(), QStringLiteral("alpha"));
+    grid->editItem(item);
+    QApplication::processEvents();
+    line = activeEditor();
+    QVERIFY(line);
+    line->selectAll();
+    QTest::keyClicks(line, QStringLiteral("delta"));
+    QTest::keyClick(line, Qt::Key_Return);
+    QApplication::processEvents();
+    QCOMPARE(item->text(), QStringLiteral("delta"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("delta")),
+        3000);
+  }
+
+  void tableEditorDoubleClickFormulaEditsCellAndPreview() {
+    MarkdownTable model;
+    model.rows = {{QStringLiteral("H1"), QStringLiteral("H2")},
+                  {QStringLiteral("a | b $x^2$ tail"),
+                   QStringLiteral("other")},
+                  {QStringLiteral("plain"), QStringLiteral("two")}};
+    model.alignments = {0, 0};
+    TableEditorDialog dialog(nullptr, model, QFont(), QString());
+    dialog.show();
+    QApplication::processEvents();
+    auto *grid = dialog.findChild<QTableWidget *>(
+        QStringLiteral("tableEditorGrid"));
+    auto *preview = dialog.findChild<QTextBrowser *>(
+        QStringLiteral("tableEditorPreview"));
+    QVERIFY(grid && preview);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(preview->document()) == 1, 5000);
+    auto formulaName = [preview]() -> QString {
+      for (QTextBlock block = preview->document()->begin();
+           block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextCharFormat format = it.fragment().charFormat();
+          if (!format.isImageFormat())
+            continue;
+          const QString name = format.toImageFormat().name();
+          if (name.startsWith(QLatin1String("guidance-formula-")))
+            return name;
+        }
+      }
+      return {};
+    };
+    const QString beforeName = formulaName();
+    QVERIFY(!beforeName.isEmpty());
+    int formulaPos = -1;
+    for (QTextBlock block = preview->document()->begin();
+         block.isValid() && formulaPos < 0; block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        const QTextCharFormat format = fragment.charFormat();
+        if (format.isImageFormat() &&
+            format.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-"))) {
+          formulaPos = fragment.position();
+          break;
+        }
+      }
+    }
+    QVERIFY(formulaPos >= 0);
+    QTextCursor formulaCursor(preview->document());
+    formulaCursor.setPosition(formulaPos);
+    preview->setTextCursor(formulaCursor);
+    preview->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect formulaRect = preview->cursorRect(formulaCursor);
+
+    QTimer timer;
+    timer.setInterval(10);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    bool edited = false;
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      if (elapsed.elapsed() > 5000) {
+        timer.stop();
+        return;
+      }
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *editorDialog = qobject_cast<QDialog *>(widget);
+        if (!editorDialog || !editorDialog->isVisible() ||
+            editorDialog->windowTitle() != QStringLiteral("编辑公式"))
+          continue;
+        auto *code = editorDialog->findChild<QPlainTextEdit *>(
+            QStringLiteral("formulaSourceEditor"));
+        auto *buttons =
+            editorDialog->findChild<QDialogButtonBox *>();
+        if (!code || !buttons)
+          continue;
+        code->setPlainText(QStringLiteral("y^3"));
+        buttons->button(QDialogButtonBox::Ok)->click();
+        edited = true;
+        timer.stop();
+        return;
+      }
+    });
+    timer.start();
+    QTest::mouseDClick(preview->viewport(), Qt::LeftButton,
+                       Qt::NoModifier,
+                       QPoint(formulaRect.left() + 4,
+                              formulaRect.center().y()));
+    timer.stop();
+    QVERIFY(edited);
+    QCOMPARE(grid->item(1, 0)->text(),
+             QStringLiteral("a | b $y^3$ tail"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(preview->document()) == 1 &&
+            formulaName() != beforeName,
+        5000);
+  }
+
+  void tableEditorFormulaEditPreservesNewerCellText() {
+    MarkdownTable model;
+    model.rows = {{QStringLiteral("H1"), QStringLiteral("H2")},
+                  {QStringLiteral("$x^2$"), QStringLiteral("other")}};
+    model.alignments = {0, 0};
+    TableEditorDialog dialog(nullptr, model, QFont(), QString());
+    dialog.show();
+    QApplication::processEvents();
+    auto *grid = dialog.findChild<QTableWidget *>(
+        QStringLiteral("tableEditorGrid"));
+    auto *preview = dialog.findChild<QTextBrowser *>(
+        QStringLiteral("tableEditorPreview"));
+    QVERIFY(grid && preview);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(preview->document()) == 1, 5000);
+    int formulaPos = -1;
+    for (QTextBlock block = preview->document()->begin();
+         block.isValid() && formulaPos < 0; block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        const QTextCharFormat format = fragment.charFormat();
+        if (format.isImageFormat() &&
+            format.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-"))) {
+          formulaPos = fragment.position();
+          break;
+        }
+      }
+    }
+    QVERIFY(formulaPos >= 0);
+    QTextCursor formulaCursor(preview->document());
+    formulaCursor.setPosition(formulaPos);
+    preview->setTextCursor(formulaCursor);
+    preview->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect formulaRect = preview->cursorRect(formulaCursor);
+
+    // Simulate a committed cell edit whose preview refresh is still pending:
+    // the grid contains extra text that the old preview does not show yet.
+    {
+      QSignalBlocker block(grid);
+      grid->item(1, 0)->setText(QStringLiteral("$x^2$ tail"));
+    }
+
+    QTimer timer;
+    timer.setInterval(10);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    bool edited = false;
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      if (elapsed.elapsed() > 5000) {
+        timer.stop();
+        return;
+      }
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *editorDialog = qobject_cast<QDialog *>(widget);
+        if (!editorDialog || !editorDialog->isVisible() ||
+            editorDialog->windowTitle() != QStringLiteral("编辑公式"))
+          continue;
+        auto *code = editorDialog->findChild<QPlainTextEdit *>(
+            QStringLiteral("formulaSourceEditor"));
+        auto *buttons = editorDialog->findChild<QDialogButtonBox *>();
+        if (!code || !buttons)
+          continue;
+        code->setPlainText(QStringLiteral("y^3"));
+        buttons->button(QDialogButtonBox::Ok)->click();
+        edited = true;
+        timer.stop();
+        return;
+      }
+    });
+    timer.start();
+    QTest::mouseDClick(preview->viewport(), Qt::LeftButton, Qt::NoModifier,
+                       QPoint(formulaRect.left() + 4,
+                              formulaRect.center().y()));
+    timer.stop();
+    QVERIFY(edited);
+    QCOMPARE(grid->item(1, 0)->text(), QStringLiteral("$y^3$ tail"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("tail")),
+        3000);
+  }
+
+  void tableEditorRefusesOverWideRowsWithoutChangingSource() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 | 3 |\n");
+    editor.loadExternal(markdown, QString());
+    QAction *editTable =
+        findEditorAction(editor, QStringLiteral("编辑表格…"));
+    QVERIFY(editTable);
+    QVERIFY(editTable->isEnabled());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(int(markdown.indexOf(QStringLiteral("1 | 2"))));
+    sourceEdit->setTextCursor(cursor);
+
+    bool sawMessage = false;
+    bool sawTableDialog = false;
+    QTimer timer;
+    timer.setInterval(10);
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        if (auto *box = qobject_cast<QMessageBox *>(widget)) {
+          if (!box->isVisible())
+            continue;
+          sawMessage = true;
+          if (QAbstractButton *ok = box->button(QMessageBox::Ok))
+            ok->click();
+          return;
+        }
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (dialog && dialog->isVisible() &&
+            dialog->windowTitle() == QStringLiteral("编辑表格")) {
+          sawTableDialog = true;
+          dialog->reject();
+          return;
+        }
+      }
+    });
+    timer.start();
+    editTable->trigger();
+    timer.stop();
+    QVERIFY(sawMessage);
+    QVERIFY(!sawTableDialog);
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void sourceInsertAtEndKeepsTableMetadataLast() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n\n"
+        "<!--guidance-tables:[[4,50,60]]-->\n");
+    editor.loadExternal(markdown, QString());
+    QAction *insertTable = findEditorAction(editor, QStringLiteral("表格"));
+    QAction *horizontalRule = findEditorAction(editor, QStringLiteral("分隔线"));
+    QVERIFY(insertTable);
+    QVERIFY(horizontalRule);
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+
+    auto moveToEnd = [&] {
+      QTextCursor cursor(sourceDocumentOf(editor));
+      cursor.movePosition(QTextCursor::End);
+      sourceEdit->setTextCursor(cursor);
+    };
+    moveToEnd();
+    QTimer::singleShot(0, this, [] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (!dialog || !dialog->isVisible() ||
+            dialog->windowTitle() != QStringLiteral("插入表格"))
+          continue;
+        if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+          buttons->button(QDialogButtonBox::Ok)->click();
+        return;
+      }
+      QTimer::singleShot(20, qApp, [] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          auto *dialog = qobject_cast<QDialog *>(widget);
+          if (!dialog || !dialog->isVisible() ||
+              dialog->windowTitle() != QStringLiteral("插入表格"))
+            continue;
+          if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+            buttons->button(QDialogButtonBox::Ok)->click();
+          return;
+        }
+      });
+    });
+    insertTable->trigger();
+    const QString withTable = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY2(withTable.trimmed().endsWith(QStringLiteral("-->")),
+             qPrintable(withTable));
+    QVERIFY(withTable.contains(
+        QStringLiteral("<!--guidance-tables:[[4,50,60],[5]]-->")));
+    QVERIFY(withTable.indexOf(QStringLiteral("<!--guidance-tables:")) >
+            withTable.indexOf(QStringLiteral("|  |  |")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    moveToEnd();
+    horizontalRule->trigger();
+    const QString withRule = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY2(withRule.trimmed().endsWith(QStringLiteral("-->")),
+             qPrintable(withRule));
+    QVERIFY(withRule.contains(
+        QStringLiteral("---\n\n<!--guidance-tables:[[4,50,60]]-->")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void externalMarkdownOutputAppliesExportStyleOverrides() {
+    QStringList families = QFontDatabase::families();
+    families.removeDuplicates();
+    if (families.size() < 2)
+      QSKIP("not enough installed fonts for export override test");
+    const QString bodyFamily = families.at(0);
+    const QString codeFamily = families.at(families.size() - 1);
+    const QString englishFamily =
+        families.size() > 2 ? families.at(families.size() / 2) : bodyFamily;
+
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "# Heading\n\n"
+        "正文 body English **粗体**\n\n"
+        "`inline_code`\n\n"
+        "```cpp\n"
+        "int code_value = 1;\n"
+        "```\n");
+    editor.loadExternal(markdown, QString());
+    ExternalMarkdownExportStyle style;
+    style.overrideFonts = true;
+    style.bodyFamilies = QStringList{bodyFamily};
+    style.englishFamily = englishFamily;
+    style.codeFamilies = QStringList{codeFamily};
+    style.overrideBaseSize = true;
+    style.baseSizePx = 14.0; // 14px at 96 dpi = 10.5pt
+    style.overrideLineHeight = true;
+    style.lineHeight = 1.5;
+
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice, &style));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+    QCOMPARE(output.defaultFont().families(), QStringList{bodyFamily});
+    QVERIFY(qAbs(output.defaultFont().pointSizeF() - 10.5) < 0.05);
+
+    bool sawHeading = false, sawBody = false, sawEnglish = false;
+    bool sawInlineCode = false, sawCodeBlock = false;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      if (block.blockFormat().headingLevel() > 0) {
+        QVERIFY(qAbs(block.blockFormat().lineHeight() - 130.0) < 0.1);
+        const auto it = block.begin();
+        if (!it.atEnd()) {
+          const auto format = it.fragment().charFormat();
+          if (!format.isImageFormat() && !it.fragment().text().trimmed().isEmpty()) {
+            QVERIFY(qAbs(format.fontPointSize() - 21.0) < 0.1);
+            sawHeading = true;
+          }
+        }
+        continue;
+      }
+      if (Markdown::code(block)) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextFragment fragment = it.fragment();
+          if (!fragment.text().contains(QStringLiteral("code_value")))
+            continue;
+          QCOMPARE(fragment.charFormat().fontFamilies().toStringList(),
+                   QStringList{codeFamily});
+          sawCodeBlock = true;
+        }
+        continue;
+      }
+      if (!block.text().trimmed().isEmpty())
+        QCOMPARE(block.blockFormat().lineHeight(), 150.0);
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        const auto format = fragment.charFormat();
+        if (format.isImageFormat())
+          continue;
+        if (fragment.text().contains(QStringLiteral("正文")) ||
+            fragment.text().contains(QStringLiteral("粗体"))) {
+          QCOMPARE(format.fontFamilies().toStringList(),
+                   QStringList{bodyFamily});
+          sawBody = true;
+        }
+        if (fragment.text().contains(QStringLiteral("English"))) {
+          QCOMPARE(format.fontFamilies().toStringList(),
+                   QStringList{englishFamily});
+          sawEnglish = true;
+        }
+        if (fragment.text().contains(QStringLiteral("inline_code"))) {
+          QCOMPARE(format.fontFamilies().toStringList(),
+                   QStringList{codeFamily});
+          sawInlineCode = true;
+        }
+      }
+    }
+    QVERIFY(sawHeading && sawBody && sawEnglish && sawInlineCode &&
+            sawCodeBlock);
+    // Building an export clone with overrides never edits the source text.
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void externalPreviewCodeBlocksUseConfiguredMonospaceFont() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "# 标题\n\n"
+        "正文 `inline_code` 与 `inline 中` 结束\n\n"
+        "```cpp\n"
+        "int value = 1;\n"
+        "int 中 = 2;\n"
+        "```\n\n"
+        "| A | B |\n"
+        "|---|---|\n"
+        "| table | text |\n");
+    auto fixedFamilies = [] {
+      const QFont fixed =
+          QFontDatabase::systemFont(QFontDatabase::FixedFont);
+      QStringList families = fixed.families();
+      if (families.isEmpty() && !fixed.family().isEmpty())
+        families << fixed.family();
+      return families;
+    };
+    auto checkPreview = [&](const QStringList &expectedCodeFamilies) {
+      editor.setSourceMode(false);
+      QApplication::processEvents();
+      QTextDocument *doc = richDocumentOf(editor);
+      QVERIFY(doc);
+      int codeBlocks = 0, codeCjk = 0, inlineCode = 0, inlineCjk = 0;
+      bool tableChecked = false, normalChecked = false;
+      for (QTextBlock block = doc->begin(); block.isValid();
+           block = block.next()) {
+        if (Markdown::code(block)) {
+          ++codeBlocks;
+          for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (fragment.text().trimmed().isEmpty())
+              continue;
+            const QTextCharFormat cf = fragment.charFormat();
+            QVERIFY(cf.fontFixedPitch());
+            QCOMPARE(cf.fontFamilies().toStringList(), expectedCodeFamilies);
+            if (fragment.text().contains(QStringLiteral("中"))) {
+              ++codeCjk;
+              QVERIFY(cf.hasProperty(MonoMeta::CjkSpacing));
+            }
+          }
+          continue;
+        }
+        const QString text = block.text();
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+          const QTextFragment fragment = it.fragment();
+          const QTextCharFormat cf = fragment.charFormat();
+          if (fragment.text().contains(QStringLiteral("inline_code"))) {
+            ++inlineCode;
+            QVERIFY(cf.fontFixedPitch());
+            QCOMPARE(cf.fontFamilies().toStringList(), expectedCodeFamilies);
+          }
+          if (text.contains(QStringLiteral("inline 中")) &&
+              fragment.text().contains(QStringLiteral("中"))) {
+            ++inlineCjk;
+            QVERIFY(cf.fontFixedPitch());
+            QCOMPARE(cf.fontFamilies().toStringList(), expectedCodeFamilies);
+            QVERIFY(cf.hasProperty(MonoMeta::CjkSpacing));
+          }
+          if (text.contains(QStringLiteral("table")) &&
+              fragment.text().contains(QStringLiteral("table"))) {
+            tableChecked = true;
+            QVERIFY(!cf.fontFixedPitch());
+            QVERIFY(cf.fontFamilies().toStringList() != expectedCodeFamilies);
+            QVERIFY(!cf.hasProperty(MonoMeta::CjkSpacing));
+          }
+          if (text.startsWith(QStringLiteral("正文")) &&
+              fragment.text().contains(QStringLiteral("正文"))) {
+            normalChecked = true;
+            QVERIFY(!cf.fontFixedPitch());
+            QVERIFY(cf.fontFamilies().toStringList() != expectedCodeFamilies);
+          }
+        }
+      }
+      QVERIFY(codeBlocks >= 1);
+      QVERIFY(codeCjk >= 1);
+      QCOMPARE(inlineCode, 1);
+      QCOMPARE(inlineCjk, 1);
+      QVERIFY(tableChecked);
+      QVERIFY(normalChecked);
+    };
+
+    // Default: preview code is still monospace via the system fixed font.
+    editor.loadExternal(markdown, QString());
+    checkPreview(fixedFamilies());
+
+    // A configured code queue is shared by source, preview and PDF export.
+    const QStringList codeQueue{
+        QStringLiteral("PreviewCodeTestFont"),
+        QStringLiteral("PreviewCodeFallbackFont")};
+    preferences().setValue(PreferenceKey::kSourceCodeFontOverride, true);
+    preferences().setValue(PreferenceKey::kSourceCodeFontQueue, codeQueue);
+    auto cleanup = qScopeGuard([] {
+      preferences().remove(PreferenceKey::kSourceCodeFontOverride);
+      preferences().remove(PreferenceKey::kSourceCodeFontQueue);
+    });
+    editor.loadExternal(markdown, QString());
+    checkPreview(codeQueue);
+
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+    int outputCodeFragments = 0;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      if (!Markdown::code(block))
+        continue;
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        if (fragment.text().trimmed().isEmpty())
+          continue;
+        ++outputCodeFragments;
+        QCOMPARE(fragment.charFormat().fontFamilies().toStringList(),
+                 codeQueue);
+        QVERIFY(fragment.charFormat().fontFixedPitch());
+      }
+    }
+    QVERIFY(outputCodeFragments >= 1);
+  }
+
+  void externalMarkdownOutputDocumentKeepsImagesFormulasAndPreviewFont() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QImage image(12, 12, QImage::Format_ARGB32);
+    image.fill(Qt::blue);
+    QVERIFY(image.save(QDir(root).filePath("pic.png"), "PNG"));
+
+    const QString previewFont = QStringLiteral("PreviewOutputFont");
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontOverride, true);
+    preferences().setValue(PreferenceKey::kMarkdownPreviewFontQueue,
+                           QStringList{previewFont});
+    preferences().setValue(
+        PreferenceKey::kMarkdownPreviewEnglishFontOverride,
+        QStringLiteral("PreviewOutputEnglish"));
+    auto cleanup = qScopeGuard([] {
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+      preferences().remove(
+          PreferenceKey::kMarkdownPreviewEnglishFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewUseFontQueue);
+    });
+
+    Editor editor;
+    editor.loadExternal(
+        QStringLiteral("# 标题\n\n![图](pic.png) 公式 $x^2$\n"), root);
+    // Export uses the current source text, including unsaved source edits.
+    QTextCursor edit(sourceDocumentOf(editor));
+    edit.movePosition(QTextCursor::End);
+    edit.insertText(QStringLiteral("\n新增 alpha\n"));
+
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+    QCOMPARE(output.defaultFont().families(), QStringList{previewFont});
+    QVERIFY(output.toPlainText().contains(QStringLiteral("alpha")));
+
+    int relativeImages = 0, formulaImages = 0;
+    bool sawEnglishFont = false;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat()) {
+          if (it.fragment().text().contains(QStringLiteral("alpha")) &&
+              cf.fontFamilies().toStringList() ==
+                  QStringList{QStringLiteral("PreviewOutputEnglish")})
+            sawEnglishFont = true;
+          continue;
+        }
+        const QTextImageFormat img = cf.toImageFormat();
+        const QVariant resource =
+            output.resource(QTextDocument::ImageResource, QUrl(img.name()));
+        QVERIFY(resource.isValid());
+        QVERIFY(!resource.value<QImage>().isNull());
+        if (PreviewMeta::hasFormulaBase(img)) {
+          ++formulaImages;
+        } else if (img.name() == QLatin1String("pic.png")) {
+          ++relativeImages;
+        }
+      }
+    }
+    QCOMPARE(relativeImages, 1);
+    QCOMPARE(formulaImages, 1);
+    QVERIFY(sawEnglishFont);
+
+    QPrinter pdf(QPrinter::HighResolution);
+    pdf.setOutputFormat(QPrinter::PdfFormat);
+    const QString pdfPath = QDir(dir.path()).filePath("out.pdf");
+    pdf.setOutputFileName(pdfPath);
+    fitOutputDocumentToPage(&output, printableContentWidthDocUnits(pdf));
+    output.print(&pdf);
+    QVERIFY(pdf.printerState() != QPrinter::Error);
+    QFile pdfFile(pdfPath);
+    QVERIFY(pdfFile.open(QIODevice::ReadOnly));
+    QVERIFY(pdfFile.read(5) == QByteArray("%PDF-"));
+    QVERIFY(pdfFile.size() > 1000);
+  }
+
+  void externalMarkdownOutputMatchesPreviewLayout() {
+    const QVariant oldZoom =
+        preferences().value(PreferenceKey::kZoom);
+    const QVariant oldFontSize =
+        preferences().value(PreferenceKey::kFontSize);
+    const QVariant oldQueue =
+        preferences().value(PreferenceKey::kFontQueue);
+    const QVariant oldEnglish =
+        preferences().value(PreferenceKey::kEnglishFontOverride);
+    QScopeGuard restore([&] {
+      auto restoreValue = [](const char *key, const QVariant &value) {
+        if (value.isValid())
+          preferences().setValue(key, value);
+        else
+          preferences().remove(key);
+      };
+      restoreValue(PreferenceKey::kZoom, oldZoom);
+      restoreValue(PreferenceKey::kFontSize, oldFontSize);
+      restoreValue(PreferenceKey::kFontQueue, oldQueue);
+      restoreValue(PreferenceKey::kEnglishFontOverride, oldEnglish);
+    });
+    const QStringList mainQueue{QStringLiteral("MainLayoutFont")};
+    const QStringList englishQueue{QStringLiteral("EnglishLayoutFont")};
+    preferences().setValue(PreferenceKey::kZoom, 0);
+    preferences().setValue(PreferenceKey::kFontSize, 11.0);
+    preferences().setValue(PreferenceKey::kFontQueue, mainQueue);
+    preferences().setValue(PreferenceKey::kEnglishFontOverride,
+                           englishQueue.value(0));
+
+    Editor editor;
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    QPalette dark = QApplication::palette();
+    dark.setColor(QPalette::Text, QColor(235, 235, 235));
+    dark.setColor(QPalette::Base, QColor(25, 25, 25));
+    dark.setColor(QPalette::Mid, QColor(150, 150, 150));
+    editor.setPalette(dark);
+    page->setPalette(dark);
+
+    const QString markdown = QStringLiteral(
+        "# 标题\n\n"
+        "正文段落 $a+b$\n\n"
+        "```cpp\n"
+        "int value = 1;\n"
+        "```\n\n"
+        "1. 第一项\n"
+        "2. 第二项\n\n"
+        "| 公式 | 文本 |\n"
+        "| --- | --- |\n"
+        "| $R_1 = 10\\,\\mathrm{k}\\Omega$ | 说明 |\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+
+    QColor previewCodeBackground;
+    QTextDocument *preview = richDocumentOf(editor);
+    for (QTextBlock block = preview->begin(); block.isValid();
+         block = block.next()) {
+      if (Markdown::code(block)) {
+        previewCodeBackground = block.blockFormat().background().color();
+        break;
+      }
+    }
+    QCOMPARE(previewCodeBackground, QColor("#353943"));
+
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+
+    bool sawHeading = false, sawParagraph = false, sawCode = false;
+    bool sawOrderedMarker = false;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      const QTextBlockFormat bf = block.blockFormat();
+      if (bf.headingLevel() == 1) {
+        sawHeading = true;
+        const QTextCharFormat heading =
+            charFormatAt(&output, block.position());
+        QVERIFY(qAbs(heading.fontPointSize() - 22.0) < 0.1);
+      }
+      if (block.text().startsWith(QStringLiteral("正文段落"))) {
+        sawParagraph = true;
+        QCOMPARE(bf.lineHeight(), 155.0);
+        QCOMPARE(bf.lineHeightType(),
+                 QTextBlockFormat::ProportionalHeight);
+        QCOMPARE(bf.bottomMargin(), 10.0);
+      }
+      if (Markdown::code(block)) {
+        sawCode = true;
+        QCOMPARE(bf.background().color(), QColor("#edf1f6"));
+        QCOMPARE(bf.leftMargin(), 12.0);
+        QCOMPARE(bf.lineHeight(), 100.0);
+        QVERIFY(bf.nonBreakableLines());
+      }
+      if (block.textList() && !sawOrderedMarker &&
+          !Markdown::code(block)) {
+        sawOrderedMarker = true;
+        QCOMPARE(QTextCursor(block).blockCharFormat().fontFamilies()
+                     .toStringList(),
+                 englishQueue);
+      }
+    }
+    QVERIFY(sawHeading && sawParagraph && sawCode && sawOrderedMarker);
+
+    const auto tables = Markdown::tables(&output);
+    QCOMPARE(tables.size(), 1);
+    QVERIFY(tables.first()
+                ->format()
+                .property(PreviewMeta::FormulaTable)
+                .toBool());
+    fitOutputDocumentToPage(&output, 180.0);
+    int fittedWidth = 0;
+    for (int width : Markdown::widths(tables.first()))
+      fittedWidth += width;
+    QVERIFY(fittedWidth <= 181);
+  }
+
+  void formulaTableExportFitsImagesInsideCells() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QImage image(900, 60, QImage::Format_ARGB32);
+    image.fill(Qt::red);
+    QVERIFY(image.save(QDir(root).filePath("wide.png"), "PNG"));
+
+    Editor editor;
+    editor.loadExternal(
+        QStringLiteral("| Formula | Text | Image |\n"
+                       "| --- | --- | --- |\n"
+                       "| $x$ | hello world | ![wide](wide.png) |\n"),
+        root);
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+    const auto tables = Markdown::tables(&output);
+    QCOMPARE(tables.size(), 1);
+    QTextTable *table = tables.first();
+    QVERIFY(table->format().property(PreviewMeta::FormulaTable).toBool());
+    fitOutputDocumentToPage(&output, 300.0);
+
+    const QList<int> widths = Markdown::widths(table);
+    QCOMPARE(widths.size(), 3);
+    int imageColumn = -1;
+    double imageWidth = 0.0;
+    for (int row = 0; row < table->rows(); ++row) {
+      for (int column = 0; column < table->columns(); ++column) {
+        const QTextTableCell cell = table->cellAt(row, column);
+        if (!cell.isValid())
+          continue;
+        const QTextCursor first = cell.firstCursorPosition();
+        for (QTextBlock block = first.block();
+             block.isValid() && block.position() < cell.lastCursorPosition().position();
+             block = block.next()) {
+          for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextCharFormat format = it.fragment().charFormat();
+            if (!format.isImageFormat())
+              continue;
+            if (format.toImageFormat().name() != QStringLiteral("wide.png"))
+              continue;
+            imageColumn = column;
+            imageWidth = format.toImageFormat().width();
+          }
+        }
+      }
+    }
+    QVERIFY(imageColumn >= 0);
+    QVERIFY(widths.at(imageColumn) > 0);
+    QVERIFY2(imageWidth <= widths.at(imageColumn) + 0.01,
+             qPrintable(QStringLiteral("image=%1 column=%2")
+                            .arg(imageWidth)
+                            .arg(widths.at(imageColumn))));
+  }
+
+  void externalMarkdownOutputWarnsAboutReadStageOmittedImages() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QImage image(10, 10, QImage::Format_ARGB32);
+    image.fill(Qt::red);
+    QVERIFY(image.save(QDir(root).filePath("ok.png"), "PNG"));
+
+    Editor editor;
+    editor.loadExternal(
+        QStringLiteral("![好的](ok.png)\n\n![越界](../outside.png)\n"), root);
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.contains(QStringLiteral("1 张图片无法导出")),
+             qPrintable(notice));
+
+    int keptImages = 0;
+    for (QTextBlock block = output.begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        ++keptImages;
+        QCOMPARE(cf.toImageFormat().name(), QStringLiteral("ok.png"));
+      }
+    }
+    QCOMPARE(keptImages, 1);
+  }
+
+  void externalPreviewKeepsUserImageNamedLikeFormula() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QImage image(8, 8, QImage::Format_ARGB32);
+    image.fill(Qt::green);
+    QVERIFY(image.save(QDir(root).filePath("guidance-formula-0.png"), "PNG"));
+
+    const QString markdown = QStringLiteral(
+        "用户图片 ![用户图片](guidance-formula-0.png) 与公式 $x^2$\n");
+    QTextDocument doc;
+    doc.setBaseUrl(QUrl::fromLocalFile(root + "/"));
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+    buildExternalMarkdownPreview(&doc, markdown, root, font, QColor(Qt::black));
+
+    int userImages = 0, formulaImages = 0;
+    for (QTextBlock b = doc.begin(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (!cf.isImageFormat())
+          continue;
+        const QTextImageFormat img = cf.toImageFormat();
+        if (PreviewMeta::hasFormulaBase(img)) {
+          ++formulaImages;
+          QVERIFY(img.name() != QLatin1String("guidance-formula-0.png"));
+        } else if (img.name() == QLatin1String("guidance-formula-0.png")) {
+          ++userImages;
+          const QVariant res =
+              doc.resource(QTextDocument::ImageResource, QUrl(img.name()));
+          QVERIFY(res.isValid());
+          QCOMPARE(res.value<QImage>().pixelColor(0, 0), QColor(Qt::green));
+        }
+      }
+    }
+    QCOMPARE(userImages, 1);
+    QCOMPARE(formulaImages, 1);
+  }
+
   void externalPreviewMathScanSkipsCodeRegions() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -1176,7 +3218,25 @@ private slots:
       return nullptr;
     };
     QMenu *fileMenu = menuByTitle(QStringLiteral("文件(&F)"));
-    QVERIFY(fileMenu);
+    QMenu *editMenu = menuByTitle(QStringLiteral("编辑(&E)"));
+    QMenu *viewMenu = menuByTitle(QStringLiteral("视图(&V)"));
+    QMenu *insertMenu = menuByTitle(QStringLiteral("插入(&I)"));
+    QMenu *formatMenu = menuByTitle(QStringLiteral("格式(&O)"));
+    QMenu *toolsMenu = menuByTitle(QStringLiteral("工具(&T)"));
+    QMenu *tableMenu = menuByTitle(QStringLiteral("表格(&A)"));
+    QMenu *helpMenu = menuByTitle(QStringLiteral("帮助(&H)"));
+    QVERIFY(fileMenu && editMenu && viewMenu && insertMenu && formatMenu &&
+            toolsMenu && tableMenu && helpMenu);
+    auto verifyMarkdownMenuAvailability = [&] {
+      QVERIFY(fileMenu->isEnabled());
+      QVERIFY(editMenu->isEnabled());
+      QVERIFY(viewMenu->isEnabled());
+      QVERIFY(helpMenu->isEnabled());
+      QVERIFY(!insertMenu->isEnabled());
+      QVERIFY(!formatMenu->isEnabled());
+      QVERIFY(!toolsMenu->isEnabled());
+      QVERIFY(!tableMenu->isEnabled());
+    };
     QAction *underline = findAction(QStringLiteral("下划线"));
     QAction *codeBlock = findAction(QStringLiteral("代码块"));
     QAction *font = findAction(QStringLiteral("字体和字号"));
@@ -1189,9 +3249,12 @@ private slots:
     QAction *heading1 = findAction(QStringLiteral("标题 1"));
     QAction *doubleSpacing = findAction(QStringLiteral("两倍行距"));
     QAction *pasteFormat = findAction(QStringLiteral("粘贴格式"));
+    QAction *exportPdf = findAction(QStringLiteral("PDF…"));
+    QAction *exportHtml = findAction(QStringLiteral("HTML…"));
+    QAction *print = findAction(QStringLiteral("打印…"));
     QVERIFY(underline && codeBlock && font && replace && find);
     QVERIFY(save && copy && copyRich && copyPlain && heading1 &&
-            doubleSpacing && pasteFormat);
+            doubleSpacing && pasteFormat && exportPdf && exportHtml && print);
     QPushButton *replaceButton = nullptr;
     QPushButton *replaceAllButton = nullptr;
     for (QObject *root : {static_cast<QObject *>(&editor),
@@ -1214,26 +3277,57 @@ private slots:
     QToolBar *extraToolbar = toolbarContaining(codeBlock);
     QVERIFY(formatToolbar && extraToolbar);
     QVERIFY(toolbarContaining(font) == formatToolbar);
+    QAction *editFormula =
+        findAction(QStringLiteral("编辑公式…"));
+    QAction *editTable = findAction(QStringLiteral("编辑表格…"));
+    QVERIFY(editFormula && editTable);
+    QComboBox *styles = nullptr;
+    for (QToolBar *bar : editor.toolbars())
+      for (QComboBox *combo : bar->findChildren<QComboBox *>())
+        if (combo->count() == 7 &&
+            combo->itemText(0) == QStringLiteral("正文") &&
+            combo->itemText(1) == QStringLiteral("标题 1"))
+          styles = combo;
+    QVERIFY(styles);
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
 
-    // External source mode: formatting toolbars/actions stay disabled,
-    // replace is allowed.
+    // External source mode reuses the existing toolbars: source-capable
+    // actions work on the source while rich-only controls stay disabled.
     QVERIFY(editor.isExternalMode());
     QVERIFY(editor.isSourceMode());
-    QVERIFY(!formatToolbar->isEnabled());
-    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(formatToolbar->isEnabled());
+    QVERIFY(extraToolbar->isEnabled());
+    QVERIFY(styles->isEnabled());
     QVERIFY(!underline->isEnabled());
     QVERIFY(!font->isEnabled());
-    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(codeBlock->isEnabled());
+    QVERIFY(editFormula->isEnabled() && editFormula->isVisible());
+    QVERIFY(editTable->isEnabled() && editTable->isVisible());
     QVERIFY(replace->isEnabled());
     QVERIFY(replaceButton->isEnabled());
     QVERIFY(replaceAllButton->isEnabled());
     QVERIFY(find->isEnabled());
-    // The File menu exposes Save for externally mounted source documents.
-    QVERIFY(fileMenu->isEnabled());
+    // The File menu exposes Save and the dedicated PDF/print output for
+    // externally mounted source documents; other export formats stay disabled.
+    verifyMarkdownMenuAvailability();
     QVERIFY(save->isEnabled());
+    QVERIFY(exportPdf->isEnabled());
+    QVERIFY(print->isEnabled());
+    QVERIFY(!exportHtml->isEnabled());
     // Menu-only formatting shortcuts stay disabled with the format menu.
     QVERIFY(!heading1->isEnabled());
     QVERIFY(!doubleSpacing->isEnabled());
+    // A source-capable toolbar action edits the source, not the hidden rich
+    // preview, and undoes in one step.
+    QTextCursor sourceCursor(sourceDocumentOf(editor)->find(QStringLiteral("alpha")));
+    QVERIFY(!sourceCursor.isNull());
+    sourceEdit->setTextCursor(sourceCursor);
+    codeBlock->trigger();
+    QVERIFY(sourceDocumentOf(editor)->toPlainText() != markdown);
+    QVERIFY(richDocumentOf(editor)->toPlainText().isEmpty());
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
     editor.setSourceMode(false);
     QApplication::processEvents();
@@ -1244,6 +3338,10 @@ private slots:
         countFormulaImages(richDocumentOf(editor)) == 1, 5000);
     QVERIFY(!formatToolbar->isEnabled());
     QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(!styles->isEnabled());
+    QVERIFY(!editFormula->isEnabled());
+    QVERIFY(!editFormula->isVisible());
+    QVERIFY(!editTable->isVisible());
     QVERIFY(!underline->isEnabled());
     QVERIFY(!font->isEnabled());
     QVERIFY(!codeBlock->isEnabled());
@@ -1251,8 +3349,13 @@ private slots:
     QVERIFY(!replaceButton->isEnabled());
     QVERIFY(!replaceAllButton->isEnabled());
     QVERIFY(find->isEnabled());
-    QVERIFY(!fileMenu->isEnabled());
+    // Preview keeps the File menu available only for PDF/print output;
+    // Save and the other export formats remain disabled.
+    verifyMarkdownMenuAvailability();
     QVERIFY(!save->isEnabled());
+    QVERIFY(exportPdf->isEnabled());
+    QVERIFY(print->isEnabled());
+    QVERIFY(!exportHtml->isEnabled());
     // Copy stays available in the read-only preview.
     QVERIFY(copy->isEnabled());
     QVERIFY(copyRich->isEnabled());
@@ -1300,28 +3403,108 @@ private slots:
     QCOMPARE(richDocumentOf(editor)->toPlainText(), previewText);
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
-    // External source mode restores replace only; internal rich mode restores
-    // formatting actions and replace.
+    // External source mode restores source-capable actions only; internal
+    // rich mode restores formatting actions and replace.
     editor.setSourceMode(true);
     QApplication::processEvents();
     QVERIFY(replace->isEnabled());
-    QVERIFY(!formatToolbar->isEnabled());
-    QVERIFY(!extraToolbar->isEnabled());
+    QVERIFY(formatToolbar->isEnabled());
+    QVERIFY(extraToolbar->isEnabled());
+    QVERIFY(styles->isEnabled());
     QVERIFY(!underline->isEnabled());
     QVERIFY(!font->isEnabled());
-    QVERIFY(!codeBlock->isEnabled());
+    QVERIFY(codeBlock->isEnabled());
     editor.load(QStringLiteral("internal"), QStringLiteral("<p>alpha beta</p>"));
     editor.setSourceMode(false);
     QApplication::processEvents();
     QVERIFY(!writingPageOf(editor)->isReadOnly());
     QVERIFY(formatToolbar->isEnabled());
     QVERIFY(extraToolbar->isEnabled());
+    QVERIFY(styles->isEnabled());
     QVERIFY(underline->isEnabled());
     QVERIFY(font->isEnabled());
     QVERIFY(codeBlock->isEnabled());
     QVERIFY(replace->isEnabled());
     QVERIFY(replaceButton->isEnabled());
     QVERIFY(replaceAllButton->isEnabled());
+  }
+
+  void disabledMarkdownMenusRenderDistinctMutedColor() {
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(QStringLiteral("# 标题\n\n正文\n"), QString());
+    Office *office = editor.officeWidget();
+    QVERIFY(office);
+    QMenuBar *bar = office->menuWidget();
+    QVERIFY(bar);
+    auto menuByTitle = [bar](const QString &title) -> QMenu * {
+      for (QMenu *menu : bar->findChildren<QMenu *>())
+        if (menu->title() == title)
+          return menu;
+      return nullptr;
+    };
+    QMenu *fileMenu = menuByTitle(QStringLiteral("文件(&F)"));
+    QMenu *insertMenu = menuByTitle(QStringLiteral("插入(&I)"));
+    QVERIFY(fileMenu && insertMenu);
+    QVERIFY(fileMenu->isEnabled());
+    QVERIFY(!insertMenu->isEnabled());
+
+    QApplication::processEvents();
+    const QImage shot =
+        bar->grab().toImage().convertToFormat(QImage::Format_RGB32);
+    QVERIFY(!shot.isNull());
+    QHash<QRgb, int> counts;
+    for (int y = 0; y < shot.height(); ++y)
+      for (int x = 0; x < shot.width(); ++x)
+        ++counts[shot.pixel(x, y)];
+    QVERIFY(!counts.isEmpty());
+    QRgb background = shot.pixel(0, 0);
+    int bestCount = -1;
+    for (auto it = counts.constBegin(); it != counts.constEnd(); ++it)
+      if (it.value() > bestCount) {
+        bestCount = it.value();
+        background = it.key();
+      }
+    auto strongestTextColor = [&](QAction *action) -> QColor {
+      const QRect rect = bar->actionGeometry(action);
+      if (!rect.isValid() || !shot.rect().contains(rect))
+        return {};
+      int bestDistance = -1;
+      QColor result;
+      for (int y = rect.top(); y <= rect.bottom(); ++y)
+        for (int x = rect.left(); x <= rect.right(); ++x) {
+          const QRgb pixel = shot.pixel(x, y);
+          const int distance = qAbs(qRed(pixel) - qRed(background)) +
+                               qAbs(qGreen(pixel) - qGreen(background)) +
+                               qAbs(qBlue(pixel) - qBlue(background));
+          if (distance > bestDistance) {
+            bestDistance = distance;
+            result = QColor::fromRgb(pixel);
+          }
+        }
+      return result;
+    };
+    const QColor enabledText = strongestTextColor(fileMenu->menuAction());
+    const QColor disabledText = strongestTextColor(insertMenu->menuAction());
+    QVERIFY(enabledText.isValid() && disabledText.isValid());
+    const int difference =
+        qAbs(enabledText.red() - disabledText.red()) +
+        qAbs(enabledText.green() - disabledText.green()) +
+        qAbs(enabledText.blue() - disabledText.blue());
+    QVERIFY2(difference >= 60,
+             qPrintable(QStringLiteral("enabled=%1 disabled=%2")
+                            .arg(enabledText.name(), disabledText.name())));
+    const QColor backgroundCol = QColor::fromRgb(background);
+    const int disabledContrast =
+        qAbs(disabledText.red() - backgroundCol.red()) +
+        qAbs(disabledText.green() - backgroundCol.green()) +
+        qAbs(disabledText.blue() - backgroundCol.blue());
+    QVERIFY2(disabledContrast >= 20,
+             qPrintable(QStringLiteral("background=%1 disabled=%2")
+                            .arg(backgroundCol.name(), disabledText.name())));
   }
 
   void diaryLoadsAndSavesLinkedDocumentInPlace() {
@@ -2768,6 +4951,28 @@ private slots:
                  QStringLiteral("$ 与快 $p^2 + 1$\n"));
   }
 
+  void externalPreviewRendersIncrementalFormulaChunks() {
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QApplication::processEvents();
+
+    constexpr int kFormulaCount = 13; // More than one render chunk (12).
+    QString markdown;
+    for (int i = 0; i < kFormulaCount; ++i)
+      markdown += QStringLiteral("第 %1 项：$x_{%2} + %3$\n\n")
+                      .arg(i + 1)
+                      .arg(i + 1)
+                      .arg(i + 1);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == kFormulaCount, 8000);
+    QVERIFY(!doc->toPlainText().contains(QLatin1Char('$')));
+  }
+
   void externalPreviewRendersManyFormulasWithoutTruncation() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -2866,16 +5071,14 @@ private slots:
     QFont font(QStringLiteral("Arial"));
     font.setPointSizeF(11);
 
-    // 5000 inline formulas inside an image alt text followed by a long tail.
-    // The image is removed (missing destination), so token replacement is
-    // free, but math extraction still scans the whole line. Without a cached
-    // line end every formula start rescans the tail (O(n^2)).
-    QString markdown = QStringLiteral("![");
+    // 5000 inline formulas followed by a long tail on one line. Without a
+    // cached line end every formula start rescans the tail (O(n^2)).
+    QString markdown;
     markdown.reserve(12 * 1024 * 1024 + 30000);
     for (int i = 0; i < 5000; ++i)
       markdown += QStringLiteral("$a$ ");
     markdown += QString(12 * 1024 * 1024, QLatin1Char('x'));
-    markdown += QStringLiteral("](missing.png)\n");
+    markdown += QLatin1Char('\n');
     QTextDocument doc;
     ExternalPreviewStats stats;
     QList<QPair<QString, bool>> pending;

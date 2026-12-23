@@ -42,6 +42,9 @@ add_library(guidance_core STATIC
     src/core/image_utils.cpp
     src/core/linked_document.cpp
     src/core/markdown.cpp
+    src/core/markdown_edit.cpp
+    src/core/markdown_math.cpp
+    src/core/markdown_table.cpp
     src/core/monometrics.cpp
     src/core/path_utils.cpp
     src/core/preference_keys.h
@@ -72,9 +75,12 @@ add_library(guidance_ui STATIC
     src/ui/editor.cpp
     src/ui/external_preview.cpp
     src/ui/formatting.cpp
+    src/ui/formula_editor_dialog.cpp
     src/ui/formula_renderer.cpp
     src/ui/guidance_highlighter.cpp
     src/ui/office.cpp
+    src/ui/pdf_export_dialog.cpp
+    src/ui/table_editor_dialog.cpp
     src/ui/tree.cpp
     src/ui/writing_page.cpp
     ${md}/qmarkdowntextedit.cpp
@@ -97,7 +103,9 @@ target_precompile_headers(guidance_ui PRIVATE
     <QtSvg>
     <QtPrintSupport>)
 
-add_library(guidance_app STATIC src/app/diary_window.cpp)
+add_library(guidance_app STATIC
+    src/app/diary_window.cpp
+    src/app/app_language.cpp)
 guidance_target_defaults(guidance_app)
 target_include_directories(guidance_app PUBLIC
     ${CMAKE_SOURCE_DIR}/src/app)

@@ -1,4 +1,7 @@
 #include "test_support.h"
+#include "markdown_edit.h"
+#include "markdown_math.h"
+#include "markdown_table.h"
 #include <QtTest>
 
 class CoreTests : public QObject {
@@ -635,6 +638,370 @@ private slots:
     QFile after(outside);
     QVERIFY(after.open(QIODevice::ReadOnly));
     QCOMPARE(after.readAll(), QByteArrayLiteral("outside-bytes"));
+  }
+
+  void markdownSourceInlineAndLineEdits() {
+    using namespace MarkdownEdit;
+    auto wrapped = toggleInline(QStringLiteral("  hello "), 2, 7,
+                                QStringLiteral("**"), QStringLiteral("**"));
+    QCOMPARE(wrapped.text, QStringLiteral("  **hello** "));
+    QCOMPARE(wrapped.selectionStart, 4);
+    QCOMPARE(wrapped.selectionEnd, 9);
+    auto unwrapped = toggleInline(wrapped.text, wrapped.selectionStart,
+                                  wrapped.selectionEnd, QStringLiteral("**"),
+                                  QStringLiteral("**"));
+    QCOMPARE(unwrapped.text, QStringLiteral("  hello "));
+    QCOMPARE(unwrapped.selectionStart, 2);
+    QCOMPARE(unwrapped.selectionEnd, 7);
+
+    auto italicInBold = toggleInline(QStringLiteral("**abc**"), 2, 5,
+                                    QStringLiteral("*"), QStringLiteral("*"));
+    QCOMPARE(italicInBold.text, QStringLiteral("***abc***"));
+    auto boldInItalic = toggleInline(QStringLiteral("*abc*"), 1, 4,
+                                     QStringLiteral("**"),
+                                     QStringLiteral("**"));
+    QCOMPARE(boldInItalic.text, QStringLiteral("***abc***"));
+    auto removeItalic = toggleInline(italicInBold.text, 3, 6,
+                                     QStringLiteral("*"), QStringLiteral("*"));
+    QCOMPARE(removeItalic.text, QStringLiteral("**abc**"));
+    auto cursorPair = toggleInline(QStringLiteral("ab"), 1, 1,
+                                   QStringLiteral("`"), QStringLiteral("`"));
+    QCOMPARE(cursorPair.text, QStringLiteral("a``b"));
+    QCOMPARE(cursorPair.selectionStart, 2);
+
+    auto list = toggleLineStyle(QStringLiteral("one\ntwo\n\nfour"), 0, 10,
+                                LineStyle::UnorderedList);
+    QCOMPARE(list.text, QStringLiteral("- one\n- two\n\n- four"));
+    auto ordered = toggleLineStyle(QStringLiteral("one\ntwo"), 0, 7,
+                                   LineStyle::OrderedList);
+    QCOMPARE(ordered.text, QStringLiteral("1. one\n2. two"));
+    auto toggledOff = toggleLineStyle(ordered.text, 0, 11,
+                                      LineStyle::OrderedList);
+    QCOMPARE(toggledOff.text, QStringLiteral("one\ntwo"));
+    auto quote = toggleLineStyle(QStringLiteral("one\ntwo"), 0, 7,
+                                 LineStyle::Quote);
+    QCOMPARE(quote.text, QStringLiteral("> one\n> two"));
+    auto heading = toggleLineStyle(QStringLiteral("# one\ntwo"), 0, 9,
+                                   LineStyle::Heading2);
+    QCOMPARE(heading.text, QStringLiteral("## one\n## two"));
+    auto body = toggleLineStyle(heading.text, 0, 12, LineStyle::Body);
+    QCOMPARE(body.text, QStringLiteral("one\ntwo"));
+    auto cursorAfterPrefix = toggleLineStyle(QStringLiteral("abc"), 2, 2,
+                                             LineStyle::UnorderedList);
+    QCOMPARE(cursorAfterPrefix.text, QStringLiteral("- abc"));
+    QCOMPARE(cursorAfterPrefix.selectionStart, 4);
+    auto emptyLine = toggleLineStyle(QString(), 0, 0,
+                                     LineStyle::UnorderedList);
+    QCOMPARE(emptyLine.text, QStringLiteral("- "));
+    QCOMPARE(emptyLine.selectionStart, 2);
+    auto startBeforeNewline = toggleLineStyle(QStringLiteral("\nabc"), 0, 0,
+                                              LineStyle::UnorderedList);
+    QCOMPARE(startBeforeNewline.text, QStringLiteral("- \nabc"));
+    QCOMPARE(startBeforeNewline.selectionStart, 2);
+
+    auto fenced = wrapCodeFence(QStringLiteral("before\n```\ncode\nafter"),
+                                7, 15, QStringLiteral("cpp"));
+    QCOMPARE(fenced.text,
+             QStringLiteral("before\n````cpp\n```\ncode\n````\nafter"));
+    QCOMPARE(fenced.selectionStart, 15);
+    QCOMPARE(fenced.selectionEnd, 23);
+    auto fencedAtStart = wrapCodeFence(QStringLiteral("\nabc"), 0, 0);
+    QCOMPARE(fencedAtStart.text, QStringLiteral("```\n\n```\nabc"));
+    QCOMPARE(fencedAtStart.selectionStart, 4);
+    QVERIFY(inlineStyleActive(QStringLiteral("**bold**"), 2, 6,
+                              QStringLiteral("**"), QStringLiteral("**")));
+    QVERIFY(!inlineStyleActive(QStringLiteral("bold"), 0, 4,
+                               QStringLiteral("**"), QStringLiteral("**")));
+    QVERIFY(inlineStyleActive(QStringLiteral("***both***"), 3, 7,
+                              QStringLiteral("**"), QStringLiteral("**")));
+    QVERIFY(inlineStyleActive(QStringLiteral("***both***"), 3, 7,
+                              QStringLiteral("*"), QStringLiteral("*")));
+    QVERIFY(inlineStyleActive(QStringLiteral("*it*"), 1, 3,
+                              QStringLiteral("*"), QStringLiteral("*")));
+    QVERIFY(inlineStyleActive(QStringLiteral("~~gone~~"), 2, 6,
+                              QStringLiteral("~~"), QStringLiteral("~~")));
+    QVERIFY(inlineStyleActive(QStringLiteral("****"), 2, 2,
+                              QStringLiteral("**"), QStringLiteral("**")));
+    QVERIFY(!inlineStyleActive(QStringLiteral("**bold**"), 0, 0,
+                               QStringLiteral("**"), QStringLiteral("**")));
+
+    const QString table = markdownTable(3, 2);
+    QCOMPARE(table, QStringLiteral("|  |  |\n| --- | --- |\n|  |  |\n|  |  |"));
+  }
+
+  void markdownMathScannerRangesAndExclusions() {
+    const QString text = QStringLiteral(
+        "a $x+1$ b\n\n$$\n  y = 2  \n$$\n\n`$inline_code$`\n\n```\n$fenced$\n```\n\n"
+        "![alt]($link$)\n\n\\$escaped\\$\n\n"
+        "![alt $alt$](pic.png)\n\n[x $visible$](u)\n");
+    MathSpan span;
+    const int inlinePos = int(text.indexOf(QStringLiteral("x+1")));
+    QVERIFY(MarkdownMath::spanAt(text, inlinePos, inlinePos, &span));
+    QVERIFY(!span.display);
+    QCOMPARE(span.source, QStringLiteral("x+1"));
+    QCOMPARE(text.mid(span.start, span.end - span.start), QStringLiteral("$x+1$"));
+    QCOMPARE(span.sourceStart, inlinePos);
+    QCOMPARE(span.sourceEnd, inlinePos + 3);
+    const int inlineEnd = span.end;
+    QVERIFY(!MarkdownMath::spanAt(text, inlineEnd, inlineEnd, &span));
+
+    const int displayPos = int(text.indexOf(QStringLiteral("y = 2")));
+    QVERIFY(MarkdownMath::spanAt(text, displayPos, displayPos, &span));
+    QVERIFY(span.display);
+    QCOMPARE(span.source, QStringLiteral("y = 2"));
+    QCOMPARE(span.sourceStart, displayPos);
+    QCOMPARE(span.sourceEnd, displayPos + 5);
+    QCOMPARE(text.mid(span.start, 2), QStringLiteral("$$"));
+    QCOMPARE(text.mid(span.end - 2, 2), QStringLiteral("$$"));
+
+    for (const QString &needle :
+         {QStringLiteral("inline_code"), QStringLiteral("fenced"),
+          QStringLiteral("link"), QStringLiteral("escaped")}) {
+      const int pos = int(text.indexOf(needle));
+      QVERIFY(pos >= 0);
+      QVERIFY2(!MarkdownMath::spanAt(text, pos, pos, &span),
+               qPrintable(needle));
+    }
+    const int altPos = int(text.indexOf(QStringLiteral("$alt$")));
+    QVERIFY(altPos >= 0);
+    QVERIFY(!MarkdownMath::spanAt(text, altPos, altPos, &span));
+    const int visiblePos = int(text.indexOf(QStringLiteral("$visible$")));
+    QVERIFY(visiblePos >= 0);
+    QVERIFY(MarkdownMath::spanAt(text, visiblePos, visiblePos, &span));
+    QCOMPARE(span.source, QStringLiteral("visible"));
+  }
+
+  void markdownTableParseWriteAndMetadata() {
+    const QString markdown = QStringLiteral(
+        "before\n\n"
+        "| H1 | H2 |\n"
+        "|:---|---:|\n"
+        "| a \\| b | $x$ |\n"
+        "| c | d |\n\n"
+        "```\n"
+        "| no | table |\n"
+        "|---|---|\n"
+        "```\n\n"
+        "> | quoted | table |\n"
+        "> |---|---|\n"
+        "> | x | y |\n");
+    const auto tables = MarkdownTableEdit::parseTables(markdown);
+    QCOMPARE(tables.size(), 2); // top-level table + counted blockquote table
+    const MarkdownTable &table = tables.first();
+    QCOMPARE(table.ordinal, 0);
+    QVERIFY(table.topLevel);
+    QVERIFY(!tables.at(1).topLevel);
+    QCOMPARE(tables.at(1).ordinal, 1);
+    QCOMPARE(table.rows.size(), 3);
+    QCOMPARE(table.rows.at(0), QStringList({QStringLiteral("H1"), QStringLiteral("H2")}));
+    QCOMPARE(table.rows.at(1).at(0), QStringLiteral("a \\| b"));
+    QCOMPARE(table.rows.at(1).at(1), QStringLiteral("$x$"));
+    QCOMPARE(table.alignments, QList<int>({1, 3}));
+    QCOMPARE(markdown.mid(table.start, 6), QStringLiteral("| H1 |"));
+
+    MarkdownTable found;
+    const int cellPos = int(markdown.indexOf(QStringLiteral("$x$")));
+    QVERIFY(MarkdownTableEdit::findTableAt(markdown, cellPos, cellPos, &found));
+    QCOMPARE(found.start, table.start);
+    const int codePos = int(markdown.indexOf(QStringLiteral("| no |")));
+    QVERIFY(!MarkdownTableEdit::findTableAt(markdown, codePos, codePos, &found));
+    const int quotePos = int(markdown.indexOf(QStringLiteral("| quoted |")));
+    QVERIFY(!MarkdownTableEdit::findTableAt(markdown, quotePos, quotePos, &found));
+
+    MarkdownTable edited = table;
+    edited.rows[0][0] = QStringLiteral("Name");
+    edited.rows[1][1] = QStringLiteral("x | y");
+    edited.alignments = QList<int>({2, 0});
+    const QString written = MarkdownTableEdit::writeTable(edited);
+    QCOMPARE(written,
+             QStringLiteral("| Name | H2 |\n"
+                            "| :---: | --- |\n"
+                            "| a \\| b | x \\| y |\n"
+                            "| c | d |"));
+
+    MarkdownTable mapped;
+    mapped.rows = {{QStringLiteral(" A "), QStringLiteral("x | y")},
+                   {QStringLiteral("$z$"), QStringLiteral("b\nc")}};
+    mapped.alignments = {2, 0};
+    const QString mappedText = MarkdownTableEdit::writeTable(mapped);
+    QCOMPARE(mappedText,
+             QStringLiteral("| A | x \\| y |\n"
+                            "| :---: | --- |\n"
+                            "| $z$ | b c |"));
+    const auto ranges = MarkdownTableEdit::writeTableCellRanges(mapped);
+    QCOMPARE(ranges.size(), 2);
+    QCOMPARE(ranges.at(0).size(), 2);
+    QCOMPARE(ranges.at(1).size(), 2);
+    QCOMPARE(mappedText.mid(ranges.at(0).at(0).start,
+                           ranges.at(0).at(0).end - ranges.at(0).at(0).start),
+             QStringLiteral("A"));
+    QCOMPARE(mappedText.mid(ranges.at(0).at(1).start,
+                           ranges.at(0).at(1).end - ranges.at(0).at(1).start),
+             QStringLiteral("x \\| y"));
+    QCOMPARE(mappedText.mid(ranges.at(1).at(0).start,
+                           ranges.at(1).at(0).end - ranges.at(1).at(0).start),
+             QStringLiteral("$z$"));
+    QCOMPARE(mappedText.mid(ranges.at(1).at(1).start,
+                           ranges.at(1).at(1).end - ranges.at(1).at(1).start),
+             QStringLiteral("b c"));
+
+    const QString rawCell = QStringLiteral("  a | b $x$  ");
+    const QString writtenCell = QStringLiteral("a \\| b $x$");
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(rawCell, 0), 2);
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(rawCell, 7),
+             int(rawCell.indexOf(QStringLiteral("$x$"))));
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(
+                 rawCell, int(writtenCell.size())),
+             int(rawCell.indexOf(QStringLiteral("$x$"))) + 3);
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(rawCell,
+                                                             writtenCell.size() + 1),
+             -1);
+    QCOMPARE(MarkdownTableEdit::writtenCellOffsetToOriginal(rawCell, -1), -1);
+
+    const QString doc = QStringLiteral(
+        "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+        "<!--guidance-tables:[[5,100,200],[4,50]]-->");
+    const QString updated = MarkdownTableEdit::updateMetadata(doc, 0, 3);
+    QVERIFY(updated.contains(
+        QStringLiteral("<!--guidance-tables:[[5,100,200,200],[4,50]]-->")));
+    QCOMPARE(MarkdownTableEdit::updateMetadata(updated, 0, 1),
+             QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                            "<!--guidance-tables:[[5,100],[4,50]]-->"));
+
+    // Qt ends a table at a list item; rows with fewer/more cells are padded
+    // or truncated instead of ending the table. Over-wide rows are flagged so
+    // the grid editor can refuse them without losing the extra cell text.
+    const auto listAfter = MarkdownTableEdit::parseTables(QStringLiteral(
+        "| A | B |\n|---|---|\n| 1 | 2 |\n- item | value"));
+    QCOMPARE(listAfter.size(), 1);
+    QCOMPARE(listAfter.first().rows.size(), 2);
+    const auto ragged = MarkdownTableEdit::parseTables(QStringLiteral(
+        "| A | B |\n|---|---|\n| 1 |\n| 2 | 3 | extra |"));
+    QCOMPARE(ragged.size(), 1);
+    QVERIFY(ragged.first().hasExtraCells);
+    QCOMPARE(ragged.first().rows.size(), 3);
+    QCOMPARE(ragged.first().rows.at(1), QStringList({QStringLiteral("1"), QString()}));
+    QCOMPARE(ragged.first().rows.at(2), QStringList({QStringLiteral("2"), QStringLiteral("3")}));
+    QVERIFY(MarkdownTableEdit::parseTables(QStringLiteral(
+                "- item\n  | A | B |\n  |---|---|\n  | 1 | 2 |"))
+                .isEmpty());
+
+    const auto quotedThenTop = MarkdownTableEdit::parseTables(QStringLiteral(
+        "> | A | B |\n> |---|---|\n> | 1 | 2 |\n\n| C | D |\n|---|---|\n| 3 | 4 |"));
+    QCOMPARE(quotedThenTop.size(), 2);
+    QVERIFY(!quotedThenTop.at(0).topLevel);
+    QVERIFY(quotedThenTop.at(1).topLevel);
+    QCOMPARE(quotedThenTop.at(1).ordinal, 1);
+
+    const QString widthsDoc = QStringLiteral(
+        "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n"
+        "<!--guidance-tables:[[5,100,200,300]]-->");
+    const QString widthsUpdated = MarkdownTableEdit::updateMetadata(
+        widthsDoc, 0, 2, QList<int>({0, 2}));
+    QVERIFY(widthsUpdated.contains(
+        QStringLiteral("<!--guidance-tables:[[5,100,300]]-->")));
+    const QString insertedMetadata = MarkdownTableEdit::insertMetadataEntry(
+        QStringLiteral("| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                       "<!--guidance-tables:[[4,50,60]]-->"),
+        0);
+    QVERIFY(insertedMetadata.contains(
+        QStringLiteral("<!--guidance-tables:[[5],[4,50,60]]-->")));
+  }
+
+  void markdownTableParserMatchesImporterAndKeepsMetadataLast() {
+    auto importedCount = [](const QString &markdown) {
+      QTextDocument doc;
+      doc.setMarkdown(markdown);
+      return int(Markdown::tables(&doc).size());
+    };
+    struct Case {
+      QString markdown;
+      int count;
+      bool firstTopLevel;
+    };
+    const QList<Case> cases = {
+        {QStringLiteral("    ```\n| A | B |\n|---|---|\n| 1 | 2 |\n"),
+         1, true},
+        {QStringLiteral("```\n    ```\n| a | b |\n|---|---|\n"), 0, false},
+        {QStringLiteral("> ```\n> | x |\n> |---|\n> ```\n\n"
+                        "| A | B |\n|---|---|\n| 1 | 2 |\n"),
+         1, true},
+        {QStringLiteral("<!--\n| old | table |\n|---|---|\n-->\n\n"
+                        "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                        "| C | D |\n|---|---|\n| 3 | 4 |\n"),
+         2, true},
+        {QStringLiteral("> | A | B |\n> |---|---|\n> | 1 | 2 |\n"), 1,
+         false},
+        {QStringLiteral("> a | b\n--- | ---\n"), 0, false},
+        {QStringLiteral("   | A | B |\n   |---|---|\n   | 1 | 2 |\n"), 1,
+         true},
+        {QStringLiteral("  | A | B |\n  |---|---|\n  | 1 | 2 |\n"), 1, true},
+        {QStringLiteral("<div>\n| A | B |\n|---|---|\n</div>\n\n"
+                        "| C | D |\n|---|---|\n| 3 | 4 |\n"),
+         1, true},
+        {QStringLiteral("- item\n\n  | A | B |\n  |---|---|\n  | 1 | 2 |\n"),
+         1, false},
+        {QStringLiteral("- item\n\n    | A | B |\n    |---|---|\n"
+                        "    | 1 | 2 |\n"),
+         1, false},
+        {QStringLiteral("1. item\n\n   | A | B |\n   |---|---|\n"
+                        "   | 1 | 2 |\n"),
+         1, false},
+        {QStringLiteral("- item\n  | A | B |\n  |---|---|\n  | 1 | 2 |\n"),
+         0, false},
+        {QStringLiteral("para\n| A | B |\n|---|---|\n| 1 | 2 |\n"), 0, false},
+        {QStringLiteral("<span>x</span>\n| A | B |\n|---|---|\n"
+                        "| 1 | 2 |\n"),
+         0, false},
+        {QStringLiteral("text <span>x</span>\n\n| A | B |\n|---|---|\n"
+                        "| 1 | 2 |\n"),
+         1, true},
+    };
+    for (const Case &item : cases) {
+      const auto parsed = MarkdownTableEdit::parseTables(item.markdown);
+      QVERIFY2(parsed.size() == importedCount(item.markdown),
+               qPrintable(item.markdown));
+      QCOMPARE(parsed.size(), item.count);
+      if (!parsed.isEmpty()) {
+        QCOMPARE(parsed.first().topLevel, item.firstTopLevel);
+        for (int i = 0; i < parsed.size(); ++i)
+          QCOMPARE(parsed.at(i).ordinal, i);
+      }
+    }
+
+    // The HTML comment shifts no metadata ordinals: editing A/B updates the
+    // first stored row, not C/D's row.
+    const QString scoped = QStringLiteral(
+        "<!--\n"
+        "| old | table |\n"
+        "|---|---|\n"
+        "-->\n\n"
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n\n"
+        "| C | D |\n"
+        "|---|---|\n"
+        "| 3 | 4 |\n\n"
+        "<!--guidance-tables:[[5,100,200],[5,300,400]]-->");
+    const auto parsed = MarkdownTableEdit::parseTables(scoped);
+    QCOMPARE(parsed.size(), 2);
+    const int abOrdinal = parsed.at(0).ordinal;
+    const QString edited =
+        MarkdownTableEdit::updateMetadata(scoped, abOrdinal, 3);
+    QVERIFY(edited.contains(
+        QStringLiteral("[[5,100,200,200],[5,300,400]]")));
+
+    const QString withMeta = QStringLiteral(
+        "| A | B |\n|---|---|\n\n<!--guidance-tables:[[5,100,200]]-->\n");
+    const int metaStart = MarkdownTableEdit::trailingMetadataStart(withMeta);
+    QVERIFY(metaStart > 0);
+    QVERIFY(withMeta.mid(metaStart).contains(
+        QStringLiteral("<!--guidance-tables:")));
+    QVERIFY(!withMeta.left(metaStart).contains(
+        QStringLiteral("<!--guidance-tables:")));
+    QCOMPARE(MarkdownTableEdit::trailingMetadataStart(
+                 QStringLiteral("| A | B |\n|---|---|\n")),
+             -1);
   }
 
   void storeImageAssetRejectsEncodedImageOverLimit() {

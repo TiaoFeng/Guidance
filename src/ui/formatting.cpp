@@ -13,6 +13,20 @@ QVariant formatProperty(const QTextCharFormat &f, int key) {
   return f.hasProperty(key) ? f.property(key) : QVariant();
 }
 
+// The main document font fallback used by the body-font preferences when no
+// explicit queue/custom name is configured: QApplication::font() as applied
+// by Editor::mainDefaultFont(). Never derive dialog defaults from the live
+// page document, which may be showing an external Markdown preview font.
+QStringList mainDefaultFontFamilies() {
+  const QFont appFont = QApplication::font();
+  QStringList families = appFont.families();
+  if (families.isEmpty() && !appFont.family().isEmpty())
+    families << appFont.family();
+  if (families.isEmpty())
+    families << QApplication::font().family();
+  return families;
+}
+
 // Mirror font family / point size changes applied to list item text onto the
 // block char format, because Qt draws the list marker from it. Explicit user
 // families are recorded with FontMeta::Queue so a later default-font refresh
@@ -716,6 +730,423 @@ void Formatting::fonts(std::function<void()> applyGlobal) {
         applyFontConfig(finalQueue, finalEnglish, selectionSize);
     }
     page->setFocus();
+  }
+
+void Formatting::previewFonts(std::function<void()> applyPreviewFont) {
+    auto all = QFontDatabase::families();
+    if (!all.contains(QApplication::font().family()))
+      all.prepend(QApplication::font().family());
+    const bool hasOverride =
+        preferences()
+            .value(PreferenceKey::kMarkdownPreviewFontOverride, false)
+            .toBool();
+    QStringList queue;
+    QString english;
+    if (hasOverride) {
+      queue = preferences()
+                  .value(PreferenceKey::kMarkdownPreviewFontQueue)
+                  .toStringList();
+      english = preferences()
+                    .value(PreferenceKey::kMarkdownPreviewEnglishFontOverride)
+                    .toString();
+    } else {
+      queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
+      if (queue.isEmpty() && preferences().contains(PreferenceKey::kFont))
+        queue << preferences().value(PreferenceKey::kFont).toString();
+      english = preferences()
+                    .value(PreferenceKey::kEnglishFontOverride)
+                    .toString();
+    }
+    if (queue.isEmpty())
+      queue = mainDefaultFontFamilies();
+    queue.removeIf([&](const QString &s) { return !all.contains(s); });
+    if (queue.isEmpty())
+      queue << QApplication::font().family();
+
+    QDialog dialog(page);
+    dialog.setWindowTitle(QStringLiteral("Markdown 预览字体"));
+    dialog.resize(500, 420);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *form = new QFormLayout;
+    layout->addLayout(form);
+    auto *codeHint = new QLabel(QStringLiteral(
+        "代码块和行内代码使用「源码模式字体…」中配置的代码/等宽字体。"));
+    codeHint->setWordWrap(true);
+    layout->addWidget(codeHint);
+
+    auto *followMain = new QCheckBox(QStringLiteral("跟随正文默认字体"));
+    followMain->setChecked(!hasOverride);
+    form->addRow(QString(), followMain);
+
+    auto *fontField = new QWidget;
+    auto *fontFieldLayout = new QVBoxLayout(fontField);
+    fontFieldLayout->setContentsMargins(0, 0, 0, 0);
+    auto *useQueue = new QCheckBox(QStringLiteral("使用字体队列"));
+    fontFieldLayout->addWidget(useQueue);
+
+    auto *singleFont = new QComboBox;
+    singleFont->setEditable(true);
+    singleFont->setInsertPolicy(QComboBox::NoInsert);
+    singleFont->addItems(all);
+    singleFont->completer()->setFilterMode(Qt::MatchContains);
+    singleFont->setCurrentText(queue.value(0));
+    fontFieldLayout->addWidget(singleFont);
+
+    auto *queueContainer = new QWidget;
+    auto *queueLayout = new QVBoxLayout(queueContainer);
+    queueLayout->setContentsMargins(0, 0, 0, 0);
+    auto *queueList = new QListWidget;
+    queueList->setMinimumHeight(110);
+    queueList->setSelectionMode(QAbstractItemView::SingleSelection);
+    queueLayout->addWidget(queueList);
+    for (const auto &name : queue)
+      queueList->addItem(name);
+
+    auto *row = new QHBoxLayout;
+    auto *addCombo = new QComboBox;
+    addCombo->setEditable(true);
+    addCombo->addItems(all);
+    addCombo->completer()->setFilterMode(Qt::MatchContains);
+    addCombo->setInsertPolicy(QComboBox::NoInsert);
+    auto *addButton = new QPushButton(QStringLiteral("添加"));
+    auto *removeButton = new QPushButton(QStringLiteral("移除"));
+    auto *upButton = new QPushButton(QStringLiteral("上移"));
+    auto *downButton = new QPushButton(QStringLiteral("下移"));
+    row->addWidget(addCombo, 1);
+    row->addWidget(addButton);
+    row->addWidget(removeButton);
+    row->addWidget(upButton);
+    row->addWidget(downButton);
+    queueLayout->addLayout(row);
+    fontFieldLayout->addWidget(queueContainer);
+    form->addRow(QStringLiteral("字体"), fontField);
+
+    const bool savedQueueMode =
+        preferences()
+            .value(hasOverride ? PreferenceKey::kMarkdownPreviewUseFontQueue
+                               : PreferenceKey::kUseFontQueue,
+                   queue.size() > 1)
+            .toBool();
+    useQueue->setChecked(savedQueueMode);
+
+    auto *englishCombo = new QComboBox;
+    englishCombo->addItem(QStringLiteral("<不设置>"));
+    englishCombo->addItems(all);
+    if (!english.isEmpty()) {
+      const int index = englishCombo->findText(english);
+      if (index >= 0)
+        englishCombo->setCurrentIndex(index);
+    }
+    form->addRow(QStringLiteral("英文字体覆盖"), englishCombo);
+
+    auto currentQueue = [&] {
+      QStringList result;
+      for (int i = 0; i < queueList->count(); ++i)
+        result << queueList->item(i)->text();
+      return result;
+    };
+    auto refreshModes = [&] {
+      const bool follow = followMain->isChecked();
+      const bool queueMode = useQueue->isChecked() && !follow;
+      fontField->setEnabled(!follow);
+      englishCombo->setEnabled(!follow);
+      useQueue->setEnabled(!follow);
+      singleFont->setEnabled(!follow);
+      queueContainer->setEnabled(!follow);
+      queueContainer->setVisible(queueMode);
+      singleFont->setVisible(!follow && !queueMode);
+      if (queueMode && queueList->count() == 0) {
+        const QString name = singleFont->currentText().trimmed();
+        if (!name.isEmpty())
+          queueList->addItem(name);
+      }
+    };
+    QObject::connect(followMain, &QCheckBox::toggled, &dialog,
+                     [&](bool) { refreshModes(); });
+    QObject::connect(useQueue, &QCheckBox::toggled, &dialog,
+                     [&](bool) { refreshModes(); });
+    QObject::connect(addButton, &QPushButton::clicked, &dialog, [&] {
+      const QString name = addCombo->currentText().trimmed();
+      if (name.isEmpty())
+        return;
+      if (!all.contains(name)) {
+        QMessageBox::warning(&dialog, QStringLiteral("字体"),
+                             QStringLiteral("请选择已安装的字体。"));
+        return;
+      }
+      if (queueList->findItems(name, Qt::MatchExactly).isEmpty())
+        queueList->addItem(name);
+    });
+    QObject::connect(addCombo->lineEdit(), &QLineEdit::returnPressed,
+                     addButton, &QPushButton::click);
+    QObject::connect(removeButton, &QPushButton::clicked, &dialog, [&] {
+      delete queueList->takeItem(queueList->currentRow());
+    });
+    QObject::connect(upButton, &QPushButton::clicked, &dialog, [&] {
+      const int rowIndex = queueList->currentRow();
+      if (rowIndex <= 0)
+        return;
+      auto *item = queueList->takeItem(rowIndex);
+      queueList->insertItem(rowIndex - 1, item);
+      queueList->setCurrentRow(rowIndex - 1);
+    });
+    QObject::connect(downButton, &QPushButton::clicked, &dialog, [&] {
+      const int rowIndex = queueList->currentRow();
+      if (rowIndex < 0 || rowIndex >= queueList->count() - 1)
+        return;
+      auto *item = queueList->takeItem(rowIndex);
+      queueList->insertItem(rowIndex + 1, item);
+      queueList->setCurrentRow(rowIndex + 1);
+    });
+    auto *actions = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    auto *saveButton =
+        actions->addButton(QStringLiteral("保存"), QDialogButtonBox::ActionRole);
+    layout->addWidget(actions);
+    QObject::connect(actions, &QDialogButtonBox::rejected, &dialog,
+                     &QDialog::reject);
+    QObject::connect(saveButton, &QPushButton::clicked, &dialog, [&] {
+      if (followMain->isChecked()) {
+        dialog.accept();
+        return;
+      }
+      if (useQueue->isChecked()) {
+        if (currentQueue().isEmpty()) {
+          QMessageBox::warning(&dialog, QStringLiteral("字体"),
+                               QStringLiteral("请至少保留一个字体。"));
+          return;
+        }
+      } else if (!all.contains(singleFont->currentText().trimmed())) {
+        QMessageBox::warning(&dialog, QStringLiteral("字体"),
+                             QStringLiteral("请选择已安装的字体。"));
+        return;
+      }
+      dialog.accept();
+    });
+    refreshModes();
+    if (dialog.exec() != QDialog::Accepted)
+      return;
+    if (followMain->isChecked()) {
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewFontQueue);
+      preferences().remove(
+          PreferenceKey::kMarkdownPreviewEnglishFontOverride);
+      preferences().remove(PreferenceKey::kMarkdownPreviewUseFontQueue);
+    } else {
+      QStringList finalQueue;
+      if (useQueue->isChecked()) {
+        finalQueue = currentQueue();
+      } else {
+        finalQueue << singleFont->currentText().trimmed();
+      }
+      const QString finalEnglish =
+          englishCombo->currentIndex() <= 0 ? QString()
+                                            : englishCombo->currentText();
+      preferences().setValue(PreferenceKey::kMarkdownPreviewFontOverride,
+                             true);
+      preferences().setValue(PreferenceKey::kMarkdownPreviewFontQueue,
+                             finalQueue);
+      preferences().setValue(
+          PreferenceKey::kMarkdownPreviewEnglishFontOverride, finalEnglish);
+      preferences().setValue(PreferenceKey::kMarkdownPreviewUseFontQueue,
+                             useQueue->isChecked());
+    }
+    preferences().sync();
+    if (applyPreviewFont)
+      applyPreviewFont();
+  }
+
+namespace {
+class FontQueueEditor : public QWidget {
+public:
+  FontQueueEditor(const QStringList &initial, const QStringList &all,
+                  QWidget *parent = nullptr)
+      : QWidget(parent), allFonts(all) {
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    list = new QListWidget(this);
+    list->setMinimumHeight(90);
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
+    layout->addWidget(list);
+    for (const QString &name : initial)
+      list->addItem(name);
+    auto *row = new QHBoxLayout;
+    addCombo = new QComboBox(this);
+    addCombo->setEditable(true);
+    addCombo->setInsertPolicy(QComboBox::NoInsert);
+    addCombo->addItems(allFonts);
+    addCombo->completer()->setFilterMode(Qt::MatchContains);
+    auto *addButton = new QPushButton(QStringLiteral("添加"), this);
+    auto *removeButton = new QPushButton(QStringLiteral("移除"), this);
+    auto *upButton = new QPushButton(QStringLiteral("上移"), this);
+    auto *downButton = new QPushButton(QStringLiteral("下移"), this);
+    row->addWidget(addCombo, 1);
+    row->addWidget(addButton);
+    row->addWidget(removeButton);
+    row->addWidget(upButton);
+    row->addWidget(downButton);
+    layout->addLayout(row);
+    QObject::connect(addButton, &QPushButton::clicked, this, [this] {
+      const QString name = addCombo->currentText().trimmed();
+      if (name.isEmpty())
+        return;
+      if (!allFonts.contains(name)) {
+        QMessageBox::warning(this, QStringLiteral("字体"),
+                             QStringLiteral("请选择已安装的字体。"));
+        return;
+      }
+      if (list->findItems(name, Qt::MatchExactly).isEmpty())
+        list->addItem(name);
+    });
+    QObject::connect(addCombo->lineEdit(), &QLineEdit::returnPressed,
+                     addButton, &QPushButton::click);
+    QObject::connect(removeButton, &QPushButton::clicked, this, [this] {
+      delete list->takeItem(list->currentRow());
+    });
+    QObject::connect(upButton, &QPushButton::clicked, this,
+                     [this] { moveCurrent(-1); });
+    QObject::connect(downButton, &QPushButton::clicked, this,
+                     [this] { moveCurrent(1); });
+  }
+
+  QStringList queue() const {
+    QStringList result;
+    for (int i = 0; i < list->count(); ++i)
+      result << list->item(i)->text();
+    return result;
+  }
+
+private:
+  void moveCurrent(int delta) {
+    const int row = list->currentRow();
+    const int target = row + delta;
+    if (row < 0 || target < 0 || target >= list->count())
+      return;
+    QListWidgetItem *item = list->takeItem(row);
+    list->insertItem(target, item);
+    list->setCurrentRow(target);
+  }
+
+  QListWidget *list = nullptr;
+  QComboBox *addCombo = nullptr;
+  QStringList allFonts;
+};
+} // namespace
+
+void Formatting::sourceFonts(std::function<void()> applySourceFont) {
+    auto all = QFontDatabase::families();
+    if (!all.contains(QApplication::font().family()))
+      all.prepend(QApplication::font().family());
+    const bool standardOverride =
+        preferences().value(PreferenceKey::kSourceFontOverride, false).toBool();
+    const bool codeOverride =
+        preferences()
+            .value(PreferenceKey::kSourceCodeFontOverride, false)
+            .toBool();
+    QStringList standardQueue;
+    if (standardOverride) {
+      standardQueue =
+          preferences().value(PreferenceKey::kSourceFontQueue).toStringList();
+    } else {
+      standardQueue =
+          preferences().value(PreferenceKey::kFontQueue).toStringList();
+      if (standardQueue.isEmpty() &&
+          preferences().contains(PreferenceKey::kFont))
+        standardQueue << preferences().value(PreferenceKey::kFont).toString();
+    }
+    if (standardQueue.isEmpty())
+      standardQueue = mainDefaultFontFamilies();
+    standardQueue.removeIf([&](const QString &s) { return !all.contains(s); });
+    if (standardQueue.isEmpty())
+      standardQueue << QApplication::font().family();
+
+    QStringList codeQueue;
+    if (codeOverride) {
+      codeQueue = preferences()
+                      .value(PreferenceKey::kSourceCodeFontQueue)
+                      .toStringList();
+    } else {
+      const QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+      codeQueue = fixed.families();
+      if (codeQueue.isEmpty() && !fixed.family().isEmpty())
+        codeQueue << fixed.family();
+    }
+    codeQueue.removeIf([&](const QString &s) { return !all.contains(s); });
+    if (codeQueue.isEmpty())
+      codeQueue << QApplication::font().family();
+
+    QDialog dialog(page);
+    dialog.setWindowTitle(QStringLiteral("源码模式字体"));
+    dialog.resize(560, 560);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *hint = new QLabel(QStringLiteral(
+        "源码标准字体用于正文、标题、列表、引用、表格和 Markdown 语法；"
+        "代码/等宽字体用于源码和 Markdown 预览中的围栏/缩进代码块及行内代码。"));
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    auto *form = new QFormLayout;
+    layout->addLayout(form);
+
+    auto *standardOverrideBox =
+        new QCheckBox(QStringLiteral("自定义源码标准字体（默认跟随正文默认字体）"));
+    standardOverrideBox->setChecked(standardOverride);
+    form->addRow(QString(), standardOverrideBox);
+    auto *standardEditor = new FontQueueEditor(standardQueue, all, &dialog);
+    standardEditor->setEnabled(standardOverride);
+    form->addRow(QStringLiteral("标准字体队列"), standardEditor);
+    QObject::connect(standardOverrideBox, &QCheckBox::toggled, standardEditor,
+                     &QWidget::setEnabled);
+
+    auto *codeOverrideBox =
+        new QCheckBox(QStringLiteral("自定义代码/等宽字体（默认跟随系统等宽字体）"));
+    codeOverrideBox->setChecked(codeOverride);
+    form->addRow(QString(), codeOverrideBox);
+    auto *codeEditor = new FontQueueEditor(codeQueue, all, &dialog);
+    codeEditor->setEnabled(codeOverride);
+    form->addRow(QStringLiteral("代码字体队列（源码与预览）"), codeEditor);
+    QObject::connect(codeOverrideBox, &QCheckBox::toggled, codeEditor,
+                     &QWidget::setEnabled);
+
+    auto *actions = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    auto *saveButton =
+        actions->addButton(QStringLiteral("保存"), QDialogButtonBox::ActionRole);
+    layout->addWidget(actions);
+    QObject::connect(actions, &QDialogButtonBox::rejected, &dialog,
+                     &QDialog::reject);
+    QObject::connect(saveButton, &QPushButton::clicked, &dialog, [&] {
+      if (standardOverrideBox->isChecked() &&
+          standardEditor->queue().isEmpty()) {
+        QMessageBox::warning(&dialog, QStringLiteral("字体"),
+                             QStringLiteral("请至少保留一个标准字体。"));
+        return;
+      }
+      if (codeOverrideBox->isChecked() && codeEditor->queue().isEmpty()) {
+        QMessageBox::warning(&dialog, QStringLiteral("字体"),
+                             QStringLiteral("请至少保留一个代码字体。"));
+        return;
+      }
+      dialog.accept();
+    });
+    if (dialog.exec() != QDialog::Accepted)
+      return;
+    if (standardOverrideBox->isChecked()) {
+      preferences().setValue(PreferenceKey::kSourceFontOverride, true);
+      preferences().setValue(PreferenceKey::kSourceFontQueue,
+                             standardEditor->queue());
+    } else {
+      preferences().remove(PreferenceKey::kSourceFontOverride);
+      preferences().remove(PreferenceKey::kSourceFontQueue);
+    }
+    if (codeOverrideBox->isChecked()) {
+      preferences().setValue(PreferenceKey::kSourceCodeFontOverride, true);
+      preferences().setValue(PreferenceKey::kSourceCodeFontQueue,
+                             codeEditor->queue());
+    } else {
+      preferences().remove(PreferenceKey::kSourceCodeFontOverride);
+      preferences().remove(PreferenceKey::kSourceCodeFontQueue);
+    }
+    preferences().sync();
+    if (applySourceFont)
+      applySourceFont();
   }
 
 void Formatting::picture(QImage image, QTextCursor target) {

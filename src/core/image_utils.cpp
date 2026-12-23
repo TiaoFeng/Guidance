@@ -6,8 +6,10 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QHash>
 #include <QImageReader>
+#include <QRawFont>
 #include <QPixmap>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -339,6 +341,162 @@ QSize intrinsicOutputImageSize(QTextDocument *doc, const QString &name) {
 }
 } // namespace
 
+void stabilizeVariableFontWeights(QTextDocument *doc) {
+  if (!doc || doc->property("guidanceVariableFontWeightsStabilized").toBool())
+    return;
+  // Runtime-only marker used to keep repeated calls (export, print and print
+  // preview all reach final output through different paths) idempotent. The
+  // original effective weight survives a QTextDocument clone with the format.
+  constexpr int kOriginalWeightProperty = QTextFormat::UserProperty + 140;
+  // Qt 6.10's PDF engine caches one embedded subset per QFontEngine::FaceId.
+  // All weights of a variable font share a face id because QTextCharFormat
+  // does not carry QFont variable axes, so the first text weight in the
+  // document is reused for every run. QTextCharFormat cannot fix that via
+  // setVariableAxis(). Keep variable-font text at one real weight (Normal)
+  // so the PDF contains a single correct face, and emulate heavier weights
+  // with a text outline pen. The outline is rendered as vector paths, so
+  // bold headings stay bold and selectable regular text keeps its real font.
+  QHash<QString, bool> variableCache;
+  const QFont defaultFont = doc->defaultFont();
+  const QStringList defaultFamilies =
+      defaultFont.families().isEmpty() && !defaultFont.family().isEmpty()
+          ? QStringList{defaultFont.family()}
+          : defaultFont.families();
+  const double defaultPixelSize =
+      defaultFont.pixelSize() > 0
+          ? double(defaultFont.pixelSize())
+          : (defaultFont.pointSizeF() > 0
+                 ? defaultFont.pointSizeF() * 96.0 / 72.0
+                 : 16.0);
+  auto firstFamily = [&](const QTextCharFormat &format) {
+    const QStringList families = format.fontFamilies().toStringList();
+    for (const QString &family : families)
+      if (!family.trimmed().isEmpty())
+        return family;
+    for (const QString &family : defaultFamilies)
+      if (!family.trimmed().isEmpty())
+        return family;
+    return QString();
+  };
+  auto isVariable = [&](const QTextCharFormat &format) {
+    const QString family = firstFamily(format);
+    if (family.isEmpty())
+      return false;
+    const auto cached = variableCache.constFind(family);
+    if (cached != variableCache.constEnd())
+      return cached.value();
+    QFont probe;
+    probe.setFamilies({family});
+    const bool variable =
+        !QRawFont::fromFont(probe).fontTable("fvar").isEmpty();
+    variableCache.insert(family, variable);
+    return variable;
+  };
+  QTextCharFormat defaultProbe;
+  defaultProbe.setFontFamilies(defaultFamilies);
+  if (isVariable(defaultProbe) &&
+      defaultFont.weight() != QFont::Normal) {
+    QFont normalized = defaultFont;
+    normalized.setWeight(QFont::Normal);
+    doc->setDefaultFont(normalized);
+  }
+  auto stabilized = [&](QTextCharFormat format, int inheritedWeight,
+                        bool *changed) {
+    *changed = false;
+    if (!isVariable(format))
+      return format;
+    const int weight =
+        format.hasProperty(kOriginalWeightProperty)
+            ? format.property(kOriginalWeightProperty).toInt()
+            : (format.hasProperty(QTextFormat::FontWeight)
+                   ? format.fontWeight()
+                   : inheritedWeight);
+    if (!format.hasProperty(kOriginalWeightProperty)) {
+      format.setProperty(kOriginalWeightProperty, weight);
+      *changed = true;
+    }
+    if (format.fontWeight() != int(QFont::Normal)) {
+      format.setFontWeight(int(QFont::Normal));
+      *changed = true;
+    }
+    if (weight < 600) {
+      if (format.hasProperty(QTextFormat::TextOutline)) {
+        format.clearProperty(QTextFormat::TextOutline);
+        *changed = true;
+      }
+      return format;
+    }
+    QFont font = format.font();
+    const double pixelSize =
+        font.pixelSize() > 0
+            ? double(font.pixelSize())
+            : (font.pointSizeF() > 0 ? font.pointSizeF() * 96.0 / 72.0
+                                     : defaultPixelSize);
+    const double strength = weight >= 800 ? 0.045 : 0.032;
+    QBrush outlineBrush = format.foreground();
+    if (outlineBrush.style() == Qt::NoBrush)
+      outlineBrush = QBrush(Qt::black);
+    QPen outline(outlineBrush, qBound(0.25, pixelSize * strength, 2.0));
+    outline.setJoinStyle(Qt::RoundJoin);
+    outline.setCapStyle(Qt::RoundCap);
+    if (!format.hasProperty(QTextFormat::TextOutline) ||
+        format.textOutline() != outline) {
+      format.setTextOutline(outline);
+      *changed = true;
+    }
+    return format;
+  };
+
+  struct FragmentChange {
+    int from = 0;
+    int to = 0;
+    QTextCharFormat format;
+  };
+  struct BlockChange {
+    int position = 0;
+    QTextCharFormat format;
+  };
+  QList<FragmentChange> fragments;
+  QList<BlockChange> blocks;
+  const int defaultWeight = int(doc->defaultFont().weight());
+  for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+    QTextCharFormat blockFormat = block.charFormat();
+    bool blockChanged = false;
+    blockFormat = stabilized(blockFormat, defaultWeight, &blockChanged);
+    if (blockChanged)
+      blocks.append({block.position(), blockFormat});
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      const QTextCharFormat format = fragment.charFormat();
+      if (format.isImageFormat())
+        continue;
+      bool changed = false;
+      const QTextCharFormat updated = stabilized(format, defaultWeight,
+                                                 &changed);
+      if (changed)
+        fragments.append({fragment.position(),
+                          fragment.position() + fragment.length(), updated});
+    }
+  }
+  doc->setProperty("guidanceVariableFontWeightsStabilized", true);
+  if (fragments.isEmpty() && blocks.isEmpty())
+    return;
+  QTextCursor edit(doc);
+  edit.beginEditBlock();
+  // Update block defaults before fragments so explicit outlines on fragments
+  // are not disturbed by the inherited block char format.
+  for (const BlockChange &change : blocks) {
+    edit.setPosition(change.position);
+    edit.setBlockCharFormat(change.format);
+  }
+  for (const FragmentChange &change : fragments) {
+    edit.setPosition(change.from);
+    edit.setPosition(change.to, QTextCursor::KeepAnchor);
+    edit.setCharFormat(change.format);
+  }
+  edit.endEditBlock();
+}
+
 void fitOutputDocumentToPage(QTextDocument *doc, double pageContentWidth) {
   if (!doc)
     return;
@@ -370,6 +528,26 @@ void fitOutputDocumentToPage(QTextDocument *doc, double pageContentWidth) {
     const double budget = pageContentWidth - overhead;
     if (!(budget > 0.0))
       continue;
+    if (format.property(PreviewMeta::FormulaTable).toBool()) {
+      // Preview formula tables use content-aware column widths and
+      // proportional formula scaling instead of the generic page fit. Keep
+      // the fitted widths available to the image pass below so ordinary
+      // images in the same table still fit inside their cell columns.
+      Markdown::fitPreviewFormulaTable(
+          table, qMax(1, int(std::floor(budget))), 1.0);
+      const QList<QTextLength> fitted =
+          table->format().columnWidthConstraints();
+      if (fitted.size() == columns) {
+        const QList<double> resolved =
+            resolveColumnWidths(fitted, columns, budget);
+        QList<double> recorded;
+        recorded.reserve(columns);
+        for (double width : resolved)
+          recorded << qMax(0.0, width);
+        effectiveColumns.insert(table, recorded);
+      }
+      continue;
+    }
 
     bool anyFixed = false, anyPercentage = false;
     for (const auto &length : constraints) {

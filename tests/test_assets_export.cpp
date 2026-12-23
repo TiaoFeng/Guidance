@@ -1,6 +1,20 @@
 #include "test_support.h"
+#include "pdf_export_dialog.h"
 #include <QAbstractTextDocumentLayout>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QElapsedTimer>
+#include <QFileDialog>
+#include <QMessageBox>
+#include <QPageSize>
+#include <QPushButton>
+#include <QTimer>
+#include <QFontDatabase>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QPrinter>
+#include <QRawFont>
 #include <QtTest>
 
 class AssetsExportTests : public QObject {
@@ -979,6 +993,380 @@ private slots:
       QCOMPARE(format.toImageFormat().width(), 0.0);
       QCOMPARE(format.toImageFormat().height(), 0.0);
     }
+  }
+
+  void variableFontWeightsPinnedForPdfOutput() {
+    // Qt 6.10's PDF engine keys font subsets by FaceId, which all weights of
+    // a variable font share because QTextCharFormat has no variable-axis
+    // property. Output clones therefore use one real weight for the variable
+    // family and emulate heavier weights with a vector outline; static
+    // families keep their real bold weight.
+    QString variableFamily;
+    const QStringList families = QFontDatabase::families();
+    for (const QString &family : families) {
+      QFont probe;
+      probe.setFamilies({family});
+      if (!QRawFont::fromFont(probe).fontTable("fvar").isEmpty()) {
+        variableFamily = family;
+        break;
+      }
+    }
+    if (variableFamily.isEmpty())
+      QSKIP("no variable font installed");
+    QString staticFamily;
+    for (const QString &family : families) {
+      QFont probe;
+      probe.setFamilies({family});
+      if (QRawFont::fromFont(probe).fontTable("fvar").isEmpty()) {
+        staticFamily = family;
+        break;
+      }
+    }
+
+    QTextDocument doc;
+    QFont base(variableFamily);
+    base.setPointSizeF(11);
+    doc.setDefaultFont(base);
+    QTextCursor cursor(&doc);
+    QTextCharFormat regular;
+    regular.setFontFamilies({variableFamily});
+    regular.setFontWeight(QFont::Normal);
+    regular.setFontPointSize(11);
+    cursor.insertText(QStringLiteral("regular "), regular);
+    QTextCharFormat bold = regular;
+    bold.setFontWeight(QFont::Bold);
+    bold.setFontUnderline(true);
+    cursor.insertText(QStringLiteral("bold"), bold);
+    QTextCharFormat black = regular;
+    black.setFontWeight(QFont::Black);
+    cursor.insertText(QStringLiteral(" black"), black);
+    if (!staticFamily.isEmpty()) {
+      QTextCharFormat fixedBold;
+      fixedBold.setFontFamilies({staticFamily});
+      fixedBold.setFontWeight(QFont::Bold);
+      fixedBold.setFontPointSize(11);
+      cursor.insertText(QStringLiteral(" static"), fixedBold);
+    }
+
+    stabilizeVariableFontWeights(&doc);
+    // Export, print and print preview can each reach the final output
+    // boundary; repeated calls must not strip the synthesized bold outline.
+    stabilizeVariableFontWeights(&doc);
+
+    bool sawRegular = false, sawBold = false, sawBlack = false;
+    bool sawStatic = false;
+    const auto fragments = doc.begin().begin();
+    for (auto it = fragments; !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      const QTextCharFormat format = fragment.charFormat();
+      if (fragment.text().startsWith(QStringLiteral("regular"))) {
+        QCOMPARE(format.fontWeight(), int(QFont::Normal));
+        QVERIFY(!format.hasProperty(QTextFormat::TextOutline));
+        sawRegular = true;
+      } else if (fragment.text() == QStringLiteral("bold")) {
+        QCOMPARE(format.fontWeight(), int(QFont::Normal));
+        QVERIFY(format.hasProperty(QTextFormat::TextOutline));
+        QVERIFY(format.textOutline().widthF() > 0.0);
+        QVERIFY(format.fontUnderline());
+        sawBold = true;
+      } else if (fragment.text().contains(QStringLiteral("black"))) {
+        QCOMPARE(format.fontWeight(), int(QFont::Normal));
+        QVERIFY(format.hasProperty(QTextFormat::TextOutline));
+        sawBlack = true;
+      } else if (fragment.text().contains(QStringLiteral("static"))) {
+        if (!staticFamily.isEmpty()) {
+          QCOMPARE(format.fontWeight(), int(QFont::Bold));
+          QVERIFY(!format.hasProperty(QTextFormat::TextOutline));
+        }
+        sawStatic = true;
+      }
+    }
+    QVERIFY(sawRegular && sawBold && sawBlack);
+    if (!staticFamily.isEmpty())
+      QVERIFY(sawStatic);
+  }
+
+  void pdfExportSettingsBuildPageLayoutsAndRoundTrip() {
+    const QPageLayout fallback(
+        QPageSize(QPageSize::A4), QPageLayout::Portrait,
+        QMarginsF(18.0, 16.0, 18.0, 16.0), QPageLayout::Millimeter);
+    const PdfExportSettings defaults = defaultPdfExportSettings(fallback);
+    QCOMPARE(defaults.pageSizePreset, 1);
+    QVERIFY(!defaults.landscape);
+    QVERIFY(!defaults.overrideFonts);
+    QVERIFY(!defaults.overrideBaseSize);
+    QVERIFY(!defaults.overrideLineHeight);
+
+    PdfExportSettings settings = defaults;
+    settings.pageSizePreset = 0;
+    QCOMPARE(settings.buildPageLayout(fallback).pageSize().id(), QPageSize::A3);
+    settings.pageSizePreset = 2;
+    QCOMPARE(settings.buildPageLayout(fallback).pageSize().id(), QPageSize::A5);
+
+    settings.pageSizePreset = 3;
+    settings.customWidthMm = 120.0;
+    settings.customHeightMm = 200.0;
+    settings.landscape = true;
+    settings.overrideFonts = true;
+    settings.bodyFamilies = QStringList{QStringLiteral("Body Font")};
+    settings.englishFamily = QStringLiteral("Latin Font");
+    settings.codeFamilies = QStringList{QStringLiteral("Code Font")};
+    settings.overrideBaseSize = true;
+    settings.baseSizePx = 14.0;
+    settings.overrideLineHeight = true;
+    settings.lineHeight = 1.5;
+    const QPageLayout custom = settings.buildPageLayout(fallback);
+    QVERIFY(custom.isValid());
+    QCOMPARE(custom.orientation(), QPageLayout::Landscape);
+    const QSizeF sizeMm = custom.pageSize().size(QPageSize::Millimeter);
+    QCOMPARE(sizeMm, QSizeF(120.0, 200.0));
+    const QMarginsF marginsMm = custom.margins(QPageLayout::Millimeter);
+    QCOMPARE(marginsMm, fallback.margins(QPageLayout::Millimeter));
+
+    const ExternalMarkdownExportStyle style = settings.toExternalStyle();
+    QVERIFY(style.overrideFonts);
+    QCOMPARE(style.bodyFamilies, QStringList{QStringLiteral("Body Font")});
+    QCOMPARE(style.englishFamily, QStringLiteral("Latin Font"));
+    QCOMPARE(style.codeFamilies, QStringList{QStringLiteral("Code Font")});
+    QVERIFY(style.overrideBaseSize);
+    QCOMPARE(style.baseSizePx, 14.0);
+    QVERIFY(style.overrideLineHeight);
+    QCOMPARE(style.lineHeight, 1.5);
+
+    // Rich-text PDF exports only choose page fields; they must not disable
+    // the Markdown font overrides remembered in the previous settings.
+    PdfExportSettings pageOnly = settings;
+    pageOnly.pageSizePreset = 2;
+    pageOnly.customWidthMm = 148.0;
+    pageOnly.customHeightMm = 210.0;
+    pageOnly.landscape = false;
+    pageOnly.overrideFonts = false;
+    pageOnly.bodyFamilies.clear();
+    pageOnly.englishFamily.clear();
+    pageOnly.codeFamilies.clear();
+    pageOnly.overrideBaseSize = false;
+    pageOnly.baseSizePx = 12.0;
+    pageOnly.overrideLineHeight = false;
+    pageOnly.lineHeight = 1.2;
+    const PdfExportSettings merged = pageOnly.withFontOverridesFrom(settings);
+    QCOMPARE(merged.pageSizePreset, 2);
+    QCOMPARE(merged.customWidthMm, 148.0);
+    QVERIFY(!merged.landscape);
+    QVERIFY(merged.overrideFonts);
+    QCOMPARE(merged.bodyFamilies, settings.bodyFamilies);
+    QCOMPARE(merged.englishFamily, settings.englishFamily);
+    QCOMPARE(merged.codeFamilies, settings.codeFamilies);
+    QVERIFY(merged.overrideBaseSize);
+    QCOMPARE(merged.baseSizePx, 14.0);
+    QVERIFY(merged.overrideLineHeight);
+    QCOMPARE(merged.lineHeight, 1.5);
+
+    // Margin inheritance that would leave no printable area is replaced by
+    // safe default margins instead of silently producing an empty page.
+    const QPageLayout wideMargins(
+        QPageSize(QPageSize::A4), QPageLayout::Portrait,
+        QMarginsF(90.0, 90.0, 90.0, 90.0), QPageLayout::Millimeter);
+    PdfExportSettings a5 = defaults;
+    a5.pageSizePreset = 2;
+    const QPageLayout a5Layout = a5.buildPageLayout(wideMargins);
+    QVERIFY(a5Layout.margins(QPageLayout::Millimeter) ==
+            QMarginsF(20.0, 20.0, 20.0, 20.0));
+    QVERIFY(!a5Layout.paintRectPixels(1200).isEmpty());
+
+    // The smallest allowed custom page must still leave a positive printable
+    // content width after Qt's 2 cm per-side print document margin.
+    PdfExportSettings smallPage = defaults;
+    smallPage.pageSizePreset = 3;
+    smallPage.customWidthMm = 50.0;
+    smallPage.customHeightMm = 50.0;
+    const QPageLayout smallLayout = smallPage.buildPageLayout(fallback);
+    QCOMPARE(smallLayout.margins(QPageLayout::Millimeter),
+             QMarginsF(0.0, 0.0, 0.0, 0.0));
+    const double smallContentWidth =
+        printableContentWidthDocUnits(smallLayout, 1200);
+    QVERIFY(smallContentWidth >= 10.0 * 96.0 / 25.4 - 0.5);
+
+    // Malformed/empty font arrays fall back to the current defaults.
+    QJsonObject emptyFonts = settings.toJson();
+    emptyFonts.insert(QStringLiteral("bodyFamilies"), QJsonArray());
+    emptyFonts.insert(QStringLiteral("codeFamilies"), QJsonArray());
+    const PdfExportSettings fallbackFonts =
+        PdfExportSettings::fromJson(emptyFonts, defaults);
+    QVERIFY(fallbackFonts.overrideFonts);
+    QCOMPARE(fallbackFonts.bodyFamilies, defaults.bodyFamilies);
+    QCOMPARE(fallbackFonts.codeFamilies, defaults.codeFamilies);
+
+    const PdfExportSettings restored =
+        PdfExportSettings::fromJson(settings.toJson(), defaults);
+    QCOMPARE(restored.pageSizePreset, 3);
+    QCOMPARE(restored.customWidthMm, 120.0);
+    QCOMPARE(restored.customHeightMm, 200.0);
+    QVERIFY(restored.landscape);
+    QVERIFY(restored.overrideFonts);
+    QCOMPARE(restored.bodyFamilies, settings.bodyFamilies);
+    QCOMPARE(restored.englishFamily, settings.englishFamily);
+    QCOMPARE(restored.codeFamilies, settings.codeFamilies);
+    QVERIFY(restored.overrideBaseSize);
+    QCOMPARE(restored.baseSizePx, 14.0);
+    QVERIFY(restored.overrideLineHeight);
+    QCOMPARE(restored.lineHeight, 1.5);
+  }
+
+  void richPdfDialogResetLeavesRememberedMarkdownOverrides() {
+    const QPageLayout layout(
+        QPageSize(QPageSize::A4), QPageLayout::Portrait,
+        QMarginsF(18.0, 16.0, 18.0, 16.0), QPageLayout::Millimeter);
+    PdfExportSettings initial = defaultPdfExportSettings(layout);
+    initial.overrideFonts = true;
+    initial.bodyFamilies = QStringList{QStringLiteral("Remembered Body")};
+    initial.englishFamily = QStringLiteral("Remembered English");
+    initial.codeFamilies = QStringList{QStringLiteral("Remembered Code")};
+    initial.overrideBaseSize = true;
+    initial.baseSizePx = 16.0;
+    initial.overrideLineHeight = true;
+    initial.lineHeight = 1.8;
+    initial.pageSizePreset = 3;
+    initial.customWidthMm = 120.0;
+    initial.customHeightMm = 180.0;
+
+    PdfExportDialog dialog(nullptr, false, layout, initial);
+    auto *overrideBox = dialog.findChild<QCheckBox *>();
+    QVERIFY(overrideBox);
+    for (QCheckBox *box : dialog.findChildren<QCheckBox *>())
+      if (box->text() == QStringLiteral("覆盖预览字体"))
+        overrideBox = box;
+    QVERIFY(overrideBox->isChecked());
+    QVERIFY(!overrideBox->isEnabled());
+    QPushButton *reset = nullptr;
+    for (QPushButton *button : dialog.findChildren<QPushButton *>())
+      if (button->text() == QStringLiteral("恢复默认"))
+        reset = button;
+    QVERIFY(reset);
+    reset->click();
+    QVERIFY(overrideBox->isChecked());
+    const auto combos = dialog.findChildren<QComboBox *>();
+    QVERIFY(!combos.isEmpty());
+    QCOMPARE(combos.first()->currentIndex(), 1); // restored to A4
+  }
+
+  void standardDialogButtonsUseChineseText() {
+    QDialogButtonBox box(QDialogButtonBox::Ok | QDialogButtonBox::Cancel |
+                         QDialogButtonBox::Yes | QDialogButtonBox::No |
+                         QDialogButtonBox::Close | QDialogButtonBox::Apply |
+                         QDialogButtonBox::Reset |
+                         QDialogButtonBox::RestoreDefaults |
+                         QDialogButtonBox::Save | QDialogButtonBox::Discard);
+    auto text = [&box](QDialogButtonBox::StandardButton button) {
+      const QPushButton *push = box.button(button);
+      return push ? push->text() : QString();
+    };
+    QCOMPARE(text(QDialogButtonBox::Ok), QStringLiteral("确定"));
+    QCOMPARE(text(QDialogButtonBox::Cancel), QStringLiteral("取消"));
+    QCOMPARE(text(QDialogButtonBox::Yes), QStringLiteral("是"));
+    QCOMPARE(text(QDialogButtonBox::No), QStringLiteral("否"));
+    QCOMPARE(text(QDialogButtonBox::Close), QStringLiteral("关闭"));
+    QCOMPARE(text(QDialogButtonBox::Apply), QStringLiteral("应用"));
+    QCOMPARE(text(QDialogButtonBox::Reset), QStringLiteral("重置"));
+    QCOMPARE(text(QDialogButtonBox::RestoreDefaults),
+             QStringLiteral("恢复默认"));
+    QCOMPARE(text(QDialogButtonBox::Save), QStringLiteral("保存"));
+    QCOMPARE(text(QDialogButtonBox::Discard), QStringLiteral("放弃"));
+
+    QMessageBox warning(QMessageBox::Warning, QStringLiteral("提示"),
+                        QStringLiteral("内容"), QMessageBox::Ok);
+    QCOMPARE(warning.button(QMessageBox::Ok)->text(),
+             QStringLiteral("确定"));
+    QMessageBox question(QMessageBox::Question, QStringLiteral("确认"),
+                         QStringLiteral("继续？"),
+                         QMessageBox::Yes | QMessageBox::No);
+    QCOMPARE(question.button(QMessageBox::Yes)->text(), QStringLiteral("是"));
+    QCOMPARE(question.button(QMessageBox::No)->text(), QStringLiteral("否"));
+  }
+
+  void pdfExportShowsOptionsBeforeSaveLocation() {
+    struct DialogGuard {
+      bool previous =
+          QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+      DialogGuard() {
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
+      }
+      ~DialogGuard() {
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previous);
+      }
+    } guard;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    Editor editor;
+    editor.load(QStringLiteral("正文\n"), QStringLiteral("<p>正文</p>"));
+    editor.show();
+    QApplication::processEvents();
+    Office *office = editor.officeWidget();
+    QVERIFY(office);
+    QAction *pdfAction = nullptr;
+    for (QAction *action : office->findChildren<QAction *>())
+      if (action->text() == QStringLiteral("PDF…"))
+        pdfAction = action;
+    QVERIFY(pdfAction && pdfAction->isEnabled());
+
+    const QString pdfPath = QDir(dir.path()).filePath("ordered.pdf");
+    QString order;
+    bool optionsButtonChecked = false;
+    QTimer timer;
+    timer.setInterval(10);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      if (elapsed.elapsed() > 10000) {
+        timer.stop();
+        return;
+      }
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *options = dynamic_cast<PdfExportDialog *>(widget);
+        if (options && options->isVisible()) {
+          if (!order.isEmpty()) {
+            order = QStringLiteral("file-before-options");
+            timer.stop();
+            return;
+          }
+          auto *buttons = options->findChild<QDialogButtonBox *>();
+          QPushButton *next =
+              buttons ? buttons->button(QDialogButtonBox::Ok) : nullptr;
+          QPushButton *cancel =
+              buttons ? buttons->button(QDialogButtonBox::Cancel) : nullptr;
+          if (!next || next->text() != QStringLiteral("下一步") || !cancel ||
+              cancel->text() != QStringLiteral("取消")) {
+            order = QStringLiteral("bad-options-buttons");
+            timer.stop();
+            return;
+          }
+          order = QStringLiteral("options");
+          optionsButtonChecked = true;
+          next->click();
+          return;
+        }
+        auto *file = qobject_cast<QFileDialog *>(widget);
+        if (file && file->isVisible()) {
+          if (order != QStringLiteral("options")) {
+            order = QStringLiteral("file-before-options");
+            timer.stop();
+            return;
+          }
+          order = QStringLiteral("options-then-file");
+          file->selectFile(pdfPath);
+          static_cast<QDialog *>(file)->accept();
+          timer.stop();
+          return;
+        }
+      }
+    });
+    timer.start();
+    pdfAction->trigger();
+    timer.stop();
+    QVERIFY(optionsButtonChecked);
+    QCOMPARE(order, QStringLiteral("options-then-file"));
+    QFile pdfFile(pdfPath);
+    QVERIFY(pdfFile.open(QIODevice::ReadOnly));
+    QVERIFY(pdfFile.readAll().startsWith("%PDF-"));
   }
 
   void pagedOutputHelperFitsPdfAndGeometry() {

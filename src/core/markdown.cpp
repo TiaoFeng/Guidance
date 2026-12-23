@@ -113,6 +113,268 @@ QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &b) {
   return format;
 }
 
+QTextBlockFormat codeBlockAppearance(QTextBlockFormat format,
+                                     const QColor &background) {
+  format.setBackground(background);
+  // Qt paints a block background over the text layout rect, which does not
+  // include extra proportional line-height leading. A 100% line height keeps
+  // consecutive code lines continuously shaded (including empty and wrapped
+  // lines); outer spacing is applied per code group instead of per line.
+  format.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+  format.setLeftMargin(12);
+  format.setRightMargin(12);
+  format.setBottomMargin(0);
+  format.setTopMargin(0);
+  format.setNonBreakableLines(true);
+  return format;
+}
+
+void normalizeParagraphFormatting(QTextDocument *doc,
+                                  const QColor &codeBackground,
+                                  int bodyLineHeightPercent) {
+  if (!doc)
+    return;
+  const int bodyLineHeight = qBound(80, bodyLineHeightPercent, 300);
+  struct Change {
+    int position = 0;
+    QTextBlockFormat format;
+  };
+  QList<Change> changes;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    auto format = b.blockFormat();
+    format.setTopMargin(0);
+    if (!code(b)) {
+      if (hasImage(b)) {
+        // The body leading does not belong on an image line; the marker lets
+        // the derived pass restore the body height once the image is gone.
+        format.setLineHeight(kImageLineHeightPercent,
+                             QTextBlockFormat::ProportionalHeight);
+        format.setProperty(BlockMeta::ImageLineHeight, true);
+      } else {
+        format.setLineHeight(
+            format.headingLevel() ? kHeadingLineHeightPercent
+                                  : bodyLineHeight,
+            QTextBlockFormat::ProportionalHeight);
+        format.clearProperty(BlockMeta::ImageLineHeight);
+      }
+    }
+    format.setBottomMargin(b.textList() ? 2 : kBodyBottomMargin);
+    if (code(b)) {
+      format = codeBlockAppearance(format, codeBackground);
+      format.clearProperty(BlockMeta::ImageLineHeight);
+    }
+    if (format != b.blockFormat())
+      changes.append({b.position(), format});
+  }
+  if (changes.isEmpty())
+    return;
+  QTextCursor edit(doc);
+  edit.beginEditBlock();
+  for (const auto &change : changes) {
+    edit.setPosition(change.position);
+    edit.setBlockFormat(change.format);
+  }
+  edit.endEditBlock();
+  doc->clearUndoRedoStacks();
+}
+
+double headingPointSize(const QTextDocument *doc, int level,
+                        double fallbackBaseSize) {
+  static const double scale[] = {2.0, 1.6, 1.35, 1.2, 1.1, 1.0};
+  double body = 0.0;
+  if (doc) {
+    const double factor = ZoomMeta::factor(doc);
+    body = doc->defaultFont().pointSizeF();
+    if (factor > 0.01)
+      body /= factor;
+  }
+  if (body <= 0)
+    body = fallbackBaseSize;
+  return level > 0 ? body * scale[qBound(1, level, 6) - 1] : body;
+}
+
+void normalizeHeadingSizes(QTextDocument *doc, double fallbackBaseSize) {
+  if (!doc)
+    return;
+  const double factor = ZoomMeta::factor(doc);
+  QTextCursor edit(doc);
+  edit.beginEditBlock();
+  bool changed = false;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    const int level = b.blockFormat().headingLevel();
+    if (level <= 0)
+      continue;
+    const double heading = headingPointSize(doc, level, fallbackBaseSize);
+    const double expected = heading * factor;
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      auto frag = it.fragment();
+      auto f = frag.charFormat();
+      if (f.isImageFormat() && f.property(PreviewMeta::FormulaImage).toBool())
+        continue;
+      bool changedFormat = false;
+      if (f.hasProperty(QTextFormat::FontSizeAdjustment)) {
+        f.clearProperty(QTextFormat::FontSizeAdjustment);
+        if (f.fontPointSize() <= 0 && !f.hasProperty(ZoomMeta::PointSize))
+          ZoomMeta::setDisplayPointSize(f, heading, factor);
+        f.setProperty(InlineMeta::HeadingSize, true);
+        changedFormat = true;
+      } else if (!f.property(InlineMeta::HeadingSize).toBool() &&
+                 f.fontPointSize() > 0 &&
+                 qAbs(f.fontPointSize() - expected) < 0.05) {
+        // Loaded rich/Markdown headings carry the level size explicitly;
+        // mark matching sizes as derived so later default-font changes can
+        // re-derive them. The runtime-only marker is not persisted, so an
+        // explicit user size equal to the preset is treated as derived.
+        f.setProperty(InlineMeta::HeadingSize, true);
+        changedFormat = true;
+      }
+      if (!changedFormat)
+        continue;
+      edit.setPosition(frag.position());
+      edit.setPosition(frag.position() + frag.length(),
+                       QTextCursor::KeepAnchor);
+      edit.setCharFormat(f);
+      changed = true;
+    }
+  }
+  edit.endEditBlock();
+  if (changed)
+    doc->clearUndoRedoStacks();
+}
+
+QList<QPair<int, QTextBlockFormat>> normalizedCodeBlockChanges(
+    const QTextDocument *doc, const QColor &codeBackground) {
+  QList<QPair<int, QTextBlockFormat>> changes;
+  if (!doc)
+    return changes;
+  const qreal gap = standardParagraphFormat().bottomMargin();
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    if (!code(b))
+      continue;
+    const bool nonBreakable = b.blockFormat().nonBreakableLines();
+    auto format = b.blockFormat();
+    format = codeBlockAppearance(format, codeBackground);
+    // Keep the existing non-breakable choice on loaded blocks: a wrapped code
+    // line still gets a continuous background at 100% line height.
+    format.setNonBreakableLines(nonBreakable);
+    const bool prevCode = sameCodeBlock(b, b.previous());
+    const bool nextCode = sameCodeBlock(b, b.next());
+    format.setTopMargin(prevCode ? 0 : gap);
+    format.setBottomMargin(nextCode ? 0 : gap);
+    if (format != b.blockFormat())
+      changes.append({b.position(), format});
+  }
+  return changes;
+}
+
+void normalizeCodeBlockFormatting(QTextDocument *doc,
+                                  const QColor &codeBackground) {
+  if (!doc)
+    return;
+  const auto changes = normalizedCodeBlockChanges(doc, codeBackground);
+  if (changes.isEmpty())
+    return;
+  QTextCursor edit(doc);
+  edit.beginEditBlock();
+  for (const auto &change : changes) {
+    edit.setPosition(change.first);
+    edit.setBlockFormat(change.second);
+  }
+  edit.endEditBlock();
+  doc->clearUndoRedoStacks();
+}
+
+void normalizeImageParagraphFormatting(QTextDocument *doc) {
+  if (!doc)
+    return;
+  struct Change {
+    int position = 0;
+    QTextBlockFormat format;
+  };
+  QList<Change> changes;
+  for (auto b = doc->begin(); b.isValid(); b = b.next()) {
+    QTextBlockFormat format = normalizedImageParagraphFormat(b);
+    if (format != b.blockFormat())
+      changes.append({b.position(), format});
+  }
+  if (changes.isEmpty())
+    return;
+  QTextCursor edit(doc);
+  edit.beginEditBlock();
+  for (const auto &change : changes) {
+    edit.setPosition(change.position);
+    edit.setBlockFormat(change.format);
+  }
+  edit.endEditBlock();
+}
+
+QList<QPair<int, QTextCharFormat>> listMarkerFontChanges(
+    const QTextDocument *doc, const QStringList &globalPrimary,
+    const QString &globalEnglish, const QTextBlock &onlyBlock) {
+  QList<QPair<int, QTextCharFormat>> changes;
+  if (!doc || (globalPrimary.isEmpty() && globalEnglish.isEmpty()))
+    return changes;
+  for (auto b = onlyBlock.isValid() ? onlyBlock : doc->begin();
+       b.isValid(); b = onlyBlock.isValid() ? QTextBlock() : b.next()) {
+    if (code(b) || !b.textList())
+      continue;
+    int style = b.textList()->format().style();
+    if (b.blockFormat().hasProperty(QTextFormat::ListStyle))
+      style = b.blockFormat().intProperty(QTextFormat::ListStyle);
+    const bool asciiMarker =
+        style != QTextListFormat::ListDisc &&
+        style != QTextListFormat::ListCircle &&
+        style != QTextListFormat::ListSquare &&
+        style != QTextListFormat::ListStyleUndefined;
+    QTextCursor bc(b);
+    auto cf = bc.blockCharFormat();
+    // A per-block queue/English selection from the font dialog is explicit
+    // user formatting: derive the marker family from it and never let a later
+    // default refresh replace it.
+    const bool explicitQueue =
+        cf.hasProperty(FontMeta::Queue) || cf.hasProperty(FontMeta::English);
+    const QStringList primary =
+        explicitQueue ? cf.property(FontMeta::Queue).toStringList()
+                      : globalPrimary;
+    const QString english =
+        explicitQueue ? cf.property(FontMeta::English).toString()
+                      : globalEnglish;
+    QStringList wanted =
+        asciiMarker && !english.isEmpty() ? QStringList{english} : primary;
+    if (wanted.isEmpty() && !english.isEmpty())
+      wanted = QStringList{english};
+    if (wanted.isEmpty())
+      continue;
+    const bool autoMarked = cf.property(FontMeta::AutoFamily).toBool();
+    if (!explicitQueue && cf.hasProperty(QTextFormat::FontFamilies) &&
+        !autoMarked) {
+      const QStringList families = cf.fontFamilies().toStringList();
+      const bool autoFamily =
+          families.isEmpty() || families == globalPrimary ||
+          (!globalEnglish.isEmpty() &&
+           families == QStringList{globalEnglish});
+      if (!autoFamily)
+        continue;
+    }
+    if (cf.fontFamilies().toStringList() == wanted &&
+        (explicitQueue ? !autoMarked : autoMarked))
+      continue;
+    cf.setFontFamilies(wanted);
+    if (explicitQueue) {
+      cf.clearProperty(FontMeta::AutoFamily);
+    } else {
+      cf.setProperty(FontMeta::AutoFamily, true);
+      cf.clearProperty(FontMeta::Queue);
+      cf.clearProperty(FontMeta::English);
+    }
+    // Point size is intentionally left alone: an unset size follows the
+    // document default/zoom, while an explicit marker size (synced by
+    // formatting) must not be overwritten by a default font refresh.
+    changes.append({b.position(), cf});
+  }
+  return changes;
+}
+
 qreal listIndentWidth(const QTextDocument *doc) {
   constexpr qreal kDefaultIndentWidth = 40.0;
   constexpr qreal kMarkerPadding = 4.0;
@@ -1076,12 +1338,16 @@ QList<int> stripInvalidImagesForRoot(QTextDocument *doc,
         invalid << frag.position();
     }
   }
+  if (invalid.isEmpty())
+    return invalid;
+  QTextCursor cursor(doc);
+  cursor.beginEditBlock();
   for (int i = invalid.size() - 1; i >= 0; --i) {
-    QTextCursor cursor(doc);
     cursor.setPosition(invalid.at(i));
     cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
     cursor.removeSelectedText();
   }
+  cursor.endEditBlock();
   return invalid;
 }
 
@@ -1229,7 +1495,8 @@ QString decodeMarkdownImageName(const QString &name) {
 }
 
 void readImpl(QTextDocument *doc, QString source, const QBrush &borderBrush,
-              const QString &imageRoot, int maxImages) {
+              const QString &imageRoot, int maxImages,
+              int *removedImages = nullptr) {
   // Table layout is an optional comment; the table itself stays ordinary GFM.
   static const QRegularExpression layout(
       R"(\n*<!--guidance-tables:(\[[^\n]*\])-->\s*$)");
@@ -1324,7 +1591,10 @@ void readImpl(QTextDocument *doc, QString source, const QBrush &borderBrush,
       c.setCharFormat(image);
     }
   }
-  stripInvalidImagesForRoot(doc, imageRoot, maxImages);
+  const QList<int> removed =
+      stripInvalidImagesForRoot(doc, imageRoot, maxImages);
+  if (removedImages)
+    *removedImages += removed.size();
 }
 
 void read(QTextDocument *doc, QString source, const QBrush &borderBrush) {
@@ -1332,9 +1602,10 @@ void read(QTextDocument *doc, QString source, const QBrush &borderBrush) {
 }
 
 void readPreview(QTextDocument *doc, QString source, const QString &imageRoot,
-                 const QBrush &borderBrush) {
+                 const QBrush &borderBrush, int *removedImages) {
   // Keep the preview image budget bounded even for documents full of images.
-  readImpl(doc, std::move(source), borderBrush, imageRoot, kMaxPreviewImages);
+  readImpl(doc, std::move(source), borderBrush, imageRoot, kMaxPreviewImages,
+           removedImages);
 }
 
 QString span(const QTextFragment &frag) {
