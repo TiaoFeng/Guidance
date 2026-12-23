@@ -1,9 +1,11 @@
 #include "formula_renderer.h"
 #include <QCoreApplication>
 #include <QFile>
+#include <QFont>
 #include <QHash>
 #include <QJSEngine>
 #include <QJSValue>
+#include <QRawFont>
 #include <QMetaObject>
 #include <QObject>
 #include <QRegularExpression>
@@ -85,6 +87,84 @@ QString flattenExtenders(const QString &svg) {
 
 QString svgCacheKey(const QString &texSource, bool display) {
   return (display ? QStringLiteral("D\n") : QStringLiteral("I\n")) + texSource;
+}
+
+QString decodeXmlEntities(const QString &text) {
+  if (!text.contains(QLatin1Char('&')))
+    return text;
+  QString out;
+  out.reserve(text.size());
+  for (int i = 0; i < text.size(); ++i) {
+    const QChar ch = text.at(i);
+    if (ch != QLatin1Char('&')) {
+      out += ch;
+      continue;
+    }
+    const int semi = text.indexOf(QLatin1Char(';'), i + 1);
+    if (semi < 0 || semi - i > 12) {
+      out += ch;
+      continue;
+    }
+    const QString entity = text.mid(i + 1, semi - i - 1);
+    QString decoded;
+    if (entity == QLatin1String("amp"))
+      decoded = QStringLiteral("&");
+    else if (entity == QLatin1String("lt"))
+      decoded = QStringLiteral("<");
+    else if (entity == QLatin1String("gt"))
+      decoded = QStringLiteral(">");
+    else if (entity == QLatin1String("quot"))
+      decoded = QStringLiteral("\"");
+    else if (entity == QLatin1String("apos"))
+      decoded = QStringLiteral("'");
+    else if (entity.startsWith(QLatin1Char('#'))) {
+      bool ok = false;
+      uint code = 0;
+      if (entity.size() > 2 &&
+          (entity.at(1) == QLatin1Char('x') ||
+           entity.at(1) == QLatin1Char('X'))) {
+        code = entity.mid(2).toUInt(&ok, 16);
+      } else if (entity.size() > 1) {
+        code = entity.mid(1).toUInt(&ok, 10);
+      }
+      if (ok && code > 0 && code <= 0x10FFFF &&
+          !(code >= 0xD800 && code <= 0xDFFF)) {
+        const char32_t character = static_cast<char32_t>(code);
+        decoded = QString::fromUcs4(&character, 1);
+      }
+    }
+    if (decoded.isEmpty()) {
+      out += ch;
+      continue;
+    }
+    out += decoded;
+    i = semi;
+  }
+  return out;
+}
+
+bool fontCoversText(const QString &family, const QList<uint> &codePoints) {
+  if (family.isEmpty() || codePoints.isEmpty())
+    return false;
+  const QRawFont raw = QRawFont::fromFont(QFont(family));
+  if (!raw.isValid() ||
+      raw.familyName().compare(family, Qt::CaseInsensitive) != 0)
+    return false;
+  for (uint codePoint : codePoints) {
+    if (!raw.supportsCharacter(codePoint))
+      return false;
+  }
+  return true;
+}
+
+QString chooseFontFamily(const QStringList &fontFamilies,
+                         const QList<uint> &codePoints) {
+  for (const QString &rawFamily : fontFamilies) {
+    const QString family = rawFamily.trimmed();
+    if (fontCoversText(family, codePoints))
+      return family;
+  }
+  return {};
 }
 
 QString extractSvg(const QJSValue &out) {
@@ -598,6 +678,60 @@ quint64 submitBatch(const QList<QPair<QString, bool>> &requests,
 } // namespace
 
 namespace FormulaRenderer {
+
+QString textFontSubstitutedSvg(const QString &svg,
+                               const QStringList &fontFamilies) {
+  if (svg.isEmpty() || fontFamilies.isEmpty() ||
+      !svg.contains(QLatin1String("<text")))
+    return svg;
+  static const QRegularExpression textElement(
+      QStringLiteral("<text\\b([^>]*)>([^<]*)</text>"));
+  static const QRegularExpression familyAttribute(
+      QStringLiteral("\\bfont-family\\s*=\\s*(\"[^\"]*\"|'[^']*')"));
+  QVector<QRegularExpressionMatch> matches;
+  QList<uint> allCodePoints;
+  for (auto it = textElement.globalMatch(svg); it.hasNext();) {
+    const QRegularExpressionMatch match = it.next();
+    matches.append(match);
+    const QString text = decodeXmlEntities(match.captured(2));
+    allCodePoints += text.toUcs4();
+  }
+  if (matches.isEmpty())
+    return svg;
+
+  // Common case: one family covers every unknown glyph in the formula.
+  const QString sharedFamily = chooseFontFamily(fontFamilies, allCodePoints);
+  QString out;
+  out.reserve(svg.size() + 64);
+  qsizetype offset = 0;
+  for (const QRegularExpressionMatch &match : matches) {
+    const QString attrs = match.captured(1);
+    const QString inner = match.captured(2);
+    QString family = sharedFamily;
+    if (family.isEmpty()) {
+      const QString text = decodeXmlEntities(inner);
+      family = chooseFontFamily(fontFamilies, text.toUcs4());
+    }
+    out += QStringView(svg).mid(offset, match.capturedStart() - offset);
+    if (family.isEmpty()) {
+      out += match.captured(0);
+    } else {
+      const QString replacement =
+          QStringLiteral("font-family=\"%1\"").arg(family.toHtmlEscaped());
+      QString newAttrs = attrs;
+      if (familyAttribute.match(newAttrs).hasMatch()) {
+        newAttrs.replace(familyAttribute, replacement);
+      } else {
+        newAttrs += QLatin1Char(' ') + replacement;
+      }
+      out += QStringLiteral("<text") + newAttrs + QLatin1Char('>') + inner +
+             QStringLiteral("</text>");
+    }
+    offset = match.capturedEnd();
+  }
+  out += QStringView(svg).mid(offset);
+  return out;
+}
 
 QString renderSvg(const QString &texSource, bool display) {
   QList<QPair<QString, bool>> request;

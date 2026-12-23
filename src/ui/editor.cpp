@@ -1119,9 +1119,14 @@ void Editor::refreshPreviewFormulaRasters() {
     auto *doc = page->document();
     if (!doc)
       return;
+    QStringList families = doc->defaultFont().families();
+    families.removeAll(QString());
+    if (families.isEmpty() && !doc->defaultFont().family().isEmpty())
+      families << doc->defaultFont().family();
     if (refreshExternalPreviewFormulaImages(
             doc, page->palette().color(QPalette::Text),
-            page->devicePixelRatioF(), &externalFormulaState)) {
+            page->devicePixelRatioF(), &externalFormulaState, nullptr, nullptr,
+            families)) {
       page->viewport()->update();
     }
   }

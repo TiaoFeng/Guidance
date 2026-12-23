@@ -29,6 +29,7 @@
 #include <QPointer>
 #include <QPrinter>
 #include <QPushButton>
+#include <QRawFont>
 #include <QTableWidget>
 #include <QTextBrowser>
 #include <QToolButton>
@@ -430,6 +431,30 @@ QList<FormulaImageSnapshot> formulaImageSnapshots(QTextDocument *doc) {
           cf.property(PreviewMeta::FormulaDisplay).toBool();
       result.append(snapshot);
     }
+  }
+  return result;
+}
+
+QStringList availableCjkFontFamilies(int limit) {
+  QStringList result;
+  for (const QString &family : QFontDatabase::families()) {
+    if (family.isEmpty() || family.startsWith(QLatin1Char('@')))
+      continue;
+    const QRawFont raw = QRawFont::fromFont(QFont(family));
+    if (!raw.isValid() ||
+        raw.familyName().compare(family, Qt::CaseInsensitive) != 0)
+      continue;
+    bool covers = true;
+    for (uint codePoint : {0x7387u, 0x5bc6u}) {
+      if (!raw.supportsCharacter(codePoint)) {
+        covers = false;
+        break;
+      }
+    }
+    if (covers)
+      result << family;
+    if (result.size() >= limit)
+      break;
   }
   return result;
 }
@@ -1935,6 +1960,130 @@ private slots:
     QCOMPARE(afterInline.image.height(),
              int(std::lround(qRound(beforeInline.baseHeight) * 2.0)));
     QVERIFY(afterInline.image.width() > beforeInline.image.width());
+  }
+
+  void formulaRendererSubstitutesUnknownTextFont() {
+    const QStringList fonts = availableCjkFontFamilies(1);
+    if (fonts.isEmpty())
+      QSKIP("No CJK-capable system font available");
+    const QString family = fonts.first();
+    const QString svg = QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">"
+        "<text transform=\"scale(1,-1)\" font-size=\"100px\" "
+        "font-family=\"serif\" font-style=\"italic\">A&amp;B\u7387</text>"
+        "</svg>");
+    const QString adapted = FormulaRenderer::textFontSubstitutedSvg(
+        svg, {QStringLiteral("NoSuchFontXYZ"), family});
+    QVERIFY(adapted.contains(
+        QStringLiteral("font-family=\"%1\"").arg(family)));
+    QVERIFY(!adapted.contains(QLatin1String("font-family=\"serif\"")));
+    QVERIFY(adapted.contains(QLatin1String("transform=\"scale(1,-1)\"")));
+    QVERIFY(adapted.contains(QLatin1String("font-style=\"italic\"")));
+    QVERIFY(adapted.contains(QLatin1String("font-size=\"100px\"")));
+    QVERIFY(adapted.contains(QStringLiteral("A&amp;B\u7387")));
+
+    const QString pathOnly = QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\">"
+        "<path d=\"M0 0L10 10\"/></svg>");
+    QCOMPARE(FormulaRenderer::textFontSubstitutedSvg(pathOnly, {family}),
+             pathOnly);
+
+    const QString math = FormulaRenderer::renderSvg(
+        QStringLiteral("\\underset{\\cdot}{\\text{\u7387}}"), false);
+    QVERIFY(!math.isEmpty());
+    QVERIFY(math.contains(QLatin1String("font-family=\"serif\"")));
+    const QString adaptedMath =
+        FormulaRenderer::textFontSubstitutedSvg(math, {family});
+    QVERIFY(adaptedMath.contains(
+        QStringLiteral("font-family=\"%1\"").arg(family)));
+    QVERIFY(!adaptedMath.contains(QLatin1String("font-family=\"serif\"")));
+  }
+
+  void undersetFormulaKeepsDotAndCjkText() {
+    const QString svg = FormulaRenderer::renderSvg(
+        QStringLiteral("\\underset{\\cdot}{\\text{\u7387}}"), false);
+    QVERIFY(!svg.isEmpty());
+    QVERIFY(svg.contains(QLatin1String("data-mml-node=\"munder\"")));
+    QVERIFY(svg.contains(QLatin1String("data-c=\"22C5\"")));
+    QVERIFY(svg.contains(QLatin1String("font-family=\"serif\"")));
+  }
+
+  void externalPreviewFormulaTextUsesConfiguredFont() {
+    const QStringList fonts = availableCjkFontFamilies(2);
+    if (fonts.size() < 2)
+      QSKIP("Need two CJK-capable system fonts");
+    const QString markdown = QStringLiteral("$ \\text{\u7387} $");
+    auto renderWith = [&](const QString &family, QImage *out) {
+      QTextDocument doc;
+      QFont font(family);
+      font.setPointSizeF(12.0);
+      ExternalPreviewStats stats;
+      buildExternalMarkdownPreview(&doc, markdown, QString(), font,
+                                   QColor(Qt::black), QBrush(Qt::gray), &stats);
+      QCOMPARE(stats.formulaCount, 1);
+      QCOMPARE(stats.renderedFormulaCount, 1);
+      const QList<FormulaImageSnapshot> images =
+          formulaImageSnapshots(&doc);
+      if (images.size() != 1)
+        return;
+      *out = images.first().image;
+    };
+    QImage first, second, repeated;
+    renderWith(fonts.at(0), &first);
+    renderWith(fonts.at(1), &second);
+    renderWith(fonts.at(0), &repeated);
+    QVERIFY(!first.isNull());
+    QVERIFY(!second.isNull());
+    QVERIFY(first != second);
+    QCOMPARE(repeated, first);
+  }
+
+  void externalPreviewFormulaRasterRefreshUsesFont() {
+    const QStringList fonts = availableCjkFontFamilies(2);
+    if (fonts.size() < 2)
+      QSKIP("Need two CJK-capable system fonts");
+    const QString markdown = QStringLiteral("$ \\text{\u7387} $");
+    QTextDocument doc;
+    QFont font(fonts.at(0));
+    font.setPointSizeF(12.0);
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, QString(), font,
+                                 QColor(Qt::black), QBrush(Qt::gray), &stats);
+    const QList<FormulaImageSnapshot> initial = formulaImageSnapshots(&doc);
+    QCOMPARE(initial.size(), 1);
+    QVERIFY(!initial.first().image.isNull());
+    QVERIFY(refreshExternalPreviewFormulaImages(
+        &doc, QColor(Qt::black), 1.0, nullptr, nullptr, nullptr,
+        {fonts.at(1)}));
+    const QList<FormulaImageSnapshot> refreshed =
+        formulaImageSnapshots(&doc);
+    QCOMPARE(refreshed.size(), 1);
+    QCOMPARE(refreshed.first().image.size(), initial.first().image.size());
+    QVERIFY(refreshed.first().image != initial.first().image);
+    QCOMPARE(refreshed.first().width, initial.first().width);
+    QCOMPARE(refreshed.first().height, initial.first().height);
+  }
+
+  void externalPreviewRendersUnderdotCjkFormulas() {
+    const QString markdown = QStringLiteral(
+        "称 $ \\rho(\\bar{r},t) $ 为概率密度分布函数，简称 "
+        "$ \\underset{\\cdot}{\\text{\u7387}}\\underset{\\cdot}{\\text{\u5bc6}} $。\n\n"
+        "所以 A 又称为 "
+        "$ \\underset{\\cdot}{\\text{\u5f52}}\\underset{\\cdot}{\\text{\u4e00}} $。\n");
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, QString(), font,
+                                 QColor(Qt::black), QBrush(Qt::gray), &stats);
+    QVERIFY(!stats.formulaLimitReached);
+    QCOMPARE(stats.formulaCount, 3);
+    QCOMPARE(stats.renderedFormulaCount, 3);
+    QCOMPARE(countFormulaImages(&doc), 3);
+    const QString plain = doc.toPlainText();
+    QVERIFY(!plain.contains(QStringLiteral("\\rho")));
+    QVERIFY(!plain.contains(QStringLiteral("\\underset")));
+    QVERIFY(!plain.contains(QLatin1Char('$')));
   }
 
   void externalPreviewFormulaRasterRefreshesOnZoom() {

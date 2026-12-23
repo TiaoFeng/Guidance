@@ -162,6 +162,27 @@ double formulaBasePx(const QFont &font) {
              : qMax(10.0, QFontMetricsF(font).height());
 }
 
+QStringList formulaFontFamilies(const QFont &font) {
+  QStringList families = font.families();
+  families.removeAll(QString());
+  if (families.isEmpty() && !font.family().isEmpty())
+    families << font.family();
+  return families;
+}
+
+QString formulaFontFamiliesKey(const QStringList &families) {
+  QString key;
+  for (const QString &rawFamily : families) {
+    const QString family = rawFamily.trimmed();
+    if (family.isEmpty())
+      continue;
+    if (!key.isEmpty())
+      key += QLatin1Char(';');
+    key += QString::number(family.size()) + QLatin1Char(':') + family;
+  }
+  return key;
+}
+
 bool formulaBaseSize(const MathSpan &span, double basePx, const QString &svg,
                      bool standalone, double *width, double *height) {
   if (svg.isEmpty())
@@ -192,7 +213,8 @@ bool formulaBaseSize(const MathSpan &span, double basePx, const QString &svg,
 // grid is what keeps glyph edges sharp at 1x, fractional and HiDPI scales.
 bool rasterizeFormulaImage(const QString &svg, double logicalWidth,
                            double logicalHeight, double pixelRatio,
-                           const QColor &textColor, QImage *image) {
+                           const QColor &textColor,
+                           const QStringList &fontFamilies, QImage *image) {
   if (svg.isEmpty() || !image || !std::isfinite(logicalWidth) ||
       !std::isfinite(logicalHeight) || logicalWidth <= 0 ||
       logicalHeight <= 0)
@@ -224,7 +246,7 @@ bool rasterizeFormulaImage(const QString &svg, double logicalWidth,
         rawPixelH <= kMaxFormulaRasterDimension &&
         rawPixelW * rawPixelH <= double(kMaxFormulaRasterPixels)))
     return false;
-  QString colored = svg;
+  QString colored = FormulaRenderer::textFontSubstitutedSvg(svg, fontFamilies);
   colored.replace(QLatin1String("currentColor"), textColor.name());
   QSvgRenderer renderer(colored.toUtf8());
   if (!renderer.isValid())
@@ -247,8 +269,9 @@ bool rasterizeFormulaImage(const QString &svg, double logicalWidth,
 QString formulaImageCacheKey(const QString &source, bool display,
                              double baseWidth, double baseHeight,
                              double logicalWidth, double logicalHeight,
-                             double pixelRatio, const QColor &textColor) {
-  return QStringLiteral("%1|%2|%3|%4|%5|%6|%7|%8")
+                             double pixelRatio, const QColor &textColor,
+                             const QStringList &fontFamilies) {
+  return QStringLiteral("%1|%2|%3|%4|%5|%6|%7|%8|%9")
       .arg(display ? 1 : 0)
       .arg(source)
       .arg(baseWidth, 0, 'g', 17)
@@ -256,7 +279,8 @@ QString formulaImageCacheKey(const QString &source, bool display,
       .arg(logicalWidth, 0, 'g', 17)
       .arg(logicalHeight, 0, 'g', 17)
       .arg(pixelRatio, 0, 'g', 17)
-      .arg(static_cast<qulonglong>(textColor.rgba()));
+      .arg(static_cast<qulonglong>(textColor.rgba()))
+      .arg(formulaFontFamiliesKey(fontFamilies));
 }
 
 void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
@@ -361,6 +385,7 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     QString cacheKey;
     if (!svg.isEmpty()) {
       const double basePx = formulaBasePx(formulaFont);
+      const QStringList fontFamilies = formulaFontFamilies(formulaFont);
       double baseWidth = 0, baseHeight = 0;
       if (formulaBaseSize(span, basePx, svg, occurrence.standalone,
                           &baseWidth, &baseHeight)) {
@@ -370,7 +395,7 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
             qMax(1.0, double(qRound(baseHeight)));
         cacheKey = formulaImageCacheKey(
             span.source, span.display, baseWidth, baseHeight, logicalWidth,
-            logicalHeight, pixelRatio, textColor);
+            logicalHeight, pixelRatio, textColor, fontFamilies);
         CachedFormulaImage cachedValue;
         if (cachedFormulaImage(imageCache, cacheKey, &cachedValue)) {
           image = cachedValue.image;
@@ -381,7 +406,8 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
           computed.width = baseWidth;
           computed.height = baseHeight;
           if (rasterizeFormulaImage(svg, logicalWidth, logicalHeight,
-                                    pixelRatio, textColor, &computed.image)) {
+                                    pixelRatio, textColor, fontFamilies,
+                                    &computed.image)) {
             storeFormulaImage(imageCache, cacheKey, computed);
             image = computed.image;
             width = baseWidth;
@@ -966,6 +992,7 @@ bool applyExternalPreviewFormulaResults(
         formulaFont.setPointSizeF(logicalSize);
     }
     const double basePx = formulaBasePx(formulaFont);
+    const QStringList fontFamilies = formulaFontFamilies(formulaFont);
     QImage image;
     double width = 0, height = 0;
     QString cacheKey;
@@ -981,7 +1008,7 @@ bool applyExternalPreviewFormulaResults(
           qMax(1.0, double(qRound(baseHeight * zoomFactor)));
       cacheKey = formulaImageCacheKey(
           source, display, baseWidth, baseHeight, logicalWidth, logicalHeight,
-          pixelRatio, textColor);
+          pixelRatio, textColor, fontFamilies);
       CachedFormulaImage cachedValue;
       if (cachedFormulaImage(imageCache, cacheKey, &cachedValue)) {
         image = cachedValue.image;
@@ -992,7 +1019,8 @@ bool applyExternalPreviewFormulaResults(
         computed.width = baseWidth;
         computed.height = baseHeight;
         if (rasterizeFormulaImage(svg, logicalWidth, logicalHeight,
-                                  pixelRatio, textColor, &computed.image)) {
+                                  pixelRatio, textColor, fontFamilies,
+                                  &computed.image)) {
           storeFormulaImage(imageCache, cacheKey, computed);
           image = computed.image;
           width = baseWidth;
@@ -1067,7 +1095,7 @@ bool applyExternalPreviewFormulaResults(
 bool refreshExternalPreviewFormulaImages(
     QTextDocument *doc, const QColor &textColor, double pixelRatio,
     ExternalPreviewFormulaState *state, ExternalPreviewStats *stats,
-    bool *touchedTable) {
+    bool *touchedTable, const QStringList &fontFamilies) {
   if (touchedTable)
     *touchedTable = false;
   Q_UNUSED(stats);
@@ -1143,6 +1171,12 @@ bool refreshExternalPreviewFormulaImages(
     return false;
 
   const QVector<QString> svgs = FormulaRenderer::renderBatch(requests);
+  QStringList effectiveFamilies = fontFamilies;
+  effectiveFamilies.removeAll(QString());
+  if (effectiveFamilies.isEmpty()) {
+    const QFont defaultFont = doc->defaultFont();
+    effectiveFamilies = formulaFontFamilies(defaultFont);
+  }
   QList<QPair<QString, QImage>> updates;
   QSet<QString> billedKeys;
   qsizetype newBytes = 0;
@@ -1155,7 +1189,7 @@ bool refreshExternalPreviewFormulaImages(
     const double logicalHeight = qMax(1.0, double(qRound(ref.logicalHeight)));
     const QString cacheKey = formulaImageCacheKey(
         ref.source, ref.display, ref.baseWidth, ref.baseHeight, logicalWidth,
-        logicalHeight, pixelRatio, textColor);
+        logicalHeight, pixelRatio, textColor, effectiveFamilies);
     QImage image;
     CachedFormulaImage cachedValue;
     if (cachedFormulaImage(imageCache, cacheKey, &cachedValue)) {
@@ -1165,7 +1199,8 @@ bool refreshExternalPreviewFormulaImages(
       computed.width = ref.baseWidth;
       computed.height = ref.baseHeight;
       if (rasterizeFormulaImage(svg, logicalWidth, logicalHeight, pixelRatio,
-                                textColor, &computed.image)) {
+                                textColor, effectiveFamilies,
+                                &computed.image)) {
         storeFormulaImage(imageCache, cacheKey, computed);
         image = computed.image;
       }

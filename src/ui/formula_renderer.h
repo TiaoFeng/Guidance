@@ -2,6 +2,7 @@
 #include <QList>
 #include <QPair>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <functional>
 
@@ -41,6 +42,15 @@ void releaseIdleWorkers();
 void setTimeLimitMs(int milliseconds);
 int timeLimitMs();
 void shutdown();
+// MathJax renders characters missing from its math fonts (for example CJK in
+// \text{}) as SVG <text> elements with a generic CSS font-family such as
+// "serif". Qt's SVG renderer resolves that generic name through the system
+// fallback instead of the preview font. Replace each such family with the
+// first family in the configured queue that actually contains the glyphs, so
+// rasterization uses the preview body font while the SVG cache stays font
+// independent. Returns the input unchanged when there is nothing to adapt.
+QString textFontSubstitutedSvg(const QString &svg,
+                               const QStringList &fontFamilies);
 
 // Test-only seam: replace the MathJax worker conversion with a controllable
 // callback. The callback runs on a worker thread and receives an interruption

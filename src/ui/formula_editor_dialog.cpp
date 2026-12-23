@@ -247,8 +247,14 @@ void FormulaEditorDialog::showSvg(const QString &svg) {
   const int pixelH = qMax(1, int(std::lround(height * pixelRatio)));
   QImage image(pixelW, pixelH, QImage::Format_ARGB32_Premultiplied);
   image.fill(Qt::transparent);
+  QStringList families = previewFont.families();
+  families.removeAll(QString());
+  if (families.isEmpty() && !previewFont.family().isEmpty())
+    families << previewFont.family();
+  const QString prepared =
+      FormulaRenderer::textFontSubstitutedSvg(svg, families);
   QSvgRenderer renderer(
-      replaceCurrentColor(svg, palette().color(QPalette::Text)).toUtf8());
+      replaceCurrentColor(prepared, palette().color(QPalette::Text)).toUtf8());
   if (!renderer.isValid()) {
     renderedSvg.clear();
     preview->setPixmap(QPixmap());
