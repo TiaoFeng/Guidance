@@ -341,7 +341,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 274 个槽中 263 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 278 个槽中 267 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
