@@ -861,8 +861,8 @@ private slots:
                             "<!--guidance-tables:[[5,100],[4,50]]-->"));
 
     // Qt ends a table at a list item; rows with fewer/more cells are padded
-    // or truncated instead of ending the table. Two-space list-indented
-    // "tables" are not top-level tables and must stay untouched.
+    // or truncated instead of ending the table. Over-wide rows are flagged so
+    // the grid editor can refuse them without losing the extra cell text.
     const auto listAfter = MarkdownTableEdit::parseTables(QStringLiteral(
         "| A | B |\n|---|---|\n| 1 | 2 |\n- item | value"));
     QCOMPARE(listAfter.size(), 1);
@@ -870,6 +870,7 @@ private slots:
     const auto ragged = MarkdownTableEdit::parseTables(QStringLiteral(
         "| A | B |\n|---|---|\n| 1 |\n| 2 | 3 | extra |"));
     QCOMPARE(ragged.size(), 1);
+    QVERIFY(ragged.first().hasExtraCells);
     QCOMPARE(ragged.first().rows.size(), 3);
     QCOMPARE(ragged.first().rows.at(1), QStringList({QStringLiteral("1"), QString()}));
     QCOMPARE(ragged.first().rows.at(2), QStringList({QStringLiteral("2"), QStringLiteral("3")}));
@@ -897,6 +898,102 @@ private slots:
         0);
     QVERIFY(insertedMetadata.contains(
         QStringLiteral("<!--guidance-tables:[[5],[4,50,60]]-->")));
+  }
+
+  void markdownTableParserMatchesImporterAndKeepsMetadataLast() {
+    auto importedCount = [](const QString &markdown) {
+      QTextDocument doc;
+      doc.setMarkdown(markdown);
+      return int(Markdown::tables(&doc).size());
+    };
+    struct Case {
+      QString markdown;
+      int count;
+      bool firstTopLevel;
+    };
+    const QList<Case> cases = {
+        {QStringLiteral("    ```\n| A | B |\n|---|---|\n| 1 | 2 |\n"),
+         1, true},
+        {QStringLiteral("```\n    ```\n| a | b |\n|---|---|\n"), 0, false},
+        {QStringLiteral("> ```\n> | x |\n> |---|\n> ```\n\n"
+                        "| A | B |\n|---|---|\n| 1 | 2 |\n"),
+         1, true},
+        {QStringLiteral("<!--\n| old | table |\n|---|---|\n-->\n\n"
+                        "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+                        "| C | D |\n|---|---|\n| 3 | 4 |\n"),
+         2, true},
+        {QStringLiteral("> | A | B |\n> |---|---|\n> | 1 | 2 |\n"), 1,
+         false},
+        {QStringLiteral("> a | b\n--- | ---\n"), 0, false},
+        {QStringLiteral("   | A | B |\n   |---|---|\n   | 1 | 2 |\n"), 1,
+         true},
+        {QStringLiteral("  | A | B |\n  |---|---|\n  | 1 | 2 |\n"), 1, true},
+        {QStringLiteral("<div>\n| A | B |\n|---|---|\n</div>\n\n"
+                        "| C | D |\n|---|---|\n| 3 | 4 |\n"),
+         1, true},
+        {QStringLiteral("- item\n\n  | A | B |\n  |---|---|\n  | 1 | 2 |\n"),
+         1, false},
+        {QStringLiteral("- item\n\n    | A | B |\n    |---|---|\n"
+                        "    | 1 | 2 |\n"),
+         1, false},
+        {QStringLiteral("1. item\n\n   | A | B |\n   |---|---|\n"
+                        "   | 1 | 2 |\n"),
+         1, false},
+        {QStringLiteral("- item\n  | A | B |\n  |---|---|\n  | 1 | 2 |\n"),
+         0, false},
+        {QStringLiteral("para\n| A | B |\n|---|---|\n| 1 | 2 |\n"), 0, false},
+        {QStringLiteral("<span>x</span>\n| A | B |\n|---|---|\n"
+                        "| 1 | 2 |\n"),
+         0, false},
+        {QStringLiteral("text <span>x</span>\n\n| A | B |\n|---|---|\n"
+                        "| 1 | 2 |\n"),
+         1, true},
+    };
+    for (const Case &item : cases) {
+      const auto parsed = MarkdownTableEdit::parseTables(item.markdown);
+      QVERIFY2(parsed.size() == importedCount(item.markdown),
+               qPrintable(item.markdown));
+      QCOMPARE(parsed.size(), item.count);
+      if (!parsed.isEmpty()) {
+        QCOMPARE(parsed.first().topLevel, item.firstTopLevel);
+        for (int i = 0; i < parsed.size(); ++i)
+          QCOMPARE(parsed.at(i).ordinal, i);
+      }
+    }
+
+    // The HTML comment shifts no metadata ordinals: editing A/B updates the
+    // first stored row, not C/D's row.
+    const QString scoped = QStringLiteral(
+        "<!--\n"
+        "| old | table |\n"
+        "|---|---|\n"
+        "-->\n\n"
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n\n"
+        "| C | D |\n"
+        "|---|---|\n"
+        "| 3 | 4 |\n\n"
+        "<!--guidance-tables:[[5,100,200],[5,300,400]]-->");
+    const auto parsed = MarkdownTableEdit::parseTables(scoped);
+    QCOMPARE(parsed.size(), 2);
+    const int abOrdinal = parsed.at(0).ordinal;
+    const QString edited =
+        MarkdownTableEdit::updateMetadata(scoped, abOrdinal, 3);
+    QVERIFY(edited.contains(
+        QStringLiteral("[[5,100,200,200],[5,300,400]]")));
+
+    const QString withMeta = QStringLiteral(
+        "| A | B |\n|---|---|\n\n<!--guidance-tables:[[5,100,200]]-->\n");
+    const int metaStart = MarkdownTableEdit::trailingMetadataStart(withMeta);
+    QVERIFY(metaStart > 0);
+    QVERIFY(withMeta.mid(metaStart).contains(
+        QStringLiteral("<!--guidance-tables:")));
+    QVERIFY(!withMeta.left(metaStart).contains(
+        QStringLiteral("<!--guidance-tables:")));
+    QCOMPARE(MarkdownTableEdit::trailingMetadataStart(
+                 QStringLiteral("| A | B |\n|---|---|\n")),
+             -1);
   }
 
   void storeImageAssetRejectsEncodedImageOverLimit() {

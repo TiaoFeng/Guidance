@@ -2637,6 +2637,12 @@ bool Editor::openTableEditorAtCursor() {
   if (!MarkdownTableEdit::findTableAt(oldText, cursor.selectionStart(),
                                       cursor.selectionEnd(), &table))
     return false;
+  if (table.hasExtraCells) {
+    QMessageBox::information(
+        this, QStringLiteral("编辑表格"),
+        QStringLiteral("该表格的数据行包含多于表头的单元格，请先在源码中整理后再使用表格编辑器。"));
+    return true;
+  }
   const double logicalBase = baseSize > 0.1 ? baseSize : 11.0;
   TableEditorDialog dialog(this, table,
                            externalPreviewBaseFont(logicalBase),
@@ -2897,7 +2903,11 @@ void Editor::insertSourceBlock(const QString &block, int cursorOffsetInBlock) {
       return;
     const QString oldText = source->toPlainText();
     QTextCursor cursor = source->textCursor();
-    const int position = cursor.selectionStart();
+    int position = cursor.selectionStart();
+    const int metadataStart =
+        MarkdownTableEdit::trailingMetadataStart(oldText);
+    if (metadataStart >= 0 && position > metadataStart)
+      position = metadataStart;
     const QString before = oldText.left(position);
     const QString after = oldText.mid(position);
     const QString prefix =

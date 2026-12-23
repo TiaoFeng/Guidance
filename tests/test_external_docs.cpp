@@ -2055,6 +2055,202 @@ private slots:
         5000);
   }
 
+  void tableEditorFormulaEditPreservesNewerCellText() {
+    MarkdownTable model;
+    model.rows = {{QStringLiteral("H1"), QStringLiteral("H2")},
+                  {QStringLiteral("$x^2$"), QStringLiteral("other")}};
+    model.alignments = {0, 0};
+    TableEditorDialog dialog(nullptr, model, QFont(), QString());
+    dialog.show();
+    QApplication::processEvents();
+    auto *grid = dialog.findChild<QTableWidget *>(
+        QStringLiteral("tableEditorGrid"));
+    auto *preview = dialog.findChild<QTextBrowser *>(
+        QStringLiteral("tableEditorPreview"));
+    QVERIFY(grid && preview);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        countFormulaImages(preview->document()) == 1, 5000);
+    int formulaPos = -1;
+    for (QTextBlock block = preview->document()->begin();
+         block.isValid() && formulaPos < 0; block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        const QTextCharFormat format = fragment.charFormat();
+        if (format.isImageFormat() &&
+            format.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-"))) {
+          formulaPos = fragment.position();
+          break;
+        }
+      }
+    }
+    QVERIFY(formulaPos >= 0);
+    QTextCursor formulaCursor(preview->document());
+    formulaCursor.setPosition(formulaPos);
+    preview->setTextCursor(formulaCursor);
+    preview->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect formulaRect = preview->cursorRect(formulaCursor);
+
+    // Simulate a committed cell edit whose preview refresh is still pending:
+    // the grid contains extra text that the old preview does not show yet.
+    {
+      QSignalBlocker block(grid);
+      grid->item(1, 0)->setText(QStringLiteral("$x^2$ tail"));
+    }
+
+    QTimer timer;
+    timer.setInterval(10);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    bool edited = false;
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      if (elapsed.elapsed() > 5000) {
+        timer.stop();
+        return;
+      }
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *editorDialog = qobject_cast<QDialog *>(widget);
+        if (!editorDialog || !editorDialog->isVisible() ||
+            editorDialog->windowTitle() != QStringLiteral("编辑公式"))
+          continue;
+        auto *code = editorDialog->findChild<QPlainTextEdit *>(
+            QStringLiteral("formulaSourceEditor"));
+        auto *buttons = editorDialog->findChild<QDialogButtonBox *>();
+        if (!code || !buttons)
+          continue;
+        code->setPlainText(QStringLiteral("y^3"));
+        buttons->button(QDialogButtonBox::Ok)->click();
+        edited = true;
+        timer.stop();
+        return;
+      }
+    });
+    timer.start();
+    QTest::mouseDClick(preview->viewport(), Qt::LeftButton, Qt::NoModifier,
+                       QPoint(formulaRect.left() + 4,
+                              formulaRect.center().y()));
+    timer.stop();
+    QVERIFY(edited);
+    QCOMPARE(grid->item(1, 0)->text(), QStringLiteral("$y^3$ tail"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        preview->document()->toPlainText().contains(QStringLiteral("tail")),
+        3000);
+  }
+
+  void tableEditorRefusesOverWideRowsWithoutChangingSource() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 | 3 |\n");
+    editor.loadExternal(markdown, QString());
+    QAction *editTable =
+        findEditorAction(editor, QStringLiteral("编辑表格…"));
+    QVERIFY(editTable);
+    QVERIFY(editTable->isEnabled());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(int(markdown.indexOf(QStringLiteral("1 | 2"))));
+    sourceEdit->setTextCursor(cursor);
+
+    bool sawMessage = false;
+    bool sawTableDialog = false;
+    QTimer timer;
+    timer.setInterval(10);
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        if (auto *box = qobject_cast<QMessageBox *>(widget)) {
+          if (!box->isVisible())
+            continue;
+          sawMessage = true;
+          if (QAbstractButton *ok = box->button(QMessageBox::Ok))
+            ok->click();
+          return;
+        }
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (dialog && dialog->isVisible() &&
+            dialog->windowTitle() == QStringLiteral("编辑表格")) {
+          sawTableDialog = true;
+          dialog->reject();
+          return;
+        }
+      }
+    });
+    timer.start();
+    editTable->trigger();
+    timer.stop();
+    QVERIFY(sawMessage);
+    QVERIFY(!sawTableDialog);
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void sourceInsertAtEndKeepsTableMetadataLast() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n\n"
+        "<!--guidance-tables:[[4,50,60]]-->\n");
+    editor.loadExternal(markdown, QString());
+    QAction *insertTable = findEditorAction(editor, QStringLiteral("表格"));
+    QAction *horizontalRule = findEditorAction(editor, QStringLiteral("分隔线"));
+    QVERIFY(insertTable);
+    QVERIFY(horizontalRule);
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+
+    auto moveToEnd = [&] {
+      QTextCursor cursor(sourceDocumentOf(editor));
+      cursor.movePosition(QTextCursor::End);
+      sourceEdit->setTextCursor(cursor);
+    };
+    moveToEnd();
+    QTimer::singleShot(0, this, [] {
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QDialog *>(widget);
+        if (!dialog || !dialog->isVisible() ||
+            dialog->windowTitle() != QStringLiteral("插入表格"))
+          continue;
+        if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+          buttons->button(QDialogButtonBox::Ok)->click();
+        return;
+      }
+      QTimer::singleShot(20, qApp, [] {
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          auto *dialog = qobject_cast<QDialog *>(widget);
+          if (!dialog || !dialog->isVisible() ||
+              dialog->windowTitle() != QStringLiteral("插入表格"))
+            continue;
+          if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+            buttons->button(QDialogButtonBox::Ok)->click();
+          return;
+        }
+      });
+    });
+    insertTable->trigger();
+    const QString withTable = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY2(withTable.trimmed().endsWith(QStringLiteral("-->")),
+             qPrintable(withTable));
+    QVERIFY(withTable.contains(
+        QStringLiteral("<!--guidance-tables:[[4,50,60],[5]]-->")));
+    QVERIFY(withTable.indexOf(QStringLiteral("<!--guidance-tables:")) >
+            withTable.indexOf(QStringLiteral("|  |  |")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+
+    moveToEnd();
+    horizontalRule->trigger();
+    const QString withRule = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY2(withRule.trimmed().endsWith(QStringLiteral("-->")),
+             qPrintable(withRule));
+    QVERIFY(withRule.contains(
+        QStringLiteral("---\n\n<!--guidance-tables:[[4,50,60]]-->")));
+    sourceEdit->undo();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
   void externalMarkdownOutputAppliesExportStyleOverrides() {
     QStringList families = QFontDatabase::families();
     families.removeDuplicates();

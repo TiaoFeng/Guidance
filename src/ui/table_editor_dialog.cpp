@@ -453,13 +453,48 @@ bool TableEditorDialog::openFormulaAtPreviewPosition(const QPoint &position) {
         QStringLiteral("表格单元格中的公式不能包含换行。"));
     return true;
   }
+  // The preview can be newer than the snapshot used to open the formula
+  // dialog when a pending cell edit refreshes it inside the modal event loop.
+  // Re-read the live grid cell and only replace the formula that is still
+  // present there so concurrent edits are never overwritten.
+  QTableWidgetItem *item = grid->item(row, column);
+  const QString currentText = item ? item->text() : cellText;
+  int replaceStart = span.sourceStart;
+  int replaceEnd = span.sourceEnd;
+  const QString originalDelimiters = cellText.mid(span.start, span.end - span.start);
+  if (currentText.mid(span.start, span.end - span.start) !=
+      originalDelimiters) {
+    QString ignored;
+    QList<MathSpan> candidates;
+    bool limited = false;
+    MarkdownMath::extractMathSpans(currentText, &ignored, &candidates,
+                                   &limited);
+    int matches = 0;
+    MathSpan replacement;
+    for (const MathSpan &candidate : candidates) {
+      if (candidate.source == span.source && candidate.display == span.display &&
+          currentText.mid(candidate.start, candidate.end - candidate.start) ==
+              originalDelimiters) {
+        replacement = candidate;
+        ++matches;
+      }
+    }
+    if (matches != 1) {
+      if (debounce)
+        debounce->stop();
+      refreshPreview();
+      return true;
+    }
+    replaceStart = replacement.sourceStart;
+    replaceEnd = replacement.sourceEnd;
+  }
   const QString updated =
-      cellText.left(span.sourceStart) + body + cellText.mid(span.sourceEnd);
+      currentText.left(replaceStart) + body + currentText.mid(replaceEnd);
   if (liveRow == row && liveColumn == column) {
     liveRow = liveColumn = -1;
     liveText.clear();
   }
-  if (QTableWidgetItem *item = grid->item(row, column)) {
+  if (item) {
     QSignalBlocker block(grid);
     item->setText(updated);
   }

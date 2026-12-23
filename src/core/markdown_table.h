@@ -11,9 +11,14 @@ struct MarkdownTable {
   int start = 0;
   int end = 0;
   int ordinal = -1;
-  // False for tables nested in blockquotes: they still occupy a slot in
-  // guidance-tables metadata but are not rewritten by the source editor.
+  // False for tables nested in blockquotes or list items: they still occupy a
+  // slot in guidance-tables metadata but are not rewritten by the source
+  // editor.
   bool topLevel = true;
+  // True when a body row has more cells than the header. rows are truncated to
+  // the header column count for preview, so the grid editor must refuse such
+  // tables rather than silently dropping the extra cell text.
+  bool hasExtraCells = false;
   QList<QStringList> rows;
   QList<int> alignments;
 };
@@ -51,4 +56,8 @@ QString updateMetadata(const QString &markdown, int ordinal, int columns,
 // Insert a default metadata row for a newly inserted table so existing
 // tables keep their recorded widths at their shifted ordinals.
 QString insertMetadataEntry(const QString &markdown, int ordinal);
+// Start offset (including leading newlines) of the trailing guidance-tables
+// metadata comment, or -1 when absent. Source-mode insertions use this to
+// keep the comment last so readImpl/insertMetadataEntry can still match it.
+int trailingMetadataStart(const QString &markdown);
 } // namespace MarkdownTableEdit
