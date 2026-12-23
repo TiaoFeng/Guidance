@@ -2,6 +2,7 @@
 #include "markdown.h"
 #include "monometrics.h"
 #include <QFont>
+#include <QFontDatabase>
 #include <QHash>
 #include <QString>
 #include <QTextCharFormat>
@@ -12,12 +13,13 @@ GuidanceMarkdownHighlighter::GuidanceMarkdownHighlighter(
     : MarkdownHighlighter(parent) {
   // The base constructor ran initTextFormats() with the default
   // size (12); apply the Guidance code sizes on top of it.
-  applyGuidanceCodeFormats(12);
+  applyGuidanceCodeFormats(12, {});
 }
 
-void GuidanceMarkdownHighlighter::refreshTextFormats(double defaultFontSize) {
+void GuidanceMarkdownHighlighter::refreshTextFormats(
+    double defaultFontSize, const QStringList &codeFamilies) {
   MarkdownHighlighter::refreshTextFormats(qMax(1, qRound(defaultFontSize)));
-  applyGuidanceCodeFormats(defaultFontSize);
+  applyGuidanceCodeFormats(defaultFontSize, codeFamilies);
 }
 
 // Code formats use the synced default size, not the system font's
@@ -25,15 +27,36 @@ void GuidanceMarkdownHighlighter::refreshTextFormats(double defaultFontSize) {
 // at every zoom level. (Moved out of the vendored initTextFormats;
 // see PATCHES.md.)
 void GuidanceMarkdownHighlighter::applyGuidanceCodeFormats(
-    double defaultFontSize) {
+    double defaultFontSize, const QStringList &codeFamilies) {
+  QStringList families = codeFamilies;
+  if (families.isEmpty()) {
+    const QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    families = fixed.families();
+    if (families.isEmpty() && !fixed.family().isEmpty())
+      families << fixed.family();
+  }
   const HighlighterState states[] = {
-      CodeBlock,         InlineCodeBlock, Table,       CodeKeyWord,
-      CodeString,        CodeComment,     CodeType,    CodeOther,
-      CodeNumLiteral,    CodeBuiltIn};
+      CodeBlock,      InlineCodeBlock, CodeKeyWord, CodeString,
+      CodeComment,    CodeType,        CodeOther,   CodeNumLiteral,
+      CodeBuiltIn};
   for (const HighlighterState state : states) {
     _formats[state].setFontPointSize(defaultFontSize);
     _formats[state].setFontFixedPitch(true);
+    _formats[state].setFontStyleHint(QFont::Monospace);
+    if (!families.isEmpty())
+      _formats[state].setFontFamilies(families);
+    else
+      _formats[state].clearProperty(QTextFormat::FontFamilies);
   }
+  // The vendored table format defaults to FixedFont. Tables are ordinary
+  // Markdown text in the source view and must inherit the standard source
+  // font instead of the code font.
+  _formats[Table].clearProperty(QTextFormat::FontFamilies);
+  _formats[Table].clearProperty(QTextFormat::FontFamily);
+  _formats[Table].clearProperty(QTextFormat::FontFixedPitch);
+  _formats[Table].clearProperty(QTextFormat::FontStyleHint);
+  _formats[Table].clearProperty(QTextFormat::FontStyleStrategy);
+  _formats[Table].clearProperty(QTextFormat::FontPointSize);
 }
 
 // Runtime CJK monospace spacing for source-mode code ranges: wide

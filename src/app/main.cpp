@@ -1,6 +1,7 @@
 #include "diary_window.h"
 #include "office.h"
 #include "preferences.h"
+#include "app_language.h"
 #include <QApplication>
 #include <QDir>
 #include <QImageReader>
@@ -15,6 +16,7 @@ static QString resolveDataDirectory() {
 
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
+  installChineseStandardButtons(&app);
   QImageReader::setAllocationLimit(128);
   systemStyleName() = QApplication::style()->objectName();
   app.setApplicationName("Guidance");

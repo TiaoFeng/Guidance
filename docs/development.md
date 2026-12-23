@@ -10,6 +10,7 @@
 src/
   app/
     main.cpp                  # 参数解析、资源初始化、启动
+    app_language.{h,cpp}      # 内置 QTranslator：统一 Qt 标准按钮中文文案
     diary_window.{h,cpp}      # Diary 主窗口（对话框与 UI 调度）
   core/
     preference_keys.h         # 集中定义的偏好键与默认值
@@ -21,6 +22,9 @@ src/
                               #   （Qt 私有头隔离在 undohistory.cpp）
     markdown.{h,cpp}          # Markdown 读写、表格约束、图片名编解码、
                               #   列表缩进与缩放元数据清理
+    markdown_edit.{h,cpp}     # 源码模式纯文本 Markdown 编辑变换
+    markdown_math.{h,cpp}     # 源码/预览共享公式扫描与源码范围
+    markdown_table.{h,cpp}    # 顶层 GFM 表格解析、写回与宽度元数据更新
     document.{h,cpp}          # RichDocument 元数据与 HTML 往返（清理派生状态）
     image_utils.{h,cpp}       # 图片解码上限、GuidanceDocument、导出校验
                               #   与嵌入、剪贴板 data: 图片、MIME、分页适配、
@@ -43,7 +47,10 @@ src/
     office.{h,cpp}            # 菜单/工具栏/搜索/导出/格式同步、分页输出适配
     formatting.{h,cpp}        # Formatting 对话框、格式/颜色操作
     external_preview.{h,cpp}  # 外部文档只读预览：相对图片解析、公式占位替换
+    formula_editor_dialog.{h,cpp} # 公式源码编辑与实时离线预览
     formula_renderer.{h,cpp}  # MathJax TeX→SVG（QJSEngine 工作线程与缓存）
+    pdf_export_dialog.{h,cpp} # PDF 页面/字体/字号/行高选项及持久化
+    table_editor_dialog.{h,cpp} # 表格网格编辑、对齐与实时预览
     tree.{h,cpp}              # Entry/Tree/Branch/Alphabet、全拼排序键
                               #   （单字默认读音，多音字不区分语境；
                               #   数字段按数值自然排序）、
@@ -93,7 +100,11 @@ packaging/
 公开），不再有全局根目录 include。Qt 资源经 `guidance_res` OBJECT 库
 链接，避免静态库吞掉 `.qrc` 初始化。`windeployqt` 只挂在 `Guidance`
 可执行目标上，由 `GUIDANCE_DEPLOY_RUNTIME` 控制（默认关闭，`package`
-预设开启）。
+预设开启）。`app_language.cpp` 在 `QApplication` 创建后立即安装一个只处理
+`QPlatformTheme` 标准按钮源字符串的内置 `QTranslator`，使 `QMessageBox`、
+`QDialogButtonBox`、`QInputDialog`、`QColorDialog` 和非原生 `QFileDialog`
+的 OK/Cancel/Yes/No 等按钮与自定义中文按钮一致；不依赖外部 `.qm` 文件，
+也不改变操作系统原生对话框跟随系统语言的行为。
 
 ## 派生视图状态与存储边界
 
@@ -116,6 +127,30 @@ packaging/
 标记字体与缩进。缩放/字体切换代码在更新默认字体后应调用
 `applyMonoSpacing()`，至少也要调用 `applyListLayout()`；导出/打印克隆
 在 `prepareOutputDocument()` 中重算缩进并剥离缩放状态。
+
+### 源码模式字体与布局
+
+- 源码模式使用 `QMarkdownTextEdit`（`GuidanceSourceEdit`）。上游的临时
+  悬挂缩进会在 `paintEvent`/鼠标键盘事件中直接改写可见列表块的
+  `QTextLayout`，但不更新 `QPlainTextDocumentLayout` 的块几何，换行列表项
+  会与后续块重叠，点击/滚动后又因布局重算而跳动；Guidance 在
+  `GuidanceSourceEdit` 构造时调用 `setHangingIndentEnabled(false)` 关闭该
+  行为（应用侧设置，无需 vendored 补丁）。
+- 源码字体偏好为 `sourceFontOverride`/`sourceFontQueue`（标准字体，默认
+  跟随正文默认字体）和 `sourceCodeFontOverride`/`sourceCodeFontQueue`
+  （代码等宽字体，默认跟随系统等宽字体）。`Editor::refreshSourceHighlightFormats()`
+  统一设置源码 widget/document 默认字体、行号区字体、按代码字体计算的
+  tab stop、块光标宽度，并通过 `GuidanceMarkdownHighlighter::refreshTextFormats()`
+  把代码字体队列写入所有代码状态（围栏/缩进代码块、行内代码及代码 token）。
+  表格不再使用代码格式，显式清除 vendored `Table` 的固定字体后继承标准
+  源码字体；`MonoMetrics::codeFontFor()` 按代码格式中的字体队列计算 CJK
+  等宽间距。源码标准字体只影响源码视图，不改变富文本或 Markdown 预览；
+  代码等宽字体同时用于源码以及外部 Markdown 预览和 PDF/打印输出中的围栏/
+  缩进代码块与行内代码（`applyExternalPreviewCodeFont()`）；内部富文本
+  PDF/打印仍使用富文本自身格式；预览标准字体仍由 `markdownPreview*` 偏好独立控制。
+- 可编辑源码模式不再显示独立的 Markdown 工具栏，而是复用现有格式/插入工具栏：样式下拉、加粗/斜体/删除线、链接、无序/有序列表、引用、任务列表、行内代码、代码块、分隔线、表格、图片以及「编辑表格…」均绑定现有动作或放入现有插入工具栏，仅在可编辑源码模式启用；「编辑公式…」只在外部挂载 Markdown 的可编辑源码模式显示和启用（内部富文本不渲染 `$…$`，源码双击公式同样不开放给内部文档）。源码命令通过 `markdown_edit` 纯变换生成标记，一步撤销且只修改 `source`，不触碰隐藏的富文本页。富文本专用的字体/字号/颜色/对齐/缩进/行距/下划线与格式刷在源码模式禁用；只读预览禁用全部编辑动作与整条工具栏。公式/表格光标上下文可打开 `formula_editor_dialog`/`table_editor_dialog`，两者使用共享语法扫描与实时预览并替换原范围；表格编辑器预览支持双击公式打开编辑框写回单元格，并在网格输入时以临时覆盖实时刷新预览（公式异步渲染并按代次取消过期批次）。数据行单元格数多于表头的表格会拒绝网格编辑并提示先在源码整理，不会静默截断多余文本；源码插入块始终置于末尾 `guidance-tables` 元数据注释之前，公式弹窗回写基于当前网格文本，避免覆盖弹窗期间的较新输入。源码插入图片在内部文档写入 `assets/`，在外部文档只能引用文档目录规范子树内已有图片。`Office::applyMenuBarStyle()` 为菜单栏维护分组的禁用调色板，并在样式表中为 `QMenuBar::item:disabled` 显式设置与菜单栏背景混合的禁用文字色（避免无伪状态 `color` 覆盖禁用态），使 Markdown 源码/只读预览下不可打开的顶级菜单标题明显变灰；编辑动作的启用白名单与只读守卫不变。
+- 外部 Markdown 的源码↔只读预览联动：预览渲染时记录公式 `SourceStart/SourceEnd` 运行时范围，并用保守文本锚点建立块级源码映射；切到预览按源码光标/公式定位滚动；预览中单击和拖动保留选择/定位，双击文本回源码对应段落或双击公式选中完整公式（`Ctrl+点击` 仍跟随链接）。映射只存在于内存，异步公式回填后重建。
+- PDF 导出使用独立选项（页面大小 A3/A4/A5/自定义、方向；挂载 Markdown 还支持正文/英文/等宽字体、px 字号与正文行高覆盖），只作用于导出副本，不修改预览/源码字体偏好。Qt 6.10 PDF 引擎按 `FaceId` 缓存可变字体子集且 `QTextCharFormat` 不带可变轴，因此 `stabilizeVariableFontWeights()` 在 PDF/打印输出副本上把可变字体统一为 Normal 字重、用矢量描边模拟粗体，避免整篇被首个 run 的字重覆盖；静态字体保持真实字重。该折中会让可变字体的粗体以矢量路径输出（不可选中/搜索），Light/Medium 等字重归一到 Normal；需要可选文本时可改用静态导出字体。
 
 ## 外部 Markdown 挂载与预览边界
 
@@ -141,15 +176,23 @@ packaging/
   最近一次读取的内容。离开干净的外部文档后会释放其内存状态，再次选中时
   重新读取。
 - 外部文档的源码文本是唯一权威内容；富文本页面为只读预览
-  （`Editor::renderExternalPreview()`），不可回写或序列化。预览期间
-  `Editor::syncModeAvailability()` 统一关闭格式工具栏、额外格式动作、
-  所有菜单动作快捷键与替换动作/按钮，只保留查找、复制与缩放；`heading()`、
-  `list()`、`task()`、`blockStyle()`、`setInlineCode()`、`insertLink()`、
+  （`Editor::renderExternalPreview()`），不可回写或序列化。可编辑源码模式
+  （内部或外部）复用格式/插入工具栏，按模式把源码可复用动作分派到
+  `source`，并通过 `Office::updateModeControls()` 启用样式下拉、关闭
+  字体/字号下拉与格式刷；字体、字号、颜色、对齐、缩进、行距、下划线等
+  富文本专用动作与只读预览模式下的全部编辑动作保持禁用。只读预览期间
+  `Editor::syncModeAvailability()` 关闭整条格式/插入工具栏、所有菜单动作
+  快捷键与替换动作/按钮，只保留查找、复制、缩放、Markdown 预览字体设置与
+  PDF/打印输出；`heading()`、`list()`、`task()`、`blockStyle()`、
+  `setInlineCode()`、`insertLink()`、`applyCharStyle()` 等富文本入口带
+  模式/只读守卫，源码动作以 `isSourceMode()`/`raw` 显式守卫（源码控件本身
+  不设为只读），避免在预览中修改隐藏源码或源码模式下污染隐藏富文本页。
   `Formatting::changeSelection()`/`picture()`/`table()`/`fonts()`、
   `Office::changeFont()`/`paragraph()` 以及段落对齐/缩进/行距动作均有
   只读守卫，格式刷在只读页面禁用并复位。外部源码模式下「文件 → 保存」
-  与标准工具栏保存动作可用；`Office::runReplace()` / `runReplaceAll()`
-  另有只读守卫。预览中的相对图片先对 Markdown 目的地做百分号解码
+  与标准工具栏保存动作可用，外部源码/预览模式还保留「导出为 → PDF…」、
+  打印、打印预览与页面设置，其余导出格式和文件动作仍禁用；
+  `Office::runReplace()` / `runReplaceAll()` 另有只读守卫。预览中的相对图片先对 Markdown 目的地做百分号解码
   （任意 `%XX` 均解码；字面 `%` 写入时编码为 `%25`，因此手写历史文件中的
   字面 `%XX` 会被解码为对应字节），再通过
   `resolveExternalDocumentImage()` 限制在文档所在目录的规范子树内，并
@@ -160,34 +203,60 @@ packaging/
   预算，超出预算的图片不再分配像素，解码后的实际字节数仍做二次校验。
   预览期间文档 `baseUrl()` 指向外部文档目录、资源同时按相对名与解析后的
   URL 缓存（离开预览恢复数据目录），并沿用内部排版的段落/标题/代码块
-  归一化与字体队列；外部图片记录 `ZoomMeta::ImageWidth/Height`，所有公式
-  图片都记录 `PreviewMeta::FormulaBaseWidth/Height`，因此缩放会同时作用于
-  正文公式、表格公式和外部图片。公式解析的安全预算为
+  归一化与字体队列；预览字体由独立偏好（`kMarkdownPreviewFontOverride`、
+  `kMarkdownPreviewFontQueue`、`kMarkdownPreviewEnglishFontOverride`）控制，
+  未启用时跟随正文默认字体，启用后仍沿用正文字号，代码块保持等宽；
+  离开外部模式时恢复正文默认字体并清空脚本字体派生缓存。外部图片记录
+  `ZoomMeta::ImageWidth/Height`，所有公式图片都记录
+  `PreviewMeta::FormulaBaseWidth/Height`，因此缩放会同时作用于正文公式、
+  表格公式和外部图片。公式解析的安全预算为
   5000 个公式 / 512 KiB 总源码，另有解析扫描预算
   （`max(512 KiB, 4 × 源码长度)`）防止异常分隔符导致平方级扫描，超出时
   状态栏提示并保留剩余源码显示；行内公式扫描缓存当前行尾避免重复查找
   行尾，闭合分隔符搜索跳过围栏代码块、行内代码、HTML 标签/注释、链接
   目的地与链接引用定义（含块引用内围栏），块引用中的围栏代码保持原文；
   公式替换保留占位符原有字符格式（链接锚点、加粗等）。
-- 公式按唯一 `(TeX, display)` 批量在最多 4 个 QJSEngine 工作线程异步渲染，
+- 公式按唯一 `(TeX, display)` 分块在最多 4 个 QJSEngine 工作线程异步渲染，
   每次转换创建新的 MathJax 输入 jax 与文档实例以隔离 `\def`/`\newcommand`
   等状态；单公式默认 2 秒超时，由 watchdog 线程调用
   `QJSEngine::setInterrupted()` 中断后按渲染失败处理。预览先同步生成可读
-  文本（公式暂以源码显示）并立即显示，结果到达后按文档代次校验再重建
-  回填；离开预览、切换或加载文档、销毁编辑器都会取消未完成批次，旧结果
-  不会再应用。替换占位符时单次遍历文档并从后往前替换；SVG 缓存只保存
-  非空结果，上限 4096 项 / 32 MiB（按 UTF-16 实际字节计），单个批次累计
-  SVG 上限 32 MiB，整批默认 30 秒截止（到期后队列中剩余公式按失败处理），
-  QImage 缓存按字号/颜色/显示模式缓存上限 2048 项 / 64 MiB，单张公式栅格
-  不超过 4M 像素和 8192 边长，单次预览公式栅格总量上限 128 MiB；再调用
-  内置 MathJax 3.2.2 bundle 生成 SVG 后栅格化，超时或失败公式保留 `$...$`
-  源码并给出状态栏提示，不联网也不保存公式编辑状态；行内公式图片带
-  运行时标记，避免被图片段落行高逻辑误判。单公式超时依赖
-  `QJSEngine::setInterrupted()` 的协作式中断，若脚本卡在不可中断的原生
-  调用中，worker 只能尽力中断，退出时 `shutdown()` 的线程 join 也可能
-  等待该调用返回。表格内公式以未缩放渲染尺寸为不可变基准，按单元格内容
-  和页面宽度派生列宽；文本可换行，空间不足时整表公式统一等比缩放，窗口
-  与缩放变化后从基准重算，不写回源 Markdown 或表格存储元数据。
+  文本（公式暂以源码显示并带 `PreviewMeta::FormulaSpan/FormulaRequest/
+  FormulaStandalone` 运行时标记）并立即显示，再按块（`kFormulaRenderChunkSize`）
+  把结果增量回填到已有文档：只替换带标记的公式 fragment，不重新解析整篇
+  Markdown；每个分块独立截止，公式较多时显示非模态进度窗口并可取消，离开
+  预览、切换或加载文档、销毁编辑器都会取消未完成分块，旧结果按代次校验
+  丢弃。替换占位符与结果块时使用统一 edit block 并暂停文档布局，避免每次
+  编辑触发全量重排；SVG 缓存只保存非空结果，上限 4096 项 / 32 MiB（按
+  UTF-16 实际字节计），单个批次累计 SVG 上限 32 MiB，默认分块 30 秒截止
+  （到期后队列中剩余公式按失败处理），QImage 缓存按字号/颜色/显示模式/
+  逻辑显示尺寸/目标像素比例缓存，上限 2048 项 / 64 MiB，单张公式栅格不超过
+  4M 像素和 8192 边长，单次预览公式栅格总量上限 128 MiB；再调用内置
+  MathJax 3.2.2 bundle 生成 SVG 后按目标物理分辨率栅格化（目标像素比例为
+  屏幕 `devicePixelRatio`，预览缩放通过格式逻辑尺寸参与），使公式图片与
+  `QTextEdit` 实际绘制的物理像素网格对齐，避免固定 2x 图被无平滑缩放产生
+  毛边；超预算时先降低目标比例而不是丢弃公式（1x 也放不下的超大公式仍回退
+  源码）。公式图片格式保存仅运行时的 `PreviewMeta::FormulaSource`/
+  `FormulaDisplay`，预览缩放或屏幕 DPR 变化时从渲染器缓存重取 SVG 并重新
+  栅格化现有图片，不重新解析 Markdown、不改变 `FormulaBaseWidth/Height`
+  逻辑尺寸基准、不触碰源码或撤销状态；`FormulaEditorDialog` 预览同样按控件
+  `devicePixelRatioF()` 生成像素图及 DPR。超时或失败公式保留 `$...$` 源码并
+  给出状态栏提示，不联网也不保存公式编辑状态；行内公式图片带运行时标记，
+  避免被图片段落行高逻辑误判。
+  公式资源名带每次预览唯一的 UUID 前缀，图片解析按 `PreviewMeta` 标记而非
+  名称前缀区分公式与用户图片。单公式超时依赖 `QJSEngine::setInterrupted()`
+  的协作式中断，若脚本卡在不可中断的原生调用中，worker 只能尽力中断，退出时
+  `shutdown()` 的线程 join 也可能等待该调用返回。表格内公式以未缩放渲染尺寸
+  为不可变基准，按单元格内容和页面宽度派生列宽；文本可换行，空间不足时整表
+  公式统一等比缩放，窗口与缩放变化后从基准重算，不写回源 Markdown 或表格
+  存储元数据。
+- 外部 Markdown 的 PDF/打印/打印预览由 `Editor::prepareExternalOutputDocument()`
+  从当前源码重新构建输出文档（`buildExternalMarkdownOutputDocument()`），
+  使用当前预览字体、黑色打印文字色/中性边框色并同步复用公式渲染缓存，
+  相对图片与公式图片仍按规范子树与预算校验并嵌入为 `QImage` 资源；随后
+  套用与预览相同的段落/标题/代码块/图片段归一化、代码字体、脚本字体和
+  列表标记字体（代码块与公式使用浅色打印配色），页面适配时对公式表格
+  调用内容感知拟合，不经过只接受 `assets/` 的内部导出校验；公式失败/超限
+  或读取/解析阶段被省略的图片会在导出前提示确认。
 - 左侧 `Tree` 只显示一级活页本并强制保持折叠（不显示展开箭头），
   当前活页本的文档只在右侧 `Branch` 中显示与操作；结构固定为
   活页本 → 文档两级，文档下不能再挂文档，`Branch` 拖放只允许同级重排，
@@ -255,7 +324,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 232 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 274 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -267,7 +336,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 232 个槽中 221 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 274 个槽中 263 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux

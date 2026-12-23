@@ -2175,13 +2175,9 @@ void QMarkdownTextEdit::updateLineNumberAreaWidth(int) {
         setViewportMargins(newMargins);
     }
 
-    // Grow lineNumArea font-size with the font size of the editor
-    const int pointSize = this->font().pointSize();
-    if (pointSize > 0) {
-        QFont font = _lineNumArea->font();
-        font.setPointSize(pointSize);
-        _lineNumArea->setFont(font);
-    }
+    // Guidance hook: keep the line-number gutter's painted font and its
+    // width calculation on the same editor font after source-font changes.
+    _lineNumArea->setFont(this->font());
 }
 
 /**

@@ -2,11 +2,13 @@
 #include "document.h"
 #include "entry_files.h"
 #include "formatting.h"
+#include "guidance_highlighter.h"
 #include "image_utils.h"
 #include "size_limits.h"
 #include "markdown.h"
 #include "monometrics.h"
 #include "path_utils.h"
+#include "pdf_export_dialog.h"
 #include "preferences.h"
 #include "writing_page.h"
 #include <QSvgRenderer>
@@ -299,16 +301,33 @@ void Office::applyMenuBarStyle(const QColor &sampled) {
     const QPalette appPalette = QApplication::palette();
     const QColor barColor =
         sampled.isValid() ? sampled : appPalette.color(QPalette::Button);
+    const QColor normalText = appPalette.color(QPalette::WindowText);
+    // Keep disabled menu titles visibly muted on both light and dark
+    // sampled toolbar backgrounds. Defining only an active palette group or
+    // an unconditional stylesheet color makes disabled top-level menus look
+    // identical to enabled ones.
+    const QColor disabledText = QColor::fromRgbF(
+        (normalText.redF() + barColor.redF()) * 0.5,
+        (normalText.greenF() + barColor.greenF()) * 0.5,
+        (normalText.blueF() + barColor.blueF()) * 0.5);
     QPalette menuPalette = menus->palette();
     menuPalette.setColor(QPalette::Window, barColor);
     menuPalette.setColor(QPalette::Button, barColor);
-    menuPalette.setColor(QPalette::WindowText,
-                         appPalette.color(QPalette::WindowText));
+    menuPalette.setColor(QPalette::Active, QPalette::WindowText, normalText);
+    menuPalette.setColor(QPalette::Inactive, QPalette::WindowText, normalText);
+    menuPalette.setColor(QPalette::Disabled, QPalette::WindowText, disabledText);
+    menuPalette.setColor(QPalette::Active, QPalette::ButtonText, normalText);
+    menuPalette.setColor(QPalette::Inactive, QPalette::ButtonText, normalText);
+    menuPalette.setColor(QPalette::Disabled, QPalette::ButtonText, disabledText);
     menus->setPalette(menuPalette);
     menus->setAutoFillBackground(true);
     menus->setStyleSheet(
-        QString("QMenuBar { background-color: %1; color: palette(window-text); }")
-            .arg(barColor.name()));
+        QString("QMenuBar { background-color: %1; color: %2; }"
+                "QMenuBar::item:disabled { color: %3; }"
+                "QMenuBar::item:disabled:selected { background: transparent; }")
+            .arg(barColor.name())
+            .arg(normalText.name())
+            .arg(disabledText.name()));
   }
 
 void Office::matchMenuBarToToolbar() {
@@ -545,7 +564,56 @@ bool Office::cleanedOutputDocument(std::unique_ptr<QTextDocument> *out,
     return true;
   }
 
+bool Office::preparedOutputDocument(std::unique_ptr<QTextDocument> *out,
+                                    const QString &verb,
+                                    const ExternalMarkdownExportStyle *exportStyle) {
+  if (!out)
+    return false;
+  if (externalMarkdown && externalMarkdown()) {
+    if (!externalOutputDocument)
+      return false;
+    auto doc = std::make_unique<GuidanceDocument>();
+    QString notice;
+    if (!externalOutputDocument(doc.get(), &notice, exportStyle)) {
+      QMessageBox::warning(
+          this, verb + QStringLiteral("失败"),
+          notice.isEmpty() ? QStringLiteral("无法准备 Markdown 输出文档。")
+                           : notice);
+      return false;
+    }
+    if (!notice.isEmpty() &&
+        QMessageBox::question(
+            this, verb + QStringLiteral("提示"),
+            notice + QStringLiteral("\n继续？"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+            QMessageBox::Yes)
+      return false;
+    *out = std::move(doc);
+    return true;
+  }
+  return cleanedOutputDocument(out, verb);
+}
+
 void Office::exportFile(QString type) {
+    const bool external = externalMarkdown && externalMarkdown();
+    if (external && type != QLatin1String("pdf"))
+      return;
+    PdfExportSettings pdfSettings;
+    bool hasPdfSettings = false;
+    if (type == "pdf") {
+      const bool markdownDocument = external;
+      const PdfExportSettings initial =
+          loadPdfExportSettings(printer.pageLayout());
+      PdfExportDialog dialog(this, markdownDocument, printer.pageLayout(),
+                             initial);
+      if (dialog.exec() != QDialog::Accepted)
+        return;
+      pdfSettings = dialog.settings();
+      if (!markdownDocument)
+        pdfSettings = pdfSettings.withFontOverridesFrom(initial);
+      savePdfExportSettings(pdfSettings);
+      hasPdfSettings = true;
+    }
     auto name = QFileDialog::getSaveFileName(this, "导出当前文档",
                                              "日记." + type, "*." + type);
     if (name.isEmpty())
@@ -553,13 +621,23 @@ void Office::exportFile(QString type) {
     if (!name.endsWith("." + type, Qt::CaseInsensitive))
       name += "." + type;
     std::unique_ptr<QTextDocument> cleaned;
-    if (!cleanedOutputDocument(&cleaned, QStringLiteral("导出")))
+    ExternalMarkdownExportStyle exportStyle;
+    if (hasPdfSettings)
+      exportStyle = pdfSettings.toExternalStyle();
+    if (!preparedOutputDocument(
+            &cleaned, QStringLiteral("导出"),
+            external && hasPdfSettings ? &exportStyle : nullptr))
       return;
     if (type == "pdf") {
       QPrinter pdf(QPrinter::HighResolution);
       pdf.setOutputFormat(QPrinter::PdfFormat);
-      pdf.setPageLayout(printer.pageLayout());
+      pdf.setPageLayout(hasPdfSettings
+                            ? pdfSettings.buildPageLayout(printer.pageLayout())
+                            : printer.pageLayout());
       pdf.setOutputFileName(name);
+      // Internal rich-text clones bypass Editor::prepareExternalOutputDocument:
+      // pin variable-font weights for the PDF face-id workaround here too.
+      stabilizeVariableFontWeights(cleaned.get());
       fitOutputDocumentToPage(cleaned.get(),
                               printableContentWidthDocUnits(pdf));
       cleaned->print(&pdf);
@@ -643,9 +721,10 @@ void Office::updateSourceModeActions(bool on, bool readOnlyPreview,
       if (menu)
         menu->setEnabled(!on);
     if (fileMenu)
-      fileMenu->setEnabled(!on || externalSource);
+      fileMenu->setEnabled(!on || externalSource || readOnlyPreview);
     if (editMenu)
       editMenu->setEnabled(true);
+    const bool externalOutput = readOnlyPreview || externalSource;
     QList<QAction *> kept{findAction, undoLimitAction};
     if (!readOnlyPreview)
       kept << replaceAction;
@@ -659,6 +738,18 @@ void Office::updateSourceModeActions(bool on, bool readOnlyPreview,
     }
     if (externalSource && saveAction)
       kept << saveAction;
+    if (externalOutput) {
+      if (exportMenu)
+        kept << exportMenu->menuAction();
+      if (exportPdfAction)
+        kept << exportPdfAction;
+      if (printAction)
+        kept << printAction;
+      if (printPreviewAction)
+        kept << printPreviewAction;
+      if (pageSetupAction)
+        kept << pageSetupAction;
+    }
     if (replaceButton)
       replaceButton->setEnabled(!readOnlyPreview);
     if (replaceAllButton)
@@ -673,6 +764,8 @@ void Office::updateSourceModeActions(bool on, bool readOnlyPreview,
                        tableMenu})
       if (menu)
         collect(menu->actions());
+    if (exportMenu)
+      collect(exportMenu->actions());
     collect(standard->actions());
     if (on) {
       // Remember each action's own enabled state (undo/redo are
@@ -708,11 +801,28 @@ void Office::updateSourceModeActions(bool on, bool readOnlyPreview,
     }
   }
 
+void Office::updateModeControls(bool sourceEditable, bool richEditable) {
+    const bool formatControlsEnabled = sourceEditable || richEditable;
+    if (styles)
+      styles->setEnabled(formatControlsEnabled);
+    if (family)
+      family->setEnabled(richEditable);
+    if (size)
+      size->setEnabled(richEditable);
+    if (painter)
+      painter->setEnabled(richEditable);
+    if (standardPainter)
+      standardPainter->setEnabled(richEditable);
+    if (formatPainter)
+      formatPainter->setEnabled(richEditable);
+}
+
 void Office::sync() {
     // In source mode the visible document is not the rich page:
     // only the status line (paragraph, column, character count,
-    // selection) follows the source cursor; the font/size/style
-    // controls belong to the rich page and stay untouched.
+    // selection) and the heading style selector follow the source
+    // cursor; the other font/size/style controls belong to the rich
+    // page and stay untouched.
     if (activeDocument) {
       if (auto *doc = activeDocument()) {
         if (doc != page->document()) {
@@ -727,6 +837,31 @@ void Office::sync() {
                                              .arg(c.selectionEnd() -
                                                   c.selectionStart())
                                        : ""));
+          if (styles && styles->count() > 0) {
+            const int blockState = c.block().userState();
+            const bool codeLine =
+                GuidanceMarkdownHighlighter::isCodeBlock(blockState) ||
+                GuidanceMarkdownHighlighter::isCodeBlockEnd(blockState) ||
+                blockState == GuidanceMarkdownHighlighter::CodeBlockIndented;
+            int level = 0;
+            if (!codeLine) {
+              const QString line = c.block().text();
+              int pos = 0;
+              while (pos < line.size() &&
+                     (line.at(pos) == QLatin1Char(' ') ||
+                      line.at(pos) == QLatin1Char('\t')))
+                ++pos;
+              while (pos + level < line.size() &&
+                     line.at(pos + level) == QLatin1Char('#'))
+                ++level;
+              if (level > 6 ||
+                  (pos + level < line.size() &&
+                   !line.at(pos + level).isSpace()))
+                level = 0;
+            }
+            QSignalBlocker block(styles);
+            styles->setCurrentIndex(qBound(0, level, styles->count() - 1));
+          }
           return;
         }
       }
@@ -742,22 +877,30 @@ void Office::sync() {
         if (!english.isEmpty())
           display += "+" + english;
       } else if (f.property(FontMeta::AutoFamily).toBool()) {
-        QStringList queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
+        QStringList queue;
+        QString english;
+        if (activeScriptFonts) {
+          const auto fonts = activeScriptFonts();
+          queue = fonts.first;
+          english = fonts.second;
+        }
         if (queue.isEmpty())
           queue = defaultFont().families();
         display = queue.join(",");
-        const QString english =
-            preferences().value(PreferenceKey::kEnglishFontOverride).toString();
         if (!english.isEmpty())
           display += "+" + english;
       } else {
         QStringList families = f.fontFamilies().toStringList();
         if (families.isEmpty()) {
-          QStringList queue = preferences().value(PreferenceKey::kFontQueue).toStringList();
+          QStringList queue;
+          QString english;
+          if (activeScriptFonts) {
+            const auto fonts = activeScriptFonts();
+            queue = fonts.first;
+            english = fonts.second;
+          }
           if (!queue.isEmpty()) {
             display = queue.join(",");
-            const QString english =
-                preferences().value(PreferenceKey::kEnglishFontOverride).toString();
             if (!english.isEmpty())
               display += "+" + english;
           } else {
@@ -1076,29 +1219,35 @@ void Office::buildFileAndEditMenus(QMenu *file, QMenu *edit, QMenu *insert,
       if (save)
         save();
     });
-    auto *exportMenu = file->addMenu(image("document-save-as"), "导出为");
-    for (QString type : {"html", "odt", "pdf", "md", "txt"})
-      exportMenu->addAction(type.toUpper() + "…", this,
-                            [this, type] { exportFile(type); });
-    file->addAction("页面设置…", this,
+    exportMenu = file->addMenu(image("document-save-as"), "导出为");
+    for (QString type : {"html", "odt", "pdf", "md", "txt"}) {
+      auto *action = exportMenu->addAction(
+          type.toUpper() + "…", this, [this, type] { exportFile(type); });
+      if (type == QLatin1String("pdf"))
+        exportPdfAction = action;
+    }
+    pageSetupAction = file->addAction("页面设置…", this,
                     [this] { QPageSetupDialog(&printer, this).exec(); });
     standard->addSeparator();
-    standardAction(file, "打印…", "document-print", [this] {
+    printAction = standardAction(file, "打印…", "document-print", [this] {
       if (QPrintDialog(&printer, this).exec() != QDialog::Accepted)
         return;
       // Print the cleaned clone, never the live page: no runtime
       // spacing, no fitted display sizes, no unvalidated assets.
       std::unique_ptr<QTextDocument> cleaned;
-      if (!cleanedOutputDocument(&cleaned, QStringLiteral("打印")))
+      if (!preparedOutputDocument(&cleaned, QStringLiteral("打印")))
         return;
+      stabilizeVariableFontWeights(cleaned.get());
       fitOutputDocumentToPage(cleaned.get(),
                               printableContentWidthDocUnits(printer));
       cleaned->print(&printer);
-    })->setShortcut(QKeySequence::Print);
-    standardAction(file, "打印预览", "document-print-preview", [this] {
+    });
+    printAction->setShortcut(QKeySequence::Print);
+    printPreviewAction = standardAction(file, "打印预览", "document-print-preview", [this] {
       std::unique_ptr<QTextDocument> cleaned;
-      if (!cleanedOutputDocument(&cleaned, QStringLiteral("打印")))
+      if (!preparedOutputDocument(&cleaned, QStringLiteral("打印")))
         return;
+      stabilizeVariableFontWeights(cleaned.get());
       QPrintPreviewDialog preview(&printer, this);
       connect(&preview, &QPrintPreviewDialog::paintRequested, this,
               [&cleaned](QPrinter *previewPrinter) {
@@ -1729,6 +1878,14 @@ void Office::buildViewAndStatus(QVBoxLayout *layout, QMenu *view, QMenu *help,
       preferences().setValue(PreferenceKey::kNavigation, on);
       if (navigation)
         navigation(on);
+    });
+    view->addAction(QStringLiteral("Markdown 预览字体…"), this, [this] {
+      if (openPreviewFontOptions)
+        openPreviewFontOptions();
+    });
+    view->addAction(QStringLiteral("源码模式字体…"), this, [this] {
+      if (openSourceFontOptions)
+        openSourceFontOptions();
     });
     if (systemStyleName().isEmpty())
       systemStyleName() = QApplication::style()->objectName();

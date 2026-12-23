@@ -1,6 +1,8 @@
 #pragma once
+#include "external_preview.h"
 #include "formatting.h"
 #include "guidance_highlighter.h"
+#include "markdown_edit.h"
 #include "writing_page.h"
 #include <QFontInfo>
 #include <QFrame>
@@ -26,6 +28,8 @@ class QListWidgetItem;
 class QTextDocument;
 class QAction;
 class Office;
+class QProgressDialog;
+class QShortcut;
 
 class Editor : public QFrame {
   WritingPage *page = new WritingPage;
@@ -57,11 +61,12 @@ class Editor : public QFrame {
   bool serializePending = false;
   QAction *bold, *italic, *strike, *underline = nullptr;
   QAction *undoAction = nullptr, *redoAction = nullptr;
-  // Rich-only toolbar actions are suspended outside the editable rich view
-  // so disabled toolbars and their shortcuts cannot mutate a hidden page or
-  // the read-only external preview.
-  QHash<QAction *, bool> savedModeActionEnabled;
-  bool modeActionsSuppressed = false;
+  QAction *linkAction = nullptr;
+  QAction *editFormulaAction = nullptr, *editTableAction = nullptr;
+  // Existing toolbar actions whose handlers branch into the source editor
+  // when source mode is active, plus source-only actions shown there.
+  QList<QAction *> sourceModeActions;
+  QList<QAction *> sourceOnlyActions;
   bool loading = false;
   // External mounted documents are source-authoritative: the rich page is a
   // read-only preview rendered from the source text and never serialized back.
@@ -73,7 +78,18 @@ class Editor : public QFrame {
   quint64 formulaRenderGeneration = 0;
   quint64 formulaRenderBatchId = 0;
   bool formulaRenderPending = false;
+  bool formulaRasterRefreshPending = false;
+  int formulaCompletedRequests = 0;
   QList<QPair<QString, bool>> pendingFormulaRequests;
+  ExternalPreviewStats externalPreviewStats;
+  ExternalPreviewFormulaState externalFormulaState;
+  struct PreviewSourceAnchor {
+    int sourceStart = 0;
+    int sourceEnd = 0;
+    int blockNumber = 0;
+  };
+  QVector<PreviewSourceAnchor> previewSourceAnchors;
+  QProgressDialog *formulaProgress = nullptr;
   QString markdown, html;
   // View-switch caches: keep each view's own undo stack when the
   // underlying text did not change. renderedMarkdown is the rich
@@ -92,6 +108,9 @@ class Editor : public QFrame {
   QStringList appliedDefaultQueue;
   QString appliedEnglishOverride;
   bool applyingScriptFonts = false;
+  // True when the preview document currently carries a Markdown-only font
+  // override; leaving external mode must restore the normal document font.
+  bool externalPreviewFontApplied = false;
   qreal baseSize = QFontInfo(page->font()).pointSizeF();
   int zoomSteps = 0;
   int wheelDelta = 0;
@@ -115,9 +134,23 @@ class Editor : public QFrame {
   // point sizes and image sizes, recording their logical bases in
   // ZoomMeta properties. factor 1.0 restores logical display sizes.
   void applyDocumentZoom(double factor);
-  std::pair<QStringList, QString> defaultScriptFonts() const;
-  void applyDefaultScriptFonts();
-  void applyListMarkerFonts(const QTextBlock &onlyBlock = QTextBlock());
+  std::pair<QStringList, QString> defaultScriptFonts(
+      bool preview = false) const;
+  bool hasMarkdownPreviewFontOverride() const;
+  QFont externalPreviewBaseFont(double logicalBase,
+                                bool *applied = nullptr) const;
+  QFont mainDefaultFont(double pointSize) const;
+  QStringList sourceCodeFontFamilies() const;
+  QFont sourceStandardFont(double pointSize) const;
+  QFont sourceCodeFont(double pointSize) const;
+  void sourceFontChanged();
+  void applyOutputScriptFonts(QTextDocument *doc, const QStringList &primary,
+                              const QString &english);
+  void applyDefaultScriptFonts(bool preview = false);
+  void applyListMarkerFonts(const QTextBlock &onlyBlock = QTextBlock(),
+                            bool preview = false);
+  void resetAppliedScriptFontState();
+  void previewFontChanged();
   void applyGlobal();
 
 public:
@@ -133,10 +166,21 @@ private:
   void render();
   void renderExternalPreview();
   void layoutExternalPreview(double logicalBase);
+  void refreshPreviewFormulaRasters();
+  void rebuildExternalSourceMap();
+  int previewFormulaPosition(int sourceStart, int sourceEnd) const;
+  void scrollPreviewToPosition(int position);
+  void syncPreviewToSourceCursor(int sourcePosition);
+  bool previewSourceRangeAt(const QPoint &viewportPos, int *sourceStart,
+                            int *sourceEnd, bool *exact) const;
+  void navigatePreviewToSource(const QPoint &viewportPos);
   void cancelExternalFormulaRender();
-  void finishExternalPreviewFormulas(
-      quint64 generation, const QList<QPair<QString, bool>> &requests,
-      const QVector<QString> &results);
+  void startNextExternalPreviewFormulaChunk(quint64 generation);
+  void applyExternalPreviewFormulaChunk(
+      quint64 generation, int firstRequest,
+      const QVector<int> &requestIndices, const QVector<QString> &results);
+  void finishExternalPreviewFormulaRendering();
+  void closeExternalPreviewProgress();
   void syncModeAvailability(bool raw);
   void showSource(bool raw);
   void codeAppearance(QTextBlockFormat &format) const;
@@ -162,8 +206,22 @@ private:
   void applyCharStyle(StyleChange change, StyleActive active, bool on);
   bool selectionStyleActive(StyleActive active) const;
   QAction *toggle(const QString &name, QKeySequence key,
-                  StyleChange change, StyleActive active);
+                  StyleChange change, StyleActive active,
+                  const QString &open, const QString &close);
+  void applySourceInline(const QString &open, const QString &close);
+  void applySourceLine(MarkdownEdit::LineStyle style);
+  void applySourceHeading(int level);
+  void wrapSourceCodeFence();
+  void toggleSourceInlineCode();
+  void insertSourceLink();
+  void insertSourceBlock(const QString &block, int cursorOffsetInBlock);
+  void insertSourceTable();
+  void insertSourceImage();
   void insertLink();
+  void openFormulaEditorAtCursor();
+  bool openTableEditorAtCursor();
+  void sourceTableInserted();
+  QString sourceImageMarkdown();
   bool eventFilter(QObject *object, QEvent *event) override;
 
 public:
@@ -206,5 +264,12 @@ public:
   // the document directory used by the read-only rich preview for bounded
   // relative image resolution.
   void loadExternal(const QString &text, const QString &rootDir);
+  // Build a clean PDF/print document for the mounted Markdown source using
+  // the current source text and Markdown preview font. All images/formulas
+  // are embedded resources validated by the preview pipeline. Returns false
+  // on invalid arguments; *notice receives non-fatal formula/image warnings.
+  bool prepareExternalOutputDocument(
+      QTextDocument *out, QString *notice = nullptr,
+      const ExternalMarkdownExportStyle *style = nullptr);
   bool isExternalMode() const { return externalMode; }
 };

@@ -1,6 +1,8 @@
 #pragma once
 #include <QBrush>
+#include <QColor>
 #include <QList>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 #include <cmath>
@@ -78,6 +80,21 @@ constexpr int FormulaImage = QTextFormat::UserProperty + 105;
 constexpr int FormulaBaseWidth = QTextFormat::UserProperty + 106;
 constexpr int FormulaBaseHeight = QTextFormat::UserProperty + 107;
 constexpr int FormulaTable = QTextFormat::UserProperty + 108;
+// Runtime marker for a literal formula source run waiting for an incremental
+// render result. FormulaSpan/FormulaRequest identify the occurrence/request;
+// FormulaStandalone records whether a display formula occupies its own block.
+constexpr int FormulaSpan = QTextFormat::UserProperty + 109;
+constexpr int FormulaRequest = QTextFormat::UserProperty + 110;
+constexpr int FormulaStandalone = QTextFormat::UserProperty + 111;
+// Runtime-only source anchors carried by formula literal/source-image formats
+// for source/preview navigation. Never serialized.
+constexpr int SourceStart = QTextFormat::UserProperty + 112;
+constexpr int SourceEnd = QTextFormat::UserProperty + 113;
+// Runtime-only TeX source and display flag kept on rendered formula images so
+// zoom or screen-DPR changes can re-rasterize the cached vector result at the
+// new physical resolution without reparsing the Markdown. Never serialized.
+constexpr int FormulaSource = QTextFormat::UserProperty + 114;
+constexpr int FormulaDisplay = QTextFormat::UserProperty + 115;
 // True for a valid table-formula image format whose recorded base dimensions
 // satisfy the same stored-image bounds as every other image path.
 bool hasFormulaBase(const QTextCharFormat &format);
@@ -101,6 +118,11 @@ bool hasImage(const QTextBlock &block);
 // or heading (130%) height. Alignment, indents and margins are
 // preserved; code blocks are left alone.
 QTextBlockFormat normalizedImageParagraphFormat(const QTextBlock &block);
+// Shared code-block appearance (shading, margins, 100% line height and
+// non-breaking lines) for a caller-selected background color. The editor
+// chooses a palette-aware background; print/export passes a light paper color.
+QTextBlockFormat codeBlockAppearance(QTextBlockFormat format,
+                                     const QColor &background);
 // Shared paragraph line-height percentages and body spacing. These are
 // stored document formatting (not derived state), so every producer and
 // cleanup pass must agree on them.
@@ -108,6 +130,29 @@ inline constexpr int kBodyLineHeightPercent = 155;
 inline constexpr int kHeadingLineHeightPercent = 130;
 inline constexpr int kImageLineHeightPercent = 100;
 inline constexpr int kBodyBottomMargin = 10;
+// Shared derived layout passes applied after loading Markdown (and mirrored
+// for print/export documents): paragraph line heights/margins, heading sizes,
+// code-block appearance/group spacing, and image-paragraph normalization.
+// bodyLineHeightPercent only overrides ordinary body/list paragraphs; headings,
+// code blocks and image/formula paragraphs keep their own line heights.
+void normalizeParagraphFormatting(QTextDocument *doc,
+                                  const QColor &codeBackground,
+                                  int bodyLineHeightPercent =
+                                      kBodyLineHeightPercent);
+double headingPointSize(const QTextDocument *doc, int level,
+                        double fallbackBaseSize);
+void normalizeHeadingSizes(QTextDocument *doc, double fallbackBaseSize);
+QList<QPair<int, QTextBlockFormat>> normalizedCodeBlockChanges(
+    const QTextDocument *doc, const QColor &codeBackground);
+void normalizeCodeBlockFormatting(QTextDocument *doc,
+                                  const QColor &codeBackground);
+void normalizeImageParagraphFormatting(QTextDocument *doc);
+// List marker block-char-format changes derived from the primary/English
+// script-font configuration. Shared by the editor and output documents.
+QList<QPair<int, QTextCharFormat>> listMarkerFontChanges(
+    const QTextDocument *doc, const QStringList &globalPrimary,
+    const QString &globalEnglish,
+    const QTextBlock &onlyBlock = QTextBlock());
 // Paragraph format used for ordinary body paragraphs and when leaving a
 // special block style (code) restores the standard paragraph spacing.
 inline QTextBlockFormat standardParagraphFormat() {
@@ -296,7 +341,8 @@ inline constexpr int kMaxPreviewImages = 256;
 // resolve inside imageRoot's canonical subtree (bounded count). The default
 // assets-only behavior of read() is unchanged.
 void readPreview(QTextDocument *doc, QString source, const QString &imageRoot,
-                 const QBrush &borderBrush = QBrush(Qt::gray));
+                 const QBrush &borderBrush = QBrush(Qt::gray),
+                 int *removedImages = nullptr);
 
 QString span(const QTextFragment &frag);
 
