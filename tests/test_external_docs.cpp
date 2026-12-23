@@ -5386,10 +5386,13 @@ private slots:
         overlay->findChild<QWidget *>(QStringLiteral("formulaProgressCancel"));
     QVERIFY(cancelWidget);
     QCOMPARE(cancelWidget->focusPolicy(), Qt::NoFocus);
-    QVERIFY(overlay->geometry().left() > viewport->width() / 2);
-    QVERIFY(overlay->geometry().top() > viewport->height() / 2);
+    QVERIFY(overlay->width() <= viewport->width());
+    QVERIFY(overlay->geometry().left() >= 0);
+    QVERIFY(overlay->geometry().top() >= 0);
     QVERIFY(overlay->geometry().right() <= viewport->width());
     QVERIFY(overlay->geometry().bottom() <= viewport->height());
+    QVERIFY(viewport->width() - overlay->geometry().right() <= 20);
+    QVERIFY(viewport->height() - overlay->geometry().bottom() <= 18);
 
     QPointer<QWidget> guard(overlay);
     auto *cancel = qobject_cast<QToolButton *>(cancelWidget);
@@ -5468,6 +5471,33 @@ private slots:
         break;
     }
     QVERIFY(sawBottomFormula);
+  }
+
+  void externalPreviewRendersNewlyVisibleFormulasAfterResize() {
+    Editor editor;
+    editor.resize(900, 260);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    constexpr int kFormulaCount = 120;
+    QString markdown;
+    for (int i = 0; i < kFormulaCount; ++i)
+      markdown += QStringLiteral("第 %1 段：$x_{%2}$\n\n").arg(i + 1).arg(i + 1);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) >= 2, 8000);
+    QTest::qWait(300);
+    QApplication::processEvents();
+    const int topImages = countFormulaImages(doc);
+    QVERIFY(topImages >= 2);
+    QVERIFY(topImages < kFormulaCount / 2);
+
+    editor.resize(900, 900);
+    QCoreApplication::processEvents();
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) > topImages, 8000);
   }
 
   void externalPreviewAcceptsSpacedAndLatexMathDelimiters() {

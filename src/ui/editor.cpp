@@ -564,6 +564,9 @@ void Editor::zoom(int steps) {
     // zoom implementations that replace that pass.
     page->applyListLayout();
     refreshPreviewFormulaRasters();
+    if (externalMode && !isSourceMode() && formulaRenderPending &&
+        pages->currentWidget() == page)
+      formulaViewportTimer.start(kFormulaViewportDebounceMs);
     scale->setText(QString::number(qRound(100 * (baseSize + next) / baseSize)) +
                    "%");
     restoreViewAnchor(page, richAnchor);
@@ -1150,6 +1153,13 @@ void Editor::updateExternalPreviewProgress(int completed, int total) {
         !formulaProgressShowTimer.isActive()) {
       formulaProgressShowTimer.start(250);
     }
+}
+
+void Editor::scheduleFormulaViewportRefresh() {
+    if (!externalMode || loading || !formulaRenderPending || isSourceMode() ||
+        pages->currentWidget() != page)
+      return;
+    formulaViewportTimer.start(kFormulaViewportDebounceMs);
 }
 
 void Editor::scheduleFormulaWorkerRelease() {
@@ -3345,6 +3355,8 @@ void Editor::followLink(const QString &href) {
   }
 
 bool Editor::eventFilter(QObject *object, QEvent *event) {
+    if (object == page->viewport() && event->type() == QEvent::Resize)
+      scheduleFormulaViewportRefresh();
     if (object == page && externalMode &&
         (event->type() == QEvent::DevicePixelRatioChange ||
          event->type() == QEvent::ScreenChangeInternal) &&
@@ -3748,12 +3760,7 @@ Editor::Editor() {
     connect(&formulaWorkerIdleTimer, &QTimer::timeout, this,
             [] { FormulaRenderer::releaseIdleWorkers(); });
     connect(page->verticalScrollBar(), &QScrollBar::valueChanged, this,
-            [this](int) {
-              if (!externalMode || loading || !formulaRenderPending ||
-                  isSourceMode() || pages->currentWidget() != page)
-                return;
-              formulaViewportTimer.start(kFormulaViewportDebounceMs);
-            });
+            [this](int) { scheduleFormulaViewportRefresh(); });
     connect(page, &QTextEdit::textChanged, this, [this] {
       if (loading || externalMode || page->isApplyingDerivedState() ||
           pages->currentWidget() != page)

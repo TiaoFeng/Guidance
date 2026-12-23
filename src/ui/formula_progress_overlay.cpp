@@ -75,8 +75,15 @@ void FormulaProgressOverlay::reposition() {
   QWidget *anchor = parentWidget();
   if (!anchor)
     return;
+  const int margin = 8;
+  const int maxWidth = qMax(80, anchor->width() - 2 * margin);
+  const int chrome = 10 + 8 + 8 * 2 + progress->width() +
+                     cancel->sizeHint().width();
+  label->setMaximumWidth(qMax(24, maxWidth - chrome));
   adjustSize();
-  const int x = qMax(8, anchor->width() - width() - 18);
-  const int y = qMax(8, anchor->height() - height() - 16);
+  if (width() > maxWidth)
+    resize(maxWidth, height());
+  const int x = qMax(margin, anchor->width() - width() - 18);
+  const int y = qMax(margin, anchor->height() - height() - 16);
   move(x, y);
 }

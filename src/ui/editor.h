@@ -212,6 +212,7 @@ private:
   void finishExternalPreviewFormulaRendering();
   void closeExternalPreviewProgress();
   void updateExternalPreviewProgress(int completed, int total);
+  void scheduleFormulaViewportRefresh();
   void scheduleFormulaWorkerRelease();
   void syncModeAvailability(bool raw);
   void showSource(bool raw);
