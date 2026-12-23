@@ -21,6 +21,9 @@ int main(int argc, char **argv) {
     return 1;
   QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
                      settingsDir.path());
+  // Tests automate Qt dialogs directly; never use platform-native file
+  // dialogs. Set before QApplication so every platform/theme honors it.
+  QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
   // Platform is chosen by the environment (offscreen on headless CI,
   // native elsewhere); forcing offscreen here breaks when the plugin
   // is not deployed next to the test binary.

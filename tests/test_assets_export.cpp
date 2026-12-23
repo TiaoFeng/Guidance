@@ -6,6 +6,8 @@
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPageSize>
 #include <QPushButton>
@@ -1284,16 +1286,6 @@ private slots:
   }
 
   void pdfExportShowsOptionsBeforeSaveLocation() {
-    struct DialogGuard {
-      bool previous =
-          QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
-      DialogGuard() {
-        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
-      }
-      ~DialogGuard() {
-        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previous);
-      }
-    } guard;
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     Editor editor;
@@ -1311,12 +1303,22 @@ private slots:
     const QString pdfPath = QDir(dir.path()).filePath("ordered.pdf");
     QString order;
     bool optionsButtonChecked = false;
+    bool fileDialogSeen = false;
+    qint64 directorySetMs = -1;
+    qint64 lastAcceptMs = -1;
+    const QString pdfName = QStringLiteral("ordered.pdf");
     QTimer timer;
     timer.setInterval(10);
     QElapsedTimer elapsed;
     elapsed.start();
     connect(&timer, &QTimer::timeout, &timer, [&] {
       if (elapsed.elapsed() > 10000) {
+        order = QStringLiteral("timeout");
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          if (auto *dialog = qobject_cast<QDialog *>(widget))
+            if (dialog->isVisible() && dialog->isModal())
+              dialog->reject();
+        }
         timer.stop();
         return;
       }
@@ -1346,15 +1348,46 @@ private slots:
         }
         auto *file = qobject_cast<QFileDialog *>(widget);
         if (file && file->isVisible()) {
-          if (order != QStringLiteral("options")) {
+          if (order != QStringLiteral("options") &&
+              order != QStringLiteral("options-then-file")) {
             order = QStringLiteral("file-before-options");
             timer.stop();
             return;
           }
           order = QStringLiteral("options-then-file");
-          file->selectFile(pdfPath);
-          static_cast<QDialog *>(file)->accept();
-          timer.stop();
+          if (!fileDialogSeen) {
+            fileDialogSeen = true;
+            directorySetMs = elapsed.elapsed();
+            file->setDirectory(QFileInfo(pdfPath).absolutePath());
+            return;
+          }
+          if (elapsed.elapsed() - directorySetMs < 50)
+            return;
+          auto *lineEdit =
+              file->findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+          if (!lineEdit || lineEdit->text() != pdfName) {
+            file->selectFile(pdfName);
+            if (lineEdit && lineEdit->text() != pdfName)
+              lineEdit->setText(pdfName);
+            return;
+          }
+          if (lastAcceptMs >= 0 && elapsed.elapsed() - lastAcceptMs < 100)
+            return;
+          lastAcceptMs = elapsed.elapsed();
+          bool scheduled = false;
+          if (auto *box = file->findChild<QDialogButtonBox *>()) {
+            QPushButton *accept = box->button(QDialogButtonBox::Save);
+            if (!accept)
+              accept = box->button(QDialogButtonBox::Open);
+            if (accept && accept->isEnabled()) {
+              QTimer::singleShot(0, accept, [accept] { accept->click(); });
+              scheduled = true;
+            }
+          }
+          if (!scheduled)
+            QTimer::singleShot(0, file, [file] {
+              static_cast<QDialog *>(file)->accept();
+            });
           return;
         }
       }
