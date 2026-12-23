@@ -80,6 +80,7 @@ class Editor : public QFrame {
   static constexpr int kFormulaViewportBlockMargin = 12;
   static constexpr int kFormulaBatchRequestLimit = 24;
   static constexpr int kFormulaMaxWorkers = 2;
+  static constexpr int kFormulaWorkerIdleReleaseMs = 3000;
   struct FormulaTableGroup {
     int tableIndex = -1;
     QSet<int> requests;
@@ -88,6 +89,7 @@ class Editor : public QFrame {
   QTimer formulaApplyTimer;
   QTimer formulaViewportTimer;
   QTimer formulaProgressShowTimer;
+  QTimer formulaWorkerIdleTimer;
   QHash<int, QString> pendingFormulaResults;
   QHash<int, QString> formulaTableResults;
   QVector<FormulaTableGroup> formulaTableGroups;
@@ -210,6 +212,7 @@ private:
   void finishExternalPreviewFormulaRendering();
   void closeExternalPreviewProgress();
   void updateExternalPreviewProgress(int completed, int total);
+  void scheduleFormulaWorkerRelease();
   void syncModeAvailability(bool raw);
   void showSource(bool raw);
   void codeAppearance(QTextBlockFormat &format) const;

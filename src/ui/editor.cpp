@@ -1147,6 +1147,12 @@ void Editor::updateExternalPreviewProgress(int completed, int total) {
     }
 }
 
+void Editor::scheduleFormulaWorkerRelease() {
+    // Keep warm workers across quick document switches and scrolling; release
+    // their MathJax engines only after the preview has been idle for a while.
+    formulaWorkerIdleTimer.start(kFormulaWorkerIdleReleaseMs);
+}
+
 void Editor::cancelExternalFormulaRender() {
     ++formulaRenderGeneration;
     if (formulaRenderBatchId != 0) {
@@ -1169,9 +1175,8 @@ void Editor::cancelExternalFormulaRender() {
     formulaBatchTotal = 0;
     formulaActiveTable = -1;
     closeExternalPreviewProgress();
-    // Worker heaps dominate peak memory. Release them once the preview is
-    // gone; the SVG cache stays warm, and the next render starts fresh workers.
-    QTimer::singleShot(0, this, [] { FormulaRenderer::releaseIdleWorkers(); });
+    // Keep the worker warm for rapid switching; the idle timer releases it.
+    scheduleFormulaWorkerRelease();
   }
 
 void Editor::queueExternalFormulaResult(quint64 generation, int requestIndex,
@@ -1321,7 +1326,7 @@ void Editor::scheduleExternalPreviewFormulaRender(quint64 generation) {
           if (office)
             office->flashStatus(externalPreviewNotice);
         }
-        FormulaRenderer::releaseIdleWorkers();
+        scheduleFormulaWorkerRelease();
       });
       return;
     }
@@ -1334,6 +1339,7 @@ void Editor::scheduleExternalPreviewFormulaRender(quint64 generation) {
         QSet<int>(requestIndices.begin(), requestIndices.end());
     formulaBatchTotal = requestIndices.size();
     formulaBatchActive = true;
+    formulaWorkerIdleTimer.stop();
     formulaActiveTable = selectedTable;
     if (formulaActiveTable >= 0)
       formulaTableResults.clear();
@@ -1561,7 +1567,7 @@ void Editor::finishExternalPreviewFormulaRendering() {
     office->sync();
     if (!externalPreviewNotice.isEmpty())
       office->flashStatus(externalPreviewNotice);
-    QTimer::singleShot(0, this, [] { FormulaRenderer::releaseIdleWorkers(); });
+    scheduleFormulaWorkerRelease();
   }
 
 void Editor::rebuildExternalSourceMap() {
@@ -3712,6 +3718,9 @@ Editor::Editor() {
       formulaProgress->show();
       formulaProgress->raise();
     });
+    formulaWorkerIdleTimer.setSingleShot(true);
+    connect(&formulaWorkerIdleTimer, &QTimer::timeout, this,
+            [] { FormulaRenderer::releaseIdleWorkers(); });
     connect(page->verticalScrollBar(), &QScrollBar::valueChanged, this,
             [this](int) {
               if (!externalMode || loading || !formulaRenderPending ||
@@ -3817,6 +3826,10 @@ Editor::Editor() {
 
 Editor::~Editor() {
     cancelExternalFormulaRender();
+    formulaWorkerIdleTimer.stop();
+    // Destruction is the one point where the preview's warm worker heaps
+    // should be released immediately rather than after the idle delay.
+    FormulaRenderer::releaseIdleWorkers();
     if (!office || office->parent())
       return;
     // A standalone Editor (tests/embedding) never hands its toolbars to
