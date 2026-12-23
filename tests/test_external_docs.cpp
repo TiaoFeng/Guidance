@@ -8,10 +8,12 @@
 #include <QComboBox>
 #include <QDir>
 #include <QDialog>
+#include <QDebug>
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -32,6 +34,7 @@
 #include <QtTest>
 #include <cmath>
 #include <functional>
+#include <memory>
 
 namespace {
 void answerMessageBoxLater(QMessageBox::StandardButton button) {
@@ -70,76 +73,189 @@ void answerMessageBoxTextLater(const QString &text) {
   QTimer::singleShot(20, poll);
 }
 
+// Keep a failed modal automation from hanging a whole suite until QtTest's
+// function timeout: reject visible modal dialogs and leave a diagnostic line.
+void failModalAutomation(const QString &stage) {
+  QStringList visible;
+  for (QWidget *widget : QApplication::topLevelWidgets()) {
+    if (!widget || !widget->isVisible())
+      continue;
+    visible << QString::fromLatin1(widget->metaObject()->className()) +
+                   QLatin1Char(':') + widget->windowTitle();
+    if (auto *dialog = qobject_cast<QDialog *>(widget)) {
+      if (dialog->isModal())
+        dialog->reject();
+    }
+  }
+  qWarning().noquote() << "modal dialog automation timed out waiting for"
+                       << stage << "- visible top-level widgets:"
+                       << visible.join(QStringLiteral(", "));
+}
+
 // Bounded variant so a regression that removes the prompt cannot leave a
-// polling timer alive for later tests.
+// polling timer or modal dialog alive for later tests.
 void answerMessageBoxTextLaterBounded(const QString &text) {
   auto *timer = new QTimer;
   timer->setInterval(10);
-  auto *elapsed = new QElapsedTimer;
+  auto elapsed = std::make_shared<QElapsedTimer>();
   elapsed->start();
-  QObject::connect(timer, &QTimer::timeout, timer, [timer, elapsed, text] {
-    if (elapsed->elapsed() > 5000) {
-      timer->stop();
-      timer->deleteLater();
-      delete elapsed;
-      return;
-    }
-    for (QWidget *widget : QApplication::topLevelWidgets()) {
-      auto *box = qobject_cast<QMessageBox *>(widget);
-      if (!box || !box->isVisible())
-        continue;
-      for (QAbstractButton *button : box->buttons()) {
-        if (button->text() == text) {
-          QTimer::singleShot(0, button, [button] { button->click(); });
-          timer->stop();
-          timer->deleteLater();
-          delete elapsed;
-          return;
-        }
-      }
-    }
-  });
+  auto handled = std::make_shared<bool>(false);
+  QObject::connect(timer, &QTimer::timeout, timer,
+                   [timer, elapsed, handled, text] {
+                     if (*handled) {
+                       bool stillVisible = false;
+                       for (QWidget *widget : QApplication::topLevelWidgets()) {
+                         auto *box = qobject_cast<QMessageBox *>(widget);
+                         if (box && box->isVisible())
+                           stillVisible = true;
+                       }
+                       if (!stillVisible) {
+                         timer->stop();
+                         timer->deleteLater();
+                         return;
+                       }
+                     } else {
+                       for (QWidget *widget : QApplication::topLevelWidgets()) {
+                         auto *box = qobject_cast<QMessageBox *>(widget);
+                         if (!box || !box->isVisible())
+                           continue;
+                         for (QAbstractButton *button : box->buttons()) {
+                           if (button->text() == text) {
+                             *handled = true;
+                             QTimer::singleShot(0, button,
+                                                [button] { button->click(); });
+                             return;
+                           }
+                         }
+                       }
+                     }
+                     if (elapsed->elapsed() > 10000) {
+                       timer->stop();
+                       timer->deleteLater();
+                       failModalAutomation(QStringLiteral("message box button \"") +
+                                           text + QLatin1Char('"'));
+                     }
+                   });
   timer->start();
 }
 
 void answerMessageBoxAndOpenFileLater(const QString &buttonText,
                                       const QString &filePath) {
+  struct State {
+    bool messageClicked = false;
+    bool fileDialogSeen = false;
+    int selectTries = 0;
+    qint64 directorySetMs = -1;
+    qint64 lastAcceptMs = -1;
+  };
+  auto state = std::make_shared<State>();
   auto *timer = new QTimer;
   timer->setInterval(10);
-  auto *elapsed = new QElapsedTimer;
+  auto elapsed = std::make_shared<QElapsedTimer>();
   elapsed->start();
-  QObject::connect(timer, &QTimer::timeout, timer,
-                   [timer, elapsed, buttonText, filePath] {
-                     if (elapsed->elapsed() > 5000) {
-                       timer->stop();
-                       timer->deleteLater();
-                       delete elapsed;
-                       return;
-                     }
-                     for (QWidget *widget : QApplication::topLevelWidgets()) {
-                       auto *box = qobject_cast<QMessageBox *>(widget);
-                       if (!box || !box->isVisible())
-                         continue;
-                       for (QAbstractButton *button : box->buttons()) {
-                         if (button->text() == buttonText) {
-                           QTimer::singleShot(0, button,
-                                              [button] { button->click(); });
-                           return;
-                         }
-                       }
-                     }
-                     for (QWidget *widget : QApplication::topLevelWidgets()) {
-                       auto *dialog = qobject_cast<QFileDialog *>(widget);
-                       if (!dialog || !dialog->isVisible())
-                         continue;
-                       dialog->selectFile(filePath);
-                       static_cast<QDialog *>(dialog)->accept();
-                       timer->stop();
-                       timer->deleteLater();
-                       delete elapsed;
-                       return;
-                     }
-                   });
+  const QFileInfo target(filePath);
+  const QString targetDir = target.absolutePath();
+  const QString targetName = target.fileName();
+  const QString targetAbsolute = QDir::cleanPath(target.absoluteFilePath());
+  QObject::connect(
+      timer, &QTimer::timeout, timer,
+      [timer, elapsed, state, buttonText, targetDir, targetName,
+       targetAbsolute] {
+        const auto finish = [timer] {
+          timer->stop();
+          timer->deleteLater();
+        };
+        if (elapsed->elapsed() > 10000) {
+          finish();
+          failModalAutomation(QStringLiteral("message box button \"") +
+                              buttonText +
+                              QStringLiteral("\" / file dialog"));
+          return;
+        }
+        if (!state->messageClicked) {
+          for (QWidget *widget : QApplication::topLevelWidgets()) {
+            auto *box = qobject_cast<QMessageBox *>(widget);
+            if (!box || !box->isVisible())
+              continue;
+            for (QAbstractButton *button : box->buttons()) {
+              if (button->text() == buttonText) {
+                state->messageClicked = true;
+                QTimer::singleShot(0, button, [button] { button->click(); });
+                return;
+              }
+            }
+          }
+        } else {
+          for (QWidget *widget : QApplication::topLevelWidgets()) {
+            auto *box = qobject_cast<QMessageBox *>(widget);
+            if (box && box->isVisible())
+              return;
+          }
+        }
+
+        QFileDialog *dialog = nullptr;
+        for (QWidget *widget : QApplication::topLevelWidgets()) {
+          auto *candidate = qobject_cast<QFileDialog *>(widget);
+          if (candidate && candidate->isVisible()) {
+            dialog = candidate;
+            break;
+          }
+        }
+        if (!dialog) {
+          if (state->fileDialogSeen)
+            finish();
+          return;
+        }
+        if (!state->fileDialogSeen) {
+          state->fileDialogSeen = true;
+          state->directorySetMs = elapsed->elapsed();
+          dialog->setDirectory(targetDir);
+          return;
+        }
+        if (elapsed->elapsed() - state->directorySetMs < 50)
+          return;
+        auto *lineEdit =
+            dialog->findChild<QLineEdit *>(QStringLiteral("fileNameEdit"));
+        if (!lineEdit || lineEdit->text() != targetName) {
+          // Relative selection does not reset the directory (and its model
+          // loading) the way an absolute selectFile() would.
+          dialog->selectFile(targetName);
+          if (lineEdit && lineEdit->text() != targetName)
+            lineEdit->setText(targetName);
+          return;
+        }
+        const QStringList selected = dialog->selectedFiles();
+        bool selectedOk = false;
+        for (const QString &file : selected) {
+          if (QDir::cleanPath(QFileInfo(file).absoluteFilePath()) ==
+              targetAbsolute) {
+            selectedOk = true;
+            break;
+          }
+        }
+        if (!selectedOk && state->selectTries < 5) {
+          ++state->selectTries;
+          dialog->selectFile(targetName);
+        }
+        const qint64 now = elapsed->elapsed();
+        if (state->lastAcceptMs >= 0 && now - state->lastAcceptMs < 100)
+          return;
+        state->lastAcceptMs = now;
+        bool scheduled = false;
+        if (auto *box = dialog->findChild<QDialogButtonBox *>()) {
+          if (QPushButton *open = box->button(QDialogButtonBox::Open)) {
+            if (open->isEnabled()) {
+              QTimer::singleShot(0, open, [open] { open->click(); });
+              scheduled = true;
+            }
+          }
+        }
+        if (!scheduled) {
+          QTimer::singleShot(0, dialog, [dialog] {
+            static_cast<QDialog *>(dialog)->accept();
+          });
+        }
+      });
   timer->start();
 }
 
@@ -243,17 +359,6 @@ QAction *diarySaveAction(Diary &diary) {
       return action;
   return nullptr;
 }
-
-struct DontUseNativeDialogsGuard {
-  const bool previous =
-      QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
-  DontUseNativeDialogsGuard() {
-    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
-  }
-  ~DontUseNativeDialogsGuard() {
-    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previous);
-  }
-};
 
 QByteArray readFileBytes(const QString &path) {
   QFile file(path);
@@ -4643,7 +4748,6 @@ private slots:
 
     // Relocate while another edit is pending: flush and prompt first, then
     // open the new target and never write the old pending text to either file.
-    DontUseNativeDialogsGuard dialogGuard;
     {
       QTextCursor cursor(sourceDocumentOf(*widgets.editor));
       cursor.movePosition(QTextCursor::End);
