@@ -76,6 +76,7 @@ add_library(guidance_ui STATIC
     src/ui/external_preview.cpp
     src/ui/formatting.cpp
     src/ui/formula_editor_dialog.cpp
+    src/ui/formula_progress_overlay.cpp
     src/ui/formula_renderer.cpp
     src/ui/guidance_highlighter.cpp
     src/ui/office.cpp

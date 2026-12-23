@@ -3,6 +3,7 @@
 #include "entry_files.h"
 #include "external_preview.h"
 #include "formula_editor_dialog.h"
+#include "formula_progress_overlay.h"
 #include "formula_renderer.h"
 #include "image_utils.h"
 #include "markdown.h"
@@ -1126,13 +1127,24 @@ void Editor::refreshPreviewFormulaRasters() {
   }
 
 void Editor::closeExternalPreviewProgress() {
+    formulaProgressShowTimer.stop();
     if (!formulaProgress)
       return;
-    QProgressDialog *dialog = formulaProgress;
+    FormulaProgressOverlay *overlay = formulaProgress;
     formulaProgress = nullptr;
-    dialog->disconnect(this);
-    dialog->close();
-    dialog->deleteLater();
+    overlay->disconnect(this);
+    overlay->hide();
+    overlay->deleteLater();
+}
+
+void Editor::updateExternalPreviewProgress(int completed, int total) {
+    if (!formulaProgress || total <= 0)
+      return;
+    formulaProgress->setProgress(completed, total);
+    if (!formulaProgress->isVisible() && formulaBatchActive &&
+        !formulaProgressShowTimer.isActive()) {
+      formulaProgressShowTimer.start(250);
+    }
 }
 
 void Editor::cancelExternalFormulaRender() {
@@ -1150,6 +1162,8 @@ void Editor::cancelExternalFormulaRender() {
     pendingFormulaResults.clear();
     formulaRequestBlocks.clear();
     formulaRequestsDone.clear();
+    formulaBatchRequests.clear();
+    formulaBatchTotal = 0;
     closeExternalPreviewProgress();
     // Worker heaps dominate peak memory. Release them once the preview is
     // gone; the SVG cache stays warm, and the next render starts fresh workers.
@@ -1240,10 +1254,18 @@ void Editor::scheduleExternalPreviewFormulaRender(quint64 generation) {
       // scheduled when scrolling brings them near the viewport. Release the
       // idle MathJax heaps while the user reads instead of keeping them hot
       // for formulas that may never be scrolled to.
+      formulaProgressShowTimer.stop();
       if (formulaProgress)
-        formulaProgress->setLabelText(
-            QStringLiteral("当前区域公式已渲染，滚动后继续…"));
-      QTimer::singleShot(0, this, [] { FormulaRenderer::releaseIdleWorkers(); });
+        formulaProgress->hide();
+      QTimer::singleShot(0, this, [this] {
+        if (externalMode && !isSourceMode()) {
+          externalPreviewNotice = QStringLiteral(
+              "当前区域的公式已渲染。");
+          if (office)
+            office->flashStatus(externalPreviewNotice);
+        }
+        FormulaRenderer::releaseIdleWorkers();
+      });
       return;
     }
 
@@ -1255,7 +1277,10 @@ void Editor::scheduleExternalPreviewFormulaRender(quint64 generation) {
       batchRequests.append(pendingFormulaRequests.at(candidate.request));
       requestIndices.append(candidate.request);
     }
+    formulaBatchRequests = QSet<int>(requestIndices.begin(), requestIndices.end());
+    formulaBatchTotal = requestIndices.size();
     formulaBatchActive = true;
+    updateExternalPreviewProgress(0, formulaBatchTotal);
     formulaRenderBatchId = FormulaRenderer::renderBatchAsync(
         batchRequests, this,
         [this, generation, requestIndices](const QVector<QString> &results) {
@@ -1362,13 +1387,13 @@ void Editor::flushExternalFormulaResults(quint64 generation) {
     page->horizontalScrollBar()->setValue(savedHorizontal);
     page->viewport()->update();
 
-    if (formulaProgress) {
-      formulaProgress->setValue(formulaCompletedRequests);
-      formulaProgress->setLabelText(
-          QStringLiteral("正在渲染当前区域公式（已完成 %1 / %2）…")
-              .arg(formulaCompletedRequests)
-              .arg(pendingFormulaRequests.size()));
+    int batchCompleted = 0;
+    for (int request : formulaBatchRequests) {
+      if (formulaRequestsDone.contains(request))
+        ++batchCompleted;
     }
+    if (formulaBatchTotal > 0)
+      updateExternalPreviewProgress(batchCompleted, formulaBatchTotal);
     if (formulaRequestsDone.size() >= pendingFormulaRequests.size()) {
       finishExternalPreviewFormulaRendering();
     } else if (!formulaBatchActive) {
@@ -1386,6 +1411,8 @@ void Editor::finishExternalPreviewFormulaRendering() {
     pendingFormulaResults.clear();
     formulaRequestBlocks.clear();
     formulaRequestsDone.clear();
+    formulaBatchRequests.clear();
+    formulaBatchTotal = 0;
     closeExternalPreviewProgress();
     externalPreviewNotice.clear();
     if (externalPreviewStats.formulaLimitReached) {
@@ -1658,23 +1685,17 @@ void Editor::renderExternalPreview() {
     renderedMarkdown = markdown;
     if (formulaRenderPending) {
       if (requests.size() > 4) {
-        formulaProgress = new QProgressDialog(
-            QStringLiteral("正在准备公式渲染…"), QStringLiteral("取消"), 0,
-            requests.size(), this);
-        formulaProgress->setWindowTitle(QStringLiteral("Markdown 公式渲染"));
-        formulaProgress->setWindowModality(Qt::NonModal);
-        formulaProgress->setMinimumDuration(250);
-        formulaProgress->setAutoClose(false);
-        formulaProgress->setAutoReset(false);
-        formulaProgress->setValue(0);
-        connect(formulaProgress, &QProgressDialog::canceled, this, [this] {
-          cancelExternalFormulaRender();
-          externalPreviewNotice = QStringLiteral(
-              "已取消公式渲染，剩余公式保留源码显示。");
-          richReady = false;
-          if (office)
-            office->flashStatus(externalPreviewNotice);
-        });
+        formulaProgress =
+            new FormulaProgressOverlay(page->viewport());
+        connect(formulaProgress, &FormulaProgressOverlay::canceled, this,
+                [this] {
+                  cancelExternalFormulaRender();
+                  externalPreviewNotice = QStringLiteral(
+                      "已取消公式渲染，剩余公式保留源码显示。");
+                  richReady = false;
+                  if (office)
+                    office->flashStatus(externalPreviewNotice);
+                });
       }
       const quint64 generation = formulaRenderGeneration;
       scheduleExternalPreviewFormulaRender(generation);
@@ -3514,6 +3535,14 @@ Editor::Editor() {
             [this] {
               scheduleExternalPreviewFormulaRender(formulaRenderGeneration);
             });
+    formulaProgressShowTimer.setSingleShot(true);
+    connect(&formulaProgressShowTimer, &QTimer::timeout, this, [this] {
+      if (!formulaProgress || !externalMode || isSourceMode() ||
+          !formulaRenderPending || !formulaBatchActive)
+        return;
+      formulaProgress->show();
+      formulaProgress->raise();
+    });
     connect(page->verticalScrollBar(), &QScrollBar::valueChanged, this,
             [this](int) {
               if (!externalMode || loading || !formulaRenderPending ||

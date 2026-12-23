@@ -24,10 +24,12 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPrinter>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTextBrowser>
+#include <QToolButton>
 #include <QTextDocument>
 #include <QScopeGuard>
 #include <QScrollBar>
@@ -5054,6 +5056,53 @@ private slots:
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
              QStringLiteral("慢 $") + timeoutFormula +
                  QStringLiteral("$ 与快 $p^2 + 1$\n"));
+  }
+
+  void externalPreviewFormulaProgressUsesInWindowOverlay() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    const QString slow =
+        QStringLiteral("\\frac{a}{b}+").repeated(300) + QStringLiteral("q");
+    QString markdown = QStringLiteral("慢 $") + slow + QStringLiteral("$\n\n");
+    for (int i = 0; i < 5; ++i)
+      markdown += QStringLiteral("快 %1：$x_{%2}$\n\n").arg(i).arg(i);
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+
+    QWidget *overlay =
+        editor.findChild<QWidget *>(QStringLiteral("formulaProgressOverlay"));
+    QVERIFY(overlay);
+    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(), 5000);
+    QVERIFY(!overlay->isWindow());
+    QWidget *viewport = writingPageOf(editor)->viewport();
+    QCOMPARE(overlay->parentWidget(), viewport);
+    QVERIFY(overlay->testAttribute(Qt::WA_ShowWithoutActivating));
+    QCOMPARE(overlay->focusPolicy(), Qt::NoFocus);
+    QWidget *cancelWidget =
+        overlay->findChild<QWidget *>(QStringLiteral("formulaProgressCancel"));
+    QVERIFY(cancelWidget);
+    QCOMPARE(cancelWidget->focusPolicy(), Qt::NoFocus);
+    QVERIFY(overlay->geometry().left() > viewport->width() / 2);
+    QVERIFY(overlay->geometry().top() > viewport->height() / 2);
+    QVERIFY(overlay->geometry().right() <= viewport->width());
+    QVERIFY(overlay->geometry().bottom() <= viewport->height());
+
+    QPointer<QWidget> guard(overlay);
+    auto *cancel = qobject_cast<QToolButton *>(cancelWidget);
+    QVERIFY(cancel);
+    cancel->click();
+    QCoreApplication::processEvents();
+    QTest::qWait(30);
+    QApplication::processEvents();
+    QVERIFY(!guard || !guard->isVisible());
   }
 
   void externalPreviewRendersIncrementalFormulaChunks() {

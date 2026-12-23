@@ -28,7 +28,7 @@ class QListWidgetItem;
 class QTextDocument;
 class QAction;
 class Office;
-class QProgressDialog;
+class FormulaProgressOverlay;
 class QShortcut;
 
 class Editor : public QFrame {
@@ -82,9 +82,12 @@ class Editor : public QFrame {
   static constexpr int kFormulaMaxWorkers = 2;
   QTimer formulaApplyTimer;
   QTimer formulaViewportTimer;
+  QTimer formulaProgressShowTimer;
   QHash<int, QString> pendingFormulaResults;
   QVector<QSet<int>> formulaRequestBlocks;
   QSet<int> formulaRequestsDone;
+  QSet<int> formulaBatchRequests;
+  int formulaBatchTotal = 0;
   bool formulaBatchActive = false;
   bool externalSourceMapDirty = false;
   quint64 formulaRenderGeneration = 0;
@@ -101,7 +104,7 @@ class Editor : public QFrame {
     int blockNumber = 0;
   };
   QVector<PreviewSourceAnchor> previewSourceAnchors;
-  QProgressDialog *formulaProgress = nullptr;
+  FormulaProgressOverlay *formulaProgress = nullptr;
   QString markdown, html;
   // View-switch caches: keep each view's own undo stack when the
   // underlying text did not change. renderedMarkdown is the rich
@@ -193,6 +196,7 @@ private:
   void flushExternalFormulaResults(quint64 generation);
   void finishExternalPreviewFormulaRendering();
   void closeExternalPreviewProgress();
+  void updateExternalPreviewProgress(int completed, int total);
   void syncModeAvailability(bool raw);
   void showSource(bool raw);
   void codeAppearance(QTextBlockFormat &format) const;
