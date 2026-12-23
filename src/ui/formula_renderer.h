@@ -19,13 +19,23 @@ QVector<QString> renderBatch(
     const QList<QPair<QString, bool>> &requests);
 // Asynchronous variant. `finished` is invoked on the thread of `context`
 // (queued; dropped if context is destroyed) with the same per-request results
-// as renderBatch. The returned id can be passed to cancelBatch(); 0 means the
-// callback was not scheduled (invalid context/callback or empty requests are
-// still reported as an empty result vector).
+// as renderBatch. When `progress` is set, it is invoked on the context thread
+// as each request settles (empty string for failure/timeout) so callers can
+// apply results without waiting for the slowest job in the batch. The optional
+// `maxWorkers` caps the worker pool for this batch. The returned id can be
+// passed to cancelBatch(); 0 means the callback was not scheduled (invalid
+// context/callback or empty requests are still reported as an empty result
+// vector).
+using ProgressCallback = std::function<void(int requestIndex, const QString &svg)>;
 quint64 renderBatchAsync(
     const QList<QPair<QString, bool>> &requests, QObject *context,
-    std::function<void(const QVector<QString> &)> finished);
+    std::function<void(const QVector<QString> &)> finished,
+    ProgressCallback progress = {}, int maxWorkers = 0);
 void cancelBatch(quint64 batchId);
+// Stop and destroy idle worker threads, releasing their QJSEngine/MathJax
+// heaps while keeping the SVG result cache. A no-op while work is queued or
+// active. New renders transparently start fresh workers.
+void releaseIdleWorkers();
 // Maximum wall-clock time one formula may occupy a worker before it is
 // interrupted and reported as failed (default 2000 ms; 0 disables the limit).
 void setTimeLimitMs(int milliseconds);

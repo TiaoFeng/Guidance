@@ -25,6 +25,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Callback = std::function<void(const QVector<QString> &)>;
+using Progress = std::function<void(int, const QString &)>;
 
 constexpr int kMaxSvgCacheEntries = 4096;
 constexpr qsizetype kMaxSvgCacheBytes = 32 * 1024 * 1024;
@@ -125,6 +126,10 @@ struct Batch {
   Clock::time_point deadline = Clock::time_point::max();
   QObject *context = nullptr;
   Callback callback;
+  Progress progress;
+  QHash<int, QVector<int>> uniqueRequests;
+  int maxWorkers = 0;
+  bool streaming = false;
   std::mutex waitMutex;
   std::condition_variable waitCv;
   bool done = false;
@@ -165,6 +170,7 @@ struct State {
   QList<QSharedPointer<Job>> queue;
   QHash<quint64, QSharedPointer<Batch>> batches;
   QHash<QString, QString> svgCache;
+  QStringList svgCacheLru;
   qsizetype cacheBytes = 0;
   quint64 nextBatchId = 1;
 };
@@ -185,14 +191,32 @@ void insertCacheLocked(const QString &key, const QString &svg) {
   if (existing != s.svgCache.end()) {
     s.cacheBytes -= existing.value().size() * qsizetype(sizeof(QChar));
     s.svgCache.erase(existing);
+    s.svgCacheLru.removeAll(key);
   }
-  if (s.svgCache.size() >= kMaxSvgCacheEntries ||
-      s.cacheBytes + bytes > kMaxSvgCacheBytes) {
-    s.svgCache.clear();
-    s.cacheBytes = 0;
+  // Evict only the least-recently-used entries instead of clearing the whole
+  // cache: a long document must not throw away every SVG each time the byte
+  // budget is crossed.
+  while (!s.svgCacheLru.isEmpty() &&
+         (s.svgCache.size() >= kMaxSvgCacheEntries ||
+          s.cacheBytes + bytes > kMaxSvgCacheBytes)) {
+    const QString oldest = s.svgCacheLru.takeFirst();
+    const auto it = s.svgCache.find(oldest);
+    if (it != s.svgCache.end()) {
+      s.cacheBytes -= it.value().size() * qsizetype(sizeof(QChar));
+      s.svgCache.erase(it);
+    }
   }
   s.svgCache.insert(key, svg);
+  s.svgCacheLru.append(key);
   s.cacheBytes += bytes;
+}
+
+void touchCacheLocked(const QString &key) {
+  State &s = state();
+  if (!s.svgCache.contains(key))
+    return;
+  s.svgCacheLru.removeAll(key);
+  s.svgCacheLru.append(key);
 }
 
 void deliverAsyncLocked(QObject *context, Callback callback,
@@ -209,6 +233,19 @@ void deliverAsyncLocked(QObject *context, Callback callback,
       Qt::QueuedConnection);
 }
 
+void deliverProgressLocked(QObject *context, const Progress &progress,
+                           int requestIndex, const QString &svg) {
+  if (!context || !progress)
+    return;
+  // Copy the callback for each delivery, just like the synchronous batch
+  // wait path copies its result. Queued progress callbacks and the final
+  // callback are posted in order on the same receiver.
+  QMetaObject::invokeMethod(
+      context,
+      [cb = progress, requestIndex, svg] { cb(requestIndex, svg); },
+      Qt::QueuedConnection);
+}
+
 void completeJob(const QSharedPointer<Job> &job, const QString &svg) {
   QSharedPointer<Batch> batch = job->batch;
   bool notifySync = false;
@@ -217,6 +254,7 @@ void completeJob(const QSharedPointer<Job> &job, const QString &svg) {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (batch->cancelled.load())
       return;
+    QString delivered;
     if (!svg.isEmpty() && !batch->expired.load()) {
       const qsizetype bytes = svg.size() * qsizetype(sizeof(QChar));
       if (bytes <= kMaxBatchSvgBytes &&
@@ -224,6 +262,15 @@ void completeJob(const QSharedPointer<Job> &job, const QString &svg) {
         batch->svgBytes += bytes;
         insertCacheLocked(job->key, svg);
         batch->uniqueResults[job->uniqueIndex] = svg;
+        delivered = svg;
+      }
+    }
+    if (batch->progress && batch->context) {
+      const auto requests = batch->uniqueRequests.constFind(job->uniqueIndex);
+      if (requests != batch->uniqueRequests.constEnd()) {
+        for (int requestIndex : requests.value())
+          deliverProgressLocked(batch->context, batch->progress, requestIndex,
+                                delivered);
       }
     }
     --batch->remaining;
@@ -404,12 +451,15 @@ void Worker::run() {
 // Shared submission path. For a synchronous batch (`syncResults` non-null)
 // the context/callback are unused and the caller waits on the batch.
 quint64 submitBatch(const QList<QPair<QString, bool>> &requests,
-                    QObject *context, Callback callback,
-                    QVector<QString> *syncResults) {
+                    QObject *context, Callback callback, Progress progress,
+                    int maxWorkers, QVector<QString> *syncResults) {
   auto batch = QSharedPointer<Batch>::create();
   batch->requests = requests;
   batch->context = context;
   batch->callback = std::move(callback);
+  batch->progress = std::move(progress);
+  batch->maxWorkers = maxWorkers;
+  batch->streaming = bool(batch->progress);
   bool completedImmediately = false;
   QVector<QString> immediateResults;
   int desiredWorkers = 0;
@@ -439,6 +489,7 @@ quint64 submitBatch(const QList<QPair<QString, bool>> &requests,
       uniqueKeys.append(key);
       const auto cached = s.svgCache.constFind(key);
       if (cached != s.svgCache.constEnd()) {
+        touchCacheLocked(key);
         uniqueResults.append(cached.value());
       } else {
         uniqueResults.append(QString());
@@ -446,6 +497,7 @@ quint64 submitBatch(const QList<QPair<QString, bool>> &requests,
         pendingRequests.append(qMakePair(source, display));
       }
       batch->requestToUnique[i] = uniqueIndex;
+      batch->uniqueRequests[uniqueIndex].append(i);
     }
     batch->remaining = pendingUnique.size();
     if (batch->remaining == 0) {
@@ -455,6 +507,9 @@ quint64 submitBatch(const QList<QPair<QString, bool>> &requests,
         const int unique = batch->requestToUnique.at(i);
         if (unique >= 0)
           immediateResults[i] = uniqueResults.at(unique);
+        if (batch->progress && !immediateResults.at(i).isEmpty())
+          deliverProgressLocked(context, batch->progress, i,
+                                immediateResults.at(i));
       }
       if (syncResults) {
         std::lock_guard<std::mutex> waitLock(batch->waitMutex);
@@ -465,15 +520,32 @@ quint64 submitBatch(const QList<QPair<QString, bool>> &requests,
                            immediateResults);
       }
     } else {
-      if (pendingUnique.size() >= 4)
+      if (batch->progress) {
+        // Cached entries should reach the caller immediately; only genuinely
+        // pending unique requests go to workers.
+        for (int i = 0; i < requests.size(); ++i) {
+          const int unique = batch->requestToUnique.at(i);
+          if (unique >= 0 && !uniqueResults.at(unique).isEmpty())
+            deliverProgressLocked(context, batch->progress, i,
+                                  uniqueResults.at(unique));
+        }
+      }
+      if (batch->maxWorkers > 0) {
+        const int cap = qMin(kMaxWorkers, batch->maxWorkers);
+        desiredWorkers =
+            qBound(1, qMin(int(pendingUnique.size()), cap), cap);
+      } else if (pendingUnique.size() >= 4) {
         desiredWorkers = std::min(
             static_cast<int>(pendingUnique.size()),
             qBound(2, QThread::idealThreadCount(), kMaxWorkers));
-      else
+      } else {
         desiredWorkers = 1;
+      }
       ensureWorkersLocked(desiredWorkers);
-      batch->deadline =
-          Clock::now() + std::chrono::milliseconds(kMaxBatchTimeMs);
+      if (!batch->streaming) {
+        batch->deadline =
+            Clock::now() + std::chrono::milliseconds(kMaxBatchTimeMs);
+      }
       s.batches.insert(batch->id, batch);
       for (int u = 0; u < pendingUnique.size(); ++u) {
         auto job = QSharedPointer<Job>::create();
@@ -512,16 +584,18 @@ QString renderSvg(const QString &texSource, bool display) {
 QVector<QString> renderBatch(
     const QList<QPair<QString, bool>> &requests) {
   QVector<QString> results;
-  submitBatch(requests, nullptr, {}, &results);
+  submitBatch(requests, nullptr, {}, {}, 0, &results);
   return results;
 }
 
 quint64 renderBatchAsync(
     const QList<QPair<QString, bool>> &requests, QObject *context,
-    std::function<void(const QVector<QString> &)> finished) {
+    std::function<void(const QVector<QString> &)> finished,
+    ProgressCallback progress, int maxWorkers) {
   if (!context || !finished)
     return 0;
-  return submitBatch(requests, context, std::move(finished), nullptr);
+  return submitBatch(requests, context, std::move(finished),
+                     std::move(progress), maxWorkers, nullptr);
 }
 
 void cancelBatch(quint64 batchId) {
@@ -535,6 +609,7 @@ void cancelBatch(quint64 batchId) {
   const QSharedPointer<Batch> batch = it.value();
   batch->cancelled.store(true);
   batch->callback = nullptr;
+  batch->progress = nullptr;
   s.batches.erase(it);
   QList<QSharedPointer<Job>> kept;
   kept.reserve(s.queue.size());
@@ -564,6 +639,26 @@ void setTimeLimitMs(int milliseconds) {
 
 int timeLimitMs() { return g_timeLimitMs.load(); }
 
+void releaseIdleWorkers() {
+  State &s = state();
+  std::vector<std::unique_ptr<Worker>> oldWorkers;
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.batches.isEmpty() || !s.queue.isEmpty() || s.workers.empty())
+      return;
+    s.stopping = true;
+    oldWorkers.swap(s.workers);
+    s.workerCv.notify_all();
+  }
+  // Joining happens outside the state lock: workers take the lock on exit.
+  // No batch owns a worker here, so every thread leaves its wait promptly.
+  oldWorkers.clear();
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.stopping = false;
+  }
+}
+
 void shutdown() {
   State &s = state();
   std::vector<std::unique_ptr<Worker>> oldWorkers;
@@ -575,6 +670,7 @@ void shutdown() {
     for (auto &batch : s.batches) {
       batch->cancelled.store(true);
       batch->callback = nullptr;
+      batch->progress = nullptr;
       if (!batch->context) {
         std::lock_guard<std::mutex> waitLock(batch->waitMutex);
         batch->finalResults =
@@ -608,6 +704,7 @@ void shutdown() {
     s.watchdogStop = false;
     s.watchdogWake = false;
     s.svgCache.clear();
+    s.svgCacheLru.clear();
     s.cacheBytes = 0;
   }
 }

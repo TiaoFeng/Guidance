@@ -20,6 +20,7 @@
 #include <QShortcut>
 #include <QtWidgets>
 #include <qmarkdowntextedit.h>
+#include <algorithm>
 #include <climits>
 #include <cmath>
 
@@ -52,10 +53,6 @@ void replaceSourceText(QPlainTextEdit *editor, const QString &oldText,
   editor->ensureCursorVisible();
   editor->setFocus();
 }
-
-// Keep each incremental formula-result application bounded so the UI can
-// process input and paint between batches even for formula-heavy documents.
-constexpr int kFormulaRenderChunkSize = 12;
 
 QColor screenCodeBackground(const QPalette &palette) {
   return palette.base().color().lightness() > 128 ? QColor("#edf1f6")
@@ -1144,61 +1141,188 @@ void Editor::cancelExternalFormulaRender() {
       FormulaRenderer::cancelBatch(formulaRenderBatchId);
       formulaRenderBatchId = 0;
     }
+    formulaBatchActive = false;
+    formulaApplyTimer.stop();
+    formulaViewportTimer.stop();
     formulaRenderPending = false;
     formulaCompletedRequests = 0;
     pendingFormulaRequests.clear();
+    pendingFormulaResults.clear();
+    formulaRequestBlocks.clear();
+    formulaRequestsDone.clear();
     closeExternalPreviewProgress();
+    // Worker heaps dominate peak memory. Release them once the preview is
+    // gone; the SVG cache stays warm, and the next render starts fresh workers.
+    QTimer::singleShot(0, this, [] { FormulaRenderer::releaseIdleWorkers(); });
   }
 
-void Editor::startNextExternalPreviewFormulaChunk(quint64 generation) {
+void Editor::queueExternalFormulaResult(quint64 generation, int requestIndex,
+                                        const QString &svg) {
+    if (generation != formulaRenderGeneration || !formulaRenderPending ||
+        formulaRequestsDone.contains(requestIndex))
+      return;
+    pendingFormulaResults.insert(requestIndex, svg);
+    if (!formulaApplyTimer.isActive())
+      formulaApplyTimer.start(kFormulaApplyIntervalMs);
+  }
+
+void Editor::scheduleExternalPreviewFormulaRender(quint64 generation) {
     if (generation != formulaRenderGeneration || !formulaRenderPending)
       return;
-    if (formulaCompletedRequests >= pendingFormulaRequests.size()) {
+    if (formulaBatchActive) {
+      // A viewport change arrived while a batch for the old region was still
+      // running. Drop its queued/offscreen work and reprioritize for what is
+      // visible now; results already delivered stay in the apply queue/cache.
+      if (formulaRenderBatchId != 0) {
+        FormulaRenderer::cancelBatch(formulaRenderBatchId);
+        formulaRenderBatchId = 0;
+      }
+      formulaBatchActive = false;
+    }
+    if (formulaRequestsDone.size() >= pendingFormulaRequests.size()) {
       finishExternalPreviewFormulaRendering();
       return;
     }
-    const int first = formulaCompletedRequests;
-    const int count =
-        qMin(kFormulaRenderChunkSize,
-             pendingFormulaRequests.size() - formulaCompletedRequests);
-    const auto chunk = pendingFormulaRequests.mid(first, count);
-    QVector<int> indices;
-    indices.reserve(count);
-    for (int i = 0; i < count; ++i)
-      indices.append(first + i);
+    auto *doc = page->document();
+    if (!doc || !externalMode)
+      return;
+
+    int firstBlock = 0;
+    int lastBlock = qMax(0, doc->blockCount() - 1);
+    if (page->viewport()->height() > 0) {
+      const QTextCursor top = page->cursorForPosition(QPoint(0, 0));
+      const QTextCursor bottom = page->cursorForPosition(
+          QPoint(0, qMax(0, page->viewport()->height() - 1)));
+      firstBlock = qMax(0, top.blockNumber() - kFormulaViewportBlockMargin);
+      lastBlock = qMin(lastBlock,
+                       bottom.blockNumber() + kFormulaViewportBlockMargin);
+    }
+
+    struct Candidate {
+      int distance = 0;
+      int block = 0;
+      int request = 0;
+    };
+    QVector<Candidate> candidates;
+    for (int request = 0; request < pendingFormulaRequests.size(); ++request) {
+      if (formulaRequestsDone.contains(request))
+        continue;
+      const QSet<int> &blocks = formulaRequestBlocks.at(request);
+      int bestDistance = INT_MAX;
+      int bestBlock = INT_MAX;
+      if (blocks.isEmpty()) {
+        bestDistance = 0;
+        bestBlock = 0;
+      }
+      for (int block : blocks) {
+        const int distance = block < firstBlock
+                                 ? firstBlock - block
+                                 : (block > lastBlock ? block - lastBlock : 0);
+        if (distance < bestDistance ||
+            (distance == bestDistance && block < bestBlock)) {
+          bestDistance = distance;
+          bestBlock = block;
+        }
+      }
+      if (bestDistance == 0)
+        candidates.append({0, bestBlock, request});
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate &a, const Candidate &b) {
+                if (a.block != b.block)
+                  return a.block < b.block;
+                return a.request < b.request;
+              });
+    if (candidates.size() > kFormulaBatchRequestLimit)
+      candidates.resize(kFormulaBatchRequestLimit);
+    if (candidates.isEmpty()) {
+      // Current viewport is complete. Offscreen formulas stay pending and are
+      // scheduled when scrolling brings them near the viewport. Release the
+      // idle MathJax heaps while the user reads instead of keeping them hot
+      // for formulas that may never be scrolled to.
+      if (formulaProgress)
+        formulaProgress->setLabelText(
+            QStringLiteral("当前区域公式已渲染，滚动后继续…"));
+      QTimer::singleShot(0, this, [] { FormulaRenderer::releaseIdleWorkers(); });
+      return;
+    }
+
+    QList<QPair<QString, bool>> batchRequests;
+    QVector<int> requestIndices;
+    batchRequests.reserve(candidates.size());
+    requestIndices.reserve(candidates.size());
+    for (const Candidate &candidate : candidates) {
+      batchRequests.append(pendingFormulaRequests.at(candidate.request));
+      requestIndices.append(candidate.request);
+    }
+    formulaBatchActive = true;
     formulaRenderBatchId = FormulaRenderer::renderBatchAsync(
-        chunk, this,
-        [this, generation, first, indices](const QVector<QString> &results) {
-          applyExternalPreviewFormulaChunk(generation, first, indices,
-                                           results);
-        });
+        batchRequests, this,
+        [this, generation, requestIndices](const QVector<QString> &results) {
+          if (generation != formulaRenderGeneration)
+            return;
+          formulaRenderBatchId = 0;
+          formulaBatchActive = false;
+          // Progress callbacks normally delivered every entry already; the
+          // final callback also covers immediate/cached entries.
+          for (int i = 0; i < requestIndices.size(); ++i) {
+            const int request = requestIndices.at(i);
+            if (!formulaRequestsDone.contains(request))
+              pendingFormulaResults.insert(request, results.value(i));
+          }
+          formulaApplyTimer.stop();
+          flushExternalFormulaResults(generation);
+        },
+        [this, generation, requestIndices](int localIndex,
+                                           const QString &svg) {
+          const int request = requestIndices.value(localIndex, -1);
+          if (request >= 0)
+            queueExternalFormulaResult(generation, request, svg);
+        },
+        kFormulaMaxWorkers);
     if (formulaRenderBatchId == 0) {
-      formulaRenderPending = false;
-      formulaCompletedRequests = 0;
-      pendingFormulaRequests.clear();
+      formulaBatchActive = false;
+      pendingFormulaResults.clear();
       closeExternalPreviewProgress();
       externalPreviewNotice =
-          QStringLiteral("有 %1 个公式未能渲染，已保留源码显示。")
-              .arg(externalPreviewStats.formulaCount -
-                   externalPreviewStats.renderedFormulaCount);
+          QStringLiteral("公式渲染任务未能启动，已保留源码显示。");
       office->flashStatus(externalPreviewNotice);
     }
   }
 
-void Editor::applyExternalPreviewFormulaChunk(
-    quint64 generation, int firstRequest,
-    const QVector<int> &requestIndices, const QVector<QString> &results) {
+void Editor::flushExternalFormulaResults(quint64 generation) {
     if (generation != formulaRenderGeneration)
       return;
-    formulaRenderBatchId = 0;
+    formulaApplyTimer.stop();
+    if (pendingFormulaResults.isEmpty()) {
+      if (formulaBatchActive == false && formulaRenderPending &&
+          formulaRequestsDone.size() < pendingFormulaRequests.size())
+        scheduleExternalPreviewFormulaRender(generation);
+      return;
+    }
     if (!externalMode || pages->currentWidget() != page)
       return;
-    QHash<int, QString> renderedSvgs;
-    for (int i = 0; i < requestIndices.size(); ++i)
-      renderedSvgs.insert(requestIndices.at(i), results.value(i));
     auto *doc = page->document();
+    if (!doc)
+      return;
+    QHash<int, QString> renderedSvgs;
+    renderedSvgs.swap(pendingFormulaResults);
+
     const int savedVertical = page->verticalScrollBar()->value();
     const int savedHorizontal = page->horizontalScrollBar()->value();
+    // Keep the top visible block anchored if formulas above it change height
+    // while this batch is inserted.
+    const QTextCursor topCursor = page->cursorForPosition(QPoint(0, 0));
+    const int anchorBlockNumber =
+        topCursor.block().isValid() ? topCursor.block().blockNumber() : -1;
+    double anchorBefore = 0;
+    if (anchorBlockNumber >= 0) {
+      const QTextBlock anchorBlock = doc->findBlockByNumber(anchorBlockNumber);
+      if (anchorBlock.isValid())
+        anchorBefore =
+            doc->documentLayout()->blockBoundingRect(anchorBlock).top();
+    }
+
     ++zoomRevision;
     wheelDelta = 0;
     QScopedValueRollback<bool> loadingGuard(loading, true);
@@ -1211,35 +1335,57 @@ void Editor::applyExternalPreviewFormulaChunk(
         doc, baseFont, page->palette().color(QPalette::Text), zoomFactor,
         page->devicePixelRatioF(), pendingFormulaRequests, renderedSvgs,
         &externalFormulaState, &externalPreviewStats, &touchedTable);
+    for (auto it = renderedSvgs.constBegin(); it != renderedSvgs.constEnd();
+         ++it) {
+      if (it.key() >= 0 && it.key() < pendingFormulaRequests.size())
+        formulaRequestsDone.insert(it.key());
+    }
+    formulaCompletedRequests = formulaRequestsDone.size();
     if (touchedTable)
       page->fitTablesToWidth();
     page->updateScrollPastEnd();
-    rebuildExternalSourceMap();
-    page->verticalScrollBar()->setValue(savedVertical);
+    externalSourceMapDirty = true;
+
+    if (anchorBlockNumber >= 0) {
+      const QTextBlock anchorBlock = doc->findBlockByNumber(anchorBlockNumber);
+      if (anchorBlock.isValid()) {
+        const double anchorAfter =
+            doc->documentLayout()->blockBoundingRect(anchorBlock).top();
+        const int delta = qRound(anchorAfter - anchorBefore);
+        page->verticalScrollBar()->setValue(savedVertical + delta);
+      } else {
+        page->verticalScrollBar()->setValue(savedVertical);
+      }
+    } else {
+      page->verticalScrollBar()->setValue(savedVertical);
+    }
     page->horizontalScrollBar()->setValue(savedHorizontal);
     page->viewport()->update();
 
-    formulaCompletedRequests =
-        qMin(pendingFormulaRequests.size(),
-             firstRequest + int(requestIndices.size()));
     if (formulaProgress) {
       formulaProgress->setValue(formulaCompletedRequests);
       formulaProgress->setLabelText(
-          QStringLiteral("正在渲染公式 %1 / %2…")
+          QStringLiteral("正在渲染当前区域公式（已完成 %1 / %2）…")
               .arg(formulaCompletedRequests)
               .arg(pendingFormulaRequests.size()));
     }
-    if (formulaCompletedRequests >= pendingFormulaRequests.size()) {
+    if (formulaRequestsDone.size() >= pendingFormulaRequests.size()) {
       finishExternalPreviewFormulaRendering();
-    } else {
-      startNextExternalPreviewFormulaChunk(generation);
+    } else if (!formulaBatchActive) {
+      scheduleExternalPreviewFormulaRender(generation);
     }
   }
 
 void Editor::finishExternalPreviewFormulaRendering() {
     formulaRenderPending = false;
-    formulaCompletedRequests = 0;
+    formulaBatchActive = false;
+    formulaRenderBatchId = 0;
+    formulaApplyTimer.stop();
+    formulaCompletedRequests = formulaRequestsDone.size();
     pendingFormulaRequests.clear();
+    pendingFormulaResults.clear();
+    formulaRequestBlocks.clear();
+    formulaRequestsDone.clear();
     closeExternalPreviewProgress();
     externalPreviewNotice.clear();
     if (externalPreviewStats.formulaLimitReached) {
@@ -1254,17 +1400,19 @@ void Editor::finishExternalPreviewFormulaRendering() {
     }
     richReady = true;
     renderedMarkdown = markdown;
-    // Tables are fitted after each formula chunk; re-rasterize once at the
-    // final displayed logical sizes so fitted table formulas stay sharp too.
+    // Tables are fitted after formula batches; re-rasterize once at the final
+    // displayed logical sizes so fitted table formulas stay sharp too.
     refreshPreviewFormulaRasters();
     rebuildExternalSourceMap();
     office->sync();
     if (!externalPreviewNotice.isEmpty())
       office->flashStatus(externalPreviewNotice);
+    QTimer::singleShot(0, this, [] { FormulaRenderer::releaseIdleWorkers(); });
   }
 
 void Editor::rebuildExternalSourceMap() {
   previewSourceAnchors.clear();
+  externalSourceMapDirty = false;
   if (!externalMode)
     return;
   auto *doc = page->document();
@@ -1397,7 +1545,9 @@ void Editor::syncPreviewToSourceCursor(int sourcePosition) {
 }
 
 bool Editor::previewSourceRangeAt(const QPoint &viewportPos, int *sourceStart,
-                                  int *sourceEnd, bool *exact) const {
+                                  int *sourceEnd, bool *exact) {
+  if (externalSourceMapDirty)
+    rebuildExternalSourceMap();
   auto *doc = page->document();
   if (!doc)
     return false;
@@ -1472,6 +1622,23 @@ void Editor::renderExternalPreview() {
     externalPreviewStats = stats;
     externalFormulaState = ExternalPreviewFormulaState{};
     pendingFormulaRequests = requests;
+    pendingFormulaResults.clear();
+    formulaRequestsDone.clear();
+    formulaRequestBlocks.clear();
+    formulaRequestBlocks.resize(pendingFormulaRequests.size());
+    for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat format = it.fragment().charFormat();
+        if (!format.hasProperty(PreviewMeta::FormulaSpan))
+          continue;
+        const int request = format.property(PreviewMeta::FormulaRequest).toInt();
+        if (request >= 0 && request < formulaRequestBlocks.size())
+          formulaRequestBlocks[request].insert(block.blockNumber());
+      }
+    }
+    formulaBatchActive = false;
+    formulaApplyTimer.stop();
+    formulaViewportTimer.stop();
     formulaRenderPending = !requests.isEmpty();
     externalPreviewNotice.clear();
     if (stats.formulaLimitReached) {
@@ -1510,7 +1677,7 @@ void Editor::renderExternalPreview() {
         });
       }
       const quint64 generation = formulaRenderGeneration;
-      startNextExternalPreviewFormulaChunk(generation);
+      scheduleExternalPreviewFormulaRender(generation);
     }
   }
 
@@ -3339,6 +3506,21 @@ Editor::Editor() {
     serializeTimer.setInterval(kSerializeDebounceMs);
     connect(&serializeTimer, &QTimer::timeout, this,
             [this] { flushPendingEdits(); });
+    formulaApplyTimer.setSingleShot(true);
+    connect(&formulaApplyTimer, &QTimer::timeout, this,
+            [this] { flushExternalFormulaResults(formulaRenderGeneration); });
+    formulaViewportTimer.setSingleShot(true);
+    connect(&formulaViewportTimer, &QTimer::timeout, this,
+            [this] {
+              scheduleExternalPreviewFormulaRender(formulaRenderGeneration);
+            });
+    connect(page->verticalScrollBar(), &QScrollBar::valueChanged, this,
+            [this](int) {
+              if (!externalMode || loading || !formulaRenderPending ||
+                  isSourceMode() || pages->currentWidget() != page)
+                return;
+              formulaViewportTimer.start(kFormulaViewportDebounceMs);
+            });
     connect(page, &QTextEdit::textChanged, this, [this] {
       if (loading || externalMode || page->isApplyingDerivedState() ||
           pages->currentWidget() != page)

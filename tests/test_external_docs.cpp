@@ -30,6 +30,7 @@
 #include <QTextBrowser>
 #include <QTextDocument>
 #include <QScopeGuard>
+#include <QScrollBar>
 #include <QSet>
 #include <QtTest>
 #include <cmath>
@@ -5077,6 +5078,54 @@ private slots:
     QVERIFY(!doc->toPlainText().contains(QLatin1Char('$')));
   }
 
+  void externalPreviewRendersFormulasNearViewportOnDemand() {
+    Editor editor;
+    editor.resize(900, 520);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    constexpr int kFormulaCount = 200;
+    QString markdown;
+    for (int i = 0; i < kFormulaCount; ++i)
+      markdown += QStringLiteral("第 %1 段：$x_{%2}$\n\n").arg(i + 1).arg(i + 1);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+
+    // Opening a long document must not eagerly render every offscreen formula.
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) >= 2, 8000);
+    QTest::qWait(250);
+    QApplication::processEvents();
+    const int topImages = countFormulaImages(doc);
+    QVERIFY(topImages >= 2);
+    QVERIFY(topImages < kFormulaCount / 2);
+
+    // Scrolling the preview to the end schedules the formulas now near the
+    // viewport instead of requiring a full-document render first.
+    QScrollBar *scroll = writingPageOf(editor)->verticalScrollBar();
+    scroll->setValue(scroll->maximum());
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) > topImages, 8000);
+    QVERIFY(countFormulaImages(doc) < kFormulaCount);
+    QTextBlock lastBlock = doc->lastBlock();
+    bool sawBottomFormula = false;
+    for (QTextBlock block = lastBlock; block.isValid(); block = block.previous()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (cf.isImageFormat() &&
+            cf.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-"))) {
+          sawBottomFormula = true;
+          break;
+        }
+      }
+      if (sawBottomFormula || block.blockNumber() < kFormulaCount - 6)
+        break;
+    }
+    QVERIFY(sawBottomFormula);
+  }
+
   void externalPreviewRendersManyFormulasWithoutTruncation() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -5340,6 +5389,58 @@ private slots:
     // request and that the worker engine remains usable.
     QVERIFY(!FormulaRenderer::renderSvg(timeoutSource, false).isEmpty());
     QVERIFY(!FormulaRenderer::renderSvg(QStringLiteral("z^2"), false).isEmpty());
+  }
+
+  void formulaRendererStreamsProgressAndReleasesIdleWorkers() {
+    QObject context;
+    const QList<QPair<QString, bool>> requests{
+        {QStringLiteral("x^2 + y^2"), false},
+        {QStringLiteral("\\frac{a}{b}"), true},
+        {QStringLiteral("z_1"), false}};
+
+    auto run = [&](QVector<int> *progress, QVector<QString> *finished) {
+      QEventLoop loop;
+      bool done = false;
+      const quint64 id = FormulaRenderer::renderBatchAsync(
+          requests, &context,
+          [&](const QVector<QString> &rendered) {
+            *finished = rendered;
+            done = true;
+            loop.quit();
+          },
+          [progress](int index, const QString &svg) {
+            if (!svg.isEmpty())
+              progress->append(index);
+          },
+          2);
+      QVERIFY(id != 0);
+      QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+      loop.exec();
+      QVERIFY(done);
+    };
+
+    QVector<int> progress;
+    QVector<QString> finished;
+    run(&progress, &finished);
+    QCOMPARE(finished.size(), 3);
+    QVERIFY(!finished.at(0).isEmpty());
+    QVERIFY(!finished.at(1).isEmpty());
+    QVERIFY(!finished.at(2).isEmpty());
+    QCOMPARE(progress.size(), 3);
+    QCOMPARE(QSet<int>(progress.begin(), progress.end()), QSet<int>({0, 1, 2}));
+
+    // Cached requests still produce per-request progress before the final
+    // callback so the preview can apply them through the same path.
+    QVector<int> cachedProgress;
+    QVector<QString> cachedFinished;
+    run(&cachedProgress, &cachedFinished);
+    QCOMPARE(cachedProgress.size(), 3);
+    QCOMPARE(cachedFinished, finished);
+
+    // Releasing an idle pool must not clear the SVG cache or break rendering.
+    FormulaRenderer::releaseIdleWorkers();
+    QVERIFY(!FormulaRenderer::renderSvg(QStringLiteral("\\sqrt{2}"), false)
+                 .isEmpty());
   }
 
   void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {

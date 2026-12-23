@@ -216,26 +216,27 @@ packaging/
   行尾，闭合分隔符搜索跳过围栏代码块、行内代码、HTML 标签/注释、链接
   目的地与链接引用定义（含块引用内围栏），块引用中的围栏代码保持原文；
   公式替换保留占位符原有字符格式（链接锚点、加粗等）。
-- 公式按唯一 `(TeX, display)` 分块在最多 4 个 QJSEngine 工作线程异步渲染，
+- 公式按唯一 `(TeX, display)` 在最多 2 个 QJSEngine 工作线程异步流式渲染，
   每次转换创建新的 MathJax 输入 jax 与文档实例以隔离 `\def`/`\newcommand`
   等状态；单公式默认 2 秒超时，由 watchdog 线程调用
   `QJSEngine::setInterrupted()` 中断后按渲染失败处理。预览先同步生成可读
   文本（公式暂以源码显示并带 `PreviewMeta::FormulaSpan/FormulaRequest/
-  FormulaStandalone` 运行时标记）并立即显示，再按块（`kFormulaRenderChunkSize`）
-  把结果增量回填到已有文档：只替换带标记的公式 fragment，不重新解析整篇
-  Markdown；每个分块独立截止，公式较多时显示非模态进度窗口并可取消，离开
-  预览、切换或加载文档、销毁编辑器都会取消未完成分块，旧结果按代次校验
-  丢弃。替换占位符与结果块时使用统一 edit block 并暂停文档布局，避免每次
-  编辑触发全量重排；SVG 缓存只保存非空结果，上限 4096 项 / 32 MiB（按
-  UTF-16 实际字节计），单个批次累计 SVG 上限 32 MiB，默认分块 30 秒截止
-  （到期后队列中剩余公式按失败处理），QImage 缓存按字号/颜色/显示模式/
-  逻辑显示尺寸/目标像素比例缓存，上限 2048 项 / 64 MiB，单张公式栅格不超过
-  4M 像素和 8192 边长，单次预览公式栅格总量上限 128 MiB；再调用内置
-  MathJax 3.2.2 bundle 生成 SVG 后按目标物理分辨率栅格化（目标像素比例为
-  屏幕 `devicePixelRatio`，预览缩放通过格式逻辑尺寸参与），使公式图片与
-  `QTextEdit` 实际绘制的物理像素网格对齐，避免固定 2x 图被无平滑缩放产生
-  毛边；超预算时先降低目标比例而不是丢弃公式（1x 也放不下的超大公式仍回退
-  源码）。公式图片格式保存仅运行时的 `PreviewMeta::FormulaSource`/
+  FormulaStandalone` 运行时标记）并立即显示，再只为视口上下缓冲区内的公式
+  提交小批次（`kFormulaBatchRequestLimit`）并等待滚动重新排程；worker 每完成
+  一个请求就回调，主线程按 `kFormulaApplyIntervalMs` 合并回填，只替换带标记
+  的公式 fragment，不重新解析整篇 Markdown。回填时以顶部可见块为滚动锚点、
+  延迟重建源码映射并避免每批整篇布局；视口附近没有待处理公式时释放空闲
+  worker 的 QJSEngine 堆，滚动时再按需启动。公式较多时显示非模态进度窗口
+  并可取消，离开预览、切换或加载文档都会取消未完成任务，旧结果按代次校验
+  丢弃。SVG 缓存只保存非空结果，上限 4096 项 / 32 MiB（按 UTF-16 实际字节
+  计），按最近使用淘汰；单个非流式批次累计 SVG 上限 32 MiB 并有 30 秒截止，
+  QImage 缓存按字号/颜色/显示模式/逻辑显示尺寸/目标像素比例做最近使用淘汰，
+  上限 2048 项 / 64 MiB，单张公式栅格不超过 4M 像素和 8192 边长，单次预览
+  公式栅格总量上限 128 MiB；再调用内置 MathJax 3.2.2 bundle 生成 SVG 后按
+  目标物理分辨率栅格化（目标像素比例为屏幕 `devicePixelRatio`，预览缩放通过
+  格式逻辑尺寸参与），使公式图片与 `QTextEdit` 实际绘制的物理像素网格对齐，
+  避免固定 2x 图被无平滑缩放产生毛边；超预算时先降低目标比例而不是丢弃公式
+  （1x 也放不下的超大公式仍回退源码）。公式图片格式保存仅运行时的 `PreviewMeta::FormulaSource`/
   `FormulaDisplay`，预览缩放或屏幕 DPR 变化时从渲染器缓存重取 SVG 并重新
   栅格化现有图片，不重新解析 Markdown、不改变 `FormulaBaseWidth/Height`
   逻辑尺寸基准、不触碰源码或撤销状态；`FormulaEditorDialog` 预览同样按控件

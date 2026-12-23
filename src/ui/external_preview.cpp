@@ -68,12 +68,53 @@ struct CachedFormulaImage {
 
 struct FormulaImageCache {
   QHash<QString, CachedFormulaImage> entries;
+  QStringList lru;
   qsizetype bytes = 0;
 };
 
 FormulaImageCache &formulaImageCache() {
   static FormulaImageCache cache;
   return cache;
+}
+
+bool cachedFormulaImage(FormulaImageCache &cache, const QString &key,
+                        CachedFormulaImage *out) {
+  const auto it = cache.entries.constFind(key);
+  if (it == cache.entries.constEnd())
+    return false;
+  cache.lru.removeAll(key);
+  cache.lru.append(key);
+  if (out)
+    *out = it.value();
+  return true;
+}
+
+void storeFormulaImage(FormulaImageCache &cache, const QString &key,
+                       const CachedFormulaImage &value) {
+  if (value.image.isNull())
+    return;
+  const qsizetype bytes = value.image.sizeInBytes();
+  if (bytes > kMaxFormulaImageCacheBytes)
+    return;
+  const auto existing = cache.entries.find(key);
+  if (existing != cache.entries.end()) {
+    cache.bytes -= existing.value().image.sizeInBytes();
+    cache.entries.erase(existing);
+    cache.lru.removeAll(key);
+  }
+  while (!cache.lru.isEmpty() &&
+         (cache.entries.size() >= kMaxFormulaImageCacheEntries ||
+          cache.bytes + bytes > kMaxFormulaImageCacheBytes)) {
+    const QString oldest = cache.lru.takeFirst();
+    const auto it = cache.entries.find(oldest);
+    if (it != cache.entries.end()) {
+      cache.bytes -= it.value().image.sizeInBytes();
+      cache.entries.erase(it);
+    }
+  }
+  cache.entries.insert(key, value);
+  cache.lru.append(key);
+  cache.bytes += bytes;
 }
 
 // Register an image under both its relative name and the URL QTextDocument
@@ -330,9 +371,9 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
         cacheKey = formulaImageCacheKey(
             span.source, span.display, baseWidth, baseHeight, logicalWidth,
             logicalHeight, pixelRatio, textColor);
-        const auto cached = imageCache.entries.constFind(cacheKey);
-        if (cached != imageCache.entries.constEnd()) {
-          image = cached.value().image;
+        CachedFormulaImage cachedValue;
+        if (cachedFormulaImage(imageCache, cacheKey, &cachedValue)) {
+          image = cachedValue.image;
           width = baseWidth;
           height = baseHeight;
         } else {
@@ -340,16 +381,8 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
           computed.width = baseWidth;
           computed.height = baseHeight;
           if (rasterizeFormulaImage(svg, logicalWidth, logicalHeight,
-                                    pixelRatio, textColor,
-                                    &computed.image)) {
-            const qsizetype bytes = computed.image.sizeInBytes();
-            if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
-                imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
-              imageCache.entries.clear();
-              imageCache.bytes = 0;
-            }
-            imageCache.entries.insert(cacheKey, computed);
-            imageCache.bytes += bytes;
+                                    pixelRatio, textColor, &computed.image)) {
+            storeFormulaImage(imageCache, cacheKey, computed);
             image = computed.image;
             width = baseWidth;
             height = baseHeight;
@@ -915,9 +948,9 @@ bool applyExternalPreviewFormulaResults(
       cacheKey = formulaImageCacheKey(
           source, display, baseWidth, baseHeight, logicalWidth, logicalHeight,
           pixelRatio, textColor);
-      const auto cached = imageCache.entries.constFind(cacheKey);
-      if (cached != imageCache.entries.constEnd()) {
-        image = cached.value().image;
+      CachedFormulaImage cachedValue;
+      if (cachedFormulaImage(imageCache, cacheKey, &cachedValue)) {
+        image = cachedValue.image;
         width = baseWidth;
         height = baseHeight;
       } else {
@@ -926,14 +959,7 @@ bool applyExternalPreviewFormulaResults(
         computed.height = baseHeight;
         if (rasterizeFormulaImage(svg, logicalWidth, logicalHeight,
                                   pixelRatio, textColor, &computed.image)) {
-          const qsizetype bytes = computed.image.sizeInBytes();
-          if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
-              imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
-            imageCache.entries.clear();
-            imageCache.bytes = 0;
-          }
-          imageCache.entries.insert(cacheKey, computed);
-          imageCache.bytes += bytes;
+          storeFormulaImage(imageCache, cacheKey, computed);
           image = computed.image;
           width = baseWidth;
           height = baseHeight;
@@ -1097,23 +1123,16 @@ bool refreshExternalPreviewFormulaImages(
         ref.source, ref.display, ref.baseWidth, ref.baseHeight, logicalWidth,
         logicalHeight, pixelRatio, textColor);
     QImage image;
-    const auto cached = imageCache.entries.constFind(cacheKey);
-    if (cached != imageCache.entries.constEnd()) {
-      image = cached.value().image;
+    CachedFormulaImage cachedValue;
+    if (cachedFormulaImage(imageCache, cacheKey, &cachedValue)) {
+      image = cachedValue.image;
     } else {
       CachedFormulaImage computed;
       computed.width = ref.baseWidth;
       computed.height = ref.baseHeight;
       if (rasterizeFormulaImage(svg, logicalWidth, logicalHeight, pixelRatio,
                                 textColor, &computed.image)) {
-        const qsizetype bytes = computed.image.sizeInBytes();
-        if (imageCache.entries.size() >= kMaxFormulaImageCacheEntries ||
-            imageCache.bytes + bytes > kMaxFormulaImageCacheBytes) {
-          imageCache.entries.clear();
-          imageCache.bytes = 0;
-        }
-        imageCache.entries.insert(cacheKey, computed);
-        imageCache.bytes += bytes;
+        storeFormulaImage(imageCache, cacheKey, computed);
         image = computed.image;
       }
     }
