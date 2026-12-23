@@ -1499,8 +1499,13 @@ void Editor::applyExternalFormulaResults(quint64 generation,
       touchedTable = true;
     }
     formulaCompletedRequests = formulaRequestsDone.size();
-    if (touchedTable)
+    if (touchedTable) {
       page->fitTablesToWidth();
+      // A table fit scales formula images before the document-wide finish
+      // pass may run (offscreen formulas keep formulaRenderPending true), so
+      // refresh already-rendered rasters at their fitted logical sizes here.
+      refreshPreviewFormulaRasters();
+    }
     page->updateScrollPastEnd();
     externalSourceMapDirty = true;
 
@@ -1542,6 +1547,22 @@ void Editor::finishExternalPreviewFormulaRendering() {
     formulaRenderBatchId = 0;
     formulaApplyTimer.stop();
     formulaCompletedRequests = formulaRequestsDone.size();
+    // No pending requests remain: clear any table pending marker that was not
+    // reached by its own batch (for example a completed group skipped after a
+    // shared request settled) and fit those tables once.
+    bool clearedPendingTable = false;
+    if (auto *doc = page->document()) {
+      for (QTextTable *table : Markdown::tables(doc)) {
+        QTextTableFormat format = table->format();
+        if (!format.property(PreviewMeta::FormulaTablePending).toBool())
+          continue;
+        format.setProperty(PreviewMeta::FormulaTablePending, false);
+        table->setFormat(format);
+        clearedPendingTable = true;
+      }
+      if (clearedPendingTable)
+        page->fitTablesToWidth();
+    }
     pendingFormulaRequests.clear();
     pendingFormulaResults.clear();
     formulaTableResults.clear();

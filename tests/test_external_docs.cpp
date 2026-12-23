@@ -5900,6 +5900,171 @@ private slots:
                                         QStringLiteral("$")));
   }
 
+  void externalPreviewClearsPendingForTablesSharingFormula() {
+    Editor editor;
+    editor.resize(900, 520);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    const QString markdown = QStringLiteral(
+        "| a | b |\n| --- | --- |\n| 1 | $x$ |\n\n"
+        "| a | b |\n| --- | --- |\n| 2 | $x$ |\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 2, 5000);
+    const QList<QTextTable *> tables = Markdown::tables(doc);
+    QCOMPARE(tables.size(), 2);
+    for (QTextTable *table : tables) {
+      QVERIFY(!table->format()
+                   .property(PreviewMeta::FormulaTablePending)
+                   .toBool());
+      const QList<int> widths = Markdown::widths(table);
+      QCOMPARE(widths.size(), 2);
+      QVERIFY(widths.at(0) > 0);
+      QVERIFY(widths.at(1) > 0);
+    }
+  }
+
+  void externalPreviewKeepsOffscreenSharedFormulaTableLazy() {
+    Editor editor;
+    editor.resize(900, 360);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    QString markdown = QStringLiteral("正文 $x$\n\n");
+    for (int i = 0; i < 60; ++i)
+      markdown += QStringLiteral("填充段落 %1。\n\n").arg(i);
+    markdown += QStringLiteral(
+        "| a | b |\n| --- | --- |\n| 1 | $x$ |\n| 2 | $y$ |\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 1, 5000);
+    QTest::qWait(250);
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(doc), 1);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).first();
+    QVERIFY(table->format().property(PreviewMeta::FormulaTablePending).toBool());
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$y$")));
+  }
+
+  void externalPreviewKeepsTableAtomicWithSharedFormula() {
+    FormulaRenderGate gate;
+    const QString shared = QStringLiteral("gated_table_shared");
+    const QString slow = QStringLiteral("gated_table_slow");
+    gate.block(slow);
+
+    Editor editor;
+    editor.resize(900, 360);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    QString markdown = QStringLiteral(
+        "| 项目 | 公式 |\n| --- | --- |\n| A | $%1$ |\n| B | $%2$ |\n\n")
+        .arg(shared, slow);
+    for (int i = 0; i < 60; ++i)
+      markdown += QStringLiteral("填充段落 %1。\n\n").arg(i);
+    markdown += QStringLiteral(
+        "| 项目 | 公式 |\n| --- | --- |\n| C | $%1$ |\n")
+        .arg(shared);
+
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(Markdown::tables(doc).size(), 2);
+    QVERIFY(gate.waitUntilActive(slow, 5000));
+    QVERIFY(gate.waitUntilCompleted({shared}, 5000));
+    // The shared request completed quickly but the slow one is still pending;
+    // the table must remain fully literal until the whole group settles.
+    QTest::qWait(200);
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(doc), 0);
+    QTextTable *firstTable = Markdown::tables(doc).at(0);
+    QVERIFY(firstTable->format()
+                .property(PreviewMeta::FormulaTablePending)
+                .toBool());
+
+    gate.releaseFailure(slow);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !firstTable->format()
+             .property(PreviewMeta::FormulaTablePending)
+             .toBool(),
+        5000);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 1, 5000);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$") + slow +
+                                        QStringLiteral("$")));
+    QTextTable *secondTable = Markdown::tables(doc).at(1);
+    QVERIFY(secondTable->format()
+                .property(PreviewMeta::FormulaTablePending)
+                .toBool());
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$") + shared +
+                                        QStringLiteral("$")));
+  }
+
+  void externalPreviewRefreshesFittedTableFormulaRasterWithOffscreenFormulas() {
+    Editor editor;
+    editor.resize(360, 520);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    QString longFormula =
+        QStringLiteral("R_f = 20\\,\\mathrm{k}\\Omega");
+    for (int i = 0; i < 8; ++i) {
+      longFormula += QStringLiteral(",\\ R_%1 = %2\\,\\mathrm{k}\\Omega")
+                         .arg(i + 1)
+                         .arg((i + 1) * 10);
+    }
+    QString markdown = QStringLiteral(
+        "| 项目 | 公式 |\n| --- | --- |\n"
+        "| A | $%1$ |\n"
+        "| B | $v_o = -(v_{i1} + v_{i2} + v_{i3} + v_{i4})$ |\n"
+        "| C | $R_1 = R_2 = R_f = 20\\,\\mathrm{k}\\Omega$ |\n"
+        "| D | $A_u = -R_f/R_1 = -2$ |\n\n")
+        .arg(longFormula);
+    for (int i = 0; i < 40; ++i)
+      markdown += QStringLiteral("离屏段落 %1。\n\n").arg(i);
+    for (int i = 0; i < 20; ++i)
+      markdown += QStringLiteral("离屏公式 $q_%1$。\n\n").arg(i);
+
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).first();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !table->format()
+             .property(PreviewMeta::FormulaTablePending)
+             .toBool(),
+        8000);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$q_")));
+    const QList<FormulaImageSnapshot> images = formulaImageSnapshots(doc);
+    QVERIFY(!images.isEmpty());
+    double dpr = writingPageOf(editor)->devicePixelRatioF();
+    if (!(dpr > 0.0))
+      dpr = 1.0;
+    bool sawShrunk = false;
+    for (const FormulaImageSnapshot &snap : images) {
+      QVERIFY(!snap.image.isNull());
+      if (snap.width + 0.5 < snap.baseWidth)
+        sawShrunk = true;
+      QCOMPARE(snap.image.width(),
+               int(std::lround(qRound(snap.width) * dpr)));
+      QCOMPARE(snap.image.height(),
+               int(std::lround(qRound(snap.height) * dpr)));
+    }
+    QVERIFY(sawShrunk);
+  }
+
   void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

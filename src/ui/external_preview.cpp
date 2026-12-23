@@ -292,35 +292,17 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     return;
   if (!std::isfinite(pixelRatio) || pixelRatio <= 0.01)
     pixelRatio = 1.0;
-  // Render all unique formulas once; repeated formulas reuse the cached SVG
-  // and rasterized image.
-  QList<QPair<QString, bool>> requests;
-  QVector<int> spanRequest(spans.size(), -1);
-  QHash<QString, int> requestIndex;
-  for (int i = 0; i < spans.size(); ++i) {
-    const QString key = formulaKey(spans.at(i).source, spans.at(i).display);
-    const auto it = requestIndex.constFind(key);
-    if (it == requestIndex.constEnd()) {
-      const int index = requests.size();
-      requestIndex.insert(key, index);
-      requests.append(qMakePair(spans.at(i).source, spans.at(i).display));
-      spanRequest[i] = index;
-    } else {
-      spanRequest[i] = it.value();
-    }
-  }
-  QVector<QString> renderedSvgs(requests.size());
-  if (mode == FormulaMode::Sync) {
-    renderedSvgs = FormulaRenderer::renderBatch(requests);
-  } else if (mode == FormulaMode::Deferred && pendingRequests) {
-    *pendingRequests = requests;
-  }
-
   struct TokenOccurrence {
     int position = 0;
     int spanIndex = 0;
+    int tableIndex = -1;
+    int request = -1;
     bool standalone = false;
   };
+  QHash<QTextTable *, int> tableIndices;
+  const QList<QTextTable *> tables = Markdown::tables(doc);
+  for (int i = 0; i < tables.size(); ++i)
+    tableIndices.insert(tables.at(i), i);
   const QString tokenPatternSource = QString(QChar(0xE100)) +
                                      QStringLiteral("G(\\d+)") +
                                      QString(QChar(0xE101));
@@ -344,8 +326,44 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
       occurrence.standalone =
           spans.at(spanIndex).display &&
           blockText.trimmed() == spans.at(spanIndex).placeholder;
+      QTextCursor owner(doc);
+      owner.setPosition(occurrence.position);
+      if (QTextTable *table = owner.currentTable())
+        occurrence.tableIndex = tableIndices.value(table, -1);
       occurrences.append(occurrence);
     }
+  }
+
+  // Repeated formulas reuse the cached SVG and rasterized image. Deferred
+  // previews scope deduplication to the owning table (or outside any table):
+  // a formula table is an atomic layout group, so a shared formula in another
+  // table or prose must not apply results into this table piecemeal or pull
+  // its offscreen rows into the viewport batch.
+  QList<QPair<QString, bool>> requests;
+  QHash<QString, int> requestIndex;
+  for (TokenOccurrence &occurrence : occurrences) {
+    const MathSpan &span = spans.at(occurrence.spanIndex);
+    const QString formula = formulaKey(span.source, span.display);
+    const QString key =
+        mode == FormulaMode::Deferred
+            ? QString::number(occurrence.tableIndex) + QLatin1Char('\n') +
+                  formula
+            : formula;
+    const auto it = requestIndex.constFind(key);
+    if (it == requestIndex.constEnd()) {
+      const int index = requests.size();
+      requestIndex.insert(key, index);
+      requests.append(qMakePair(span.source, span.display));
+      occurrence.request = index;
+    } else {
+      occurrence.request = it.value();
+    }
+  }
+  QVector<QString> renderedSvgs(requests.size());
+  if (mode == FormulaMode::Sync) {
+    renderedSvgs = FormulaRenderer::renderBatch(requests);
+  } else if (mode == FormulaMode::Deferred && pendingRequests) {
+    *pendingRequests = requests;
   }
 
   const QString formulaNamePrefix =
@@ -364,7 +382,7 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
     const TokenOccurrence &occurrence = occurrences.at(oi);
     const int pos = occurrence.position;
     const MathSpan &span = spans.at(occurrence.spanIndex);
-    const QString svg = renderedSvgs.value(spanRequest.at(occurrence.spanIndex));
+    const QString svg = renderedSvgs.value(occurrence.request);
     QTextCursor tokenCursor(doc);
     tokenCursor.setPosition(pos);
     tokenCursor.setPosition(pos + span.placeholder.size(), QTextCursor::KeepAnchor);
@@ -437,9 +455,8 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
         // whole document.
         literalFormat.setProperty(PreviewMeta::FormulaSpan,
                                   occurrence.spanIndex);
-        literalFormat.setProperty(
-            PreviewMeta::FormulaRequest,
-            spanRequest.at(occurrence.spanIndex));
+        literalFormat.setProperty(PreviewMeta::FormulaRequest,
+                                  occurrence.request);
         literalFormat.setProperty(PreviewMeta::FormulaStandalone,
                                   occurrence.standalone);
       }
