@@ -21,6 +21,7 @@
 #include <QTextDocument>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <cmath>
 #include <functional>
 
 namespace {
@@ -48,36 +49,6 @@ public:
 private:
   Edited edited;
 };
-
-// Matches Editor's preview formula hit test: image and literal fallback
-// fragments both carry the runtime SourceStart/SourceEnd range.
-bool previewFormulaRangeAt(QTextDocument *doc, int position, int *sourceStart,
-                           int *sourceEnd) {
-  if (!doc)
-    return false;
-  for (int delta : {0, -1, 1}) {
-    const int pos = position + delta;
-    if (pos < 0 || pos >= doc->characterCount())
-      continue;
-    const QTextBlock block = doc->findBlock(pos);
-    if (!block.isValid())
-      continue;
-    for (auto it = block.begin(); !it.atEnd(); ++it) {
-      const QTextFragment fragment = it.fragment();
-      if (pos < fragment.position() ||
-          pos >= fragment.position() + fragment.length())
-        continue;
-      const QTextCharFormat format = fragment.charFormat();
-      if (!format.hasProperty(PreviewMeta::SourceStart) ||
-          !format.hasProperty(PreviewMeta::SourceEnd))
-        continue;
-      *sourceStart = format.property(PreviewMeta::SourceStart).toInt();
-      *sourceEnd = format.property(PreviewMeta::SourceEnd).toInt();
-      return *sourceStart <= *sourceEnd;
-    }
-  }
-  return false;
-}
 
 } // namespace
 
@@ -329,6 +300,17 @@ void TableEditorDialog::refreshPreview() {
   buildExternalMarkdownPreviewDeferred(
       doc, markdown, imageRoot, previewFont, textColor, palette().mid(),
       &previewStats, &pendingFormulaRequests);
+  auto fitFormulaTables = [this](QTextDocument *target) {
+    if (!target || !preview || !preview->viewport())
+      return;
+    const int available =
+        qMax(1, preview->viewport()->width() -
+                    int(std::ceil(target->documentMargin() * 2.0)) - 4);
+    for (QTextTable *table : Markdown::tables(target))
+      if (table->format().property(PreviewMeta::FormulaTable).toBool())
+        Markdown::fitPreviewFormulaTable(table, available, 1.0);
+  };
+  fitFormulaTables(doc);
   QTextDocument *oldDocument = previewDocument;
   previewDocument = doc;
   preview->setDocument(doc);
@@ -342,7 +324,8 @@ void TableEditorDialog::refreshPreview() {
   const QList<QPair<QString, bool>> requests = pendingFormulaRequests;
   previewBatchId = FormulaRenderer::renderBatchAsync(
       requests, this,
-      [this, generation, requests, doc](const QVector<QString> &results) {
+      [this, generation, requests, doc,
+       fitFormulaTables](const QVector<QString> &results) {
         if (generation != previewGeneration || doc != previewDocument)
           return;
         previewBatchId = 0;
@@ -357,6 +340,8 @@ void TableEditorDialog::refreshPreview() {
             doc, previewFont, palette().color(QPalette::Text), 1.0,
             preview ? preview->devicePixelRatioF() : 1.0, requests, rendered,
             &formulaState, &previewStats, &touchedTable);
+        if (touchedTable)
+          fitFormulaTables(doc);
         if (preview && preview->viewport())
           preview->viewport()->update();
       });
@@ -394,8 +379,8 @@ bool TableEditorDialog::openFormulaAtPreviewPosition(const QPoint &position) {
   const QTextCursor hit = preview->cursorForPosition(position);
   int sourceStart = -1;
   int sourceEnd = -1;
-  if (!previewFormulaRangeAt(previewDocument, hit.position(), &sourceStart,
-                             &sourceEnd))
+  if (!previewFormulaRangeAtPosition(preview, position, &sourceStart,
+                                     &sourceEnd))
     return false;
   if (sourceStart < 0 || sourceEnd > previewMarkdown.size() ||
       sourceStart >= sourceEnd)

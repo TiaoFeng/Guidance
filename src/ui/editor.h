@@ -169,8 +169,6 @@ private:
   void refreshPreviewFormulaRasters();
   void rebuildExternalSourceMap();
   int previewFormulaPosition(int sourceStart, int sourceEnd) const;
-  bool previewFormulaRangeAt(int position, int *sourceStart,
-                             int *sourceEnd) const;
   void scrollPreviewToPosition(int position);
   void syncPreviewToSourceCursor(int sourcePosition);
   bool previewSourceRangeAt(const QPoint &viewportPos, int *sourceStart,

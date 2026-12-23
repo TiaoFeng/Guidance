@@ -17,6 +17,7 @@
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTextEdit>
 #include <QTextImageFormat>
 #include <QUuid>
 #include <QUrl>
@@ -615,6 +616,60 @@ void renderPreviewImpl(
 }
 
 } // namespace
+
+bool previewFormulaRangeAtPosition(QTextEdit *view, const QPoint &viewportPos,
+                                   int *sourceStart, int *sourceEnd) {
+  if (!view || !view->document() || !sourceStart || !sourceEnd)
+    return false;
+  QTextDocument *doc = view->document();
+  const QTextCursor hit = view->cursorForPosition(viewportPos);
+  const int position = hit.position();
+  const int x = viewportPos.x();
+  auto matchBlock = [&](const QTextBlock &block) -> bool {
+    if (!block.isValid())
+      return false;
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment fragment = it.fragment();
+      if (!fragment.isValid())
+        continue;
+      const QTextCharFormat format = fragment.charFormat();
+      if (!format.hasProperty(PreviewMeta::SourceStart) ||
+          !format.hasProperty(PreviewMeta::SourceEnd))
+        continue;
+      const int start = fragment.position();
+      const int end = start + fragment.length();
+      bool hitFragment = position > start && position < end;
+      if (!hitFragment && (position == start || position == end)) {
+        QTextCursor startCursor(doc);
+        startCursor.setPosition(start);
+        QTextCursor endCursor(doc);
+        endCursor.setPosition(end);
+        const QRect startRect = view->cursorRect(startCursor);
+        const QRect endRect = view->cursorRect(endCursor);
+        const int left = qMin(startRect.x(), endRect.x());
+        const int right = qMax(startRect.x(), endRect.x());
+        hitFragment = right > left ? (x >= left && x < right)
+                                   : qAbs(x - left) <= 1;
+      }
+      if (!hitFragment)
+        continue;
+      const int rangeStart = format.property(PreviewMeta::SourceStart).toInt();
+      const int rangeEnd = format.property(PreviewMeta::SourceEnd).toInt();
+      if (rangeStart > rangeEnd)
+        continue;
+      *sourceStart = rangeStart;
+      *sourceEnd = rangeEnd;
+      return true;
+    }
+    return false;
+  };
+  const QTextBlock block = hit.block();
+  if (matchBlock(block))
+    return true;
+  if (position == block.position() && block.previous().isValid())
+    return matchBlock(block.previous());
+  return false;
+}
 
 void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
                                   const QString &imageRoot,

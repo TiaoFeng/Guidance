@@ -2,6 +2,7 @@
 #include "document.h"
 #include "entry_files.h"
 #include "formatting.h"
+#include "guidance_highlighter.h"
 #include "image_utils.h"
 #include "size_limits.h"
 #include "markdown.h"
@@ -837,19 +838,27 @@ void Office::sync() {
                                                   c.selectionStart())
                                        : ""));
           if (styles && styles->count() > 0) {
-            const QString line = c.block().text();
-            int pos = 0;
-            while (pos < line.size() &&
-                   (line.at(pos) == QLatin1Char(' ') ||
-                    line.at(pos) == QLatin1Char('\t')))
-              ++pos;
+            const int blockState = c.block().userState();
+            const bool codeLine =
+                GuidanceMarkdownHighlighter::isCodeBlock(blockState) ||
+                GuidanceMarkdownHighlighter::isCodeBlockEnd(blockState) ||
+                blockState == GuidanceMarkdownHighlighter::CodeBlockIndented;
             int level = 0;
-            while (pos + level < line.size() &&
-                   line.at(pos + level) == QLatin1Char('#'))
-              ++level;
-            if (level > 6 ||
-                (pos + level < line.size() && !line.at(pos + level).isSpace()))
-              level = 0;
+            if (!codeLine) {
+              const QString line = c.block().text();
+              int pos = 0;
+              while (pos < line.size() &&
+                     (line.at(pos) == QLatin1Char(' ') ||
+                      line.at(pos) == QLatin1Char('\t')))
+                ++pos;
+              while (pos + level < line.size() &&
+                     line.at(pos + level) == QLatin1Char('#'))
+                ++level;
+              if (level > 6 ||
+                  (pos + level < line.size() &&
+                   !line.at(pos + level).isSpace()))
+                level = 0;
+            }
             QSignalBlocker block(styles);
             styles->setCurrentIndex(qBound(0, level, styles->count() - 1));
           }

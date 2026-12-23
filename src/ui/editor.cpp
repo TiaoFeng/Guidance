@@ -1331,35 +1331,6 @@ int Editor::previewFormulaPosition(int sourceStart, int sourceEnd) const {
   return -1;
 }
 
-bool Editor::previewFormulaRangeAt(int position, int *sourceStart,
-                                   int *sourceEnd) const {
-  auto *doc = page->document();
-  if (!doc)
-    return false;
-  for (int delta : {0, -1, 1}) {
-    const int pos = position + delta;
-    if (pos < 0 || pos >= doc->characterCount())
-      continue;
-    const QTextBlock block = doc->findBlock(pos);
-    if (!block.isValid())
-      continue;
-    for (auto it = block.begin(); !it.atEnd(); ++it) {
-      const QTextFragment fragment = it.fragment();
-      if (pos < fragment.position() ||
-          pos >= fragment.position() + fragment.length())
-        continue;
-      const QTextCharFormat format = fragment.charFormat();
-      if (!format.hasProperty(PreviewMeta::SourceStart) ||
-          !format.hasProperty(PreviewMeta::SourceEnd))
-        continue;
-      *sourceStart = format.property(PreviewMeta::SourceStart).toInt();
-      *sourceEnd = format.property(PreviewMeta::SourceEnd).toInt();
-      return *sourceStart <= *sourceEnd;
-    }
-  }
-  return false;
-}
-
 void Editor::scrollPreviewToPosition(int position) {
   auto *doc = page->document();
   if (!doc || !page)
@@ -1430,11 +1401,12 @@ bool Editor::previewSourceRangeAt(const QPoint &viewportPos, int *sourceStart,
   auto *doc = page->document();
   if (!doc)
     return false;
-  const QTextCursor cursor = page->cursorForPosition(viewportPos);
-  if (previewFormulaRangeAt(cursor.position(), sourceStart, sourceEnd)) {
+  if (previewFormulaRangeAtPosition(page, viewportPos, sourceStart,
+                                    sourceEnd)) {
     *exact = true;
     return true;
   }
+  const QTextCursor cursor = page->cursorForPosition(viewportPos);
   const int blockNumber = cursor.block().blockNumber();
   const PreviewSourceAnchor *best = nullptr;
   for (const PreviewSourceAnchor &anchor : previewSourceAnchors) {
@@ -1559,8 +1531,12 @@ void Editor::syncModeAvailability(bool raw) {
           action->setEnabled(true);
       for (QAction *action : sourceOnlyActions)
         if (action) {
-          action->setVisible(true);
-          action->setEnabled(true);
+          // Formula editing only applies to mounted Markdown documents: the
+          // internal rich-text page does not render $...$ math.
+          const bool available =
+              action != editFormulaAction || externalSource;
+          action->setVisible(available);
+          action->setEnabled(available);
         }
     } else {
       for (QAction *action : sourceOnlyActions)
@@ -2591,7 +2567,7 @@ void Editor::applyCharStyle(StyleChange change, StyleActive active, bool on) {
   }
 
 void Editor::openFormulaEditorAtCursor() {
-  if (!source || source->isReadOnly() || !isSourceMode())
+  if (!source || source->isReadOnly() || !isSourceMode() || !externalMode)
     return;
   const QString oldText = source->toPlainText();
   const QTextCursor cursor = source->textCursor();
@@ -2881,7 +2857,10 @@ void Editor::insertSourceLink() {
     const int start = cursor.selectionStart();
     const int end = cursor.selectionEnd();
     if (hadSelection) {
-      const QString selected = oldText.mid(start, end - start);
+      QString selected = oldText.mid(start, end - start);
+      selected.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+      selected.replace(QLatin1Char('['), QStringLiteral("\\["));
+      selected.replace(QLatin1Char(']'), QStringLiteral("\\]"));
       const QString newText = oldText.left(start) + QLatin1Char('[') +
                               selected + QStringLiteral("](") + url +
                               QLatin1Char(')') + oldText.mid(end);
@@ -2989,7 +2968,7 @@ bool Editor::eventFilter(QObject *object, QEvent *event) {
     }
     if (object == source->viewport() &&
         event->type() == QEvent::MouseButtonDblClick && isSourceMode() &&
-        !source->isReadOnly()) {
+        externalMode && !source->isReadOnly()) {
       const QPoint pos =
           static_cast<QMouseEvent *>(event)->position().toPoint();
       const QTextCursor clicked = source->cursorForPosition(pos);

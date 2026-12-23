@@ -6,11 +6,13 @@
 #include <QHash>
 #include <QList>
 #include <QPair>
+#include <QPoint>
 #include <QSet>
 #include <QString>
 #include <QVector>
 
 class QTextDocument;
+class QTextEdit;
 
 struct ExternalPreviewStats {
   int formulaCount = 0;
@@ -111,3 +113,10 @@ bool refreshExternalPreviewFormulaImages(
     QTextDocument *doc, const QColor &textColor, double pixelRatio,
     ExternalPreviewFormulaState *state = nullptr,
     ExternalPreviewStats *stats = nullptr, bool *touchedTable = nullptr);
+
+// Resolve the formula source range (or literal fallback range) at a viewport
+// position. Uses the fragment's horizontal extent so clicks on adjacent
+// formulas ($a$$b$) attribute the boundary to the formula actually under the
+// pointer instead of always preferring the right-hand neighbour.
+bool previewFormulaRangeAtPosition(QTextEdit *view, const QPoint &viewportPos,
+                                   int *sourceStart, int *sourceEnd);

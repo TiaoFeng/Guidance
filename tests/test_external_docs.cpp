@@ -16,6 +16,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QImage>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -1393,6 +1394,171 @@ private slots:
     QVERIFY(!editTable->isVisible());
     bold->trigger();
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
+  void sourceHeadingStyleSyncIgnoresCodeLines() {
+    Editor editor;
+    const QString markdown = QStringLiteral(
+        "# Title\n\n"
+        "```\n"
+        "# not a heading\n"
+        "```\n\n"
+        "    # indented code\n\n"
+        "## Sub\n");
+    editor.loadExternal(markdown, QString());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QComboBox *styles = nullptr;
+    for (QToolBar *bar : editor.toolbars())
+      for (QComboBox *combo : bar->findChildren<QComboBox *>())
+        if (combo->count() == 7 &&
+            combo->itemText(0) == QStringLiteral("正文") &&
+            combo->itemText(1) == QStringLiteral("标题 1"))
+          styles = combo;
+    QVERIFY(styles);
+    auto moveTo = [&](const QString &needle) {
+      const int pos = int(sourceDocumentOf(editor)->toPlainText().indexOf(needle));
+      QVERIFY(pos >= 0);
+      QTextCursor cursor(sourceDocumentOf(editor));
+      cursor.setPosition(pos + 1);
+      sourceEdit->setTextCursor(cursor);
+      QApplication::processEvents();
+    };
+    moveTo(QStringLiteral("Title"));
+    QCOMPARE(styles->currentIndex(), 1);
+    moveTo(QStringLiteral("not a heading"));
+    QCOMPARE(styles->currentIndex(), 0);
+    moveTo(QStringLiteral("indented code"));
+    QCOMPARE(styles->currentIndex(), 0);
+    moveTo(QStringLiteral("Sub"));
+    QCOMPARE(styles->currentIndex(), 2);
+  }
+
+  void internalSourceModeDisablesFormulaEditor() {
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
+    editor.load(QStringLiteral("$x^2$ text"),
+                QStringLiteral("<p>$x^2$ text</p>"));
+    editor.setSourceMode(true);
+    QApplication::processEvents();
+    QAction *editFormula =
+        findEditorAction(editor, QStringLiteral("编辑公式…"));
+    QVERIFY(editFormula);
+    QVERIFY(!editFormula->isEnabled());
+    QVERIFY(!editFormula->isVisible());
+    QAction *editTable =
+        findEditorAction(editor, QStringLiteral("编辑表格…"));
+    QVERIFY(editTable);
+    QVERIFY(editTable->isEnabled());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    const QString source = sourceDocumentOf(editor)->toPlainText();
+    QVERIFY2(source.contains(QStringLiteral("$x^2$")), qPrintable(source));
+    const int pos = int(source.indexOf(QStringLiteral("$x^2$"))) + 1;
+    QTextCursor cursor(sourceDocumentOf(editor));
+    cursor.setPosition(pos);
+    sourceEdit->setTextCursor(cursor);
+    sourceEdit->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect rect = sourceEdit->cursorRect(cursor);
+    QTest::mouseDClick(sourceEdit->viewport(), Qt::LeftButton,
+                       Qt::NoModifier, QPoint(rect.left() + 4, rect.center().y()));
+    QApplication::processEvents();
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+      auto *dialog = qobject_cast<QDialog *>(widget);
+      if (dialog && dialog->isVisible())
+        QVERIFY2(dialog->windowTitle() != QStringLiteral("编辑公式"),
+                 "internal source mode must not open the formula editor");
+    }
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), source);
+  }
+
+  void sourceLinkInsertEscapesSelectedText() {
+    Editor editor;
+    const QString markdown = QStringLiteral("a]b\n");
+    editor.loadExternal(markdown, QString());
+    auto *sourceEdit = editor.findChild<QPlainTextEdit *>();
+    QVERIFY(sourceEdit);
+    QTextCursor selection(sourceDocumentOf(editor));
+    selection.setPosition(0);
+    selection.setPosition(3, QTextCursor::KeepAnchor);
+    sourceEdit->setTextCursor(selection);
+    QAction *link = findEditorAction(editor, QStringLiteral("链接"));
+    QVERIFY(link);
+    QVERIFY(link->isEnabled());
+
+    QTimer timer;
+    timer.setInterval(10);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    connect(&timer, &QTimer::timeout, &timer, [&] {
+      if (elapsed.elapsed() > 5000) {
+        timer.stop();
+        return;
+      }
+      for (QWidget *widget : QApplication::topLevelWidgets()) {
+        auto *dialog = qobject_cast<QInputDialog *>(widget);
+        if (!dialog || !dialog->isVisible())
+          continue;
+        dialog->setTextValue(QStringLiteral("https://x"));
+        dialog->accept();
+        timer.stop();
+        return;
+      }
+    });
+    timer.start();
+    link->trigger();
+    timer.stop();
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
+             QStringLiteral("[a\\]b](https://x)\n"));
+  }
+
+  void previewDoubleClickOnAdjacentFormulasSelectsClickedSpan() {
+    Editor editor;
+    editor.resize(900, 700);
+    editor.show();
+    QApplication::processEvents();
+    const QString markdown = QStringLiteral("$a$$b$\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 2, 5000);
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    int firstPos = -1;
+    for (QTextBlock block = doc->begin(); block.isValid() && firstPos < 0;
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        if (fragment.charFormat().isImageFormat()) {
+          firstPos = fragment.position();
+          break;
+        }
+      }
+    }
+    QVERIFY(firstPos >= 0);
+    QTextCursor firstCursor(doc);
+    firstCursor.setPosition(firstPos);
+    page->setTextCursor(firstCursor);
+    page->ensureCursorVisible();
+    QApplication::processEvents();
+    const QRect firstRect = page->cursorRect(firstCursor);
+    QTextCursor endCursor(doc);
+    endCursor.setPosition(firstPos + 1);
+    const QRect endRect = page->cursorRect(endCursor);
+    const int left = qMin(firstRect.x(), endRect.x());
+    const int right = qMax(firstRect.x(), endRect.x());
+    QVERIFY(right > left);
+    const QPoint click(left + (right - left) * 3 / 4,
+                       firstRect.center().y());
+    QTest::mouseDClick(page->viewport(), Qt::LeftButton, Qt::NoModifier,
+                       click);
+    QApplication::processEvents();
+    QVERIFY(editor.isSourceMode());
+    QCOMPARE(editor.activeCursor().selectedText(), QStringLiteral("$a$"));
   }
 
   void sourceFormulaEditorReplacesSpanInOneUndoStep() {
@@ -4905,16 +5071,14 @@ private slots:
     QFont font(QStringLiteral("Arial"));
     font.setPointSizeF(11);
 
-    // 5000 inline formulas inside an image alt text followed by a long tail.
-    // The image is removed (missing destination), so token replacement is
-    // free, but math extraction still scans the whole line. Without a cached
-    // line end every formula start rescans the tail (O(n^2)).
-    QString markdown = QStringLiteral("![");
+    // 5000 inline formulas followed by a long tail on one line. Without a
+    // cached line end every formula start rescans the tail (O(n^2)).
+    QString markdown;
     markdown.reserve(12 * 1024 * 1024 + 30000);
     for (int i = 0; i < 5000; ++i)
       markdown += QStringLiteral("$a$ ");
     markdown += QString(12 * 1024 * 1024, QLatin1Char('x'));
-    markdown += QStringLiteral("](missing.png)\n");
+    markdown += QLatin1Char('\n');
     QTextDocument doc;
     ExternalPreviewStats stats;
     QList<QPair<QString, bool>> pending;

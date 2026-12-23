@@ -374,6 +374,31 @@ void extractMathSpans(const QString &markdown, QString *output,
       i += 2;
       continue;
     }
+    if (ch == QLatin1Char('!') && i + 1 < n &&
+        markdown.at(i + 1) == QLatin1Char('[')) {
+      // Image alt text is not rendered as visible inline content, so math
+      // inside it must not become a pending preview formula.
+      int j = i + 2;
+      int depth = 1;
+      while (j < n) {
+        if (markdown.at(j) == QLatin1Char('\\') && j + 1 < n) {
+          j += 2;
+          continue;
+        }
+        if (markdown.at(j) == QLatin1Char('['))
+          ++depth;
+        else if (markdown.at(j) == QLatin1Char(']') && --depth == 0)
+          break;
+        ++j;
+      }
+      if (j < n && markdown.at(j) == QLatin1Char(']')) {
+        // Stop before the closing bracket so the ](destination) handling below
+        // still skips the image destination instead of scanning math in it.
+        out += QStringView(markdown).mid(i, j - i);
+        i = j;
+        continue;
+      }
+    }
     if (ch == QLatin1Char('$')) {
       if (spans->size() >= kMaxFormulas ||
           totalSourceChars >= kMaxTotalSourceChars) {

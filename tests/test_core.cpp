@@ -732,7 +732,8 @@ private slots:
   void markdownMathScannerRangesAndExclusions() {
     const QString text = QStringLiteral(
         "a $x+1$ b\n\n$$\n  y = 2  \n$$\n\n`$inline_code$`\n\n```\n$fenced$\n```\n\n"
-        "![alt]($link$)\n\n\\$escaped\\$\n");
+        "![alt]($link$)\n\n\\$escaped\\$\n\n"
+        "![alt $alt$](pic.png)\n\n[x $visible$](u)\n");
     MathSpan span;
     const int inlinePos = int(text.indexOf(QStringLiteral("x+1")));
     QVERIFY(MarkdownMath::spanAt(text, inlinePos, inlinePos, &span));
@@ -761,6 +762,13 @@ private slots:
       QVERIFY2(!MarkdownMath::spanAt(text, pos, pos, &span),
                qPrintable(needle));
     }
+    const int altPos = int(text.indexOf(QStringLiteral("$alt$")));
+    QVERIFY(altPos >= 0);
+    QVERIFY(!MarkdownMath::spanAt(text, altPos, altPos, &span));
+    const int visiblePos = int(text.indexOf(QStringLiteral("$visible$")));
+    QVERIFY(visiblePos >= 0);
+    QVERIFY(MarkdownMath::spanAt(text, visiblePos, visiblePos, &span));
+    QCOMPARE(span.source, QStringLiteral("visible"));
   }
 
   void markdownTableParseWriteAndMetadata() {

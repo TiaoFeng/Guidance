@@ -53,7 +53,6 @@ private:
   quint64 previewGeneration = 0;
   quint64 previewBatchId = 0;
   MarkdownTable currentTable() const;
-  void setGridDimensions(int rows, int columns);
   void refreshPreview();
   void syncAlignmentFromCell(int row, int column);
   bool openFormulaAtPreviewPosition(const QPoint &position);
