@@ -629,8 +629,10 @@ void extractMathSpans(const QString &markdown, QString *output,
             if (scanBudgetExceeded)
               break;
             if (afterCode < 0) {
-              scan = lineEnd;
-              break;
+              // An unmatched backtick is ordinary text, not a code span; keep
+              // scanning so a later closing dollar still closes the formula.
+              scan += run;
+              continue;
             }
             scan = afterCode;
             continue;
@@ -641,7 +643,8 @@ void extractMathSpans(const QString &markdown, QString *output,
           }
           if (scanChar == QLatin1Char('$') &&
               !isEscapedAt(markdown, scan) &&
-              !(scan + 1 < lineEnd && markdown.at(scan + 1).isDigit())) {
+              !(markdown.at(i + 1).isDigit() && scan + 1 < lineEnd &&
+                markdown.at(scan + 1).isDigit())) {
             close = scan;
             break;
           }

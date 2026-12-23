@@ -479,6 +479,9 @@ public:
   }
 
   ~FormulaRenderGate() {
+    // Stop new workers from copying the hook before waiting for active jobs
+    // that may still reference this gate.
+    FormulaRenderer::Testing::clearRenderHook();
     {
       QMutexLocker lock(&mutex);
       blocked.clear();
@@ -490,7 +493,6 @@ public:
     timer.start();
     while (active > 0 && timer.elapsed() < 5000)
       wake.wait(&mutex, 5);
-    FormulaRenderer::Testing::clearRenderHook();
   }
 
   FormulaRenderGate(const FormulaRenderGate &) = delete;
