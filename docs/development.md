@@ -348,6 +348,10 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
 当前基线为 280 个槽中 269 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
+公式相关的功能测试通过 `FormulaRenderer::Testing::setRenderHook` 安装可控
+渲染门闩：需要“仍在渲染”时阻塞任务，需要超时或取消时由生产 watchdog 设置
+中断标志并等待门闩观察到该状态，不依赖真实 MathJax 计算速度或极短时间预算；
+默认上限仅用于防止死锁。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
 测试步骤都设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1`，此时创建

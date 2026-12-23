@@ -21,6 +21,8 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMutex>
+#include <QWaitCondition>
 #include <QMenu>
 #include <QMenuBar>
 #include <QPlainTextEdit>
@@ -436,6 +438,143 @@ struct FormulaTimeLimitScope {
   int previous = FormulaRenderer::timeLimitMs();
   explicit FormulaTimeLimitScope(int ms) { FormulaRenderer::setTimeLimitMs(ms); }
   ~FormulaTimeLimitScope() { FormulaRenderer::setTimeLimitMs(previous); }
+};
+
+// Test seam for formula rendering. Blocked formulas stay pending indefinitely
+// until the test releases them or the production watchdog/cancel path sets the
+// interruption flag, so tests never race real MathJax execution time.
+class FormulaRenderGate {
+public:
+  FormulaRenderGate() {
+    FormulaRenderer::Testing::setRenderHook(
+        [this](const QString &source, bool display,
+               const FormulaRenderer::Testing::InterruptCheck &interrupted) {
+          return render(source, display, interrupted);
+        });
+  }
+
+  ~FormulaRenderGate() {
+    {
+      QMutexLocker lock(&mutex);
+      blocked.clear();
+      failures.clear();
+      wake.wakeAll();
+    }
+    QMutexLocker lock(&mutex);
+    QElapsedTimer timer;
+    timer.start();
+    while (active > 0 && timer.elapsed() < 5000)
+      wake.wait(&mutex, 5);
+    FormulaRenderer::Testing::clearRenderHook();
+  }
+
+  FormulaRenderGate(const FormulaRenderGate &) = delete;
+  FormulaRenderGate &operator=(const FormulaRenderGate &) = delete;
+
+  void block(const QString &source) {
+    QMutexLocker lock(&mutex);
+    blocked.insert(source);
+    failures.remove(source);
+  }
+
+  void releaseSuccess(const QString &source) {
+    QMutexLocker lock(&mutex);
+    blocked.remove(source);
+    failures.remove(source);
+    wake.wakeAll();
+  }
+
+  void releaseFailure(const QString &source) {
+    QMutexLocker lock(&mutex);
+    blocked.remove(source);
+    failures.insert(source);
+    wake.wakeAll();
+  }
+
+  bool waitUntilInterrupted(const QString &source, int timeoutMs = 5000) {
+    QMutexLocker lock(&mutex);
+    QElapsedTimer timer;
+    timer.start();
+    while (!interrupted.contains(source) && timer.elapsed() < timeoutMs)
+      wake.wait(&mutex, 5);
+    return interrupted.contains(source);
+  }
+
+  bool isActive(const QString &source) {
+    QMutexLocker lock(&mutex);
+    return activeBlocked.contains(source);
+  }
+
+  bool waitUntilActive(const QString &source, int timeoutMs = 5000) {
+    QMutexLocker lock(&mutex);
+    QElapsedTimer timer;
+    timer.start();
+    while (!activeBlocked.contains(source) && timer.elapsed() < timeoutMs)
+      wake.wait(&mutex, 5);
+    return activeBlocked.contains(source);
+  }
+
+  bool waitUntilCompleted(const QSet<QString> &sources,
+                          int timeoutMs = 5000) {
+    QMutexLocker lock(&mutex);
+    QElapsedTimer timer;
+    timer.start();
+    for (;;) {
+      bool all = true;
+      for (const QString &source : sources) {
+        if (!completed.contains(source)) {
+          all = false;
+          break;
+        }
+      }
+      if (all)
+        return true;
+      if (timer.elapsed() >= timeoutMs)
+        return false;
+      wake.wait(&mutex, 5);
+    }
+  }
+
+private:
+  static QString svg() {
+    return QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2000\" height=\"1000\" "
+        "viewBox=\"0 0 2000 1000\"><rect width=\"2000\" height=\"1000\" "
+        "fill=\"#202020\"/></svg>");
+  }
+
+  QString render(const QString &source, bool,
+                 const FormulaRenderer::Testing::InterruptCheck &isInterrupted) {
+    QMutexLocker lock(&mutex);
+    ++active;
+    const bool willBlock = blocked.contains(source);
+    if (willBlock) {
+      activeBlocked.insert(source);
+      wake.wakeAll();
+    }
+    while (blocked.contains(source) && !isInterrupted())
+      wake.wait(&mutex, 5);
+    QString result;
+    if (isInterrupted()) {
+      interrupted.insert(source);
+    } else if (!failures.contains(source)) {
+      result = svg();
+    }
+    activeBlocked.remove(source);
+    completed.insert(source);
+    --active;
+    wake.wakeAll();
+    return result;
+  }
+
+  QMutex mutex;
+  QWaitCondition wake;
+  QSet<QString> blocked;
+  QSet<QString> activeBlocked;
+  QSet<QString> failures;
+  QSet<QString> interrupted;
+  QSet<QString> completed;
+  int active = 0;
 };
 
 struct DiaryWidgets {
@@ -4984,6 +5123,7 @@ private slots:
     QVERIFY(dir.isValid());
     const QString root = QDir(dir.path()).filePath("notes");
     QVERIFY(QDir().mkpath(root));
+    FormulaRenderGate gate;
     Editor editor;
     editor.resize(900, 600);
     editor.show();
@@ -4994,46 +5134,46 @@ private slots:
     // readable text with literal formula sources immediately, then replaces
     // them with formula images once the queued results arrive.
     const QString markdown =
-        QStringLiteral("# 标题\n\n正文 $q^2 + 1$ 与 $\\frac{p+q}{r}$\n");
+        QStringLiteral("# 标题\n\n正文 $gated_init_a$ 与 $gated_init_b$\n");
     editor.loadExternal(markdown, root);
     editor.setSourceMode(false);
     QTextDocument *doc = richDocumentOf(editor);
     QVERIFY(doc);
     QCOMPARE(countFormulaImages(doc), 0);
-    QVERIFY(doc->toPlainText().contains(QStringLiteral("$q^2 + 1$")));
-    QVERIFY(doc->toPlainText().contains(QStringLiteral("$\\frac{p+q}{r}$")));
-    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 2, 5000);
-    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$q^2 + 1$")));
-    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$\\frac{p+q}{r}$")));
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$gated_init_a$")));
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$gated_init_b$")));
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 2, 5000);
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$gated_init_a$")));
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$gated_init_b$")));
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
     // Leaving the preview cancels pending work; returning starts a fresh
     // render and completes for the same document.
-    editor.loadExternal(QStringLiteral("返回 $z^2 + q$\n"), root);
+    editor.loadExternal(QStringLiteral("返回 $gated_return$\n"), root);
     editor.setSourceMode(false);
-    QVERIFY(countFormulaImages(richDocumentOf(editor)) == 0);
+    QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
     editor.setSourceMode(true);
     QVERIFY(editor.isSourceMode());
     QTest::qWait(30);
     QApplication::processEvents();
     QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
     editor.setSourceMode(false);
-    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(richDocumentOf(editor)) == 1,
-                             5000);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(richDocumentOf(editor)), 1,
+                              5000);
 
-    // Loading another external document while a slow formula is pending
+    // Loading another external document while a gated formula is pending
     // cancels the old batch and never applies its stale result.
-    const QString slowFormula =
-        QStringLiteral("\\frac{m}{n}+").repeated(400) + QStringLiteral("q");
-    QVERIFY(slowFormula.size() <= 8192);
-    editor.loadExternal(QStringLiteral("慢 $") + slowFormula + QStringLiteral("$\n"),
+    const QString cancelSource = QStringLiteral("gated_cancel_slow");
+    gate.block(cancelSource);
+    editor.loadExternal(QStringLiteral("慢 $") + cancelSource + QStringLiteral("$\n"),
                         root);
     editor.setSourceMode(false);
-    QVERIFY(countFormulaImages(richDocumentOf(editor)) == 0);
+    QTRY_VERIFY_WITH_TIMEOUT(gate.isActive(cancelSource), 5000);
+    QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
     editor.loadExternal(QStringLiteral("plain text only\n"), root);
     QVERIFY(editor.isExternalMode());
     QVERIFY(editor.isSourceMode());
-    QTest::qWait(60);
+    QTRY_VERIFY_WITH_TIMEOUT(!gate.isActive(cancelSource), 5000);
     QApplication::processEvents();
     QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
     editor.setSourceMode(false);
@@ -5041,21 +5181,24 @@ private slots:
              QStringLiteral("plain text only"));
 
     // A formula interrupted by the per-formula time limit falls back to its
-    // literal source while other formulas in the same preview still render.
-    FormulaTimeLimitScope limit(20);
-    const QString timeoutFormula =
-        QStringLiteral("\\frac{u}{v}+").repeated(300) + QStringLiteral("w");
-    editor.loadExternal(QStringLiteral("慢 $") + timeoutFormula +
-                            QStringLiteral("$ 与快 $p^2 + 1$\n"),
-                        root);
+    // literal source while another formula in the same preview still renders.
+    // The gate blocks the slow job independently of CPU speed; the fast job
+    // returns the fixed test SVG immediately.
+    FormulaTimeLimitScope limit(100);
+    const QString timeoutSource = QStringLiteral("gated_timeout_slow");
+    const QString fastSource = QStringLiteral("gated_timeout_fast");
+    gate.block(timeoutSource);
+    const QString timedMarkdown = QStringLiteral("慢 $") + timeoutSource +
+                                  QStringLiteral("$ 与快 $") + fastSource +
+                                  QStringLiteral("$\n");
+    editor.loadExternal(timedMarkdown, root);
     editor.setSourceMode(false);
+    QVERIFY(gate.waitUntilInterrupted(timeoutSource, 5000));
     QTextDocument *timeoutDoc = richDocumentOf(editor);
-    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(timeoutDoc) == 1, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(timeoutDoc), 1, 5000);
     QVERIFY(timeoutDoc->toPlainText().contains(
-        QStringLiteral("$") + timeoutFormula + QStringLiteral("$")));
-    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
-             QStringLiteral("慢 $") + timeoutFormula +
-                 QStringLiteral("$ 与快 $p^2 + 1$\n"));
+        QStringLiteral("$") + timeoutSource + QStringLiteral("$")));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), timedMarkdown);
   }
 
   void externalPreviewFormulaProgressUsesInWindowOverlay() {
@@ -5063,19 +5206,23 @@ private slots:
     QVERIFY(dir.isValid());
     const QString root = QDir(dir.path()).filePath("notes");
     QVERIFY(QDir().mkpath(root));
+    FormulaRenderGate gate;
     Editor editor;
     editor.resize(900, 600);
     editor.show();
     QCoreApplication::processEvents();
 
-    const QString slow =
-        QStringLiteral("\\frac{a}{b}+").repeated(300) + QStringLiteral("q");
+    const QString slow = QStringLiteral("gated_overlay_slow");
+    gate.block(slow);
     QString markdown = QStringLiteral("慢 $") + slow + QStringLiteral("$\n\n");
     for (int i = 0; i < 5; ++i)
-      markdown += QStringLiteral("快 %1：$x_{%2}$\n\n").arg(i).arg(i);
+      markdown += QStringLiteral("快 %1：$gated_overlay_fast_%2$\n\n")
+                      .arg(i)
+                      .arg(i);
     editor.loadExternal(markdown, root);
     editor.setSourceMode(false);
     QCoreApplication::processEvents();
+    QVERIFY(gate.waitUntilActive(slow, 5000));
 
     QWidget *overlay =
         editor.findChild<QWidget *>(QStringLiteral("formulaProgressOverlay"));
@@ -5100,9 +5247,8 @@ private slots:
     QVERIFY(cancel);
     cancel->click();
     QCoreApplication::processEvents();
-    QTest::qWait(30);
-    QApplication::processEvents();
-    QVERIFY(!guard || !guard->isVisible());
+    QVERIFY(gate.waitUntilInterrupted(slow, 5000));
+    QTRY_VERIFY_WITH_TIMEOUT(!guard || !guard->isVisible(), 5000);
   }
 
   void externalPreviewRendersIncrementalFormulaChunks() {
@@ -5407,20 +5553,19 @@ private slots:
     QVERIFY(results.at(2).isEmpty());
     QCOMPARE(results.at(3), results.at(0));
 
-    // Cancelling before the queued callback runs must drop it. A short
-    // per-formula limit ensures an uncancelled batch would complete (with an
-    // empty result) well within the wait, so this cannot pass by accident.
-    const QString slowSource =
-        QStringLiteral("\\frac{a}{b}+").repeated(500) + QStringLiteral("c");
+    // Cancelling an actively blocked job must drop its callback.
+    const QString slowSource = QStringLiteral("gated_renderer_cancel");
     bool cancelledCalled = false;
     {
-      TimeLimitGuard guard(50);
+      FormulaRenderGate gate;
+      gate.block(slowSource);
       const quint64 cancelledId = FormulaRenderer::renderBatchAsync(
           QList<QPair<QString, bool>>{{slowSource, false}}, &context,
           [&](const QVector<QString> &) { cancelledCalled = true; });
       QVERIFY(cancelledId != 0);
+      QVERIFY(gate.waitUntilActive(slowSource, 5000));
       FormulaRenderer::cancelBatch(cancelledId);
-      QTest::qWait(300);
+      QVERIFY(gate.waitUntilInterrupted(slowSource, 5000));
       QApplication::processEvents();
     }
     QVERIFY(!cancelledCalled);
@@ -5440,14 +5585,14 @@ private slots:
     QCOMPARE(recovery.size(), 1);
     QVERIFY(!recovery.at(0).isEmpty());
 
-    // A formula exceeding the per-formula time limit is interrupted and
-    // reported as an empty result, leaving the renderer usable afterwards.
-    const QString timeoutSource =
-        QStringLiteral("\\frac{a}{c}+").repeated(100) + QStringLiteral("d");
-    QVERIFY(timeoutSource.size() <= 8192);
+    // A blocked job exceeding the per-formula time limit is interrupted and
+    // reported as an empty result, leaving the real renderer usable afterwards.
+    const QString timeoutSource = QStringLiteral("gated_renderer_timeout");
     QString timedOutSvg;
     {
-      TimeLimitGuard guard(5);
+      FormulaRenderGate gate;
+      gate.block(timeoutSource);
+      TimeLimitGuard guard(100);
       QElapsedTimer timer;
       timer.start();
       timedOutSvg = FormulaRenderer::renderSvg(timeoutSource, false);
@@ -5456,9 +5601,9 @@ private slots:
                               .arg(timer.elapsed())));
     }
     QVERIFY(timedOutSvg.isEmpty());
-    // With the default limit restored the same source renders normally,
-    // proving the empty result came from the timeout rather than an invalid
-    // request and that the worker engine remains usable.
+    // With the test hook removed the same source renders through MathJax,
+    // proving the empty result came from the timeout and the worker remains
+    // usable.
     QVERIFY(!FormulaRenderer::renderSvg(timeoutSource, false).isEmpty());
     QVERIFY(!FormulaRenderer::renderSvg(QStringLiteral("z^2"), false).isEmpty());
   }
@@ -5551,22 +5696,29 @@ private slots:
   }
 
   void externalPreviewHoldsFormulaTableUntilWholeGroupSettles() {
+    FormulaRenderGate gate;
+    const QString slow = QStringLiteral("gated_table_slow");
+    const QStringList fast = {QStringLiteral("gated_table_fast_1"),
+                              QStringLiteral("gated_table_fast_2"),
+                              QStringLiteral("gated_table_fast_3"),
+                              QStringLiteral("gated_table_fast_4")};
+    for (const QString &source : fast)
+      gate.block(source);
+    gate.block(slow);
+
     Editor editor;
     editor.resize(900, 520);
     editor.show();
     QCoreApplication::processEvents();
 
-    const QString slow =
-        QStringLiteral("\\frac{m}{n}+").repeated(400) + QStringLiteral("q");
     QString markdown = QStringLiteral(
         "| 项目 | 公式 | 说明 |\n|---|---|---|\n");
-    constexpr int kFastRows = 4;
-    for (int i = 0; i < kFastRows; ++i) {
-      markdown += QStringLiteral("| 快 %1 | $x_{%1}$ | 内容 |\n").arg(i + 1);
-    }
+    for (int i = 0; i < fast.size(); ++i)
+      markdown += QStringLiteral("| 快 %1 | $%2$ | 内容 |\n")
+                      .arg(i + 1)
+                      .arg(fast.at(i));
     markdown += QStringLiteral("| 慢 | $") + slow + QStringLiteral("$ | 内容 |\n");
 
-    FormulaTimeLimitScope limit(1000);
     editor.loadExternal(markdown, QString());
     editor.setSourceMode(false);
     QCoreApplication::processEvents();
@@ -5577,19 +5729,26 @@ private slots:
     QVERIFY(table->format().property(PreviewMeta::FormulaTablePending).toBool());
     const QList<QTextLength> initial = table->format().columnWidthConstraints();
 
-    // Even after the fast formulas finish, no table cell is replaced while the
-    // slow row is still pending, and the table is not fitted from mixed input.
-    QTest::qWait(200);
+    // Let every fast request finish while the slow one is gated: none may be
+    // inserted into the table and the table must not be fitted from mixed
+    // input.
+    for (const QString &source : fast)
+      gate.releaseSuccess(source);
+    QVERIFY(gate.waitUntilActive(slow, 5000));
+    QVERIFY(gate.waitUntilCompleted(QSet<QString>(fast.begin(), fast.end()),
+                                    5000));
     QApplication::processEvents();
     QCOMPARE(countFormulaImages(doc), 0);
     QCOMPARE(table->format().columnWidthConstraints(), initial);
     QVERIFY(table->format().property(PreviewMeta::FormulaTablePending).toBool());
 
-    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == kFastRows, 6000);
+    gate.releaseFailure(slow);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 4, 5000);
     QVERIFY(!table->format()
                  .property(PreviewMeta::FormulaTablePending)
                  .toBool());
-    QVERIFY(doc->toPlainText().contains(QStringLiteral("\\frac{m}{n}")));
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$") + slow +
+                                        QStringLiteral("$")));
   }
 
   void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {

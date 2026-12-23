@@ -150,6 +150,9 @@ public:
 
   std::thread thread_;
   QJSEngine *enginePtr = nullptr;
+  // Set by the watchdog/cancel path and readable from the test render hook
+  // without taking State::mutex (the hook may be polling on a worker thread).
+  std::atomic<bool> interruptFlag{false};
   bool active = false;
   bool activeCancelled = false;
   bool timedOut = false;
@@ -169,6 +172,7 @@ struct State {
   std::vector<std::unique_ptr<Worker>> workers;
   QList<QSharedPointer<Job>> queue;
   QHash<quint64, QSharedPointer<Batch>> batches;
+  FormulaRenderer::Testing::RenderHook testRenderHook;
   QHash<QString, QString> svgCache;
   QStringList svgCacheLru;
   qsizetype cacheBytes = 0;
@@ -310,6 +314,7 @@ void watchdogLoop() {
         continue;
       if (worker->deadline <= now) {
         worker->timedOut = true;
+        worker->interruptFlag.store(true);
         if (worker->enginePtr)
           worker->enginePtr->setInterrupted(true);
       } else if (worker->deadline < next) {
@@ -379,6 +384,7 @@ void Worker::run() {
   }
   for (;;) {
     QSharedPointer<Job> job;
+    FormulaRenderer::Testing::RenderHook renderHook;
     bool skipRender = false;
     {
       std::unique_lock<std::mutex> lock(s.mutex);
@@ -400,10 +406,12 @@ void Worker::run() {
       skipRender = job->batch->expired.load();
       if (!skipRender) {
         engine.setInterrupted(false);
+        interruptFlag.store(false);
         active = true;
         activeCancelled = false;
         timedOut = false;
         activeBatchId = job->batch->id;
+        renderHook = s.testRenderHook;
         const int limit = g_timeLimitMs.load();
         deadline = limit > 0
                        ? Clock::now() + std::chrono::milliseconds(limit)
@@ -416,10 +424,21 @@ void Worker::run() {
       completeJob(job, QString());
       continue;
     }
-    const QJSValue out =
-        ready ? function.call(QJSValueList{QJSValue(job->source),
-                                           QJSValue(job->display)})
-              : QJSValue();
+    QJSValue out;
+    QString hookSvg;
+    const bool usedHook = bool(renderHook);
+    if (usedHook) {
+      try {
+        hookSvg = renderHook(
+            job->source, job->display,
+            [this] { return interruptFlag.load(); });
+      } catch (...) {
+        hookSvg.clear();
+      }
+    } else if (ready) {
+      out = function.call(QJSValueList{QJSValue(job->source),
+                                       QJSValue(job->display)});
+    }
     QString svg;
     bool skipComplete = false;
     {
@@ -431,13 +450,18 @@ void Worker::run() {
       timedOut = false;
       activeBatchId = 0;
       deadline = Clock::time_point::max();
+      interruptFlag.store(false);
       engine.setInterrupted(false);
       s.watchdogWake = true;
       s.watchdogCv.notify_all();
       if (cancelled)
         skipComplete = true;
-      else if (!didTimeOut && ready)
-        svg = extractSvg(out);
+      else if (!didTimeOut) {
+        if (usedHook)
+          svg = hookSvg;
+        else if (ready)
+          svg = extractSvg(out);
+      }
     }
     if (!skipComplete)
       completeJob(job, svg);
@@ -621,6 +645,7 @@ void cancelBatch(quint64 batchId) {
   for (auto &worker : s.workers) {
     if (worker->active && worker->activeBatchId == batchId) {
       worker->activeCancelled = true;
+      worker->interruptFlag.store(true);
       if (worker->enginePtr)
         worker->enginePtr->setInterrupted(true);
     }
@@ -638,6 +663,20 @@ void setTimeLimitMs(int milliseconds) {
 }
 
 int timeLimitMs() { return g_timeLimitMs.load(); }
+
+namespace Testing {
+void setRenderHook(RenderHook hook) {
+  State &s = state();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  s.testRenderHook = std::move(hook);
+}
+
+void clearRenderHook() {
+  State &s = state();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  s.testRenderHook = {};
+}
+} // namespace Testing
 
 void releaseIdleWorkers() {
   State &s = state();
@@ -683,6 +722,7 @@ void shutdown() {
     for (auto &worker : s.workers) {
       if (worker->active) {
         worker->activeCancelled = true;
+        worker->interruptFlag.store(true);
         if (worker->enginePtr)
           worker->enginePtr->setInterrupted(true);
       }

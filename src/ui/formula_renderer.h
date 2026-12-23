@@ -41,4 +41,17 @@ void releaseIdleWorkers();
 void setTimeLimitMs(int milliseconds);
 int timeLimitMs();
 void shutdown();
+
+// Test-only seam: replace the MathJax worker conversion with a controllable
+// callback. The callback runs on a worker thread and receives an interruption
+// query that becomes true when the watchdog times the job out or a batch is
+// cancelled. Returning an SVG string completes the job; returning an empty
+// string reports failure. No rendering is altered unless a hook is installed.
+namespace Testing {
+using InterruptCheck = std::function<bool()>;
+using RenderHook = std::function<QString(const QString &source, bool display,
+                                         const InterruptCheck &interrupted)>;
+void setRenderHook(RenderHook hook);
+void clearRenderHook();
+} // namespace Testing
 } // namespace FormulaRenderer
