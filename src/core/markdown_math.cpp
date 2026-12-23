@@ -368,6 +368,93 @@ void extractMathSpans(const QString &markdown, QString *output,
       }
       continue;
     }
+    if (ch == QLatin1Char('\\') && i + 1 < n &&
+        (markdown.at(i + 1) == QLatin1Char('(') ||
+         markdown.at(i + 1) == QLatin1Char('['))) {
+      const bool display = markdown.at(i + 1) == QLatin1Char('[');
+      if (spans->size() >= kMaxFormulas ||
+          totalSourceChars >= kMaxTotalSourceChars) {
+        *limitReached = true;
+        out += QStringView(markdown).mid(i);
+        i = n;
+        break;
+      }
+      int scan = i + 2;
+      int close = -1;
+      if (!display) {
+        int lineEnd = markdown.indexOf(QLatin1Char('\n'), scan);
+        if (lineEnd < 0)
+          lineEnd = n;
+        while (scan < lineEnd) {
+          if (markdown.at(scan) == QLatin1Char('\\') && scan + 1 < lineEnd &&
+              markdown.at(scan + 1) == QLatin1Char(')') &&
+              !isEscapedAt(markdown, scan)) {
+            close = scan;
+            break;
+          }
+          if (!chargeScan(1)) {
+            scanBudgetExceeded = true;
+            break;
+          }
+          ++scan;
+        }
+      } else {
+        const QChar closeChar = QLatin1Char(']');
+        while (scan < n) {
+          if (!chargeScan(1)) {
+            scanBudgetExceeded = true;
+            break;
+          }
+          if (markdown.at(scan) == QLatin1Char('\\') && scan + 1 < n &&
+              markdown.at(scan + 1) == closeChar &&
+              !isEscapedAt(markdown, scan)) {
+            close = scan;
+            break;
+          }
+          ++scan;
+        }
+      }
+      if (scanBudgetExceeded)
+        break;
+      if (close > i + 2) {
+        int sourceStart = i + 2;
+        int sourceEnd = close;
+        while (sourceStart < sourceEnd &&
+               markdown.at(sourceStart).isSpace())
+          ++sourceStart;
+        while (sourceEnd > sourceStart &&
+               markdown.at(sourceEnd - 1).isSpace())
+          --sourceEnd;
+        const QString source =
+            markdown.mid(sourceStart, sourceEnd - sourceStart);
+        if (!source.isEmpty() && source.size() <= kMaxSourceLength) {
+          if (totalSourceChars + source.size() > kMaxTotalSourceChars) {
+            *limitReached = true;
+            out += QStringView(markdown).mid(i);
+            i = n;
+            break;
+          }
+          MathSpan span;
+          span.display = display;
+          span.start = i;
+          span.end = close + 2;
+          span.sourceStart = sourceStart;
+          span.sourceEnd = sourceEnd;
+          span.source = source;
+          span.placeholder = placeholderToken(spans->size());
+          spans->append(span);
+          totalSourceChars += source.size();
+          out += span.placeholder;
+          i = close + 2;
+          continue;
+        }
+      }
+      // Not a valid math span: keep the escaped delimiter as normal text.
+      out += markdown.at(i);
+      out += markdown.at(i + 1);
+      i += 2;
+      continue;
+    }
     if (ch == QLatin1Char('\\') && i + 1 < n) {
       out += markdown.at(i);
       out += markdown.at(i + 1);
@@ -497,8 +584,11 @@ void extractMathSpans(const QString &markdown, QString *output,
             continue;
           }
         }
-      } else if (i + 1 < n && !markdown.at(i + 1).isSpace() &&
-                 markdown.at(i + 1) != QLatin1Char('$')) {
+      } else if (i + 1 < n && markdown.at(i + 1) != QLatin1Char('$')) {
+        // Pandoc-style guards reject interior whitespace, but real Markdown
+        // documents often write "$ a $". Prefer the visible content when a
+        // same-line pair exists; source positions still cover the trimmed TeX
+        // body so editing preserves the author's spacing.
         // i only moves forward, so reuse the cached line end until the scan
         // crosses it; rescanning the tail for every formula start is O(n^2).
         if (cachedLineEnd < i) {
@@ -550,7 +640,6 @@ void extractMathSpans(const QString &markdown, QString *output,
             break;
           }
           if (scanChar == QLatin1Char('$') &&
-              !markdown.at(scan - 1).isSpace() &&
               !isEscapedAt(markdown, scan) &&
               !(scan + 1 < lineEnd && markdown.at(scan + 1).isDigit())) {
             close = scan;
@@ -561,7 +650,16 @@ void extractMathSpans(const QString &markdown, QString *output,
         if (scanBudgetExceeded)
           break;
         if (close > i + 1) {
-          const QString source = markdown.mid(i + 1, close - (i + 1));
+          int sourceStart = i + 1;
+          int sourceEnd = close;
+          while (sourceStart < sourceEnd &&
+                 markdown.at(sourceStart).isSpace())
+            ++sourceStart;
+          while (sourceEnd > sourceStart &&
+                 markdown.at(sourceEnd - 1).isSpace())
+            --sourceEnd;
+          const QString source =
+              markdown.mid(sourceStart, sourceEnd - sourceStart);
           if (!source.isEmpty() && source.size() <= kMaxSourceLength) {
             if (totalSourceChars + source.size() >
                 kMaxTotalSourceChars) {
@@ -574,8 +672,8 @@ void extractMathSpans(const QString &markdown, QString *output,
             span.source = source;
             span.start = i;
             span.end = close + 1;
-            span.sourceStart = i + 1;
-            span.sourceEnd = close;
+            span.sourceStart = sourceStart;
+            span.sourceEnd = sourceEnd;
             span.placeholder = placeholderToken(spans->size());
             spans->append(span);
             totalSourceChars += source.size();

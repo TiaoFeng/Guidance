@@ -5126,6 +5126,29 @@ private slots:
     QVERIFY(sawBottomFormula);
   }
 
+  void externalPreviewAcceptsSpacedAndLatexMathDelimiters() {
+    const QString markdown = QStringLiteral(
+        "行内 $ a + b $ 与 \\( c = d \\)。\n\n"
+        "\\[\n  e = f\n  \\\\[2pt] g\n\\]\n\n"
+        "`$ not math $` 与 \\$escaped\\$。\n");
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, QString(), font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    QVERIFY(!stats.formulaLimitReached);
+    QCOMPARE(stats.formulaCount, 3);
+    QCOMPARE(stats.renderedFormulaCount, 3);
+    QCOMPARE(countFormulaImages(&doc), 3);
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("$ a + b $")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("\\( c = d \\)")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("e = f")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("`$ not math $`")) ||
+            doc.toPlainText().contains(QStringLiteral("$ not math $")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("$escaped$")));
+  }
+
   void externalPreviewRendersManyFormulasWithoutTruncation() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -5188,7 +5211,7 @@ private slots:
     QFont font(QStringLiteral("Arial"));
     font.setPointSizeF(11);
 
-    const QString pathological = QStringLiteral("$a ").repeated(60000) +
+    const QString pathological = QStringLiteral("\\( a ").repeated(60000) +
                                  QStringLiteral("\n\n正常 $x$\n");
     QTextDocument boundedDoc;
     QElapsedTimer timer;
@@ -5199,7 +5222,7 @@ private slots:
                                  &boundedStats);
     QVERIFY(boundedStats.formulaLimitReached);
     QVERIFY(timer.elapsed() < 5000);
-    QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("$a")));
+    QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("( a")));
     QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("$x$")));
     QCOMPARE(boundedStats.renderedFormulaCount, 0);
 

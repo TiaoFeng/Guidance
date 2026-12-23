@@ -769,6 +769,41 @@ private slots:
     QVERIFY(visiblePos >= 0);
     QVERIFY(MarkdownMath::spanAt(text, visiblePos, visiblePos, &span));
     QCOMPARE(span.source, QStringLiteral("visible"));
+
+    // Common real-world variants: spaces inside dollar delimiters and LaTeX
+    // single-backslash delimiters. Source ranges still point at the trimmed
+    // TeX body; escaped/display escapes inside math must not close it early.
+    const QString variants = QStringLiteral(
+        "A $ a + b $ B\n\n\\( c \\)\n\n\\[\n  d = e\n  \\\\[2pt] f\n\\]\n\n"
+        "`$ no $`\n\n```\n\\[ no \\]\n```\n");
+    const int spaced = int(variants.indexOf(QStringLiteral("a + b")));
+    QVERIFY(MarkdownMath::spanAt(variants, spaced, spaced, &span));
+    QVERIFY(!span.display);
+    QCOMPARE(span.source, QStringLiteral("a + b"));
+    QCOMPARE(span.sourceStart, spaced);
+    QCOMPARE(span.sourceEnd, spaced + 5);
+    QVERIFY(span.start < span.sourceStart && span.end > span.sourceEnd);
+
+    const int paren = int(variants.indexOf(QStringLiteral("c")));
+    QVERIFY(MarkdownMath::spanAt(variants, paren, paren, &span));
+    QVERIFY(!span.display);
+    QCOMPARE(span.source, QStringLiteral("c"));
+    QCOMPARE(variants.mid(span.start, 2), QStringLiteral("\\("));
+    QCOMPARE(variants.mid(span.end - 2, 2), QStringLiteral("\\)"));
+
+    const int bracket = int(variants.indexOf(QStringLiteral("d = e")));
+    QVERIFY(MarkdownMath::spanAt(variants, bracket, bracket, &span));
+    QVERIFY(span.display);
+    QVERIFY(span.source.contains(QStringLiteral("\\\\[2pt]")));
+    QCOMPARE(variants.mid(span.start, 2), QStringLiteral("\\["));
+    QCOMPARE(variants.mid(span.end - 2, 2), QStringLiteral("\\]"));
+
+    for (const QString &needle :
+         {QStringLiteral("no $"), QStringLiteral("no \\]")}) {
+      const int pos = int(variants.indexOf(needle));
+      QVERIFY(pos >= 0);
+      QVERIFY(!MarkdownMath::spanAt(variants, pos, pos, &span));
+    }
   }
 
   void markdownTableParseWriteAndMetadata() {
