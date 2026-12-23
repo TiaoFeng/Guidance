@@ -26,6 +26,9 @@ constexpr double kMaxBaseSizePx = 96.0;
 constexpr double kMinLineHeight = 0.8;
 constexpr double kMaxLineHeight = 3.0;
 constexpr double kDefaultLineHeight = 1.55;
+// Matches QTextDocument::print()'s 2 cm document margin on each side.
+constexpr double kDocumentPrintMarginMm = 2.0 * 2.0 * 10.0;
+constexpr double kMinPrintableContentMm = 10.0;
 
 double clampFinite(double value, double low, double high, double fallback) {
   return std::isfinite(value) ? qBound(low, value, high) : fallback;
@@ -159,11 +162,38 @@ QPageLayout PdfExportSettings::buildPageLayout(const QPageLayout &fallback) cons
   const QSizeF pageMm = pageOrientation == QPageLayout::Landscape
                             ? size.size(QPageSize::Millimeter).transposed()
                             : size.size(QPageSize::Millimeter);
-  // Keep a positive printable area when a custom page is smaller than the
-  // inherited printer margins; QPageLayout would otherwise clamp silently.
-  if (margins.left() + margins.right() > pageMm.width() - 10.0 ||
-      margins.top() + margins.bottom() > pageMm.height() - 10.0)
-    margins = QMarginsF(20.0, 20.0, 20.0, 20.0);
+  // QTextDocument::print() adds a 2 cm document margin on each side, so a
+  // layout only has usable content when one page dimension exceeds 40 mm plus
+  // printer margins. Prefer the historical 20 mm margins when they fit, then
+  // shrink inherited margins (down to zero) for small custom pages instead of
+  // accepting a layout whose printable content width is zero.
+  auto fitMargins = [](double pageMmValue, double *before, double *after) {
+    const double allowed =
+        pageMmValue - kDocumentPrintMarginMm - kMinPrintableContentMm;
+    if (*before + *after <= allowed + 1e-6)
+      return;
+    if (40.0 <= allowed + 1e-6) {
+      *before = 20.0;
+      *after = 20.0;
+      return;
+    }
+    const double total = *before + *after;
+    if (total > 0.0 && allowed > 0.0) {
+      const double scale = allowed / total;
+      *before *= scale;
+      *after *= scale;
+    } else {
+      *before = 0.0;
+      *after = 0.0;
+    }
+  };
+  double left = qMax(0.0, margins.left());
+  double right = qMax(0.0, margins.right());
+  double top = qMax(0.0, margins.top());
+  double bottom = qMax(0.0, margins.bottom());
+  fitMargins(pageMm.width(), &left, &right);
+  fitMargins(pageMm.height(), &top, &bottom);
+  margins = QMarginsF(left, top, right, bottom);
   return QPageLayout(size, pageOrientation, margins, QPageLayout::Millimeter);
 }
 
@@ -451,17 +481,19 @@ PdfExportDialog::PdfExportDialog(QWidget *parent, bool isMarkdownDocument,
     orientation->setCurrentIndex(restore.landscape ? 1 : 0);
     customWidth->setValue(restore.customWidthMm);
     customHeight->setValue(restore.customHeightMm);
-    overrideFonts->setChecked(false);
-    overrideBaseSize->setChecked(false);
-    overrideLineHeight->setChecked(false);
-    ensureSelectable(bodyFont, restore.bodyFamilies.value(0));
-    if (restore.englishFamily.isEmpty())
-      englishFont->setCurrentIndex(0);
-    else
-      ensureSelectable(englishFont, restore.englishFamily, true);
-    ensureSelectable(codeFont, restore.codeFamilies.value(0));
-    baseSizePx->setValue(restore.baseSizePx);
-    lineHeight->setValue(restore.lineHeight);
+    if (markdownDocument) {
+      overrideFonts->setChecked(false);
+      overrideBaseSize->setChecked(false);
+      overrideLineHeight->setChecked(false);
+      ensureSelectable(bodyFont, restore.bodyFamilies.value(0));
+      if (restore.englishFamily.isEmpty())
+        englishFont->setCurrentIndex(0);
+      else
+        ensureSelectable(englishFont, restore.englishFamily, true);
+      ensureSelectable(codeFont, restore.codeFamilies.value(0));
+      baseSizePx->setValue(restore.baseSizePx);
+      lineHeight->setValue(restore.lineHeight);
+    }
     refreshControls();
   });
   connect(buttons, &QDialogButtonBox::accepted, this, [this] {

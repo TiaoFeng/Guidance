@@ -530,9 +530,22 @@ void fitOutputDocumentToPage(QTextDocument *doc, double pageContentWidth) {
       continue;
     if (format.property(PreviewMeta::FormulaTable).toBool()) {
       // Preview formula tables use content-aware column widths and
-      // proportional formula scaling instead of the generic page fit.
+      // proportional formula scaling instead of the generic page fit. Keep
+      // the fitted widths available to the image pass below so ordinary
+      // images in the same table still fit inside their cell columns.
       Markdown::fitPreviewFormulaTable(
           table, qMax(1, int(std::floor(budget))), 1.0);
+      const QList<QTextLength> fitted =
+          table->format().columnWidthConstraints();
+      if (fitted.size() == columns) {
+        const QList<double> resolved =
+            resolveColumnWidths(fitted, columns, budget);
+        QList<double> recorded;
+        recorded.reserve(columns);
+        for (double width : resolved)
+          recorded << qMax(0.0, width);
+        effectiveColumns.insert(table, recorded);
+      }
       continue;
     }
 

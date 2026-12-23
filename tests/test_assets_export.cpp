@@ -1,6 +1,8 @@
 #include "test_support.h"
 #include "pdf_export_dialog.h"
 #include <QAbstractTextDocumentLayout>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QFileDialog>
@@ -1171,6 +1173,19 @@ private slots:
             QMarginsF(20.0, 20.0, 20.0, 20.0));
     QVERIFY(!a5Layout.paintRectPixels(1200).isEmpty());
 
+    // The smallest allowed custom page must still leave a positive printable
+    // content width after Qt's 2 cm per-side print document margin.
+    PdfExportSettings smallPage = defaults;
+    smallPage.pageSizePreset = 3;
+    smallPage.customWidthMm = 50.0;
+    smallPage.customHeightMm = 50.0;
+    const QPageLayout smallLayout = smallPage.buildPageLayout(fallback);
+    QCOMPARE(smallLayout.margins(QPageLayout::Millimeter),
+             QMarginsF(0.0, 0.0, 0.0, 0.0));
+    const double smallContentWidth =
+        printableContentWidthDocUnits(smallLayout, 1200);
+    QVERIFY(smallContentWidth >= 10.0 * 96.0 / 25.4 - 0.5);
+
     // Malformed/empty font arrays fall back to the current defaults.
     QJsonObject emptyFonts = settings.toJson();
     emptyFonts.insert(QStringLiteral("bodyFamilies"), QJsonArray());
@@ -1195,6 +1210,43 @@ private slots:
     QCOMPARE(restored.baseSizePx, 14.0);
     QVERIFY(restored.overrideLineHeight);
     QCOMPARE(restored.lineHeight, 1.5);
+  }
+
+  void richPdfDialogResetLeavesRememberedMarkdownOverrides() {
+    const QPageLayout layout(
+        QPageSize(QPageSize::A4), QPageLayout::Portrait,
+        QMarginsF(18.0, 16.0, 18.0, 16.0), QPageLayout::Millimeter);
+    PdfExportSettings initial = defaultPdfExportSettings(layout);
+    initial.overrideFonts = true;
+    initial.bodyFamilies = QStringList{QStringLiteral("Remembered Body")};
+    initial.englishFamily = QStringLiteral("Remembered English");
+    initial.codeFamilies = QStringList{QStringLiteral("Remembered Code")};
+    initial.overrideBaseSize = true;
+    initial.baseSizePx = 16.0;
+    initial.overrideLineHeight = true;
+    initial.lineHeight = 1.8;
+    initial.pageSizePreset = 3;
+    initial.customWidthMm = 120.0;
+    initial.customHeightMm = 180.0;
+
+    PdfExportDialog dialog(nullptr, false, layout, initial);
+    auto *overrideBox = dialog.findChild<QCheckBox *>();
+    QVERIFY(overrideBox);
+    for (QCheckBox *box : dialog.findChildren<QCheckBox *>())
+      if (box->text() == QStringLiteral("覆盖预览字体"))
+        overrideBox = box;
+    QVERIFY(overrideBox->isChecked());
+    QVERIFY(!overrideBox->isEnabled());
+    QPushButton *reset = nullptr;
+    for (QPushButton *button : dialog.findChildren<QPushButton *>())
+      if (button->text() == QStringLiteral("恢复默认"))
+        reset = button;
+    QVERIFY(reset);
+    reset->click();
+    QVERIFY(overrideBox->isChecked());
+    const auto combos = dialog.findChildren<QComboBox *>();
+    QVERIFY(!combos.isEmpty());
+    QCOMPARE(combos.first()->currentIndex(), 1); // restored to A4
   }
 
   void standardDialogButtonsUseChineseText() {

@@ -2667,6 +2667,64 @@ private slots:
     QVERIFY(fittedWidth <= 181);
   }
 
+  void formulaTableExportFitsImagesInsideCells() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    QImage image(900, 60, QImage::Format_ARGB32);
+    image.fill(Qt::red);
+    QVERIFY(image.save(QDir(root).filePath("wide.png"), "PNG"));
+
+    Editor editor;
+    editor.loadExternal(
+        QStringLiteral("| Formula | Text | Image |\n"
+                       "| --- | --- | --- |\n"
+                       "| $x$ | hello world | ![wide](wide.png) |\n"),
+        root);
+    GuidanceDocument output;
+    QString notice;
+    QVERIFY(editor.prepareExternalOutputDocument(&output, &notice));
+    QVERIFY2(notice.isEmpty(), qPrintable(notice));
+    const auto tables = Markdown::tables(&output);
+    QCOMPARE(tables.size(), 1);
+    QTextTable *table = tables.first();
+    QVERIFY(table->format().property(PreviewMeta::FormulaTable).toBool());
+    fitOutputDocumentToPage(&output, 300.0);
+
+    const QList<int> widths = Markdown::widths(table);
+    QCOMPARE(widths.size(), 3);
+    int imageColumn = -1;
+    double imageWidth = 0.0;
+    for (int row = 0; row < table->rows(); ++row) {
+      for (int column = 0; column < table->columns(); ++column) {
+        const QTextTableCell cell = table->cellAt(row, column);
+        if (!cell.isValid())
+          continue;
+        const QTextCursor first = cell.firstCursorPosition();
+        for (QTextBlock block = first.block();
+             block.isValid() && block.position() < cell.lastCursorPosition().position();
+             block = block.next()) {
+          for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextCharFormat format = it.fragment().charFormat();
+            if (!format.isImageFormat())
+              continue;
+            if (format.toImageFormat().name() != QStringLiteral("wide.png"))
+              continue;
+            imageColumn = column;
+            imageWidth = format.toImageFormat().width();
+          }
+        }
+      }
+    }
+    QVERIFY(imageColumn >= 0);
+    QVERIFY(widths.at(imageColumn) > 0);
+    QVERIFY2(imageWidth <= widths.at(imageColumn) + 0.01,
+             qPrintable(QStringLiteral("image=%1 column=%2")
+                            .arg(imageWidth)
+                            .arg(widths.at(imageColumn))));
+  }
+
   void externalMarkdownOutputWarnsAboutReadStageOmittedImages() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
