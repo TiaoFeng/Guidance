@@ -5515,6 +5515,83 @@ private slots:
                  .isEmpty());
   }
 
+  void externalPreviewRendersLongFormulaTableWithoutScrolling() {
+    Editor editor;
+    editor.resize(900, 420);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    QString markdown = QStringLiteral(
+        "| 项目 | 参数公式 | 说明 |\n|---|---|---|\n");
+    constexpr int kRows = 18;
+    for (int i = 0; i < kRows; ++i) {
+      markdown += QStringLiteral("| 第 %1 项 | $R_%2 = %3\\,\\mathrm{k}\\Omega$ | 说明文字 %1 |\n")
+                      .arg(i + 1)
+                      .arg(i + 1)
+                      .arg(i + 1);
+    }
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).first();
+    QVERIFY(table->format().property(PreviewMeta::FormulaTable).toBool());
+    QVERIFY(table->format()
+                .property(PreviewMeta::FormulaTablePending)
+                .toBool());
+    // The table extends well below the viewport; its whole formula group must
+    // still render, because partial table fits corrupt column widths.
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == kRows, 12000);
+    QVERIFY(!table->format()
+                 .property(PreviewMeta::FormulaTablePending)
+                 .toBool());
+    QCOMPARE(writingPageOf(editor)->verticalScrollBar()->value(), 0);
+  }
+
+  void externalPreviewHoldsFormulaTableUntilWholeGroupSettles() {
+    Editor editor;
+    editor.resize(900, 520);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    const QString slow =
+        QStringLiteral("\\frac{m}{n}+").repeated(400) + QStringLiteral("q");
+    QString markdown = QStringLiteral(
+        "| 项目 | 公式 | 说明 |\n|---|---|---|\n");
+    constexpr int kFastRows = 4;
+    for (int i = 0; i < kFastRows; ++i) {
+      markdown += QStringLiteral("| 快 %1 | $x_{%1}$ | 内容 |\n").arg(i + 1);
+    }
+    markdown += QStringLiteral("| 慢 | $") + slow + QStringLiteral("$ | 内容 |\n");
+
+    FormulaTimeLimitScope limit(1000);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).first();
+    QVERIFY(table->format().property(PreviewMeta::FormulaTablePending).toBool());
+    const QList<QTextLength> initial = table->format().columnWidthConstraints();
+
+    // Even after the fast formulas finish, no table cell is replaced while the
+    // slow row is still pending, and the table is not fitted from mixed input.
+    QTest::qWait(200);
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(doc), 0);
+    QCOMPARE(table->format().columnWidthConstraints(), initial);
+    QVERIFY(table->format().property(PreviewMeta::FormulaTablePending).toBool());
+
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == kFastRows, 6000);
+    QVERIFY(!table->format()
+                 .property(PreviewMeta::FormulaTablePending)
+                 .toBool());
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("\\frac{m}{n}")));
+  }
+
   void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

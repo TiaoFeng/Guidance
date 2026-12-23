@@ -487,6 +487,38 @@ void markFormulaTables(QTextDocument *doc) {
   }
 }
 
+void markPendingFormulaTables(QTextDocument *doc) {
+  for (QTextTable *table : Markdown::tables(doc)) {
+    bool pending = false;
+    for (int row = 0; row < table->rows() && !pending; ++row) {
+      for (int col = 0; col < table->columns() && !pending; ++col) {
+        const QTextTableCell cell = table->cellAt(row, col);
+        if (!cell.isValid() || cell.row() != row || cell.column() != col)
+          continue;
+        QTextBlock block = cell.firstCursorPosition().block();
+        const QTextBlock last = cell.lastCursorPosition().block();
+        for (; block.isValid() && !pending; block = block.next()) {
+          for (auto it = block.begin(); !it.atEnd(); ++it) {
+            if (it.fragment().charFormat().hasProperty(
+                    PreviewMeta::FormulaSpan)) {
+              pending = true;
+              break;
+            }
+          }
+          if (block == last)
+            break;
+        }
+      }
+    }
+    if (!pending)
+      continue;
+    QTextTableFormat format = table->format();
+    format.setProperty(PreviewMeta::FormulaTable, true);
+    format.setProperty(PreviewMeta::FormulaTablePending, true);
+    table->setFormat(format);
+  }
+}
+
 void resolvePreviewImages(QTextDocument *doc, const QString &imageRoot,
                           ExternalPreviewStats *stats = nullptr) {
   struct Fix {
@@ -645,6 +677,8 @@ void renderPreviewImpl(
   replaceFormulaTokens(doc, spans, baseFont, textColor, stats, mode,
                        pixelRatio, pendingRequests);
   markFormulaTables(doc);
+  if (mode == FormulaMode::Deferred)
+    markPendingFormulaTables(doc);
   resolvePreviewImages(doc, imageRoot, stats);
 }
 

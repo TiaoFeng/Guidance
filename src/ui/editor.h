@@ -80,14 +80,23 @@ class Editor : public QFrame {
   static constexpr int kFormulaViewportBlockMargin = 12;
   static constexpr int kFormulaBatchRequestLimit = 24;
   static constexpr int kFormulaMaxWorkers = 2;
+  struct FormulaTableGroup {
+    int tableIndex = -1;
+    QSet<int> requests;
+    QSet<int> blocks;
+  };
   QTimer formulaApplyTimer;
   QTimer formulaViewportTimer;
   QTimer formulaProgressShowTimer;
   QHash<int, QString> pendingFormulaResults;
+  QHash<int, QString> formulaTableResults;
+  QVector<FormulaTableGroup> formulaTableGroups;
+  QVector<int> formulaRequestTable;
   QVector<QSet<int>> formulaRequestBlocks;
   QSet<int> formulaRequestsDone;
   QSet<int> formulaBatchRequests;
   int formulaBatchTotal = 0;
+  int formulaActiveTable = -1;
   bool formulaBatchActive = false;
   bool externalSourceMapDirty = false;
   quint64 formulaRenderGeneration = 0;
@@ -194,6 +203,10 @@ private:
   void queueExternalFormulaResult(quint64 generation, int requestIndex,
                                   const QString &svg);
   void flushExternalFormulaResults(quint64 generation);
+  void flushExternalTableGroupResults(quint64 generation, int groupIndex);
+  void applyExternalFormulaResults(quint64 generation,
+                                   QHash<int, QString> &renderedSvgs,
+                                   int tableGroupIndex);
   void finishExternalPreviewFormulaRendering();
   void closeExternalPreviewProgress();
   void updateExternalPreviewProgress(int completed, int total);

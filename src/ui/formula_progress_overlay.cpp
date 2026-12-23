@@ -46,11 +46,13 @@ FormulaProgressOverlay::FormulaProgressOverlay(QWidget *parent)
     parent->installEventFilter(this);
 }
 
-void FormulaProgressOverlay::setProgress(int completed, int total) {
+void FormulaProgressOverlay::setProgress(int completed, int total,
+                                         bool tableGroup) {
   const int boundedTotal = qMax(1, total);
   progress->setRange(0, boundedTotal);
   progress->setValue(qBound(0, completed, boundedTotal));
-  label->setText(QStringLiteral("正在渲染当前区域公式 %1 / %2")
+  label->setText((tableGroup ? QStringLiteral("正在渲染当前表格公式 %1 / %2")
+                             : QStringLiteral("正在渲染当前区域公式 %1 / %2"))
                      .arg(qBound(0, completed, boundedTotal))
                      .arg(boundedTotal));
   adjustSize();

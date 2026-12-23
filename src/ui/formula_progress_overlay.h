@@ -12,7 +12,7 @@ class FormulaProgressOverlay : public QFrame {
   Q_OBJECT
 public:
   explicit FormulaProgressOverlay(QWidget *parent);
-  void setProgress(int completed, int total);
+  void setProgress(int completed, int total, bool tableGroup = false);
 
 signals:
   void canceled();
