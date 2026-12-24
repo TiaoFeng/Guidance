@@ -899,7 +899,8 @@ void applyExternalPreviewCodeFont(QTextDocument *doc,
   }
   if (fragments.isEmpty() && blocks.isEmpty())
     return;
-  LayoutSuspension layout(doc);
+  // The single edit block coalesces the whole pass into one layout update;
+  // suspending layout would force a full-document relayout on restore.
   QTextCursor edit(doc);
   edit.beginEditBlock();
   for (const FragmentChange &change : fragments) {
@@ -967,7 +968,12 @@ bool applyExternalPreviewFormulaResults(
 
   bool insertedAny = false;
   bool tableTouched = false;
-  LayoutSuspension layout(doc);
+  // Do not suspend document layout here. Re-enabling layout calls
+  // QTextDocument::setLayoutEnabled(true), which relayouts the whole document
+  // from the start; on long previews that temporarily swaps the scroll range
+  // for a partial/extrapolated size and clamps the user's scroll position.
+  // One edit block already coalesces all replacements into a single
+  // documentChanged() pass.
   QTextCursor edit(doc);
   edit.beginEditBlock();
   auto &imageCache = formulaImageCache();

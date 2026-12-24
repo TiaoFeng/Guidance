@@ -518,6 +518,14 @@ public:
     wake.wakeAll();
   }
 
+  // Most tests only need a deterministic SVG. Size-sensitive tests use a
+  // taller viewBox so replacing a literal formula measurably changes height.
+  void setSvgSize(int width, int height) {
+    QMutexLocker lock(&mutex);
+    svgWidth = width;
+    svgHeight = height;
+  }
+
   bool waitUntilInterrupted(const QString &source, int timeoutMs = 5000) {
     QMutexLocker lock(&mutex);
     QElapsedTimer timer;
@@ -563,11 +571,13 @@ public:
   }
 
 private:
-  static QString svg() {
+  QString svg() const {
     return QStringLiteral(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2000\" height=\"1000\" "
-        "viewBox=\"0 0 2000 1000\"><rect width=\"2000\" height=\"1000\" "
-        "fill=\"#202020\"/></svg>");
+               "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%1\" height=\"%2\" "
+               "viewBox=\"0 0 %1 %2\"><rect width=\"%1\" height=\"%2\" "
+               "fill=\"#202020\"/></svg>")
+        .arg(svgWidth)
+        .arg(svgHeight);
   }
 
   QString render(const QString &source, bool,
@@ -602,6 +612,8 @@ private:
   QSet<QString> interrupted;
   QSet<QString> completed;
   int active = 0;
+  int svgWidth = 2000;
+  int svgHeight = 1000;
 };
 
 struct DiaryWidgets {
@@ -5370,6 +5382,9 @@ private slots:
       markdown += QStringLiteral("快 %1：$gated_overlay_fast_%2$\n\n")
                       .arg(i)
                       .arg(i);
+    // Give the preview enough height to scroll while the overlay stays up.
+    for (int i = 0; i < 40; ++i)
+      markdown += QStringLiteral("填充段落 %1。\n\n").arg(i);
     editor.loadExternal(markdown, root);
     editor.setSourceMode(false);
     QCoreApplication::processEvents();
@@ -5379,22 +5394,45 @@ private slots:
         editor.findChild<QWidget *>(QStringLiteral("formulaProgressOverlay"));
     QVERIFY(overlay);
     QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(), 5000);
+    QTest::qWait(100);
+    QCoreApplication::processEvents();
     QVERIFY(!overlay->isWindow());
-    QWidget *viewport = writingPageOf(editor)->viewport();
-    QCOMPARE(overlay->parentWidget(), viewport);
+    WritingPage *page = writingPageOf(editor);
+    QWidget *viewport = page->viewport();
+    // The overlay is parented to the scroll area, not the scrolling viewport.
+    QCOMPARE(overlay->parentWidget(), static_cast<QWidget *>(page));
     QVERIFY(overlay->testAttribute(Qt::WA_ShowWithoutActivating));
     QCOMPARE(overlay->focusPolicy(), Qt::NoFocus);
     QWidget *cancelWidget =
         overlay->findChild<QWidget *>(QStringLiteral("formulaProgressCancel"));
     QVERIFY(cancelWidget);
     QCOMPARE(cancelWidget->focusPolicy(), Qt::NoFocus);
-    QVERIFY(overlay->width() <= viewport->width());
-    QVERIFY(overlay->geometry().left() >= 0);
-    QVERIFY(overlay->geometry().top() >= 0);
-    QVERIFY(overlay->geometry().right() <= viewport->width());
-    QVERIFY(overlay->geometry().bottom() <= viewport->height());
-    QVERIFY(viewport->width() - overlay->geometry().right() <= 20);
-    QVERIFY(viewport->height() - overlay->geometry().bottom() <= 18);
+    const auto checkAnchored = [&] {
+      const QRect viewportRect(viewport->mapTo(page, QPoint(0, 0)),
+                               viewport->size());
+      const QRect geometry = overlay->geometry();
+      QVERIFY(overlay->width() <= viewport->width());
+      QVERIFY(geometry.left() >= viewportRect.left());
+      QVERIFY(geometry.top() >= viewportRect.top());
+      QVERIFY(geometry.right() <= viewportRect.right());
+      QVERIFY(geometry.bottom() <= viewportRect.bottom());
+      QVERIFY(viewportRect.right() - geometry.right() <= 20);
+      QVERIFY(viewportRect.bottom() - geometry.bottom() <= 18);
+    };
+    checkAnchored();
+
+    QScrollBar *scroll = page->verticalScrollBar();
+    QVERIFY(scroll);
+    QVERIFY(scroll->maximum() > 100);
+    const QRect anchoredBeforeScroll = overlay->geometry();
+    scroll->setValue(qMin(scroll->maximum(), 120));
+    QCoreApplication::processEvents();
+    QCOMPARE(overlay->geometry(), anchoredBeforeScroll);
+    checkAnchored();
+
+    editor.resize(720, 460);
+    QCoreApplication::processEvents();
+    checkAnchored();
 
     QPointer<QWidget> guard(overlay);
     auto *cancel = qobject_cast<QToolButton *>(cancelWidget);
@@ -5500,6 +5538,161 @@ private slots:
     editor.resize(900, 900);
     QCoreApplication::processEvents();
     QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) > topImages, 8000);
+  }
+
+  void externalPreviewFormulaPatchKeepsLongDocumentScrollStable() {
+    FormulaRenderGate gate;
+    gate.setSvgSize(2000, 16000);
+    const QString slow = QStringLiteral("gated_scroll_long_document");
+    gate.block(slow);
+
+    QString fillerChunk = QStringLiteral(
+        "这是用于撑开长文档的普通正文段落，不包含任何公式标记。"
+        "这段文字用来确保文档长度超过 Qt 懒布局首先处理的范围。");
+    fillerChunk = fillerChunk.repeated(18);
+    QString markdown;
+    for (int i = 0; i < 120; ++i) {
+      if (i == 60)
+        markdown += QStringLiteral("第 60 段目标 $$") + slow +
+                    QStringLiteral("$$ 之后的正文。\n\n");
+      else
+        markdown += QStringLiteral("第 %1 段 %2\n\n").arg(i).arg(fillerChunk);
+    }
+    QVERIFY(markdown.size() > 100000);
+
+    Editor editor;
+    editor.resize(900, 520);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTest::qWait(50);
+    QCoreApplication::processEvents();
+
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    QScrollBar *bar = page->verticalScrollBar();
+    QVERIFY(bar);
+    QVERIFY(bar->maximum() > 1000);
+    QVERIFY2(doc->toPlainText().contains(slow),
+             qPrintable(doc->toPlainText().left(240)));
+
+    QTextBlock targetBlock;
+    for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+      if (block.text().contains(slow)) {
+        targetBlock = block;
+        break;
+      }
+    }
+    QVERIFY(targetBlock.isValid());
+    const qreal targetTop =
+        doc->documentLayout()->blockBoundingRect(targetBlock).top();
+    const int scrollBefore =
+        qBound(0, qRound(targetTop) - 120, bar->maximum());
+    bar->setValue(scrollBefore);
+    QCoreApplication::processEvents();
+    QVERIFY(scrollBefore > 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(gate.isActive(slow), 5000);
+
+    const QTextCursor topBefore = page->cursorForPosition(QPoint(0, 0));
+    const int topBlockBefore = topBefore.block().blockNumber();
+    const int topPositionBefore = topBefore.position();
+    const int rangeMaxBefore = bar->maximum();
+    int minRangeMax = rangeMaxBefore;
+    int minValue = bar->value();
+    QObject::connect(bar, &QScrollBar::rangeChanged, &editor,
+                     [&](int, int maxValue) {
+                       minRangeMax = qMin(minRangeMax, maxValue);
+                     });
+    QObject::connect(bar, &QScrollBar::valueChanged, &editor,
+                     [&](int value) { minValue = qMin(minValue, value); });
+
+    gate.releaseSuccess(slow);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) >= 1, 5000);
+    QCoreApplication::processEvents();
+
+    // The formula sits below the viewport anchor and only grows downward:
+    // patching it must neither collapse the scroll range nor clamp the value.
+    QVERIFY2(minRangeMax >= rangeMaxBefore - 2,
+             qPrintable(QStringLiteral("range maximum dropped from %1 to %2")
+                            .arg(rangeMaxBefore)
+                            .arg(minRangeMax)));
+    QVERIFY2(minValue >= scrollBefore - 2,
+             qPrintable(QStringLiteral("scroll value dropped from %1 to %2")
+                            .arg(scrollBefore)
+                            .arg(minValue)));
+    QVERIFY2(qAbs(bar->value() - scrollBefore) <= 2,
+             qPrintable(QStringLiteral("scroll value moved from %1 to %2")
+                            .arg(scrollBefore)
+                            .arg(bar->value())));
+    const QTextCursor topAfter = page->cursorForPosition(QPoint(0, 0));
+    QCOMPARE(topAfter.block().blockNumber(), topBlockBefore);
+    QCOMPARE(topAfter.position(), topPositionBefore);
+  }
+
+  void externalPreviewFormulaPatchAnchorsWithinTopParagraph() {
+    FormulaRenderGate gate;
+    gate.setSvgSize(2000, 12000);
+    const QString slow = QStringLiteral("gated_inline_paragraph_anchor");
+    gate.block(slow);
+    QString markdown = QStringLiteral("段首 $") + slow + QStringLiteral("$ ");
+    for (int i = 0; i < 60; ++i)
+      markdown += QStringLiteral("这是用于填满同一段落的连续正文文字，滚动后顶部仍然属于这个段落。");
+    markdown += QLatin1Char('\n');
+
+    Editor editor;
+    editor.resize(900, 420);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    WritingPage *page = writingPageOf(editor);
+    QVERIFY(page);
+    QScrollBar *bar = page->verticalScrollBar();
+    QVERIFY(bar);
+    QVERIFY2(doc->toPlainText().contains(slow),
+             qPrintable(doc->toPlainText().left(240)));
+    QVERIFY(bar->maximum() > 120);
+    QTRY_VERIFY_WITH_TIMEOUT(gate.isActive(slow), 5000);
+
+    const int scrollBefore = qMin(180, bar->maximum());
+    bar->setValue(scrollBefore);
+    QCoreApplication::processEvents();
+    const QTextCursor anchor = page->cursorForPosition(QPoint(0, 0));
+    QVERIFY(anchor.block().isValid());
+    const int topBefore = page->cursorRect(anchor).top();
+    const int anchorPositionBefore = anchor.position();
+    const QString anchorText = doc->toPlainText().mid(anchorPositionBefore, 12);
+
+    gate.releaseSuccess(slow);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) >= 1, 5000);
+    QCoreApplication::processEvents();
+
+    // The tracked cursor follows the shorter image text while keeping the
+    // same anchored line content in view.
+    QVERIFY(anchor.position() < anchorPositionBefore);
+    QCOMPARE(doc->toPlainText().mid(anchor.position(), 12), anchorText);
+    // The formula grows inside the same long paragraph above the anchored
+    // line; block-top anchoring would leave the scrollbar untouched and push
+    // the readable line down.
+    const int topAfter = page->cursorRect(anchor).top();
+    QVERIFY2(qAbs(topAfter - topBefore) <= 2,
+             qPrintable(QStringLiteral("anchored line moved from y=%1 to y=%2 "
+                                       "(scroll %3 -> %4)")
+                            .arg(topBefore)
+                            .arg(topAfter)
+                            .arg(scrollBefore)
+                            .arg(bar->value())));
+    QVERIFY(bar->value() > scrollBefore);
   }
 
   void externalPreviewAcceptsSpacedAndLatexMathDelimiters() {
