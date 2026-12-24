@@ -6529,7 +6529,12 @@ private slots:
         "| --- | --- | --- | --- |\n"
         "| 一阶低通 | $R=10\\,\\mathrm{k}\\Omega$，$C=0.01\\,\\mu\\mathrm{F}$，$R_1=R_f=1.5\\,\\mathrm{k}\\Omega$ | $f_L=\\dfrac{1}{2\\pi RC}$，$A_m=1+\\dfrac{R_f}{R_1}$ | $f_L=1.59\\,\\mathrm{kHz}$，$A_m=2$（$6.02\\,\\mathrm{dB}$） |\n"
         "| 二阶低通 | 同上 | $f_0=\\dfrac{1}{2\\pi RC}$，$A_o=1+\\dfrac{R_f}{R_1}$，$Q=\\dfrac{1}{3-A_o}$ | $f_0=1.59\\,\\mathrm{kHz}$，$A_o=2$，$Q=1$ |\n"
-        "| 三阶巴特沃斯 LPF | $R_{32}=10\\,\\mathrm{k}\\Omega$，$C_{12}=50\\,\\mathrm{nF}$；$R_{35}=R_{36}=10\\,\\mathrm{k}\\Omega$，$C_{13}=100\\,\\mathrm{nF}$，$C_{14}=25\\,\\mathrm{nF}$；$R_{33}=10\\,\\mathrm{k}\\Omega$，$R_{34}=30\\,\\mathrm{k}\\Omega$ | $H=\\dfrac{4}{(1+s/\\omega_c)(1+s/(Q\\omega_c)+s^2/\\omega_c^2)}$ | $\\omega_c=2000\\,\\mathrm{rad/s}$，$f_c=318.3\\,\\mathrm{Hz}$，增益 $4$（$12.04\\,\\mathrm{dB}$），$Q=1$ |\n");
+        // This label intentionally uses ASCII words: Linux CI only ships
+        // DejaVu without CJK fonts, so CJK glyph advances cannot calibrate a
+        // column-width assertion there. The CJK punctuation/label measurement
+        // is covered by the core fitPreviewFormulaTable test; this integration
+        // test asserts layout semantics (no formula shrink, 1-2 label lines).
+        "| Third Order Butterworth LPF | $R_{32}=10\\,\\mathrm{k}\\Omega$，$C_{12}=50\\,\\mathrm{nF}$；$R_{35}=R_{36}=10\\,\\mathrm{k}\\Omega$，$C_{13}=100\\,\\mathrm{nF}$，$C_{14}=25\\,\\mathrm{nF}$；$R_{33}=10\\,\\mathrm{k}\\Omega$，$R_{34}=30\\,\\mathrm{k}\\Omega$ | $H=\\dfrac{4}{(1+s/\\omega_c)(1+s/(Q\\omega_c)+s^2/\\omega_c^2)}$ | $\\omega_c=2000\\,\\mathrm{rad/s}$，$f_c=318.3\\,\\mathrm{Hz}$，增益 $4$（$12.04\\,\\mathrm{dB}$），$Q=1$ |\n");
     const int expectedImages = markdown.count(QLatin1Char('$')) / 2;
 
     Editor editor;
@@ -6612,8 +6617,18 @@ private slots:
                             .arg(doc->textWidth())));
     QCOMPARE(wide.images, expectedImages);
     QCOMPARE(wide.shrunk, 0);
-    QVERIFY(wide.widths.at(0) >= 80);
-    QVERIFY(wide.labelLines >= 1 && wide.labelLines <= 2);
+    QStringList widthText;
+    for (int width : wide.widths)
+      widthText << QString::number(width);
+    QVERIFY2(wide.labelLines >= 1 && wide.labelLines <= 2,
+             qPrintable(QStringLiteral("label wrapped into %1 lines; widths %2, "
+                                       "page %3, overhead %4, font %5")
+                            .arg(wide.labelLines)
+                            .arg(widthText.join(QLatin1Char(',')))
+                            .arg(doc->textWidth())
+                            .arg(Markdown::tableFrameOverhead(
+                                table->format(), table->columns()))
+                            .arg(doc->defaultFont().family())));
     QVERIFY(wide.chainLines >= 2);
     QScrollBar *horizontal = writingPageOf(editor)->horizontalScrollBar();
     QVERIFY(horizontal);
