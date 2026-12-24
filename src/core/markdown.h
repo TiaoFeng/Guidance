@@ -282,6 +282,10 @@ int boundedTableColumnWidth(double raw);
 // [1, kMaxTableColumnWidth].
 QList<int> fitTableWidths(QList<int> widths, int availableWidth,
                           int minimumColumnWidth = kMinimumTableColumnWidth);
+// Width Qt adds around the column constraints when laying out a QTextTable:
+// frame margins, padding, cell borders and spacing. Callers that fit columns
+// into a page/editor width must subtract this overhead from the column budget.
+double tableFrameOverhead(const QTextTableFormat &format, int columns);
 // Display-only layout for a preview table containing rendered formula images
 // (marked with PreviewMeta::FormulaTable). Column widths are derived from the
 // cell contents: formulas are unbreakable, ordinary text may wrap, and if the

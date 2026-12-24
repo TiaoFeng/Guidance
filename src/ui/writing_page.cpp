@@ -1219,7 +1219,12 @@ void WritingPage::fitTablesToWidth() {
                   .property(PreviewMeta::FormulaTablePending)
                   .toBool())
             continue;
-          Markdown::fitPreviewFormulaTable(table, available, imageZoomFactor());
+          const double overhead = Markdown::tableFrameOverhead(
+              table->format(), table->columns());
+          const int columnsBudget =
+              qMax(1, int(std::floor(double(available) - overhead)));
+          Markdown::fitPreviewFormulaTable(table, columnsBudget,
+                                           imageZoomFactor());
           continue;
         }
         QList<QTextLength> original = Markdown::originalConstraints(table);
