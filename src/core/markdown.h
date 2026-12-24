@@ -95,6 +95,11 @@ constexpr int SourceEnd = QTextFormat::UserProperty + 113;
 // new physical resolution without reparsing the Markdown. Never serialized.
 constexpr int FormulaSource = QTextFormat::UserProperty + 114;
 constexpr int FormulaDisplay = QTextFormat::UserProperty + 115;
+// Set on a table containing Deferred-mode formula placeholders. The table is
+// a layout group: its column widths must not be fitted from a mix of rendered
+// images and literal source, so fitTablesToWidth skips it until all of the
+// group's formulas have settled and the editor clears this marker.
+constexpr int FormulaTablePending = QTextFormat::UserProperty + 116;
 // True for a valid table-formula image format whose recorded base dimensions
 // satisfy the same stored-image bounds as every other image path.
 bool hasFormulaBase(const QTextCharFormat &format);

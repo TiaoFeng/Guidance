@@ -769,6 +769,64 @@ private slots:
     QVERIFY(visiblePos >= 0);
     QVERIFY(MarkdownMath::spanAt(text, visiblePos, visiblePos, &span));
     QCOMPARE(span.source, QStringLiteral("visible"));
+
+    // Common real-world variants: spaces inside dollar delimiters and LaTeX
+    // single-backslash delimiters. Source ranges still point at the trimmed
+    // TeX body; escaped/display escapes inside math must not close it early.
+    const QString variants = QStringLiteral(
+        "A $ a + b $ B\n\n\\( c \\)\n\n\\[\n  d = e\n  \\\\[2pt] f\n\\]\n\n"
+        "`$ no $`\n\n```\n\\[ no \\]\n```\n");
+    const int spaced = int(variants.indexOf(QStringLiteral("a + b")));
+    QVERIFY(MarkdownMath::spanAt(variants, spaced, spaced, &span));
+    QVERIFY(!span.display);
+    QCOMPARE(span.source, QStringLiteral("a + b"));
+    QCOMPARE(span.sourceStart, spaced);
+    QCOMPARE(span.sourceEnd, spaced + 5);
+    QVERIFY(span.start < span.sourceStart && span.end > span.sourceEnd);
+
+    const int paren = int(variants.indexOf(QStringLiteral("c")));
+    QVERIFY(MarkdownMath::spanAt(variants, paren, paren, &span));
+    QVERIFY(!span.display);
+    QCOMPARE(span.source, QStringLiteral("c"));
+    QCOMPARE(variants.mid(span.start, 2), QStringLiteral("\\("));
+    QCOMPARE(variants.mid(span.end - 2, 2), QStringLiteral("\\)"));
+
+    const int bracket = int(variants.indexOf(QStringLiteral("d = e")));
+    QVERIFY(MarkdownMath::spanAt(variants, bracket, bracket, &span));
+    QVERIFY(span.display);
+    QVERIFY(span.source.contains(QStringLiteral("\\\\[2pt]")));
+    QCOMPARE(variants.mid(span.start, 2), QStringLiteral("\\["));
+    QCOMPARE(variants.mid(span.end - 2, 2), QStringLiteral("\\]"));
+
+    for (const QString &needle :
+         {QStringLiteral("no $"), QStringLiteral("no \\]")}) {
+      const int pos = int(variants.indexOf(needle));
+      QVERIFY(pos >= 0);
+      QVERIFY(!MarkdownMath::spanAt(variants, pos, pos, &span));
+    }
+
+    // A closing dollar followed by a digit is accepted unless the opening
+    // dollar also starts with a digit (preserving the simple $5 ... $10
+    // currency guard). Unmatched backticks inside math are ordinary text.
+    const QString edges = QStringLiteral(
+        "$ x $2\n\n$ x $\uFF12\n\n$2x+1$\n\n$5 and $10\n\n$ a ` b $\n");
+    const int digitClose = int(edges.indexOf(QStringLiteral("x $2")));
+    QVERIFY(MarkdownMath::spanAt(edges, digitClose, digitClose, &span));
+    QCOMPARE(span.source, QStringLiteral("x"));
+    const int fullWidthDigitClose =
+        int(edges.indexOf(QStringLiteral("x $\uFF12")));
+    QVERIFY(MarkdownMath::spanAt(edges, fullWidthDigitClose,
+                                 fullWidthDigitClose, &span));
+    QCOMPARE(span.source, QStringLiteral("x"));
+    const int leadingDigit = int(edges.indexOf(QStringLiteral("2x+1")));
+    QVERIFY(MarkdownMath::spanAt(edges, leadingDigit, leadingDigit, &span));
+    QCOMPARE(span.source, QStringLiteral("2x+1"));
+    const int currency = int(edges.indexOf(QStringLiteral("5 and")));
+    QVERIFY(currency >= 0);
+    QVERIFY(!MarkdownMath::spanAt(edges, currency, currency, &span));
+    const int backtick = int(edges.indexOf(QStringLiteral("a ` b")));
+    QVERIFY(MarkdownMath::spanAt(edges, backtick, backtick, &span));
+    QCOMPARE(span.source, QStringLiteral("a ` b"));
   }
 
   void markdownTableParseWriteAndMetadata() {

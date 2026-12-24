@@ -353,10 +353,14 @@ bool TableEditorDialog::eventFilter(QObject *watched, QEvent *event) {
     QTimer::singleShot(0, this, [this] {
       if (!preview || !previewDocument)
         return;
+      QStringList families = previewFont.families();
+      families.removeAll(QString());
+      if (families.isEmpty() && !previewFont.family().isEmpty())
+        families << previewFont.family();
       refreshExternalPreviewFormulaImages(
           previewDocument, palette().color(QPalette::Text),
           preview ? preview->devicePixelRatioF() : 1.0, &formulaState,
-          &previewStats);
+          &previewStats, nullptr, families);
       if (preview && preview->viewport())
         preview->viewport()->update();
     });
