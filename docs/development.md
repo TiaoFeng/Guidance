@@ -227,11 +227,16 @@ packaging/
   `QJSEngine::setInterrupted()` 中断后按渲染失败处理。预览先同步生成可读
   文本（公式暂以源码显示并带 `PreviewMeta::FormulaSpan/FormulaRequest/
   FormulaStandalone` 运行时标记）并立即显示，再只为视口上下缓冲区内的公式
-  提交小批次（`kFormulaBatchRequestLimit`）并等待滚动重新排程；worker 每完成
+  提交小批次（`kFormulaBatchRequestLimit`）并等待滚动重新排程；Deferred 占位
+  字面量在插入前把公式源码内部换行归一为空格，保证一个逻辑公式只占一个
+  block/fragment，原始 `span.source`（含换行）继续用于 MathJax、请求缓存键和图片
+  `FormulaSource`；回填扫描时再按 `FormulaSpan`/`SourceStart`/`SourceEnd`/
+  `FormulaRequest` 合并相邻的拆分 fragment，防止多行公式按行重复插入图片。
+  worker 每完成
   一个请求就回调，主线程先暂存结果，待本批全部完成（或 `kFormulaApplyMaxWaitMs`
   为慢公式兜底等待到期）后合并回填，只替换带标记的公式 fragment，不重新解析
-  整篇 Markdown；用户正在滚动时普通公式结果暂缓回填，滚动静止后再应用。含公式的表格是原子
-  布局组：只要
+  整篇 Markdown；用户正在滚动时普通公式结果暂缓回填，滚动静止后再应用。含公式的
+  表格是原子布局组：只要
   表格任一行进入视口附近就提交整张表的待渲染请求，结果先暂存，待表内公式全部
   成功或失败后一次性回填并只拟合一次列宽；Deferred 构建按所属表格（或表格外
   正文）作用域去重请求，避免共享公式跨表提前回填、误触发离屏表格或残留
@@ -276,9 +281,12 @@ packaging/
   名称前缀区分公式与用户图片。单公式超时依赖 `QJSEngine::setInterrupted()`
   的协作式中断，若脚本卡在不可中断的原生调用中，worker 只能尽力中断，退出时
   `shutdown()` 的线程 join 也可能等待该调用返回。表格内公式以未缩放渲染尺寸
-  为不可变基准，按单元格内容和页面宽度派生列宽；文本可换行，空间不足时整表
-  公式统一等比缩放，窗口与缩放变化后从基准重算，不写回源 Markdown 或表格
-  存储元数据。
+  为不可变基准，按单元格内容和页面宽度派生列宽：最小宽度测量把空格、CJK 表意
+  文字及收尾标点（`，。、；：！？）】》` 等）之后视为可断点，开括号及其后续
+  内容保持粘连；实时预览与导出都先扣除 `tableFrameOverhead()` 再计算列宽预算。
+  空间不足时先按首选宽度压缩出列宽（以无公式内容的最小宽度为下限），再反推
+  能容纳各列最小段的统一公式缩放比例；窗口与缩放变化后从基准重算，不写回源
+  Markdown 或表格存储元数据。
 - 外部 Markdown 的 PDF/打印/打印预览由 `Editor::prepareExternalOutputDocument()`
   从当前源码重新构建输出文档（`buildExternalMarkdownOutputDocument()`），
   使用当前预览字体、黑色打印文字色/中性边框色并同步复用公式渲染缓存，
@@ -354,7 +362,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 292 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 297 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -366,7 +374,7 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 292 个槽中 281 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 297 个槽中 286 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
 公式相关的功能测试通过 `FormulaRenderer::Testing::setRenderHook` 安装可控
 渲染门闩：需要“仍在渲染”时阻塞任务，需要超时或取消时由生产 watchdog 设置

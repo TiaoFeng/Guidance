@@ -306,9 +306,15 @@ void TableEditorDialog::refreshPreview() {
     const int available =
         qMax(1, preview->viewport()->width() -
                     int(std::ceil(target->documentMargin() * 2.0)) - 4);
-    for (QTextTable *table : Markdown::tables(target))
-      if (table->format().property(PreviewMeta::FormulaTable).toBool())
-        Markdown::fitPreviewFormulaTable(table, available, 1.0);
+    for (QTextTable *table : Markdown::tables(target)) {
+      if (!table->format().property(PreviewMeta::FormulaTable).toBool())
+        continue;
+      const double overhead =
+          Markdown::tableFrameOverhead(table->format(), table->columns());
+      const int columnsBudget =
+          qMax(1, int(std::floor(double(available) - overhead)));
+      Markdown::fitPreviewFormulaTable(table, columnsBudget, 1.0);
+    }
   };
   fitFormulaTables(doc);
   QTextDocument *oldDocument = previewDocument;

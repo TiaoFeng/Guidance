@@ -466,6 +466,22 @@ QTextLength tableWidthForConstraints(
                    : QTextLength(QTextLength::PercentageLength, 100);
 }
 
+double tableFrameOverhead(const QTextTableFormat &format, int columns) {
+  const auto nonNegative = [](double value) {
+    return std::isfinite(value) ? qMax(0.0, value) : 0.0;
+  };
+  const double border = nonNegative(format.border());
+  const double spacing = nonNegative(format.cellSpacing());
+  const double padding = nonNegative(format.padding());
+  const double margins = nonNegative(format.leftMargin()) +
+                         nonNegative(format.rightMargin());
+  const int count = qMax(1, columns);
+  if (format.borderCollapse())
+    return margins + 3.0 * padding + 4.0 * border;
+  return margins + 3.0 * padding +
+         (2.0 * border + spacing) * double(count + 1);
+}
+
 QStringList encodeConstraints(const QList<QTextLength> &constraints) {
   QStringList tokens;
   for (const auto &length : constraints) {
@@ -908,6 +924,52 @@ bool isBreakableSpace(QChar ch) {
   return ch.isSpace();
 }
 
+// Closing punctuation may break after it (UAX #14 class CL/EX-ish) but never
+// before it. Opening punctuation may not break after it, so it stays attached
+// to the content that follows. ASCII punctuation is left alone: e.g. ":" in
+// 12:30 and "." in file.txt must not create false break opportunities.
+bool isClosingPunctuation(QChar ch) {
+  switch (ch.unicode()) {
+  case 0x3001: // 、
+  case 0x3002: // 。
+  case 0x3009: // 〉
+  case 0x300B: // 》
+  case 0x300D: // 」
+  case 0x300F: // 』
+  case 0x3011: // 】
+  case 0x3015: // 〕
+  case 0xFF01: // ！
+  case 0xFF09: // ）
+  case 0xFF0C: // ，
+  case 0xFF0E: // ．
+  case 0xFF1A: // ：
+  case 0xFF1B: // ；
+  case 0xFF1F: // ？
+  case 0xFF3D: // ］
+  case 0xFF5D: // ｝
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isOpeningPunctuation(QChar ch) {
+  switch (ch.unicode()) {
+  case 0x3008: // 〈
+  case 0x300A: // 《
+  case 0x300C: // 「
+  case 0x300E: // 『
+  case 0x3010: // 【
+  case 0x3014: // 〔
+  case 0xFF08: // （
+  case 0xFF3B: // ［
+  case 0xFF5B: // ｛
+    return true;
+  default:
+    return false;
+  }
+}
+
 double positiveFinite(double value, double fallback) {
   return std::isfinite(value) && value > 0 ? value : fallback;
 }
@@ -1002,6 +1064,11 @@ void measureTableColumns(QTextTable *table, QTextDocument *doc,
         ContentSegment preferred;
         preferred.fixed = indent;
         ContentSegment current;
+        // Opening punctuation forbids a break immediately after it; closing
+        // punctuation forbids a break before it and defers the break until
+        // the following non-punctuation unit (so "），" stays one segment).
+        bool openingPending = false;
+        bool closePending = false;
         const auto flush = [&] {
           if (current.fixed > 0.0 || current.formula > 0.0) {
             ContentSegment segment = current;
@@ -1016,6 +1083,13 @@ void measureTableColumns(QTextTable *table, QTextDocument *doc,
             continue;
           const QTextCharFormat format = fragment.charFormat();
           if (format.isImageFormat()) {
+            if (!nonBreakable) {
+              if (closePending) {
+                flush();
+                closePending = false;
+              }
+              openingPending = false;
+            }
             const double width = contentImageWidth(doc, format, zoomFactor);
             if (PreviewMeta::hasFormulaBase(format)) {
               current.formula += width;
@@ -1038,21 +1112,46 @@ void measureTableColumns(QTextTable *table, QTextDocument *doc,
             const QString cluster = text.mid(i, length);
             i += length;
             const double advance = metrics.horizontalAdvance(cluster);
+            const QChar ch = cluster.size() == 1 ? cluster.at(0) : QChar();
             if (!nonBreakable && cluster.size() == 1 &&
-                isBreakableSpace(cluster.at(0))) {
+                isBreakableSpace(ch)) {
               // Include whitespace in the segment so leading/trailing
               // preserved spaces cannot make a column narrower than its
-              // painted line.
+              // painted line. Spaces after opening punctuation remain glued
+              // to the following content (UAX #14: OP SP* x).
+              if (openingPending) {
+                current.fixed += advance;
+                continue;
+              }
+              if (closePending) {
+                flush();
+                closePending = false;
+              }
               current.fixed += advance;
               flush();
               continue;
             }
+            if (!nonBreakable && cluster.size() == 1 && ch.isSpace()) {
+              // Non-breaking space is glue on both sides: attach it to the
+              // segment and prevent a break before the following unit.
+              closePending = false;
+              current.fixed += advance;
+              openingPending = true;
+              continue;
+            }
             if (!nonBreakable && cluster.size() == 1 &&
-                isBreakableCjk(cluster.at(0))) {
+                isBreakableCjk(ch)) {
+              if (closePending) {
+                flush();
+                closePending = false;
+              }
               // Qt may not break between an inline image and adjacent CJK
               // text; keep the CJK character attached to the formula segment
               // and end the segment after it.
-              if (current.formula > 0.0) {
+              if (openingPending) {
+                current.fixed += advance;
+                openingPending = false;
+              } else if (current.formula > 0.0) {
                 current.fixed += advance;
                 flush();
               } else {
@@ -1060,6 +1159,30 @@ void measureTableColumns(QTextTable *table, QTextDocument *doc,
                 current.fixed += advance;
               }
               continue;
+            }
+            if (!nonBreakable && cluster.size() == 1 &&
+                isClosingPunctuation(ch)) {
+              current.fixed += advance;
+              closePending = true;
+              openingPending = false;
+              continue;
+            }
+            if (!nonBreakable && cluster.size() == 1 &&
+                isOpeningPunctuation(ch)) {
+              // Opening punctuation stays with the following content; if a
+              // closing mark was pending, fold it into this segment so no
+              // break is introduced before the opening mark either.
+              closePending = false;
+              current.fixed += advance;
+              openingPending = true;
+              continue;
+            }
+            if (!nonBreakable) {
+              if (closePending) {
+                flush();
+                closePending = false;
+              }
+              openingPending = false;
             }
             current.fixed += advance;
           }
@@ -1098,6 +1221,18 @@ QList<int> minimumWidthsAt(const QList<ContentColumn> &columns, double scale,
   qint64 total = 0;
   for (const ContentColumn &column : columns)
     widths.append(contentWidthAt(column, scale, false, &total));
+  if (fits)
+    *fits = total <= qint64(availableWidth);
+  return widths;
+}
+
+QList<int> preferredWidthsAt(const QList<ContentColumn> &columns, double scale,
+                             int availableWidth, bool *fits) {
+  QList<int> widths;
+  widths.reserve(columns.size());
+  qint64 total = 0;
+  for (const ContentColumn &column : columns)
+    widths.append(contentWidthAt(column, scale, true, &total));
   if (fits)
     *fits = total <= qint64(availableWidth);
   return widths;
@@ -1207,41 +1342,68 @@ void fitPreviewFormulaTable(QTextTable *table, int availableWidth,
   bool fitsAtFullSize = false;
   minimumWidthsAt(columns, 1.0, availableWidth, &fitsAtFullSize);
   double formulaScale = 1.0;
-  if (!fitsAtFullSize) {
-    bool fitsWithoutFormulas = false;
-    minimumWidthsAt(columns, 0.0, availableWidth, &fitsWithoutFormulas);
-    if (fitsWithoutFormulas) {
-      double low = 0.0;
-      double high = 1.0;
-      for (int i = 0; i < 48; ++i) {
-        const double mid = (low + high) / 2.0;
-        bool fits = false;
-        minimumWidthsAt(columns, mid, availableWidth, &fits);
-        if (fits)
-          low = mid;
-        else
-          high = mid;
+  QList<int> widths;
+  if (fitsAtFullSize) {
+    // Formulas stay at their natural size: keep the breakable minimum widths
+    // as floors and distribute the remaining space toward preferred widths.
+    widths = allocateContentWidths(columns, 1.0, availableWidth);
+  } else {
+    // Shrinking all formulas just enough to make the sum of minimum widths
+    // equal the page budget leaves no room for breakable text columns, which
+    // collapses them to single characters. Allocate the column widths from
+    // preferred widths (keeping fixed-content floors) first, then derive the
+    // largest uniform formula scale that fits each column's minimum segments.
+    const QList<int> fixedMinimums =
+        minimumWidthsAt(columns, 0.0, availableWidth, nullptr);
+    qint64 fixedTotal = 0;
+    for (int width : fixedMinimums)
+      fixedTotal += width;
+    if (fixedMinimums.size() == columns.size() &&
+        fixedTotal <= qint64(availableWidth)) {
+      const QList<int> preferredFull =
+          preferredWidthsAt(columns, 1.0, availableWidth, nullptr);
+      QList<int> growth;
+      growth.reserve(columns.size());
+      for (int i = 0; i < columns.size(); ++i) {
+        growth.append(
+            qMax(0, preferredFull.at(i) - fixedMinimums.at(i)));
       }
-      formulaScale = low;
+      widths = fixedMinimums;
+      distributeWidths(&widths, growth, qint64(availableWidth) - fixedTotal);
+      for (int i = 0; i < columns.size(); ++i) {
+        const double contentWidth =
+            qMax(0.0, double(widths.at(i)) -
+                          std::ceil(columns.at(i).overhead));
+        for (const ContentSegment &segment :
+             columns.at(i).minimumSegments) {
+          if (segment.formula <= 1e-9)
+            continue;
+          const double allowed = contentWidth - segment.fixed;
+          const double columnScale =
+              allowed > 0.0 ? allowed / segment.formula : 0.0;
+          formulaScale = qMin(formulaScale, columnScale);
+        }
+      }
+      formulaScale = qBound(0.0, formulaScale, 1.0);
     } else {
-      // Pathologically narrow pages: keep formula images inside their cells
-      // and fall back to the existing minimum-width compression below.
+      // Even fixed text alone exceeds the available width; keep the old
+      // fallback behavior for pathologically narrow pages.
       formulaScale = 0.0;
+      widths = fitTableWidths(fixedMinimums, availableWidth, 1);
     }
   }
-  const QList<int> minimumWidths =
-      minimumWidthsAt(columns, formulaScale, availableWidth, nullptr);
-  if (minimumWidths.size() != table->columns())
-    return;
-  qint64 minimumTotal = 0;
-  for (int width : minimumWidths)
-    minimumTotal += width;
-  QList<int> widths =
-      allocateContentWidths(columns, formulaScale, availableWidth);
-  if (minimumTotal > availableWidth)
-    widths = fitTableWidths(widths, availableWidth, 1);
   if (widths.size() != table->columns())
     return;
+  qint64 minimumTotal = 0;
+  for (int width : minimumWidthsAt(columns, formulaScale, availableWidth,
+                                   nullptr))
+    minimumTotal += width;
+  qint64 widthTotal = 0;
+  for (int width : widths)
+    widthTotal += width;
+  if (minimumTotal > qint64(availableWidth) ||
+      widthTotal > qint64(availableWidth))
+    widths = fitTableWidths(widths, availableWidth, 1);
 
   struct FormulaChange {
     int position = 0;

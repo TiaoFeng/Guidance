@@ -880,6 +880,155 @@ private slots:
     QVERIFY(qAbs(listImage.width() - 100.0) < 0.01);
   }
 
+  void previewFormulaTableWrapsAtCjkPunctuation() {
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11);
+    doc.setDefaultFont(font);
+    doc.setTextWidth(600);
+    QTextCursor cursor(&doc);
+    QTextTable *table = cursor.insertTable(2, 4);
+    QVERIFY(table);
+    Markdown::layoutTable(table, QList<int>(), 5, QBrush(Qt::gray));
+    const auto insertFormula = [](QTextCursor &at, int serial,
+                                  double width) {
+      QTextImageFormat image;
+      image.setName(QStringLiteral("guidance-formula-punct-%1").arg(serial));
+      image.setWidth(width);
+      image.setHeight(width / 4.0);
+      image.setProperty(PreviewMeta::FormulaBaseWidth, width);
+      image.setProperty(PreviewMeta::FormulaBaseHeight, width / 4.0);
+      at.insertImage(image);
+    };
+    const QStringList headers = {QStringLiteral("名称"), QStringLiteral("参数"),
+                                 QStringLiteral("公式"), QStringLiteral("结果")};
+    for (int col = 0; col < 4; ++col)
+      table->cellAt(0, col).firstCursorPosition().insertText(headers.at(col));
+    table->cellAt(1, 0).firstCursorPosition().insertText(
+        QStringLiteral("三阶巴特沃斯 LPF"));
+    QTextCursor chain = table->cellAt(1, 1).firstCursorPosition();
+    for (int i = 0; i < 3; ++i) {
+      if (i > 0)
+        chain.insertText(QStringLiteral("，"));
+      insertFormula(chain, i, 80.0);
+    }
+    QTextCursor formulas = table->cellAt(1, 2).firstCursorPosition();
+    for (int i = 0; i < 3; ++i) {
+      if (i > 0)
+        formulas.insertText(QStringLiteral("；"));
+      insertFormula(formulas, 3 + i, 60.0);
+    }
+    QTextCursor results = table->cellAt(1, 3).firstCursorPosition();
+    results.insertText(QStringLiteral("增益 "));
+    insertFormula(results, 6, 30.0);
+    results.insertText(QStringLiteral("（"));
+    insertFormula(results, 7, 70.0);
+    results.insertText(QStringLiteral("），"));
+    insertFormula(results, 8, 40.0);
+
+    const QList<double> baseWidths = {80.0, 80.0, 80.0, 60.0, 60.0, 60.0,
+                                      30.0, 70.0, 40.0};
+    const auto collectFormulaWidths = [&]() {
+      QList<double> result;
+      for (int row = 1; row < table->rows(); ++row)
+        for (int col = 1; col < table->columns(); ++col) {
+          QTextBlock block = table->cellAt(row, col).firstCursorPosition().block();
+          const QTextBlock last =
+              table->cellAt(row, col).lastCursorPosition().block();
+          for (; block.isValid(); block = block.next()) {
+            for (auto it = block.begin(); !it.atEnd(); ++it) {
+              const QTextCharFormat cf = it.fragment().charFormat();
+              if (cf.isImageFormat() && PreviewMeta::hasFormulaBase(cf))
+                result << cf.toImageFormat().width();
+            }
+            if (block == last)
+              break;
+          }
+        }
+      return result;
+    };
+    const auto widthsSum = [](const QList<int> &widths) {
+      qint64 total = 0;
+      for (int width : widths)
+        total += width;
+      return total;
+    };
+
+    // With fullwidth commas/semicolons as break opportunities the formula
+    // chains stay at their natural size and the text column keeps enough room.
+    Markdown::fitPreviewFormulaTable(table, 600, 1.0);
+    QList<int> widths = Markdown::widths(table);
+    QCOMPARE(widths.size(), 4);
+    QVERIFY(widthsSum(widths) <= 600);
+    const QList<double> natural = collectFormulaWidths();
+    QCOMPARE(natural.size(), baseWidths.size());
+    for (int i = 0; i < baseWidths.size(); ++i)
+      QVERIFY(qAbs(natural.at(i) - baseWidths.at(i)) < 0.01);
+    const double fourChars =
+        QFontMetricsF(font).horizontalAdvance(QStringLiteral("三阶巴特"));
+    QVERIFY(widths.at(0) >= fourChars);
+    doc.documentLayout()->documentSize();
+    const QTextBlock labelBlock =
+        table->cellAt(1, 0).firstCursorPosition().block();
+    QVERIFY(labelBlock.layout()->lineCount() >= 1);
+    QVERIFY(labelBlock.layout()->lineCount() <= 2);
+    const QTextBlock chainBlock =
+        table->cellAt(1, 1).firstCursorPosition().block();
+    QVERIFY(chainBlock.layout()->lineCount() >= 2);
+
+    // Fitting is idempotent.
+    Markdown::fitPreviewFormulaTable(table, 600, 1.0);
+    QCOMPARE(Markdown::widths(table), widths);
+    const QList<double> repeated = collectFormulaWidths();
+    for (int i = 0; i < repeated.size(); ++i)
+      QVERIFY(qAbs(repeated.at(i) - natural.at(i)) < 0.01);
+
+    // A genuinely narrow width still shrinks all formulas uniformly while
+    // keeping the label column wider than a single glyph.
+    Markdown::fitPreviewFormulaTable(table, 360, 1.0);
+    widths = Markdown::widths(table);
+    QVERIFY(widthsSum(widths) <= 360);
+    const QList<double> narrow = collectFormulaWidths();
+    QCOMPARE(narrow.size(), baseWidths.size());
+    double ratio = 0.0;
+    for (int i = 0; i < baseWidths.size(); ++i) {
+      const double current = narrow.at(i) / baseWidths.at(i);
+      QVERIFY(current > 0.0 && current < 1.0);
+      if (ratio <= 0.0)
+        ratio = current;
+      else
+        QVERIFY(qAbs(current - ratio) < 0.001);
+      const int column = i < 3 ? 1 : (i < 6 ? 2 : 3);
+      QVERIFY(narrow.at(i) <=
+              widths.at(column) - 2.0 * 5.0 - 2.0 + 0.01);
+    }
+    QVERIFY(widths.at(0) >= fourChars * 0.75);
+
+    // ASCII punctuation inside Latin words/numbers is not a break opportunity.
+    QTextDocument latinDoc;
+    latinDoc.setDefaultFont(font);
+    latinDoc.setTextWidth(300);
+    QTextCursor latinCursor(&latinDoc);
+    QTextTable *latinTable = latinCursor.insertTable(2, 2);
+    Markdown::layoutTable(latinTable, QList<int>(), 5, QBrush(Qt::gray));
+    const QStringList tokens = {QStringLiteral("file.txt"),
+                                QStringLiteral("12:30")};
+    for (int row = 0; row < tokens.size(); ++row) {
+      latinTable->cellAt(row, 0).firstCursorPosition().insertText(
+          tokens.at(row));
+      QTextCursor formula = latinTable->cellAt(row, 1).firstCursorPosition();
+      insertFormula(formula, 20 + row, 120.0);
+    }
+    const double tokenWidth =
+        qMax(QFontMetricsF(font).horizontalAdvance(tokens.at(0)),
+             QFontMetricsF(font).horizontalAdvance(tokens.at(1)));
+    const int latinAvailable = int(std::ceil(tokenWidth)) + 30;
+    Markdown::fitPreviewFormulaTable(latinTable, latinAvailable, 1.0);
+    const QList<int> latinWidths = Markdown::widths(latinTable);
+    QVERIFY(widthsSum(latinWidths) <= latinAvailable);
+    QVERIFY(latinWidths.at(0) >= tokenWidth);
+  }
+
   void overWideTableFitsEditorWidthOnLoadResizeAndInsert() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

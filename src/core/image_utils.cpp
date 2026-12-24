@@ -279,24 +279,6 @@ double boundedFitPercentage(double value) {
   return qBound(0.0, value, 100.0);
 }
 
-// Width Qt adds around the column constraints when laying out a
-// QTextTable without border collapse: frame margins/padding plus the
-// per-cell border and spacing Qt repeats on both sides of every
-// column (and once more at the table edges).
-double tableFrameOverhead(const QTextTableFormat &format, int columns) {
-  const double border = nonNegativeFinite(format.border());
-  const double spacing = nonNegativeFinite(format.cellSpacing());
-  const double padding = nonNegativeFinite(format.padding());
-  const double margins =
-      nonNegativeFinite(format.leftMargin()) +
-      nonNegativeFinite(format.rightMargin());
-  const int count = qMax(1, columns);
-  if (format.borderCollapse())
-    return margins + 3.0 * padding + 4.0 * border;
-  return margins + 3.0 * padding +
-         (2.0 * border + spacing) * double(count + 1);
-}
-
 QList<double> resolveColumnWidths(const QList<QTextLength> &constraints,
                                   int columns, double columnBudget) {
   QList<double> widths;
@@ -524,7 +506,7 @@ void fitOutputDocumentToPage(QTextDocument *doc, double pageContentWidth) {
       constraints = format.columnWidthConstraints();
     if (constraints.size() != columns)
       continue;
-    const double overhead = tableFrameOverhead(format, columns);
+    const double overhead = Markdown::tableFrameOverhead(format, columns);
     const double budget = pageContentWidth - overhead;
     if (!(budget > 0.0))
       continue;

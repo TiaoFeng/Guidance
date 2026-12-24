@@ -283,6 +283,39 @@ QString formulaImageCacheKey(const QString &source, bool display,
       .arg(formulaFontFamiliesKey(fontFamilies));
 }
 
+// Deferred previews show literal TeX until MathJax results arrive. A newline
+// inside span.source would split the literal across QTextBlocks, and every
+// split fragment inherits the FormulaSpan marker; applying the result would
+// then insert the same formula image once per source line. Keep the visible
+// placeholder in a single block/fragment while leaving the original source and
+// render request untouched.
+QString deferredFormulaLiteral(const MathSpan &span) {
+  const auto isLineBreak = [](QChar ch) {
+    const ushort u = ch.unicode();
+    return u == 0x000A || u == 0x000D || u == 0x2028 || u == 0x2029;
+  };
+  QString source;
+  source.reserve(span.source.size());
+  bool afterBreak = false;
+  for (int i = 0; i < span.source.size(); ++i) {
+    const QChar ch = span.source.at(i);
+    if (isLineBreak(ch)) {
+      afterBreak = true;
+      while (i + 1 < span.source.size() &&
+             isLineBreak(span.source.at(i + 1)))
+        ++i;
+      continue;
+    }
+    if (afterBreak && !ch.isSpace() && !source.endsWith(QLatin1Char(' ')))
+      source += QLatin1Char(' ');
+    afterBreak = false;
+    source += ch;
+  }
+  const QString delimiter = span.display ? QStringLiteral("$$")
+                                         : QStringLiteral("$");
+  return delimiter + source + delimiter;
+}
+
 void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
                           const QFont &baseFont, const QColor &textColor,
                           ExternalPreviewStats *stats, FormulaMode mode,
@@ -460,11 +493,14 @@ void replaceFormulaTokens(QTextDocument *doc, const QList<MathSpan> &spans,
         literalFormat.setProperty(PreviewMeta::FormulaStandalone,
                                   occurrence.standalone);
       }
-      edit.insertText(span.display ? QStringLiteral("$$") + span.source +
-                                          QStringLiteral("$$")
-                                    : QStringLiteral("$") + span.source +
-                                          QStringLiteral("$"),
-                      literalFormat);
+      const QString literalText =
+          mode == FormulaMode::Deferred
+              ? deferredFormulaLiteral(span)
+              : (span.display ? QStringLiteral("$$") + span.source +
+                                    QStringLiteral("$$")
+                              : QStringLiteral("$") + span.source +
+                                    QStringLiteral("$"));
+      edit.insertText(literalText, literalFormat);
       continue;
     }
     const QString name = formulaNamePrefix + QString::number(serial++);
@@ -940,10 +976,27 @@ bool applyExternalPreviewFormulaResults(
     int position = 0;
     int length = 0;
     int request = -1;
+    int sourceStart = -1;
+    int sourceEnd = -1;
     bool standalone = false;
     QTextCharFormat format;
   };
+  auto onlyLineBreaksBetween = [doc](int from, int to) {
+    if (to <= from)
+      return true;
+    QTextCursor gap(doc);
+    gap.setPosition(from);
+    gap.setPosition(to, QTextCursor::KeepAnchor);
+    const QString gapText = gap.selectedText();
+    for (const QChar ch : gapText) {
+      const ushort u = ch.unicode();
+      if (u != 0x2028 && u != 0x2029 && !ch.isSpace())
+        return false;
+    }
+    return true;
+  };
   QList<Occurrence> occurrences;
+  QHash<int, int> occurrenceBySpan;
   for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
     for (auto it = block.begin(); !it.atEnd(); ++it) {
       const QTextFragment fragment = it.fragment();
@@ -953,13 +1006,39 @@ bool applyExternalPreviewFormulaResults(
       const int request = format.property(PreviewMeta::FormulaRequest).toInt();
       if (!renderedSvgs.contains(request))
         continue;
+      const int spanIndex = format.property(PreviewMeta::FormulaSpan).toInt();
+      const int sourceStart =
+          format.hasProperty(PreviewMeta::SourceStart)
+              ? format.property(PreviewMeta::SourceStart).toInt()
+              : -1;
+      const int sourceEnd =
+          format.hasProperty(PreviewMeta::SourceEnd)
+              ? format.property(PreviewMeta::SourceEnd).toInt()
+              : -1;
+      const auto existing = occurrenceBySpan.constFind(spanIndex);
+      if (existing != occurrenceBySpan.constEnd()) {
+        Occurrence &previous = occurrences[existing.value()];
+        const int fragmentEnd = fragment.position() + fragment.length();
+        if (previous.request == request &&
+            previous.sourceStart == sourceStart &&
+            previous.sourceEnd == sourceEnd &&
+            fragment.position() >= previous.position + previous.length &&
+            onlyLineBreaksBetween(previous.position + previous.length,
+                                  fragment.position())) {
+          previous.length = fragmentEnd - previous.position;
+          continue;
+        }
+      }
       Occurrence occurrence;
       occurrence.position = fragment.position();
       occurrence.length = fragment.length();
       occurrence.request = request;
+      occurrence.sourceStart = sourceStart;
+      occurrence.sourceEnd = sourceEnd;
       occurrence.standalone =
           format.property(PreviewMeta::FormulaStandalone).toBool();
       occurrence.format = format;
+      occurrenceBySpan.insert(spanIndex, occurrences.size());
       occurrences.append(occurrence);
     }
   }

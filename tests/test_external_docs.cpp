@@ -5695,6 +5695,237 @@ private slots:
     QVERIFY(bar->value() > scrollBefore);
   }
 
+  void externalPreviewDeferredMultilineFormulaRendersOnce() {
+    FormulaRenderGate gate;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    const QString markdown = QStringLiteral(
+        "行内 $x+y$。\n\n"
+        "$$\n"
+        "a = \\frac{b}{c}\n"
+        "\\quad\\Longrightarrow\\quad d\n"
+        "$$\n\n"
+        "$$\n"
+        "u = v\n"
+        "w = z\n"
+        "p = q\n"
+        "$$\n\n"
+        "\\[\n"
+        "r = s\n"
+        "t = u\n"
+        "\\]\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    QList<QPair<QString, bool>> pending;
+    buildExternalMarkdownPreviewDeferred(
+        &doc, markdown, QString(), font, QColor(Qt::black), QBrush(Qt::gray),
+        &stats, &pending);
+    QCOMPARE(stats.formulaCount, 4);
+    QCOMPARE(stats.renderedFormulaCount, 0);
+    QCOMPARE(pending.size(), 4);
+
+    int markerFragments = 0;
+    QSet<int> markedSpans;
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat format = it.fragment().charFormat();
+        if (!format.hasProperty(PreviewMeta::FormulaSpan))
+          continue;
+        ++markerFragments;
+        markedSpans.insert(format.property(PreviewMeta::FormulaSpan).toInt());
+      }
+    }
+    // Each logical formula keeps exactly one marker fragment while waiting
+    // for its asynchronous render result.
+    QCOMPARE(markerFragments, 4);
+    QCOMPARE(markedSpans.size(), 4);
+    QVERIFY(doc.toPlainText().contains(QStringLiteral(
+        "$$a = \\frac{b}{c} \\quad\\Longrightarrow\\quad d$$")));
+    const int blockCountBefore = doc.blockCount();
+
+    const QVector<QString> svgs = FormulaRenderer::renderBatch(pending);
+    QHash<int, QString> rendered;
+    for (int i = 0; i < svgs.size(); ++i) {
+      QVERIFY(!svgs.at(i).isEmpty());
+      rendered.insert(i, svgs.at(i));
+    }
+    ExternalPreviewFormulaState state;
+    bool touchedTable = false;
+    QVERIFY(applyExternalPreviewFormulaResults(
+        &doc, font, QColor(Qt::black), 1.0, 1.0, pending, rendered, &state,
+        &stats, &touchedTable));
+    QVERIFY(!touchedTable);
+    QCOMPARE(countFormulaImages(&doc), 4);
+    QCOMPARE(stats.renderedFormulaCount, stats.formulaCount);
+    QCOMPARE(doc.blockCount(), blockCountBefore);
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            PreviewMeta::FormulaSpan));
+      }
+    }
+    const QList<FormulaImageSnapshot> images = formulaImageSnapshots(&doc);
+    QCOMPARE(images.size(), 4);
+    int multilineSources = 0;
+    for (const FormulaImageSnapshot &image : images) {
+      if (image.source.contains(QLatin1Char('\n')))
+        ++multilineSources;
+    }
+    QCOMPARE(multilineSources, 3);
+
+    // A multiline formula inside a Markdown table cell becomes a single
+    // placeholder token before table parsing, so it must also apply once.
+    const QString tableMarkdown = QStringLiteral(
+        "| 项目 | 公式 |\n"
+        "| --- | --- |\n"
+        "| A | $$\n"
+        "line1\n"
+        "line2\n"
+        "$$ |\n");
+    QTextDocument tableDoc;
+    ExternalPreviewStats tableStats;
+    QList<QPair<QString, bool>> tablePending;
+    buildExternalMarkdownPreviewDeferred(
+        &tableDoc, tableMarkdown, QString(), font, QColor(Qt::black),
+        QBrush(Qt::gray), &tableStats, &tablePending);
+    const QList<QTextTable *> tables = Markdown::tables(&tableDoc);
+    QCOMPARE(tables.size(), 1);
+    QVERIFY(tables.first()
+                ->format()
+                .property(PreviewMeta::FormulaTablePending)
+                .toBool());
+    QCOMPARE(tablePending.size(), 1);
+    const QVector<QString> tableSvgs =
+        FormulaRenderer::renderBatch(tablePending);
+    QCOMPARE(tableSvgs.size(), 1);
+    QVERIFY(!tableSvgs.first().isEmpty());
+    QHash<int, QString> tableRendered;
+    tableRendered.insert(0, tableSvgs.first());
+    ExternalPreviewFormulaState tableState;
+    bool formulaTableTouched = false;
+    QVERIFY(applyExternalPreviewFormulaResults(
+        &tableDoc, font, QColor(Qt::black), 1.0, 1.0, tablePending,
+        tableRendered, &tableState, &tableStats, &formulaTableTouched));
+    QVERIFY(formulaTableTouched);
+    QCOMPARE(countFormulaImages(&tableDoc), 1);
+    QCOMPARE(tableStats.renderedFormulaCount, 1);
+    QVERIFY(tables.first()
+                ->format()
+                .property(PreviewMeta::FormulaTable)
+                .toBool());
+
+    // Failed/timed-out multiline formulas fall back to one readable literal
+    // run without leaving pending markers or duplicating images.
+    const QString failedMarkdown = QStringLiteral("$$\nline1\nline2\n$$\n");
+    QTextDocument failedDoc;
+    ExternalPreviewStats failedStats;
+    QList<QPair<QString, bool>> failedPending;
+    buildExternalMarkdownPreviewDeferred(
+        &failedDoc, failedMarkdown, QString(), font, QColor(Qt::black),
+        QBrush(Qt::gray), &failedStats, &failedPending);
+    QCOMPARE(failedPending.size(), 1);
+    QHash<int, QString> failedResult;
+    failedResult.insert(0, QString());
+    ExternalPreviewFormulaState failedState;
+    bool failedTouchedTable = false;
+    QVERIFY(!applyExternalPreviewFormulaResults(
+        &failedDoc, font, QColor(Qt::black), 1.0, 1.0, failedPending,
+        failedResult, &failedState, &failedStats, &failedTouchedTable));
+    QCOMPARE(countFormulaImages(&failedDoc), 0);
+    QCOMPARE(failedStats.renderedFormulaCount, 0);
+    QVERIFY(failedDoc.toPlainText().contains(QStringLiteral("$$line1 line2$$")));
+    for (QTextBlock block = failedDoc.begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            PreviewMeta::FormulaSpan));
+      }
+    }
+    QVERIFY(!applyExternalPreviewFormulaResults(
+        &failedDoc, font, QColor(Qt::black), 1.0, 1.0, failedPending,
+        failedResult, &failedState, &failedStats, &failedTouchedTable));
+  }
+
+  void externalPreviewFormulaApplyMergesSplitMarkers() {
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    QTextDocument doc;
+    QTextCursor edit(&doc);
+    edit.insertText(QStringLiteral("前文 "));
+    QTextCharFormat marker;
+    marker.setProperty(PreviewMeta::FormulaSpan, 7);
+    marker.setProperty(PreviewMeta::FormulaRequest, 0);
+    marker.setProperty(PreviewMeta::FormulaStandalone, true);
+    marker.setProperty(PreviewMeta::SourceStart, 0);
+    marker.setProperty(PreviewMeta::SourceEnd, 8);
+    edit.insertText(QStringLiteral("line1"), marker);
+    edit.insertBlock();
+    edit.insertText(QStringLiteral("line2"), marker);
+    edit.insertBlock();
+    edit.insertBlock();
+    edit.insertText(QStringLiteral("line3"), marker);
+    edit.insertText(QStringLiteral(" 后文"), QTextCharFormat());
+    QVERIFY(doc.blockCount() >= 4);
+
+    const QList<QPair<QString, bool>> requests{
+        {QStringLiteral("a+b"), true}};
+    QHash<int, QString> rendered;
+    rendered.insert(0, QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2000\" "
+        "height=\"1000\" viewBox=\"0 0 2000 1000\"><rect width=\"2000\" "
+        "height=\"1000\" fill=\"#202020\"/></svg>"));
+    ExternalPreviewFormulaState state;
+    ExternalPreviewStats stats;
+    bool touchedTable = false;
+    QVERIFY(applyExternalPreviewFormulaResults(
+        &doc, font, QColor(Qt::black), 1.0, 1.0, requests, rendered, &state,
+        &stats, &touchedTable));
+    QVERIFY(!touchedTable);
+    QCOMPARE(countFormulaImages(&doc), 1);
+    QCOMPARE(stats.renderedFormulaCount, 1);
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("前文 ")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral(" 后文")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("line1")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("line2")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("line3")));
+    const QList<FormulaImageSnapshot> images = formulaImageSnapshots(&doc);
+    QCOMPARE(images.size(), 1);
+    QCOMPARE(images.first().source, QStringLiteral("a+b"));
+  }
+
+  void editorExternalPreviewMultilineFormulaRendersOnce() {
+    FormulaRenderGate gate;
+    const QString formulaSource =
+        QStringLiteral("gated_multiline_formula\n+ second_line");
+    gate.block(formulaSource);
+    const QString markdown =
+        QStringLiteral("## 多行公式\n\n$$\n") + formulaSource +
+        QStringLiteral("\n$$\n\n后文\n");
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(gate.isActive(formulaSource), 5000);
+    QCOMPARE(countFormulaImages(doc), 0);
+    QVERIFY2(doc->toPlainText().contains(QStringLiteral(
+                 "$$gated_multiline_formula + second_line$$")),
+             qPrintable(doc->toPlainText()));
+
+    gate.releaseSuccess(formulaSource);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 1, 5000);
+    QVERIFY(!doc->toPlainText().contains(
+        QStringLiteral("gated_multiline_formula")));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
   void externalPreviewAcceptsSpacedAndLatexMathDelimiters() {
     const QString markdown = QStringLiteral(
         "行内 $ a + b $ 与 \\( c = d \\)。\n\n"
@@ -6288,6 +6519,123 @@ private slots:
                int(std::lround(qRound(snap.height) * dpr)));
     }
     QVERIFY(sawShrunk);
+  }
+
+  void externalPreviewFormulaTableWrapsAtCjkPunctuation() {
+    FormulaRenderGate gate;
+    gate.setSvgSize(6000, 1000);
+    const QString markdown = QStringLiteral(
+        "| 滤波器 | 元件参数 | 计算公式 | 计算结果 |\n"
+        "| --- | --- | --- | --- |\n"
+        "| 一阶低通 | $R=10\\,\\mathrm{k}\\Omega$，$C=0.01\\,\\mu\\mathrm{F}$，$R_1=R_f=1.5\\,\\mathrm{k}\\Omega$ | $f_L=\\dfrac{1}{2\\pi RC}$，$A_m=1+\\dfrac{R_f}{R_1}$ | $f_L=1.59\\,\\mathrm{kHz}$，$A_m=2$（$6.02\\,\\mathrm{dB}$） |\n"
+        "| 二阶低通 | 同上 | $f_0=\\dfrac{1}{2\\pi RC}$，$A_o=1+\\dfrac{R_f}{R_1}$，$Q=\\dfrac{1}{3-A_o}$ | $f_0=1.59\\,\\mathrm{kHz}$，$A_o=2$，$Q=1$ |\n"
+        "| 三阶巴特沃斯 LPF | $R_{32}=10\\,\\mathrm{k}\\Omega$，$C_{12}=50\\,\\mathrm{nF}$；$R_{35}=R_{36}=10\\,\\mathrm{k}\\Omega$，$C_{13}=100\\,\\mathrm{nF}$，$C_{14}=25\\,\\mathrm{nF}$；$R_{33}=10\\,\\mathrm{k}\\Omega$，$R_{34}=30\\,\\mathrm{k}\\Omega$ | $H=\\dfrac{4}{(1+s/\\omega_c)(1+s/(Q\\omega_c)+s^2/\\omega_c^2)}$ | $\\omega_c=2000\\,\\mathrm{rad/s}$，$f_c=318.3\\,\\mathrm{Hz}$，增益 $4$（$12.04\\,\\mathrm{dB}$），$Q=1$ |\n");
+    const int expectedImages = markdown.count(QLatin1Char('$')) / 2;
+
+    Editor editor;
+    editor.resize(1100, 760);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), expectedImages, 5000);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).first();
+    QVERIFY(table);
+    QVERIFY(table->format().property(PreviewMeta::FormulaTable).toBool());
+    QVERIFY(!table->format()
+                 .property(PreviewMeta::FormulaTablePending)
+                 .toBool());
+
+    struct Result {
+      QList<int> widths;
+      qint64 widthTotal = 0;
+      int images = 0;
+      int shrunk = 0;
+      bool fitsPage = false;
+      int labelLines = 0;
+      int chainLines = 0;
+    };
+    const auto inspect = [&]() {
+      Result result;
+      result.widths = Markdown::widths(table);
+      if (result.widths.size() != table->columns())
+        return result;
+      for (int width : result.widths)
+        result.widthTotal += width;
+      const double overhead = Markdown::tableFrameOverhead(
+          table->format(), table->columns());
+      result.fitsPage =
+          result.widthTotal + overhead <= doc->textWidth() + 0.5;
+      const double zoomFactor =
+          ZoomMeta::factor(doc) > 0.01 ? ZoomMeta::factor(doc) : 1.0;
+      for (int row = 0; row < table->rows(); ++row) {
+        for (int col = 0; col < table->columns(); ++col) {
+          QTextBlock block =
+              table->cellAt(row, col).firstCursorPosition().block();
+          const QTextBlock last =
+              table->cellAt(row, col).lastCursorPosition().block();
+          for (; block.isValid(); block = block.next()) {
+            for (auto it = block.begin(); !it.atEnd(); ++it) {
+              const QTextCharFormat cf = it.fragment().charFormat();
+              if (!cf.isImageFormat() || !PreviewMeta::hasFormulaBase(cf))
+                continue;
+              const QTextImageFormat img = cf.toImageFormat();
+              const double baseWidth =
+                  cf.property(PreviewMeta::FormulaBaseWidth).toDouble();
+              ++result.images;
+              if (img.width() + 0.05 < baseWidth * zoomFactor)
+                ++result.shrunk;
+            }
+            if (block == last)
+              break;
+          }
+        }
+      }
+      doc->documentLayout()->documentSize();
+      result.labelLines =
+          table->cellAt(3, 0).firstCursorPosition().block().layout()->lineCount();
+      result.chainLines =
+          table->cellAt(3, 1).firstCursorPosition().block().layout()->lineCount();
+      return result;
+    };
+
+    const Result wide = inspect();
+    QVERIFY2(wide.fitsPage,
+             qPrintable(QStringLiteral("widths %1 exceed page %2")
+                            .arg(wide.widthTotal)
+                            .arg(doc->textWidth())));
+    QCOMPARE(wide.images, expectedImages);
+    QCOMPARE(wide.shrunk, 0);
+    QVERIFY(wide.widths.at(0) >= 80);
+    QVERIFY(wide.labelLines >= 1 && wide.labelLines <= 2);
+    QVERIFY(wide.chainLines >= 2);
+    QScrollBar *horizontal = writingPageOf(editor)->horizontalScrollBar();
+    QVERIFY(horizontal);
+    QCOMPARE(horizontal->maximum(), 0);
+
+    // Narrowing still fits the table budget without shrinking formulas while
+    // the punctuation-delimited minimum segments fit, and restores on widen.
+    editor.resize(760, 760);
+    QCoreApplication::processEvents();
+    const Result narrowWindow = inspect();
+    QVERIFY(narrowWindow.fitsPage);
+    QCOMPARE(narrowWindow.images, expectedImages);
+    QCOMPARE(narrowWindow.shrunk, 0);
+    QVERIFY(writingPageOf(editor)->horizontalScrollBar()->maximum() == 0);
+
+    editor.resize(1100, 760);
+    QCoreApplication::processEvents();
+    const Result restored = inspect();
+    QVERIFY(restored.fitsPage);
+    QCOMPARE(restored.widths, wide.widths);
+    QCOMPARE(restored.shrunk, 0);
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
   }
 
   void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {
