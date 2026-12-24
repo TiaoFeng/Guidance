@@ -28,7 +28,7 @@ class QListWidgetItem;
 class QTextDocument;
 class QAction;
 class Office;
-class QProgressDialog;
+class FormulaProgressOverlay;
 class QShortcut;
 
 class Editor : public QFrame {
@@ -75,6 +75,32 @@ class Editor : public QFrame {
   QString externalPreviewNotice;
   // Formula previews render asynchronously. The generation invalidates any
   // already-queued result after leaving the preview or switching documents.
+  static constexpr int kFormulaApplyIntervalMs = 60;
+  static constexpr int kFormulaViewportDebounceMs = 100;
+  static constexpr int kFormulaViewportBlockMargin = 12;
+  static constexpr int kFormulaBatchRequestLimit = 24;
+  static constexpr int kFormulaMaxWorkers = 2;
+  static constexpr int kFormulaWorkerIdleReleaseMs = 3000;
+  struct FormulaTableGroup {
+    int tableIndex = -1;
+    QSet<int> requests;
+    QSet<int> blocks;
+  };
+  QTimer formulaApplyTimer;
+  QTimer formulaViewportTimer;
+  QTimer formulaProgressShowTimer;
+  QTimer formulaWorkerIdleTimer;
+  QHash<int, QString> pendingFormulaResults;
+  QHash<int, QString> formulaTableResults;
+  QVector<FormulaTableGroup> formulaTableGroups;
+  QVector<int> formulaRequestTable;
+  QVector<QSet<int>> formulaRequestBlocks;
+  QSet<int> formulaRequestsDone;
+  QSet<int> formulaBatchRequests;
+  int formulaBatchTotal = 0;
+  int formulaActiveTable = -1;
+  bool formulaBatchActive = false;
+  bool externalSourceMapDirty = false;
   quint64 formulaRenderGeneration = 0;
   quint64 formulaRenderBatchId = 0;
   bool formulaRenderPending = false;
@@ -89,7 +115,7 @@ class Editor : public QFrame {
     int blockNumber = 0;
   };
   QVector<PreviewSourceAnchor> previewSourceAnchors;
-  QProgressDialog *formulaProgress = nullptr;
+  FormulaProgressOverlay *formulaProgress = nullptr;
   QString markdown, html;
   // View-switch caches: keep each view's own undo stack when the
   // underlying text did not change. renderedMarkdown is the rich
@@ -172,15 +198,22 @@ private:
   void scrollPreviewToPosition(int position);
   void syncPreviewToSourceCursor(int sourcePosition);
   bool previewSourceRangeAt(const QPoint &viewportPos, int *sourceStart,
-                            int *sourceEnd, bool *exact) const;
+                            int *sourceEnd, bool *exact);
   void navigatePreviewToSource(const QPoint &viewportPos);
   void cancelExternalFormulaRender();
-  void startNextExternalPreviewFormulaChunk(quint64 generation);
-  void applyExternalPreviewFormulaChunk(
-      quint64 generation, int firstRequest,
-      const QVector<int> &requestIndices, const QVector<QString> &results);
+  void scheduleExternalPreviewFormulaRender(quint64 generation);
+  void queueExternalFormulaResult(quint64 generation, int requestIndex,
+                                  const QString &svg);
+  void flushExternalFormulaResults(quint64 generation);
+  void flushExternalTableGroupResults(quint64 generation, int groupIndex);
+  void applyExternalFormulaResults(quint64 generation,
+                                   QHash<int, QString> &renderedSvgs,
+                                   int tableGroupIndex);
   void finishExternalPreviewFormulaRendering();
   void closeExternalPreviewProgress();
+  void updateExternalPreviewProgress(int completed, int total);
+  void scheduleFormulaViewportRefresh();
+  void scheduleFormulaWorkerRelease();
   void syncModeAvailability(bool raw);
   void showSource(bool raw);
   void codeAppearance(QTextBlockFormat &format) const;

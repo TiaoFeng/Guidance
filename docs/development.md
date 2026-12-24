@@ -209,37 +209,57 @@ packaging/
   离开外部模式时恢复正文默认字体并清空脚本字体派生缓存。外部图片记录
   `ZoomMeta::ImageWidth/Height`，所有公式图片都记录
   `PreviewMeta::FormulaBaseWidth/Height`，因此缩放会同时作用于正文公式、
-  表格公式和外部图片。公式解析的安全预算为
+  表格公式和外部图片。公式定界符支持 `$...$`、`$$...$$`、`\(...\)` 与
+  `\[...\]`，并接受行内美元定界符内侧的对称/单侧空白（解析时去掉首尾空白，
+  源位置仍指向实际 TeX 正文）；`\(`/`\[` 仅在成对出现时按公式处理，
+  `\\[2pt]` 等 TeX 换行不会提前闭合块级公式；以数字开头的美元公式保持简单
+  货币守卫（`$5 ... $10` 不配对），闭合 `$` 后紧跟数字在非货币公式中允许，
+  公式内未配对反引号按普通字符继续扫描。公式解析的安全预算为
   5000 个公式 / 512 KiB 总源码，另有解析扫描预算
   （`max(512 KiB, 4 × 源码长度)`）防止异常分隔符导致平方级扫描，超出时
   状态栏提示并保留剩余源码显示；行内公式扫描缓存当前行尾避免重复查找
   行尾，闭合分隔符搜索跳过围栏代码块、行内代码、HTML 标签/注释、链接
   目的地与链接引用定义（含块引用内围栏），块引用中的围栏代码保持原文；
   公式替换保留占位符原有字符格式（链接锚点、加粗等）。
-- 公式按唯一 `(TeX, display)` 分块在最多 4 个 QJSEngine 工作线程异步渲染，
+- 公式按唯一 `(TeX, display)` 在最多 2 个 QJSEngine 工作线程异步流式渲染，
   每次转换创建新的 MathJax 输入 jax 与文档实例以隔离 `\def`/`\newcommand`
   等状态；单公式默认 2 秒超时，由 watchdog 线程调用
   `QJSEngine::setInterrupted()` 中断后按渲染失败处理。预览先同步生成可读
   文本（公式暂以源码显示并带 `PreviewMeta::FormulaSpan/FormulaRequest/
-  FormulaStandalone` 运行时标记）并立即显示，再按块（`kFormulaRenderChunkSize`）
-  把结果增量回填到已有文档：只替换带标记的公式 fragment，不重新解析整篇
-  Markdown；每个分块独立截止，公式较多时显示非模态进度窗口并可取消，离开
-  预览、切换或加载文档、销毁编辑器都会取消未完成分块，旧结果按代次校验
-  丢弃。替换占位符与结果块时使用统一 edit block 并暂停文档布局，避免每次
-  编辑触发全量重排；SVG 缓存只保存非空结果，上限 4096 项 / 32 MiB（按
-  UTF-16 实际字节计），单个批次累计 SVG 上限 32 MiB，默认分块 30 秒截止
-  （到期后队列中剩余公式按失败处理），QImage 缓存按字号/颜色/显示模式/
-  逻辑显示尺寸/目标像素比例缓存，上限 2048 项 / 64 MiB，单张公式栅格不超过
-  4M 像素和 8192 边长，单次预览公式栅格总量上限 128 MiB；再调用内置
-  MathJax 3.2.2 bundle 生成 SVG 后按目标物理分辨率栅格化（目标像素比例为
-  屏幕 `devicePixelRatio`，预览缩放通过格式逻辑尺寸参与），使公式图片与
-  `QTextEdit` 实际绘制的物理像素网格对齐，避免固定 2x 图被无平滑缩放产生
-  毛边；超预算时先降低目标比例而不是丢弃公式（1x 也放不下的超大公式仍回退
-  源码）。公式图片格式保存仅运行时的 `PreviewMeta::FormulaSource`/
+  FormulaStandalone` 运行时标记）并立即显示，再只为视口上下缓冲区内的公式
+  提交小批次（`kFormulaBatchRequestLimit`）并等待滚动重新排程；worker 每完成
+  一个请求就回调，主线程按 `kFormulaApplyIntervalMs` 合并回填，只替换带标记
+  的公式 fragment，不重新解析整篇 Markdown。含公式的表格是原子布局组：只要
+  表格任一行进入视口附近就提交整张表的待渲染请求，结果先暂存，待表内公式全部
+  成功或失败后一次性回填并只拟合一次列宽；Deferred 构建按所属表格（或表格外
+  正文）作用域去重请求，避免共享公式跨表提前回填、误触发离屏表格或残留
+  Pending；用 `PreviewMeta::FormulaTablePending` 标记待处理表格，
+  `fitTablesToWidth()` 在标记清除前跳过它，避免混用源码和图片测量列宽导致列宽
+  坍缩或公式被整体缩小。表格组拟合后立即刷新已渲染公式栅格，即使文档仍有
+  离屏公式未完成。回填时以顶部可见块为滚动锚点、延迟重建源码映射并避免每批
+  整篇布局；表格组开始后不因滚动取消，普通公式批次仍会按新视口重新排程；
+  预览视口调整尺寸或缩放变化也会触发防抖视口重排。视口附近没有待处理
+  公式或离开预览后启动约 3 秒的可取消空闲定时器，到期才释放 worker 的
+  QJSEngine 堆，期间继续滚动或切换文档可复用热 worker；编辑器销毁时立即释放。
+  公式较多时在预览
+  视口右下角显示不抢焦点的窗口内进度浮层（含取消按钮，不拦截滚动，宽度受
+  视口限制），离开预览、切换或加载文档都会取消未完成任务，旧结果按代次校验丢弃。SVG 缓存只保存非空
+  结果，上限 4096 项 / 32 MiB（按 UTF-16 实际字节
+  计），按最近使用淘汰；单个非流式批次累计 SVG 上限 32 MiB 并有 30 秒截止，
+  QImage 缓存按字号/颜色/显示模式/逻辑显示尺寸/目标像素比例做最近使用淘汰，
+  上限 2048 项 / 64 MiB，单张公式栅格不超过 4M 像素和 8192 边长，单次预览
+  公式栅格总量上限 128 MiB；再调用内置 MathJax 3.2.2 bundle 生成 SVG 后按
+  目标物理分辨率栅格化（目标像素比例为屏幕 `devicePixelRatio`，预览缩放通过
+  格式逻辑尺寸参与），使公式图片与 `QTextEdit` 实际绘制的物理像素网格对齐，
+  避免固定 2x 图被无平滑缩放产生毛边；超预算时先降低目标比例而不是丢弃公式
+  （1x 也放不下的超大公式仍回退源码）。公式图片格式保存仅运行时的 `PreviewMeta::FormulaSource`/
   `FormulaDisplay`，预览缩放或屏幕 DPR 变化时从渲染器缓存重取 SVG 并重新
   栅格化现有图片，不重新解析 Markdown、不改变 `FormulaBaseWidth/Height`
-  逻辑尺寸基准、不触碰源码或撤销状态；`FormulaEditorDialog` 预览同样按控件
-  `devicePixelRatioF()` 生成像素图及 DPR。超时或失败公式保留 `$...$` 源码并
+  逻辑尺寸基准、不触碰源码或撤销状态；CJK 等 MathJax 数学字体缺少的字符在
+  SVG 中以 generic `font-family` 的 `<text>` 输出，栅格化前按预览字体队列用
+  `QRawFont` 选择实际覆盖字符的单个 family 替换，并把字体队列纳入 QImage
+  缓存键（SVG 缓存仍与字体无关）；`FormulaEditorDialog` 预览复用同一字体替换，
+  同样按控件 `devicePixelRatioF()` 生成像素图及 DPR。超时或失败公式保留 `$...$` 源码并
   给出状态栏提示，不联网也不保存公式编辑状态；行内公式图片带运行时标记，
   避免被图片段落行高逻辑误判。
   公式资源名带每次预览唯一的 UUID 前缀，图片解析按 `PreviewMeta` 标记而非
@@ -324,7 +344,7 @@ cmd /c '"C:\...\vcvarsall.bat" x64 && cmake -S . -B build -G Ninja -DCMAKE_BUILD
 `QStandardPaths` 测试模式，并为每个套件把默认
 `dataDirectory()` 指向新的临时目录（套件结束恢复），再断言测试可执行文件中的
 `:/icons` 与 `:/media` 资源已链入（主程序的资源链接由构建/发布流程保证）。
-`-functions` 枚举全部测试槽（当前 274 个），`-o file,txt` 为每个套件写单独
+`-functions` 枚举全部测试槽（当前 290 个），`-o file,txt` 为每个套件写单独
 日志（`file.<SuiteName>.txt`）。通过 `ctest` 运行时，Windows 上的
 Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 `QT_QPA_FONTDIR` 与 `QT_FORCE_STDERR_LOGGING` 由 `CMakeLists.txt`
@@ -336,8 +356,12 @@ Qt `PATH`、`QT_PLUGIN_PATH`、`QT_QPA_PLATFORM=offscreen`、
 已知环境性跳过（不计失败）：Windows 上无法创建符号链接时
 相关用例 `QSKIP`；`writeJsonRestrictsPermissionsOnUnix` 在
 非 Unix 平台跳过；原生剪贴板不可用时两个剪贴板用例跳过。
-当前基线为 274 个槽中 263 通过、11 跳过（另有 QtTest 自动生成的
+当前基线为 290 个槽中 279 通过、11 跳过（另有 QtTest 自动生成的
 每套件 `initTestCase`/`cleanupTestCase`，不计入槽数）。
+公式相关的功能测试通过 `FormulaRenderer::Testing::setRenderHook` 安装可控
+渲染门闩：需要“仍在渲染”时阻塞任务，需要超时或取消时由生产 watchdog 设置
+中断标志并等待门闩观察到该状态，不依赖真实 MathJax 计算速度或极短时间预算；
+默认上限仅用于防止死锁。
 
 符号链接用例默认在无权限环境中跳过。CI 的 Windows 与 Linux
 测试步骤都设置 `GUIDANCE_REQUIRE_SYMLINK_TESTS=1`，此时创建

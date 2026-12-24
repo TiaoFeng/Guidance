@@ -1215,6 +1215,10 @@ void WritingPage::fitTablesToWidth() {
     applyWithoutUndo(doc, [&] {
       for (auto *table : Markdown::tables(doc)) {
         if (table->format().property(PreviewMeta::FormulaTable).toBool()) {
+          if (table->format()
+                  .property(PreviewMeta::FormulaTablePending)
+                  .toBool())
+            continue;
           Markdown::fitPreviewFormulaTable(table, available, imageZoomFactor());
           continue;
         }

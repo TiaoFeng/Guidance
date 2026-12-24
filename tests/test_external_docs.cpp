@@ -21,15 +21,21 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMutex>
+#include <QWaitCondition>
 #include <QMenu>
 #include <QMenuBar>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPrinter>
 #include <QPushButton>
+#include <QRawFont>
 #include <QTableWidget>
 #include <QTextBrowser>
+#include <QToolButton>
 #include <QTextDocument>
 #include <QScopeGuard>
+#include <QScrollBar>
 #include <QSet>
 #include <QtTest>
 #include <cmath>
@@ -429,10 +435,173 @@ QList<FormulaImageSnapshot> formulaImageSnapshots(QTextDocument *doc) {
   return result;
 }
 
+QStringList availableCjkFontFamilies(int limit) {
+  QStringList result;
+  for (const QString &family : QFontDatabase::families()) {
+    if (family.isEmpty() || family.startsWith(QLatin1Char('@')))
+      continue;
+    const QRawFont raw = QRawFont::fromFont(QFont(family));
+    if (!raw.isValid() ||
+        raw.familyName().compare(family, Qt::CaseInsensitive) != 0)
+      continue;
+    bool covers = true;
+    for (uint codePoint : {0x7387u, 0x5bc6u}) {
+      if (!raw.supportsCharacter(codePoint)) {
+        covers = false;
+        break;
+      }
+    }
+    if (covers)
+      result << family;
+    if (result.size() >= limit)
+      break;
+  }
+  return result;
+}
+
 struct FormulaTimeLimitScope {
   int previous = FormulaRenderer::timeLimitMs();
   explicit FormulaTimeLimitScope(int ms) { FormulaRenderer::setTimeLimitMs(ms); }
   ~FormulaTimeLimitScope() { FormulaRenderer::setTimeLimitMs(previous); }
+};
+
+// Test seam for formula rendering. Blocked formulas stay pending indefinitely
+// until the test releases them or the production watchdog/cancel path sets the
+// interruption flag, so tests never race real MathJax execution time.
+class FormulaRenderGate {
+public:
+  FormulaRenderGate() {
+    FormulaRenderer::Testing::setRenderHook(
+        [this](const QString &source, bool display,
+               const FormulaRenderer::Testing::InterruptCheck &interrupted) {
+          return render(source, display, interrupted);
+        });
+  }
+
+  ~FormulaRenderGate() {
+    // Stop new workers from copying the hook before waiting for active jobs
+    // that may still reference this gate.
+    FormulaRenderer::Testing::clearRenderHook();
+    {
+      QMutexLocker lock(&mutex);
+      blocked.clear();
+      failures.clear();
+      wake.wakeAll();
+    }
+    QMutexLocker lock(&mutex);
+    QElapsedTimer timer;
+    timer.start();
+    while (active > 0 && timer.elapsed() < 5000)
+      wake.wait(&mutex, 5);
+  }
+
+  FormulaRenderGate(const FormulaRenderGate &) = delete;
+  FormulaRenderGate &operator=(const FormulaRenderGate &) = delete;
+
+  void block(const QString &source) {
+    QMutexLocker lock(&mutex);
+    blocked.insert(source);
+    failures.remove(source);
+  }
+
+  void releaseSuccess(const QString &source) {
+    QMutexLocker lock(&mutex);
+    blocked.remove(source);
+    failures.remove(source);
+    wake.wakeAll();
+  }
+
+  void releaseFailure(const QString &source) {
+    QMutexLocker lock(&mutex);
+    blocked.remove(source);
+    failures.insert(source);
+    wake.wakeAll();
+  }
+
+  bool waitUntilInterrupted(const QString &source, int timeoutMs = 5000) {
+    QMutexLocker lock(&mutex);
+    QElapsedTimer timer;
+    timer.start();
+    while (!interrupted.contains(source) && timer.elapsed() < timeoutMs)
+      wake.wait(&mutex, 5);
+    return interrupted.contains(source);
+  }
+
+  bool isActive(const QString &source) {
+    QMutexLocker lock(&mutex);
+    return activeBlocked.contains(source);
+  }
+
+  bool waitUntilActive(const QString &source, int timeoutMs = 5000) {
+    QMutexLocker lock(&mutex);
+    QElapsedTimer timer;
+    timer.start();
+    while (!activeBlocked.contains(source) && timer.elapsed() < timeoutMs)
+      wake.wait(&mutex, 5);
+    return activeBlocked.contains(source);
+  }
+
+  bool waitUntilCompleted(const QSet<QString> &sources,
+                          int timeoutMs = 5000) {
+    QMutexLocker lock(&mutex);
+    QElapsedTimer timer;
+    timer.start();
+    for (;;) {
+      bool all = true;
+      for (const QString &source : sources) {
+        if (!completed.contains(source)) {
+          all = false;
+          break;
+        }
+      }
+      if (all)
+        return true;
+      if (timer.elapsed() >= timeoutMs)
+        return false;
+      wake.wait(&mutex, 5);
+    }
+  }
+
+private:
+  static QString svg() {
+    return QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2000\" height=\"1000\" "
+        "viewBox=\"0 0 2000 1000\"><rect width=\"2000\" height=\"1000\" "
+        "fill=\"#202020\"/></svg>");
+  }
+
+  QString render(const QString &source, bool,
+                 const FormulaRenderer::Testing::InterruptCheck &isInterrupted) {
+    QMutexLocker lock(&mutex);
+    ++active;
+    const bool willBlock = blocked.contains(source);
+    if (willBlock) {
+      activeBlocked.insert(source);
+      wake.wakeAll();
+    }
+    while (blocked.contains(source) && !isInterrupted())
+      wake.wait(&mutex, 5);
+    QString result;
+    if (isInterrupted()) {
+      interrupted.insert(source);
+    } else if (!failures.contains(source)) {
+      result = svg();
+    }
+    activeBlocked.remove(source);
+    completed.insert(source);
+    --active;
+    wake.wakeAll();
+    return result;
+  }
+
+  QMutex mutex;
+  QWaitCondition wake;
+  QSet<QString> blocked;
+  QSet<QString> activeBlocked;
+  QSet<QString> failures;
+  QSet<QString> interrupted;
+  QSet<QString> completed;
+  int active = 0;
 };
 
 struct DiaryWidgets {
@@ -1793,6 +1962,130 @@ private slots:
     QCOMPARE(afterInline.image.height(),
              int(std::lround(qRound(beforeInline.baseHeight) * 2.0)));
     QVERIFY(afterInline.image.width() > beforeInline.image.width());
+  }
+
+  void formulaRendererSubstitutesUnknownTextFont() {
+    const QStringList fonts = availableCjkFontFamilies(1);
+    if (fonts.isEmpty())
+      QSKIP("No CJK-capable system font available");
+    const QString family = fonts.first();
+    const QString svg = QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">"
+        "<text transform=\"scale(1,-1)\" font-size=\"100px\" "
+        "font-family=\"serif\" font-style=\"italic\">A&amp;B\u7387</text>"
+        "</svg>");
+    const QString adapted = FormulaRenderer::textFontSubstitutedSvg(
+        svg, {QStringLiteral("NoSuchFontXYZ"), family});
+    QVERIFY(adapted.contains(
+        QStringLiteral("font-family=\"%1\"").arg(family)));
+    QVERIFY(!adapted.contains(QLatin1String("font-family=\"serif\"")));
+    QVERIFY(adapted.contains(QLatin1String("transform=\"scale(1,-1)\"")));
+    QVERIFY(adapted.contains(QLatin1String("font-style=\"italic\"")));
+    QVERIFY(adapted.contains(QLatin1String("font-size=\"100px\"")));
+    QVERIFY(adapted.contains(QStringLiteral("A&amp;B\u7387")));
+
+    const QString pathOnly = QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\">"
+        "<path d=\"M0 0L10 10\"/></svg>");
+    QCOMPARE(FormulaRenderer::textFontSubstitutedSvg(pathOnly, {family}),
+             pathOnly);
+
+    const QString math = FormulaRenderer::renderSvg(
+        QStringLiteral("\\underset{\\cdot}{\\text{\u7387}}"), false);
+    QVERIFY(!math.isEmpty());
+    QVERIFY(math.contains(QLatin1String("font-family=\"serif\"")));
+    const QString adaptedMath =
+        FormulaRenderer::textFontSubstitutedSvg(math, {family});
+    QVERIFY(adaptedMath.contains(
+        QStringLiteral("font-family=\"%1\"").arg(family)));
+    QVERIFY(!adaptedMath.contains(QLatin1String("font-family=\"serif\"")));
+  }
+
+  void undersetFormulaKeepsDotAndCjkText() {
+    const QString svg = FormulaRenderer::renderSvg(
+        QStringLiteral("\\underset{\\cdot}{\\text{\u7387}}"), false);
+    QVERIFY(!svg.isEmpty());
+    QVERIFY(svg.contains(QLatin1String("data-mml-node=\"munder\"")));
+    QVERIFY(svg.contains(QLatin1String("data-c=\"22C5\"")));
+    QVERIFY(svg.contains(QLatin1String("font-family=\"serif\"")));
+  }
+
+  void externalPreviewFormulaTextUsesConfiguredFont() {
+    const QStringList fonts = availableCjkFontFamilies(2);
+    if (fonts.size() < 2)
+      QSKIP("Need two CJK-capable system fonts");
+    const QString markdown = QStringLiteral("$ \\text{\u7387} $");
+    auto renderWith = [&](const QString &family, QImage *out) {
+      QTextDocument doc;
+      QFont font(family);
+      font.setPointSizeF(12.0);
+      ExternalPreviewStats stats;
+      buildExternalMarkdownPreview(&doc, markdown, QString(), font,
+                                   QColor(Qt::black), QBrush(Qt::gray), &stats);
+      QCOMPARE(stats.formulaCount, 1);
+      QCOMPARE(stats.renderedFormulaCount, 1);
+      const QList<FormulaImageSnapshot> images =
+          formulaImageSnapshots(&doc);
+      if (images.size() != 1)
+        return;
+      *out = images.first().image;
+    };
+    QImage first, second, repeated;
+    renderWith(fonts.at(0), &first);
+    renderWith(fonts.at(1), &second);
+    renderWith(fonts.at(0), &repeated);
+    QVERIFY(!first.isNull());
+    QVERIFY(!second.isNull());
+    QVERIFY(first != second);
+    QCOMPARE(repeated, first);
+  }
+
+  void externalPreviewFormulaRasterRefreshUsesFont() {
+    const QStringList fonts = availableCjkFontFamilies(2);
+    if (fonts.size() < 2)
+      QSKIP("Need two CJK-capable system fonts");
+    const QString markdown = QStringLiteral("$ \\text{\u7387} $");
+    QTextDocument doc;
+    QFont font(fonts.at(0));
+    font.setPointSizeF(12.0);
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, QString(), font,
+                                 QColor(Qt::black), QBrush(Qt::gray), &stats);
+    const QList<FormulaImageSnapshot> initial = formulaImageSnapshots(&doc);
+    QCOMPARE(initial.size(), 1);
+    QVERIFY(!initial.first().image.isNull());
+    QVERIFY(refreshExternalPreviewFormulaImages(
+        &doc, QColor(Qt::black), 1.0, nullptr, nullptr, nullptr,
+        {fonts.at(1)}));
+    const QList<FormulaImageSnapshot> refreshed =
+        formulaImageSnapshots(&doc);
+    QCOMPARE(refreshed.size(), 1);
+    QCOMPARE(refreshed.first().image.size(), initial.first().image.size());
+    QVERIFY(refreshed.first().image != initial.first().image);
+    QCOMPARE(refreshed.first().width, initial.first().width);
+    QCOMPARE(refreshed.first().height, initial.first().height);
+  }
+
+  void externalPreviewRendersUnderdotCjkFormulas() {
+    const QString markdown = QStringLiteral(
+        "称 $ \\rho(\\bar{r},t) $ 为概率密度分布函数，简称 "
+        "$ \\underset{\\cdot}{\\text{\u7387}}\\underset{\\cdot}{\\text{\u5bc6}} $。\n\n"
+        "所以 A 又称为 "
+        "$ \\underset{\\cdot}{\\text{\u5f52}}\\underset{\\cdot}{\\text{\u4e00}} $。\n");
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, QString(), font,
+                                 QColor(Qt::black), QBrush(Qt::gray), &stats);
+    QVERIFY(!stats.formulaLimitReached);
+    QCOMPARE(stats.formulaCount, 3);
+    QCOMPARE(stats.renderedFormulaCount, 3);
+    QCOMPARE(countFormulaImages(&doc), 3);
+    const QString plain = doc.toPlainText();
+    QVERIFY(!plain.contains(QStringLiteral("\\rho")));
+    QVERIFY(!plain.contains(QStringLiteral("\\underset")));
+    QVERIFY(!plain.contains(QLatin1Char('$')));
   }
 
   void externalPreviewFormulaRasterRefreshesOnZoom() {
@@ -4981,6 +5274,7 @@ private slots:
     QVERIFY(dir.isValid());
     const QString root = QDir(dir.path()).filePath("notes");
     QVERIFY(QDir().mkpath(root));
+    FormulaRenderGate gate;
     Editor editor;
     editor.resize(900, 600);
     editor.show();
@@ -4991,46 +5285,46 @@ private slots:
     // readable text with literal formula sources immediately, then replaces
     // them with formula images once the queued results arrive.
     const QString markdown =
-        QStringLiteral("# 标题\n\n正文 $q^2 + 1$ 与 $\\frac{p+q}{r}$\n");
+        QStringLiteral("# 标题\n\n正文 $gated_init_a$ 与 $gated_init_b$\n");
     editor.loadExternal(markdown, root);
     editor.setSourceMode(false);
     QTextDocument *doc = richDocumentOf(editor);
     QVERIFY(doc);
     QCOMPARE(countFormulaImages(doc), 0);
-    QVERIFY(doc->toPlainText().contains(QStringLiteral("$q^2 + 1$")));
-    QVERIFY(doc->toPlainText().contains(QStringLiteral("$\\frac{p+q}{r}$")));
-    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == 2, 5000);
-    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$q^2 + 1$")));
-    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$\\frac{p+q}{r}$")));
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$gated_init_a$")));
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$gated_init_b$")));
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 2, 5000);
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$gated_init_a$")));
+    QVERIFY(!doc->toPlainText().contains(QStringLiteral("$gated_init_b$")));
     QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
 
     // Leaving the preview cancels pending work; returning starts a fresh
     // render and completes for the same document.
-    editor.loadExternal(QStringLiteral("返回 $z^2 + q$\n"), root);
+    editor.loadExternal(QStringLiteral("返回 $gated_return$\n"), root);
     editor.setSourceMode(false);
-    QVERIFY(countFormulaImages(richDocumentOf(editor)) == 0);
+    QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
     editor.setSourceMode(true);
     QVERIFY(editor.isSourceMode());
     QTest::qWait(30);
     QApplication::processEvents();
     QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
     editor.setSourceMode(false);
-    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(richDocumentOf(editor)) == 1,
-                             5000);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(richDocumentOf(editor)), 1,
+                              5000);
 
-    // Loading another external document while a slow formula is pending
+    // Loading another external document while a gated formula is pending
     // cancels the old batch and never applies its stale result.
-    const QString slowFormula =
-        QStringLiteral("\\frac{m}{n}+").repeated(400) + QStringLiteral("q");
-    QVERIFY(slowFormula.size() <= 8192);
-    editor.loadExternal(QStringLiteral("慢 $") + slowFormula + QStringLiteral("$\n"),
+    const QString cancelSource = QStringLiteral("gated_cancel_slow");
+    gate.block(cancelSource);
+    editor.loadExternal(QStringLiteral("慢 $") + cancelSource + QStringLiteral("$\n"),
                         root);
     editor.setSourceMode(false);
-    QVERIFY(countFormulaImages(richDocumentOf(editor)) == 0);
+    QTRY_VERIFY_WITH_TIMEOUT(gate.isActive(cancelSource), 5000);
+    QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
     editor.loadExternal(QStringLiteral("plain text only\n"), root);
     QVERIFY(editor.isExternalMode());
     QVERIFY(editor.isSourceMode());
-    QTest::qWait(60);
+    QTRY_VERIFY_WITH_TIMEOUT(!gate.isActive(cancelSource), 5000);
     QApplication::processEvents();
     QCOMPARE(countFormulaImages(richDocumentOf(editor)), 0);
     editor.setSourceMode(false);
@@ -5038,21 +5332,77 @@ private slots:
              QStringLiteral("plain text only"));
 
     // A formula interrupted by the per-formula time limit falls back to its
-    // literal source while other formulas in the same preview still render.
-    FormulaTimeLimitScope limit(20);
-    const QString timeoutFormula =
-        QStringLiteral("\\frac{u}{v}+").repeated(300) + QStringLiteral("w");
-    editor.loadExternal(QStringLiteral("慢 $") + timeoutFormula +
-                            QStringLiteral("$ 与快 $p^2 + 1$\n"),
-                        root);
+    // literal source while another formula in the same preview still renders.
+    // The gate blocks the slow job independently of CPU speed; the fast job
+    // returns the fixed test SVG immediately.
+    FormulaTimeLimitScope limit(100);
+    const QString timeoutSource = QStringLiteral("gated_timeout_slow");
+    const QString fastSource = QStringLiteral("gated_timeout_fast");
+    gate.block(timeoutSource);
+    const QString timedMarkdown = QStringLiteral("慢 $") + timeoutSource +
+                                  QStringLiteral("$ 与快 $") + fastSource +
+                                  QStringLiteral("$\n");
+    editor.loadExternal(timedMarkdown, root);
     editor.setSourceMode(false);
+    QVERIFY(gate.waitUntilInterrupted(timeoutSource, 5000));
     QTextDocument *timeoutDoc = richDocumentOf(editor);
-    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(timeoutDoc) == 1, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(timeoutDoc), 1, 5000);
     QVERIFY(timeoutDoc->toPlainText().contains(
-        QStringLiteral("$") + timeoutFormula + QStringLiteral("$")));
-    QCOMPARE(sourceDocumentOf(editor)->toPlainText(),
-             QStringLiteral("慢 $") + timeoutFormula +
-                 QStringLiteral("$ 与快 $p^2 + 1$\n"));
+        QStringLiteral("$") + timeoutSource + QStringLiteral("$")));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), timedMarkdown);
+  }
+
+  void externalPreviewFormulaProgressUsesInWindowOverlay() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QDir(dir.path()).filePath("notes");
+    QVERIFY(QDir().mkpath(root));
+    FormulaRenderGate gate;
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    const QString slow = QStringLiteral("gated_overlay_slow");
+    gate.block(slow);
+    QString markdown = QStringLiteral("慢 $") + slow + QStringLiteral("$\n\n");
+    for (int i = 0; i < 5; ++i)
+      markdown += QStringLiteral("快 %1：$gated_overlay_fast_%2$\n\n")
+                      .arg(i)
+                      .arg(i);
+    editor.loadExternal(markdown, root);
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QVERIFY(gate.waitUntilActive(slow, 5000));
+
+    QWidget *overlay =
+        editor.findChild<QWidget *>(QStringLiteral("formulaProgressOverlay"));
+    QVERIFY(overlay);
+    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(), 5000);
+    QVERIFY(!overlay->isWindow());
+    QWidget *viewport = writingPageOf(editor)->viewport();
+    QCOMPARE(overlay->parentWidget(), viewport);
+    QVERIFY(overlay->testAttribute(Qt::WA_ShowWithoutActivating));
+    QCOMPARE(overlay->focusPolicy(), Qt::NoFocus);
+    QWidget *cancelWidget =
+        overlay->findChild<QWidget *>(QStringLiteral("formulaProgressCancel"));
+    QVERIFY(cancelWidget);
+    QCOMPARE(cancelWidget->focusPolicy(), Qt::NoFocus);
+    QVERIFY(overlay->width() <= viewport->width());
+    QVERIFY(overlay->geometry().left() >= 0);
+    QVERIFY(overlay->geometry().top() >= 0);
+    QVERIFY(overlay->geometry().right() <= viewport->width());
+    QVERIFY(overlay->geometry().bottom() <= viewport->height());
+    QVERIFY(viewport->width() - overlay->geometry().right() <= 20);
+    QVERIFY(viewport->height() - overlay->geometry().bottom() <= 18);
+
+    QPointer<QWidget> guard(overlay);
+    auto *cancel = qobject_cast<QToolButton *>(cancelWidget);
+    QVERIFY(cancel);
+    cancel->click();
+    QCoreApplication::processEvents();
+    QVERIFY(gate.waitUntilInterrupted(slow, 5000));
+    QTRY_VERIFY_WITH_TIMEOUT(!guard || !guard->isVisible(), 5000);
   }
 
   void externalPreviewRendersIncrementalFormulaChunks() {
@@ -5075,6 +5425,104 @@ private slots:
     QVERIFY(doc);
     QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == kFormulaCount, 8000);
     QVERIFY(!doc->toPlainText().contains(QLatin1Char('$')));
+  }
+
+  void externalPreviewRendersFormulasNearViewportOnDemand() {
+    Editor editor;
+    editor.resize(900, 520);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    constexpr int kFormulaCount = 200;
+    QString markdown;
+    for (int i = 0; i < kFormulaCount; ++i)
+      markdown += QStringLiteral("第 %1 段：$x_{%2}$\n\n").arg(i + 1).arg(i + 1);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+
+    // Opening a long document must not eagerly render every offscreen formula.
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) >= 2, 8000);
+    QTest::qWait(250);
+    QApplication::processEvents();
+    const int topImages = countFormulaImages(doc);
+    QVERIFY(topImages >= 2);
+    QVERIFY(topImages < kFormulaCount / 2);
+
+    // Scrolling the preview to the end schedules the formulas now near the
+    // viewport instead of requiring a full-document render first.
+    QScrollBar *scroll = writingPageOf(editor)->verticalScrollBar();
+    scroll->setValue(scroll->maximum());
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) > topImages, 8000);
+    QVERIFY(countFormulaImages(doc) < kFormulaCount);
+    QTextBlock lastBlock = doc->lastBlock();
+    bool sawBottomFormula = false;
+    for (QTextBlock block = lastBlock; block.isValid(); block = block.previous()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat cf = it.fragment().charFormat();
+        if (cf.isImageFormat() &&
+            cf.toImageFormat().name().startsWith(
+                QLatin1String("guidance-formula-"))) {
+          sawBottomFormula = true;
+          break;
+        }
+      }
+      if (sawBottomFormula || block.blockNumber() < kFormulaCount - 6)
+        break;
+    }
+    QVERIFY(sawBottomFormula);
+  }
+
+  void externalPreviewRendersNewlyVisibleFormulasAfterResize() {
+    Editor editor;
+    editor.resize(900, 260);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    constexpr int kFormulaCount = 120;
+    QString markdown;
+    for (int i = 0; i < kFormulaCount; ++i)
+      markdown += QStringLiteral("第 %1 段：$x_{%2}$\n\n").arg(i + 1).arg(i + 1);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) >= 2, 8000);
+    QTest::qWait(300);
+    QApplication::processEvents();
+    const int topImages = countFormulaImages(doc);
+    QVERIFY(topImages >= 2);
+    QVERIFY(topImages < kFormulaCount / 2);
+
+    editor.resize(900, 900);
+    QCoreApplication::processEvents();
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) > topImages, 8000);
+  }
+
+  void externalPreviewAcceptsSpacedAndLatexMathDelimiters() {
+    const QString markdown = QStringLiteral(
+        "行内 $ a + b $ 与 \\( c = d \\)。\n\n"
+        "\\[\n  e = f\n  \\\\[2pt] g\n\\]\n\n"
+        "`$ not math $` 与 \\$escaped\\$。\n");
+    QTextDocument doc;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    ExternalPreviewStats stats;
+    buildExternalMarkdownPreview(&doc, markdown, QString(), font, QColor(Qt::black),
+                                 QBrush(Qt::gray), &stats);
+    QVERIFY(!stats.formulaLimitReached);
+    QCOMPARE(stats.formulaCount, 3);
+    QCOMPARE(stats.renderedFormulaCount, 3);
+    QCOMPARE(countFormulaImages(&doc), 3);
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("$ a + b $")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("\\( c = d \\)")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("e = f")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("`$ not math $`")) ||
+            doc.toPlainText().contains(QStringLiteral("$ not math $")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("$escaped$")));
   }
 
   void externalPreviewRendersManyFormulasWithoutTruncation() {
@@ -5139,7 +5587,7 @@ private slots:
     QFont font(QStringLiteral("Arial"));
     font.setPointSizeF(11);
 
-    const QString pathological = QStringLiteral("$a ").repeated(60000) +
+    const QString pathological = QStringLiteral("\\( a ").repeated(60000) +
                                  QStringLiteral("\n\n正常 $x$\n");
     QTextDocument boundedDoc;
     QElapsedTimer timer;
@@ -5150,7 +5598,7 @@ private slots:
                                  &boundedStats);
     QVERIFY(boundedStats.formulaLimitReached);
     QVERIFY(timer.elapsed() < 5000);
-    QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("$a")));
+    QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("( a")));
     QVERIFY(boundedDoc.toPlainText().contains(QStringLiteral("$x$")));
     QCOMPARE(boundedStats.renderedFormulaCount, 0);
 
@@ -5286,20 +5734,19 @@ private slots:
     QVERIFY(results.at(2).isEmpty());
     QCOMPARE(results.at(3), results.at(0));
 
-    // Cancelling before the queued callback runs must drop it. A short
-    // per-formula limit ensures an uncancelled batch would complete (with an
-    // empty result) well within the wait, so this cannot pass by accident.
-    const QString slowSource =
-        QStringLiteral("\\frac{a}{b}+").repeated(500) + QStringLiteral("c");
+    // Cancelling an actively blocked job must drop its callback.
+    const QString slowSource = QStringLiteral("gated_renderer_cancel");
     bool cancelledCalled = false;
     {
-      TimeLimitGuard guard(50);
+      FormulaRenderGate gate;
+      gate.block(slowSource);
       const quint64 cancelledId = FormulaRenderer::renderBatchAsync(
           QList<QPair<QString, bool>>{{slowSource, false}}, &context,
           [&](const QVector<QString> &) { cancelledCalled = true; });
       QVERIFY(cancelledId != 0);
+      QVERIFY(gate.waitUntilActive(slowSource, 5000));
       FormulaRenderer::cancelBatch(cancelledId);
-      QTest::qWait(300);
+      QVERIFY(gate.waitUntilInterrupted(slowSource, 5000));
       QApplication::processEvents();
     }
     QVERIFY(!cancelledCalled);
@@ -5319,14 +5766,14 @@ private slots:
     QCOMPARE(recovery.size(), 1);
     QVERIFY(!recovery.at(0).isEmpty());
 
-    // A formula exceeding the per-formula time limit is interrupted and
-    // reported as an empty result, leaving the renderer usable afterwards.
-    const QString timeoutSource =
-        QStringLiteral("\\frac{a}{c}+").repeated(100) + QStringLiteral("d");
-    QVERIFY(timeoutSource.size() <= 8192);
+    // A blocked job exceeding the per-formula time limit is interrupted and
+    // reported as an empty result, leaving the real renderer usable afterwards.
+    const QString timeoutSource = QStringLiteral("gated_renderer_timeout");
     QString timedOutSvg;
     {
-      TimeLimitGuard guard(5);
+      FormulaRenderGate gate;
+      gate.block(timeoutSource);
+      TimeLimitGuard guard(100);
       QElapsedTimer timer;
       timer.start();
       timedOutSvg = FormulaRenderer::renderSvg(timeoutSource, false);
@@ -5335,11 +5782,319 @@ private slots:
                               .arg(timer.elapsed())));
     }
     QVERIFY(timedOutSvg.isEmpty());
-    // With the default limit restored the same source renders normally,
-    // proving the empty result came from the timeout rather than an invalid
-    // request and that the worker engine remains usable.
+    // With the test hook removed the same source renders through MathJax,
+    // proving the empty result came from the timeout and the worker remains
+    // usable.
     QVERIFY(!FormulaRenderer::renderSvg(timeoutSource, false).isEmpty());
     QVERIFY(!FormulaRenderer::renderSvg(QStringLiteral("z^2"), false).isEmpty());
+  }
+
+  void formulaRendererStreamsProgressAndReleasesIdleWorkers() {
+    QObject context;
+    const QList<QPair<QString, bool>> requests{
+        {QStringLiteral("x^2 + y^2"), false},
+        {QStringLiteral("\\frac{a}{b}"), true},
+        {QStringLiteral("z_1"), false}};
+
+    auto run = [&](QVector<int> *progress, QVector<QString> *finished) {
+      QEventLoop loop;
+      bool done = false;
+      const quint64 id = FormulaRenderer::renderBatchAsync(
+          requests, &context,
+          [&](const QVector<QString> &rendered) {
+            *finished = rendered;
+            done = true;
+            loop.quit();
+          },
+          [progress](int index, const QString &svg) {
+            if (!svg.isEmpty())
+              progress->append(index);
+          },
+          2);
+      QVERIFY(id != 0);
+      QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+      loop.exec();
+      QVERIFY(done);
+    };
+
+    QVector<int> progress;
+    QVector<QString> finished;
+    run(&progress, &finished);
+    QCOMPARE(finished.size(), 3);
+    QVERIFY(!finished.at(0).isEmpty());
+    QVERIFY(!finished.at(1).isEmpty());
+    QVERIFY(!finished.at(2).isEmpty());
+    QCOMPARE(progress.size(), 3);
+    QCOMPARE(QSet<int>(progress.begin(), progress.end()), QSet<int>({0, 1, 2}));
+
+    // Cached requests still produce per-request progress before the final
+    // callback so the preview can apply them through the same path.
+    QVector<int> cachedProgress;
+    QVector<QString> cachedFinished;
+    run(&cachedProgress, &cachedFinished);
+    QCOMPARE(cachedProgress.size(), 3);
+    QCOMPARE(cachedFinished, finished);
+
+    // Releasing an idle pool must not clear the SVG cache or break rendering.
+    FormulaRenderer::releaseIdleWorkers();
+    QVERIFY(!FormulaRenderer::renderSvg(QStringLiteral("\\sqrt{2}"), false)
+                 .isEmpty());
+  }
+
+  void externalPreviewRendersLongFormulaTableWithoutScrolling() {
+    Editor editor;
+    editor.resize(900, 420);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    QString markdown = QStringLiteral(
+        "| 项目 | 参数公式 | 说明 |\n|---|---|---|\n");
+    constexpr int kRows = 18;
+    for (int i = 0; i < kRows; ++i) {
+      markdown += QStringLiteral("| 第 %1 项 | $R_%2 = %3\\,\\mathrm{k}\\Omega$ | 说明文字 %1 |\n")
+                      .arg(i + 1)
+                      .arg(i + 1)
+                      .arg(i + 1);
+    }
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).first();
+    QVERIFY(table->format().property(PreviewMeta::FormulaTable).toBool());
+    QVERIFY(table->format()
+                .property(PreviewMeta::FormulaTablePending)
+                .toBool());
+    // The table extends well below the viewport; its whole formula group must
+    // still render, because partial table fits corrupt column widths.
+    QTRY_VERIFY_WITH_TIMEOUT(countFormulaImages(doc) == kRows, 12000);
+    QVERIFY(!table->format()
+                 .property(PreviewMeta::FormulaTablePending)
+                 .toBool());
+    QCOMPARE(writingPageOf(editor)->verticalScrollBar()->value(), 0);
+  }
+
+  void externalPreviewHoldsFormulaTableUntilWholeGroupSettles() {
+    FormulaRenderGate gate;
+    const QString slow = QStringLiteral("gated_table_slow");
+    const QStringList fast = {QStringLiteral("gated_table_fast_1"),
+                              QStringLiteral("gated_table_fast_2"),
+                              QStringLiteral("gated_table_fast_3"),
+                              QStringLiteral("gated_table_fast_4")};
+    for (const QString &source : fast)
+      gate.block(source);
+    gate.block(slow);
+
+    Editor editor;
+    editor.resize(900, 520);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    QString markdown = QStringLiteral(
+        "| 项目 | 公式 | 说明 |\n|---|---|---|\n");
+    for (int i = 0; i < fast.size(); ++i)
+      markdown += QStringLiteral("| 快 %1 | $%2$ | 内容 |\n")
+                      .arg(i + 1)
+                      .arg(fast.at(i));
+    markdown += QStringLiteral("| 慢 | $") + slow + QStringLiteral("$ | 内容 |\n");
+
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).first();
+    QVERIFY(table->format().property(PreviewMeta::FormulaTablePending).toBool());
+    const QList<QTextLength> initial = table->format().columnWidthConstraints();
+
+    // Let every fast request finish while the slow one is gated: none may be
+    // inserted into the table and the table must not be fitted from mixed
+    // input.
+    for (const QString &source : fast)
+      gate.releaseSuccess(source);
+    QVERIFY(gate.waitUntilActive(slow, 5000));
+    QVERIFY(gate.waitUntilCompleted(QSet<QString>(fast.begin(), fast.end()),
+                                    5000));
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(doc), 0);
+    QCOMPARE(table->format().columnWidthConstraints(), initial);
+    QVERIFY(table->format().property(PreviewMeta::FormulaTablePending).toBool());
+
+    gate.releaseFailure(slow);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 4, 5000);
+    QVERIFY(!table->format()
+                 .property(PreviewMeta::FormulaTablePending)
+                 .toBool());
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$") + slow +
+                                        QStringLiteral("$")));
+  }
+
+  void externalPreviewClearsPendingForTablesSharingFormula() {
+    Editor editor;
+    editor.resize(900, 520);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    const QString markdown = QStringLiteral(
+        "| a | b |\n| --- | --- |\n| 1 | $x$ |\n\n"
+        "| a | b |\n| --- | --- |\n| 2 | $x$ |\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 2, 5000);
+    const QList<QTextTable *> tables = Markdown::tables(doc);
+    QCOMPARE(tables.size(), 2);
+    for (QTextTable *table : tables) {
+      QVERIFY(!table->format()
+                   .property(PreviewMeta::FormulaTablePending)
+                   .toBool());
+      const QList<int> widths = Markdown::widths(table);
+      QCOMPARE(widths.size(), 2);
+      QVERIFY(widths.at(0) > 0);
+      QVERIFY(widths.at(1) > 0);
+    }
+  }
+
+  void externalPreviewKeepsOffscreenSharedFormulaTableLazy() {
+    Editor editor;
+    editor.resize(900, 360);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    QString markdown = QStringLiteral("正文 $x$\n\n");
+    for (int i = 0; i < 60; ++i)
+      markdown += QStringLiteral("填充段落 %1。\n\n").arg(i);
+    markdown += QStringLiteral(
+        "| a | b |\n| --- | --- |\n| 1 | $x$ |\n| 2 | $y$ |\n");
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 1, 5000);
+    QTest::qWait(250);
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(doc), 1);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).first();
+    QVERIFY(table->format().property(PreviewMeta::FormulaTablePending).toBool());
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$y$")));
+  }
+
+  void externalPreviewKeepsTableAtomicWithSharedFormula() {
+    FormulaRenderGate gate;
+    const QString shared = QStringLiteral("gated_table_shared");
+    const QString slow = QStringLiteral("gated_table_slow");
+    gate.block(slow);
+
+    Editor editor;
+    editor.resize(900, 360);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    QString markdown = QStringLiteral(
+        "| 项目 | 公式 |\n| --- | --- |\n| A | $%1$ |\n| B | $%2$ |\n\n")
+        .arg(shared, slow);
+    for (int i = 0; i < 60; ++i)
+      markdown += QStringLiteral("填充段落 %1。\n\n").arg(i);
+    markdown += QStringLiteral(
+        "| 项目 | 公式 |\n| --- | --- |\n| C | $%1$ |\n")
+        .arg(shared);
+
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(Markdown::tables(doc).size(), 2);
+    QVERIFY(gate.waitUntilActive(slow, 5000));
+    QVERIFY(gate.waitUntilCompleted({shared}, 5000));
+    // The shared request completed quickly but the slow one is still pending;
+    // the table must remain fully literal until the whole group settles.
+    QTest::qWait(200);
+    QApplication::processEvents();
+    QCOMPARE(countFormulaImages(doc), 0);
+    QTextTable *firstTable = Markdown::tables(doc).at(0);
+    QVERIFY(firstTable->format()
+                .property(PreviewMeta::FormulaTablePending)
+                .toBool());
+
+    gate.releaseFailure(slow);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !firstTable->format()
+             .property(PreviewMeta::FormulaTablePending)
+             .toBool(),
+        5000);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 1, 5000);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$") + slow +
+                                        QStringLiteral("$")));
+    QTextTable *secondTable = Markdown::tables(doc).at(1);
+    QVERIFY(secondTable->format()
+                .property(PreviewMeta::FormulaTablePending)
+                .toBool());
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$") + shared +
+                                        QStringLiteral("$")));
+  }
+
+  void externalPreviewRefreshesFittedTableFormulaRasterWithOffscreenFormulas() {
+    Editor editor;
+    editor.resize(360, 520);
+    editor.show();
+    QCoreApplication::processEvents();
+
+    QString longFormula =
+        QStringLiteral("R_f = 20\\,\\mathrm{k}\\Omega");
+    for (int i = 0; i < 8; ++i) {
+      longFormula += QStringLiteral(",\\ R_%1 = %2\\,\\mathrm{k}\\Omega")
+                         .arg(i + 1)
+                         .arg((i + 1) * 10);
+    }
+    QString markdown = QStringLiteral(
+        "| 项目 | 公式 |\n| --- | --- |\n"
+        "| A | $%1$ |\n"
+        "| B | $v_o = -(v_{i1} + v_{i2} + v_{i3} + v_{i4})$ |\n"
+        "| C | $R_1 = R_2 = R_f = 20\\,\\mathrm{k}\\Omega$ |\n"
+        "| D | $A_u = -R_f/R_1 = -2$ |\n\n")
+        .arg(longFormula);
+    for (int i = 0; i < 40; ++i)
+      markdown += QStringLiteral("离屏段落 %1。\n\n").arg(i);
+    for (int i = 0; i < 20; ++i)
+      markdown += QStringLiteral("离屏公式 $q_%1$。\n\n").arg(i);
+
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QCOMPARE(Markdown::tables(doc).size(), 1);
+    QTextTable *table = Markdown::tables(doc).first();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !table->format()
+             .property(PreviewMeta::FormulaTablePending)
+             .toBool(),
+        8000);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("$q_")));
+    const QList<FormulaImageSnapshot> images = formulaImageSnapshots(doc);
+    QVERIFY(!images.isEmpty());
+    double dpr = writingPageOf(editor)->devicePixelRatioF();
+    if (!(dpr > 0.0))
+      dpr = 1.0;
+    bool sawShrunk = false;
+    for (const FormulaImageSnapshot &snap : images) {
+      QVERIFY(!snap.image.isNull());
+      if (snap.width + 0.5 < snap.baseWidth)
+        sawShrunk = true;
+      QCOMPARE(snap.image.width(),
+               int(std::lround(qRound(snap.width) * dpr)));
+      QCOMPARE(snap.image.height(),
+               int(std::lround(qRound(snap.height) * dpr)));
+    }
+    QVERIFY(sawShrunk);
   }
 
   void externalPreviewFormulaTablesFitCellsAcrossResizeAndZoom() {

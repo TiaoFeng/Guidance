@@ -112,7 +112,8 @@ bool applyExternalPreviewFormulaResults(
 bool refreshExternalPreviewFormulaImages(
     QTextDocument *doc, const QColor &textColor, double pixelRatio,
     ExternalPreviewFormulaState *state = nullptr,
-    ExternalPreviewStats *stats = nullptr, bool *touchedTable = nullptr);
+    ExternalPreviewStats *stats = nullptr, bool *touchedTable = nullptr,
+    const QStringList &fontFamilies = {});
 
 // Resolve the formula source range (or literal fallback range) at a viewport
 // position. Uses the fragment's horizontal extent so clicks on adjacent
