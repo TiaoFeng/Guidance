@@ -5695,6 +5695,237 @@ private slots:
     QVERIFY(bar->value() > scrollBefore);
   }
 
+  void externalPreviewDeferredMultilineFormulaRendersOnce() {
+    FormulaRenderGate gate;
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    const QString markdown = QStringLiteral(
+        "行内 $x+y$。\n\n"
+        "$$\n"
+        "a = \\frac{b}{c}\n"
+        "\\quad\\Longrightarrow\\quad d\n"
+        "$$\n\n"
+        "$$\n"
+        "u = v\n"
+        "w = z\n"
+        "p = q\n"
+        "$$\n\n"
+        "\\[\n"
+        "r = s\n"
+        "t = u\n"
+        "\\]\n");
+    QTextDocument doc;
+    ExternalPreviewStats stats;
+    QList<QPair<QString, bool>> pending;
+    buildExternalMarkdownPreviewDeferred(
+        &doc, markdown, QString(), font, QColor(Qt::black), QBrush(Qt::gray),
+        &stats, &pending);
+    QCOMPARE(stats.formulaCount, 4);
+    QCOMPARE(stats.renderedFormulaCount, 0);
+    QCOMPARE(pending.size(), 4);
+
+    int markerFragments = 0;
+    QSet<int> markedSpans;
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat format = it.fragment().charFormat();
+        if (!format.hasProperty(PreviewMeta::FormulaSpan))
+          continue;
+        ++markerFragments;
+        markedSpans.insert(format.property(PreviewMeta::FormulaSpan).toInt());
+      }
+    }
+    // Each logical formula keeps exactly one marker fragment while waiting
+    // for its asynchronous render result.
+    QCOMPARE(markerFragments, 4);
+    QCOMPARE(markedSpans.size(), 4);
+    QVERIFY(doc.toPlainText().contains(QStringLiteral(
+        "$$a = \\frac{b}{c} \\quad\\Longrightarrow\\quad d$$")));
+    const int blockCountBefore = doc.blockCount();
+
+    const QVector<QString> svgs = FormulaRenderer::renderBatch(pending);
+    QHash<int, QString> rendered;
+    for (int i = 0; i < svgs.size(); ++i) {
+      QVERIFY(!svgs.at(i).isEmpty());
+      rendered.insert(i, svgs.at(i));
+    }
+    ExternalPreviewFormulaState state;
+    bool touchedTable = false;
+    QVERIFY(applyExternalPreviewFormulaResults(
+        &doc, font, QColor(Qt::black), 1.0, 1.0, pending, rendered, &state,
+        &stats, &touchedTable));
+    QVERIFY(!touchedTable);
+    QCOMPARE(countFormulaImages(&doc), 4);
+    QCOMPARE(stats.renderedFormulaCount, stats.formulaCount);
+    QCOMPARE(doc.blockCount(), blockCountBefore);
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            PreviewMeta::FormulaSpan));
+      }
+    }
+    const QList<FormulaImageSnapshot> images = formulaImageSnapshots(&doc);
+    QCOMPARE(images.size(), 4);
+    int multilineSources = 0;
+    for (const FormulaImageSnapshot &image : images) {
+      if (image.source.contains(QLatin1Char('\n')))
+        ++multilineSources;
+    }
+    QCOMPARE(multilineSources, 3);
+
+    // A multiline formula inside a Markdown table cell becomes a single
+    // placeholder token before table parsing, so it must also apply once.
+    const QString tableMarkdown = QStringLiteral(
+        "| 项目 | 公式 |\n"
+        "| --- | --- |\n"
+        "| A | $$\n"
+        "line1\n"
+        "line2\n"
+        "$$ |\n");
+    QTextDocument tableDoc;
+    ExternalPreviewStats tableStats;
+    QList<QPair<QString, bool>> tablePending;
+    buildExternalMarkdownPreviewDeferred(
+        &tableDoc, tableMarkdown, QString(), font, QColor(Qt::black),
+        QBrush(Qt::gray), &tableStats, &tablePending);
+    const QList<QTextTable *> tables = Markdown::tables(&tableDoc);
+    QCOMPARE(tables.size(), 1);
+    QVERIFY(tables.first()
+                ->format()
+                .property(PreviewMeta::FormulaTablePending)
+                .toBool());
+    QCOMPARE(tablePending.size(), 1);
+    const QVector<QString> tableSvgs =
+        FormulaRenderer::renderBatch(tablePending);
+    QCOMPARE(tableSvgs.size(), 1);
+    QVERIFY(!tableSvgs.first().isEmpty());
+    QHash<int, QString> tableRendered;
+    tableRendered.insert(0, tableSvgs.first());
+    ExternalPreviewFormulaState tableState;
+    bool formulaTableTouched = false;
+    QVERIFY(applyExternalPreviewFormulaResults(
+        &tableDoc, font, QColor(Qt::black), 1.0, 1.0, tablePending,
+        tableRendered, &tableState, &tableStats, &formulaTableTouched));
+    QVERIFY(formulaTableTouched);
+    QCOMPARE(countFormulaImages(&tableDoc), 1);
+    QCOMPARE(tableStats.renderedFormulaCount, 1);
+    QVERIFY(tables.first()
+                ->format()
+                .property(PreviewMeta::FormulaTable)
+                .toBool());
+
+    // Failed/timed-out multiline formulas fall back to one readable literal
+    // run without leaving pending markers or duplicating images.
+    const QString failedMarkdown = QStringLiteral("$$\nline1\nline2\n$$\n");
+    QTextDocument failedDoc;
+    ExternalPreviewStats failedStats;
+    QList<QPair<QString, bool>> failedPending;
+    buildExternalMarkdownPreviewDeferred(
+        &failedDoc, failedMarkdown, QString(), font, QColor(Qt::black),
+        QBrush(Qt::gray), &failedStats, &failedPending);
+    QCOMPARE(failedPending.size(), 1);
+    QHash<int, QString> failedResult;
+    failedResult.insert(0, QString());
+    ExternalPreviewFormulaState failedState;
+    bool failedTouchedTable = false;
+    QVERIFY(!applyExternalPreviewFormulaResults(
+        &failedDoc, font, QColor(Qt::black), 1.0, 1.0, failedPending,
+        failedResult, &failedState, &failedStats, &failedTouchedTable));
+    QCOMPARE(countFormulaImages(&failedDoc), 0);
+    QCOMPARE(failedStats.renderedFormulaCount, 0);
+    QVERIFY(failedDoc.toPlainText().contains(QStringLiteral("$$line1 line2$$")));
+    for (QTextBlock block = failedDoc.begin(); block.isValid();
+         block = block.next()) {
+      for (auto it = block.begin(); !it.atEnd(); ++it) {
+        QVERIFY(!it.fragment().charFormat().hasProperty(
+            PreviewMeta::FormulaSpan));
+      }
+    }
+    QVERIFY(!applyExternalPreviewFormulaResults(
+        &failedDoc, font, QColor(Qt::black), 1.0, 1.0, failedPending,
+        failedResult, &failedState, &failedStats, &failedTouchedTable));
+  }
+
+  void externalPreviewFormulaApplyMergesSplitMarkers() {
+    QFont font(QStringLiteral("Arial"));
+    font.setPointSizeF(11.0);
+    QTextDocument doc;
+    QTextCursor edit(&doc);
+    edit.insertText(QStringLiteral("前文 "));
+    QTextCharFormat marker;
+    marker.setProperty(PreviewMeta::FormulaSpan, 7);
+    marker.setProperty(PreviewMeta::FormulaRequest, 0);
+    marker.setProperty(PreviewMeta::FormulaStandalone, true);
+    marker.setProperty(PreviewMeta::SourceStart, 0);
+    marker.setProperty(PreviewMeta::SourceEnd, 8);
+    edit.insertText(QStringLiteral("line1"), marker);
+    edit.insertBlock();
+    edit.insertText(QStringLiteral("line2"), marker);
+    edit.insertBlock();
+    edit.insertBlock();
+    edit.insertText(QStringLiteral("line3"), marker);
+    edit.insertText(QStringLiteral(" 后文"), QTextCharFormat());
+    QVERIFY(doc.blockCount() >= 4);
+
+    const QList<QPair<QString, bool>> requests{
+        {QStringLiteral("a+b"), true}};
+    QHash<int, QString> rendered;
+    rendered.insert(0, QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2000\" "
+        "height=\"1000\" viewBox=\"0 0 2000 1000\"><rect width=\"2000\" "
+        "height=\"1000\" fill=\"#202020\"/></svg>"));
+    ExternalPreviewFormulaState state;
+    ExternalPreviewStats stats;
+    bool touchedTable = false;
+    QVERIFY(applyExternalPreviewFormulaResults(
+        &doc, font, QColor(Qt::black), 1.0, 1.0, requests, rendered, &state,
+        &stats, &touchedTable));
+    QVERIFY(!touchedTable);
+    QCOMPARE(countFormulaImages(&doc), 1);
+    QCOMPARE(stats.renderedFormulaCount, 1);
+    QVERIFY(doc.toPlainText().contains(QStringLiteral("前文 ")));
+    QVERIFY(doc.toPlainText().contains(QStringLiteral(" 后文")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("line1")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("line2")));
+    QVERIFY(!doc.toPlainText().contains(QStringLiteral("line3")));
+    const QList<FormulaImageSnapshot> images = formulaImageSnapshots(&doc);
+    QCOMPARE(images.size(), 1);
+    QCOMPARE(images.first().source, QStringLiteral("a+b"));
+  }
+
+  void editorExternalPreviewMultilineFormulaRendersOnce() {
+    FormulaRenderGate gate;
+    const QString formulaSource =
+        QStringLiteral("gated_multiline_formula\n+ second_line");
+    gate.block(formulaSource);
+    const QString markdown =
+        QStringLiteral("## 多行公式\n\n$$\n") + formulaSource +
+        QStringLiteral("\n$$\n\n后文\n");
+
+    Editor editor;
+    editor.resize(900, 600);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.setSourceMode(true);
+    editor.loadExternal(markdown, QString());
+    editor.setSourceMode(false);
+    QCoreApplication::processEvents();
+
+    QTextDocument *doc = richDocumentOf(editor);
+    QVERIFY(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(gate.isActive(formulaSource), 5000);
+    QCOMPARE(countFormulaImages(doc), 0);
+    QVERIFY2(doc->toPlainText().contains(QStringLiteral(
+                 "$$gated_multiline_formula + second_line$$")),
+             qPrintable(doc->toPlainText()));
+
+    gate.releaseSuccess(formulaSource);
+    QTRY_COMPARE_WITH_TIMEOUT(countFormulaImages(doc), 1, 5000);
+    QVERIFY(!doc->toPlainText().contains(
+        QStringLiteral("gated_multiline_formula")));
+    QCOMPARE(sourceDocumentOf(editor)->toPlainText(), markdown);
+  }
+
   void externalPreviewAcceptsSpacedAndLatexMathDelimiters() {
     const QString markdown = QStringLiteral(
         "行内 $ a + b $ 与 \\( c = d \\)。\n\n"

@@ -58,7 +58,8 @@ void buildExternalMarkdownPreview(QTextDocument *doc, const QString &markdown,
                                   double pixelRatio = 1.0);
 
 // Same preview without waiting for formula rendering: every formula is shown
-// as its literal $...$ / $$...$$ source and the unique (TeX, display) requests
+// as its literal $...$ / $$...$$ source (with line breaks flattened so one
+// formula stays a single fragment) and the unique (TeX, display) requests
 // that still need rendering are written to pendingRequests in first-seen
 // order. Apply rendered results incrementally with
 // applyExternalPreviewFormulaResults().
@@ -92,9 +93,10 @@ void applyExternalPreviewCodeFont(QTextDocument *doc,
 // Replace the marked literal formula source runs of a deferred preview with
 // rendered images for the given request results. `requests` is the full unique
 // request list used to build the deferred preview; `renderedSvgs` maps request
-// indices to SVG results. Unmarked/non-matching fragments are left untouched,
-// and failed requests keep their literal source. Returns true when at least
-// one formula image was inserted and a table was touched.
+// indices to SVG results. Marked fragments that belong to the same logical
+// formula are merged before replacement; unmarked/non-matching fragments are
+// left untouched, and failed requests keep their literal source. Returns true
+// when at least one formula image was inserted and a table was touched.
 bool applyExternalPreviewFormulaResults(
     QTextDocument *doc, const QFont &baseFont, const QColor &textColor,
     double zoomFactor, double pixelRatio,
