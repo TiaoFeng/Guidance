@@ -75,8 +75,13 @@ class Editor : public QFrame {
   QString externalPreviewNotice;
   // Formula previews render asynchronously. The generation invalidates any
   // already-queued result after leaving the preview or switching documents.
-  static constexpr int kFormulaApplyIntervalMs = 60;
+  // Results are coalesced until a render batch settles (or this bounded wait
+  // expires for a slow formula) before patching the document, so one
+  // viewport does not trigger a layout/scrollbar update for every formula.
+  // Layout changes are deferred while the user is actively scrolling.
+  static constexpr int kFormulaApplyMaxWaitMs = 400;
   static constexpr int kFormulaViewportDebounceMs = 100;
+  static constexpr int kFormulaScrollSettleMs = 120;
   static constexpr int kFormulaViewportBlockMargin = 12;
   static constexpr int kFormulaBatchRequestLimit = 24;
   static constexpr int kFormulaMaxWorkers = 2;
@@ -88,6 +93,7 @@ class Editor : public QFrame {
   };
   QTimer formulaApplyTimer;
   QTimer formulaViewportTimer;
+  QTimer formulaScrollIdleTimer;
   QTimer formulaProgressShowTimer;
   QTimer formulaWorkerIdleTimer;
   QHash<int, QString> pendingFormulaResults;

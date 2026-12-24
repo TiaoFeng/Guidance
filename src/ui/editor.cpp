@@ -111,6 +111,79 @@ void restoreViewAnchor(View *view, const ViewAnchor &anchor) {
     bar->setValue(bar->value() + (top - anchor.top));
 }
 
+// Viewport anchor for preview formula patches. The cursor tracks its
+// position through the edits, so height changes inside the top visible
+// paragraph are compensated as well as changes in earlier blocks.
+struct PreviewViewAnchor {
+  bool valid = false;
+  QTextCursor cursor;
+  int blockNumber = -1;
+  double blockTop = 0;
+  int viewportTop = 0;
+  int vertical = 0;
+  int horizontal = 0;
+};
+
+PreviewViewAnchor capturePreviewViewAnchor(WritingPage *page) {
+  PreviewViewAnchor anchor;
+  if (!page || !page->document() || !page->verticalScrollBar())
+    return anchor;
+  QTextDocument *doc = page->document();
+  anchor.vertical = page->verticalScrollBar()->value();
+  anchor.horizontal = page->horizontalScrollBar()
+                          ? page->horizontalScrollBar()->value()
+                          : 0;
+  const QTextCursor top = page->cursorForPosition(QPoint(0, 0));
+  if (!top.block().isValid())
+    return anchor;
+  anchor.blockNumber = top.block().blockNumber();
+  const QTextBlock block = doc->findBlockByNumber(anchor.blockNumber);
+  if (block.isValid())
+    anchor.blockTop = doc->documentLayout()->blockBoundingRect(block).top();
+  anchor.cursor = QTextCursor(doc);
+  anchor.cursor.setPosition(top.position());
+  anchor.viewportTop = page->cursorRect(anchor.cursor).top();
+  anchor.valid = true;
+  return anchor;
+}
+
+void restorePreviewViewAnchor(WritingPage *page,
+                              const PreviewViewAnchor &anchor) {
+  if (!page || !page->verticalScrollBar())
+    return;
+  auto *bar = page->verticalScrollBar();
+  auto *horizontal = page->horizontalScrollBar();
+  if (anchor.valid && anchor.cursor.document() == page->document()) {
+    const QRect rect = page->cursorRect(anchor.cursor);
+    if (rect.isValid()) {
+      // Recompute from the anchor's document position instead of trusting an
+      // earlier scrollbar value: Qt may have clamped it while the document
+      // height/range was changing.
+      const int documentTop = bar->value() + rect.top();
+      const int target = documentTop - anchor.viewportTop;
+      bar->setValue(qBound(bar->minimum(), target, bar->maximum()));
+      if (horizontal)
+        horizontal->setValue(anchor.horizontal);
+      return;
+    }
+  }
+  if (anchor.blockNumber >= 0 && page->document()) {
+    const QTextBlock block =
+        page->document()->findBlockByNumber(anchor.blockNumber);
+    if (block.isValid()) {
+      const double after =
+          page->document()->documentLayout()->blockBoundingRect(block).top();
+      bar->setValue(anchor.vertical + qRound(after - anchor.blockTop));
+      if (horizontal)
+        horizontal->setValue(anchor.horizontal);
+      return;
+    }
+  }
+  bar->setValue(anchor.vertical);
+  if (horizontal)
+    horizontal->setValue(anchor.horizontal);
+}
+
 bool resolveNaturalImageSize(const QTextImageFormat &img, double &width,
                              double &height) {
   const QString file = resolveAssetFile(img.name());
@@ -1112,6 +1185,12 @@ void Editor::layoutExternalPreview(double logicalBase) {
       page->applyListLayout();
     }
     page->updateScrollPastEnd();
+    // Mirror the long-document stability of the initial preview: finish the
+    // lazy layout before callers restore the scroll position, otherwise Qt's
+    // extrapolated scrollbar range can clamp the old value first.
+    if (QAbstractTextDocumentLayout *layout =
+            page->document() ? page->document()->documentLayout() : nullptr)
+      layout->documentSize();
     updateContext();
     updateOutline();
   }
@@ -1177,6 +1256,7 @@ void Editor::cancelExternalFormulaRender() {
     formulaBatchActive = false;
     formulaApplyTimer.stop();
     formulaViewportTimer.stop();
+    formulaScrollIdleTimer.stop();
     formulaRenderPending = false;
     formulaCompletedRequests = 0;
     pendingFormulaRequests.clear();
@@ -1208,7 +1288,7 @@ void Editor::queueExternalFormulaResult(quint64 generation, int requestIndex,
     }
     pendingFormulaResults.insert(requestIndex, svg);
     if (!formulaApplyTimer.isActive())
-      formulaApplyTimer.start(kFormulaApplyIntervalMs);
+      formulaApplyTimer.start(kFormulaApplyMaxWaitMs);
   }
 
 void Editor::scheduleExternalPreviewFormulaRender(quint64 generation) {
@@ -1418,6 +1498,14 @@ void Editor::flushExternalFormulaResults(quint64 generation) {
     }
     if (!externalMode || pages->currentWidget() != page)
       return;
+    if (formulaScrollIdleTimer.isActive() ||
+        (page->verticalScrollBar() &&
+         page->verticalScrollBar()->isSliderDown())) {
+      // Keep the remaining height changes out of an active scroll gesture;
+      // retry shortly so pending results settle once scrolling stops.
+      formulaApplyTimer.start(30);
+      return;
+    }
     QHash<int, QString> renderedSvgs;
     renderedSvgs.swap(pendingFormulaResults);
     applyExternalFormulaResults(generation, renderedSvgs, -1);
@@ -1454,20 +1542,7 @@ void Editor::applyExternalFormulaResults(quint64 generation,
     if (!doc)
       return;
 
-    const int savedVertical = page->verticalScrollBar()->value();
-    const int savedHorizontal = page->horizontalScrollBar()->value();
-    // Keep the top visible block anchored if formulas above it change height
-    // while this batch is inserted.
-    const QTextCursor topCursor = page->cursorForPosition(QPoint(0, 0));
-    const int anchorBlockNumber =
-        topCursor.block().isValid() ? topCursor.block().blockNumber() : -1;
-    double anchorBefore = 0;
-    if (anchorBlockNumber >= 0) {
-      const QTextBlock anchorBlock = doc->findBlockByNumber(anchorBlockNumber);
-      if (anchorBlock.isValid())
-        anchorBefore =
-            doc->documentLayout()->blockBoundingRect(anchorBlock).top();
-    }
+    const PreviewViewAnchor anchor = capturePreviewViewAnchor(page);
 
     ++zoomRevision;
     wheelDelta = 0;
@@ -1519,20 +1594,7 @@ void Editor::applyExternalFormulaResults(quint64 generation,
     page->updateScrollPastEnd();
     externalSourceMapDirty = true;
 
-    if (anchorBlockNumber >= 0) {
-      const QTextBlock anchorBlock = doc->findBlockByNumber(anchorBlockNumber);
-      if (anchorBlock.isValid()) {
-        const double anchorAfter =
-            doc->documentLayout()->blockBoundingRect(anchorBlock).top();
-        const int delta = qRound(anchorAfter - anchorBefore);
-        page->verticalScrollBar()->setValue(savedVertical + delta);
-      } else {
-        page->verticalScrollBar()->setValue(savedVertical);
-      }
-    } else {
-      page->verticalScrollBar()->setValue(savedVertical);
-    }
-    page->horizontalScrollBar()->setValue(savedHorizontal);
+    restorePreviewViewAnchor(page, anchor);
     page->viewport()->update();
 
     int batchCompleted = 0;
@@ -1556,10 +1618,13 @@ void Editor::finishExternalPreviewFormulaRendering() {
     formulaActiveTable = -1;
     formulaRenderBatchId = 0;
     formulaApplyTimer.stop();
+    formulaScrollIdleTimer.stop();
     formulaCompletedRequests = formulaRequestsDone.size();
     // No pending requests remain: clear any table pending marker that was not
     // reached by its own batch (for example a completed group skipped after a
-    // shared request settled) and fit those tables once.
+    // shared request settled) and fit those tables once while preserving the
+    // viewport. The table fit can change heights above the visible area.
+    PreviewViewAnchor finishAnchor = capturePreviewViewAnchor(page);
     bool clearedPendingTable = false;
     if (auto *doc = page->document()) {
       for (QTextTable *table : Markdown::tables(doc)) {
@@ -1570,8 +1635,11 @@ void Editor::finishExternalPreviewFormulaRendering() {
         table->setFormat(format);
         clearedPendingTable = true;
       }
-      if (clearedPendingTable)
+      if (clearedPendingTable) {
         page->fitTablesToWidth();
+        page->updateScrollPastEnd();
+        restorePreviewViewAnchor(page, finishAnchor);
+      }
     }
     pendingFormulaRequests.clear();
     pendingFormulaResults.clear();
@@ -1877,6 +1945,7 @@ void Editor::renderExternalPreview() {
     formulaActiveTable = -1;
     formulaApplyTimer.stop();
     formulaViewportTimer.stop();
+    formulaScrollIdleTimer.stop();
     formulaRenderPending = !requests.isEmpty();
     externalPreviewNotice.clear();
     if (stats.formulaLimitReached) {
@@ -3748,6 +3817,13 @@ Editor::Editor() {
             [this] {
               scheduleExternalPreviewFormulaRender(formulaRenderGeneration);
             });
+    formulaScrollIdleTimer.setSingleShot(true);
+    connect(&formulaScrollIdleTimer, &QTimer::timeout, this, [this] {
+      if (externalMode && !isSourceMode() && formulaRenderPending &&
+          !pendingFormulaResults.isEmpty() && !formulaApplyTimer.isActive() &&
+          pages->currentWidget() == page)
+        formulaApplyTimer.start(0);
+    });
     formulaProgressShowTimer.setSingleShot(true);
     connect(&formulaProgressShowTimer, &QTimer::timeout, this, [this] {
       if (!formulaProgress || !externalMode || isSourceMode() ||
@@ -3760,7 +3836,12 @@ Editor::Editor() {
     connect(&formulaWorkerIdleTimer, &QTimer::timeout, this,
             [] { FormulaRenderer::releaseIdleWorkers(); });
     connect(page->verticalScrollBar(), &QScrollBar::valueChanged, this,
-            [this](int) { scheduleFormulaViewportRefresh(); });
+            [this](int) {
+              if (externalMode && !loading && !isSourceMode() &&
+                  pages->currentWidget() == page)
+                formulaScrollIdleTimer.start(kFormulaScrollSettleMs);
+              scheduleFormulaViewportRefresh();
+            });
     connect(page, &QTextEdit::textChanged, this, [this] {
       if (loading || externalMode || page->isApplyingDerivedState() ||
           pages->currentWidget() != page)
