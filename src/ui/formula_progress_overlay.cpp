@@ -1,4 +1,5 @@
 #include "formula_progress_overlay.h"
+#include <QAbstractScrollArea>
 #include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -6,8 +7,8 @@
 #include <QShowEvent>
 #include <QToolButton>
 
-FormulaProgressOverlay::FormulaProgressOverlay(QWidget *parent)
-    : QFrame(parent) {
+FormulaProgressOverlay::FormulaProgressOverlay(QAbstractScrollArea *area)
+    : QFrame(area), anchorViewport(area ? area->viewport() : nullptr) {
   setObjectName(QStringLiteral("formulaProgressOverlay"));
   setFrameShape(QFrame::StyledPanel);
   setFrameShadow(QFrame::Raised);
@@ -42,8 +43,10 @@ FormulaProgressOverlay::FormulaProgressOverlay(QWidget *parent)
   layout->addWidget(cancel);
   connect(cancel, &QToolButton::clicked, this,
           &FormulaProgressOverlay::canceled);
-  if (parent)
-    parent->installEventFilter(this);
+  if (area)
+    area->installEventFilter(this);
+  if (anchorViewport)
+    anchorViewport->installEventFilter(this);
 }
 
 void FormulaProgressOverlay::setProgress(int completed, int total,
@@ -60,8 +63,11 @@ void FormulaProgressOverlay::setProgress(int completed, int total,
 }
 
 bool FormulaProgressOverlay::eventFilter(QObject *watched, QEvent *event) {
-  if (watched == parentWidget() &&
-      (event->type() == QEvent::Resize || event->type() == QEvent::Show))
+  const bool geometryChange =
+      event->type() == QEvent::Resize || event->type() == QEvent::Move ||
+      event->type() == QEvent::Show;
+  if (geometryChange &&
+      (watched == parentWidget() || watched == anchorViewport))
     reposition();
   return QFrame::eventFilter(watched, event);
 }
@@ -72,18 +78,25 @@ void FormulaProgressOverlay::showEvent(QShowEvent *event) {
 }
 
 void FormulaProgressOverlay::reposition() {
-  QWidget *anchor = parentWidget();
-  if (!anchor)
+  QWidget *area = parentWidget();
+  if (!area || !anchorViewport)
     return;
+  // The overlay is a sibling of the viewport, so anchor to the viewport's
+  // rectangle mapped into the scroll area (excluding frame margins and
+  // scrollbars) rather than to the area's full size.
+  const QRect viewportRect(anchorViewport->mapTo(area, QPoint(0, 0)),
+                           anchorViewport->size());
   const int margin = 8;
-  const int maxWidth = qMax(80, anchor->width() - 2 * margin);
+  const int maxWidth = qMax(80, viewportRect.width() - 2 * margin);
   const int chrome = 10 + 8 + 8 * 2 + progress->width() +
                      cancel->sizeHint().width();
   label->setMaximumWidth(qMax(24, maxWidth - chrome));
   adjustSize();
   if (width() > maxWidth)
     resize(maxWidth, height());
-  const int x = qMax(margin, anchor->width() - width() - 18);
-  const int y = qMax(margin, anchor->height() - height() - 16);
+  const int x = viewportRect.x() +
+                qMax(margin, viewportRect.width() - width() - 18);
+  const int y = viewportRect.y() +
+                qMax(margin, viewportRect.height() - height() - 16);
   move(x, y);
 }

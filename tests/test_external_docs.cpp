@@ -5382,6 +5382,9 @@ private slots:
       markdown += QStringLiteral("快 %1：$gated_overlay_fast_%2$\n\n")
                       .arg(i)
                       .arg(i);
+    // Give the preview enough height to scroll while the overlay stays up.
+    for (int i = 0; i < 40; ++i)
+      markdown += QStringLiteral("填充段落 %1。\n\n").arg(i);
     editor.loadExternal(markdown, root);
     editor.setSourceMode(false);
     QCoreApplication::processEvents();
@@ -5391,22 +5394,45 @@ private slots:
         editor.findChild<QWidget *>(QStringLiteral("formulaProgressOverlay"));
     QVERIFY(overlay);
     QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(), 5000);
+    QTest::qWait(100);
+    QCoreApplication::processEvents();
     QVERIFY(!overlay->isWindow());
-    QWidget *viewport = writingPageOf(editor)->viewport();
-    QCOMPARE(overlay->parentWidget(), viewport);
+    WritingPage *page = writingPageOf(editor);
+    QWidget *viewport = page->viewport();
+    // The overlay is parented to the scroll area, not the scrolling viewport.
+    QCOMPARE(overlay->parentWidget(), static_cast<QWidget *>(page));
     QVERIFY(overlay->testAttribute(Qt::WA_ShowWithoutActivating));
     QCOMPARE(overlay->focusPolicy(), Qt::NoFocus);
     QWidget *cancelWidget =
         overlay->findChild<QWidget *>(QStringLiteral("formulaProgressCancel"));
     QVERIFY(cancelWidget);
     QCOMPARE(cancelWidget->focusPolicy(), Qt::NoFocus);
-    QVERIFY(overlay->width() <= viewport->width());
-    QVERIFY(overlay->geometry().left() >= 0);
-    QVERIFY(overlay->geometry().top() >= 0);
-    QVERIFY(overlay->geometry().right() <= viewport->width());
-    QVERIFY(overlay->geometry().bottom() <= viewport->height());
-    QVERIFY(viewport->width() - overlay->geometry().right() <= 20);
-    QVERIFY(viewport->height() - overlay->geometry().bottom() <= 18);
+    const auto checkAnchored = [&] {
+      const QRect viewportRect(viewport->mapTo(page, QPoint(0, 0)),
+                               viewport->size());
+      const QRect geometry = overlay->geometry();
+      QVERIFY(overlay->width() <= viewport->width());
+      QVERIFY(geometry.left() >= viewportRect.left());
+      QVERIFY(geometry.top() >= viewportRect.top());
+      QVERIFY(geometry.right() <= viewportRect.right());
+      QVERIFY(geometry.bottom() <= viewportRect.bottom());
+      QVERIFY(viewportRect.right() - geometry.right() <= 20);
+      QVERIFY(viewportRect.bottom() - geometry.bottom() <= 18);
+    };
+    checkAnchored();
+
+    QScrollBar *scroll = page->verticalScrollBar();
+    QVERIFY(scroll);
+    QVERIFY(scroll->maximum() > 100);
+    const QRect anchoredBeforeScroll = overlay->geometry();
+    scroll->setValue(qMin(scroll->maximum(), 120));
+    QCoreApplication::processEvents();
+    QCOMPARE(overlay->geometry(), anchoredBeforeScroll);
+    checkAnchored();
+
+    editor.resize(720, 460);
+    QCoreApplication::processEvents();
+    checkAnchored();
 
     QPointer<QWidget> guard(overlay);
     auto *cancel = qobject_cast<QToolButton *>(cancelWidget);

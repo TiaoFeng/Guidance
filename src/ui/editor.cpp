@@ -1965,8 +1965,7 @@ void Editor::renderExternalPreview() {
     renderedMarkdown = markdown;
     if (formulaRenderPending) {
       if (requests.size() > 4) {
-        formulaProgress =
-            new FormulaProgressOverlay(page->viewport());
+        formulaProgress = new FormulaProgressOverlay(page);
         connect(formulaProgress, &FormulaProgressOverlay::canceled, this,
                 [this] {
                   cancelExternalFormulaRender();
